@@ -482,8 +482,8 @@ fn i128_floats_stack_atomics_memops_switches_and_relocs() {
         4,
         vec![0u8; 8],
         vec![
-            DataReloc { offset: 0, target: Symbol::Data(d_target), addend: 0 },
-            DataReloc { offset: 4, target: Symbol::Func(helper_id), addend: 0 },
+            DataReloc { offset: 0, target: Symbol::Data(d_target), addend: 0, rel32: false },
+            DataReloc { offset: 4, target: Symbol::Func(helper_id), addend: 0, rel32: false },
         ],
     );
 
@@ -1221,6 +1221,20 @@ fn wasm_checks_stack_frame_size_and_alignment() {
         } else {
             assert!(matches!(result.unwrap().unwind, forge_codegen::UnwindInfo::Wasm { uses_stack_pointer: true, .. }));
         }
+    }
+}
+
+/// Swift's `self` and error registers, in a function and in a call.
+#[test]
+fn wasm_rejects_swift_registers() {
+    for src in [
+        "func @f(i32 swiftself) -> i32 export {\nblock0(v0: i32):\n  return v0\n}\n",
+        "decl @g(i32 swiftself) -> i32 import\nfunc @f(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = call @g(v0)\n  return v1\n}\n",
+    ] {
+        let m = forge_ir::parse::parse_module(&format!("ptr32\n{src}")).unwrap();
+        let body = m.bodies.iter().flatten().next().unwrap();
+        let error = crate::lower::compile_function(&m.decls, body).unwrap_err().to_string();
+        assert!(error.contains("no registers for Swift's self"), "{error}");
     }
 }
 

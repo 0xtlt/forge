@@ -524,7 +524,7 @@ mod tests {
             InstData::Jump { dest: a },
             InstData::Brif { cond, then_dest: a, else_dest: a },
             InstData::Brif { cond, then_dest: b, else_dest: a },
-            InstData::Invoke { normal: a, unwind: b, catch: false },
+            InstData::Invoke { normal: a, unwind: b, action: crate::ACTION_CLEANUP },
             InstData::Switch { arg: cond, table: SwitchRef(0) },
         ];
         let t = f.make_inst(terms[0], &[]);

@@ -7,17 +7,19 @@ use forge_ir::analysis::{Cfg, DomTree, LoopInfo, reverse_postorder};
 use forge_ir::*;
 use smallvec::SmallVec;
 
-/// Combines `(opt_cap, opt_size)` across source functions for a shared helper
+/// Combines `(opt_cap, opt_size, opt_speed)` across source functions for a shared helper
 /// or canonical merged body.
 ///
 /// Picks the least size-restricted `opt_size` (`None < Size < MinSize`) and
 /// the highest optimization level (`0` = uncapped, otherwise `max(opt_cap)`),
 /// so a helper shared only by `-Oz` callers stays `-Oz` while a helper shared
 /// with an `-O2`/`-O3` caller is not degraded to size optimization.
-pub(crate) fn combine_opt_meta<'a>(funcs: impl IntoIterator<Item = &'a Function>) -> (u8, OptSize) {
+pub(crate) fn combine_opt_meta<'a>(funcs: impl IntoIterator<Item = &'a Function>) -> (u8, OptSize, bool) {
+    let mut speed = false;
     let mut cap: Option<u8> = None;
     let mut size: Option<OptSize> = None;
     for f in funcs {
+        speed |= f.opt_speed;
         cap = Some(match cap {
             None => f.opt_cap,
             Some(0) => 0,
@@ -29,16 +31,24 @@ pub(crate) fn combine_opt_meta<'a>(funcs: impl IntoIterator<Item = &'a Function>
             Some(s) => s.min(f.opt_size),
         });
     }
-    (cap.unwrap_or(0), size.unwrap_or(OptSize::None))
+    (cap.unwrap_or(0), size.unwrap_or(OptSize::None), speed)
 }
 
 /// Whether `callee` is an in-place x86-64 inline assembly call
 /// (`forge_ir::x86_intrinsic::X86_ASM_PREFIX`), which can depend on its
 /// frame/`[rip]` position and requires literal `SymbolAddr` operands for `sym`
-/// relocations.
+/// relocations, or the AArch64 pseudo-op that stores the registers of its
+/// function ([`forge_ir::a64_intrinsic::A64_SAVE_REGISTERS`]).
 #[inline]
 pub(crate) fn is_inline_asm_call(decls: &ModuleDecls, callee: FuncId) -> bool {
-    decls.func(callee).name.starts_with(forge_ir::x86_intrinsic::X86_ASM_PREFIX)
+    let name = &decls.func(callee).name;
+    name.starts_with(forge_ir::x86_intrinsic::X86_ASM_PREFIX) || name == forge_ir::a64_intrinsic::A64_SAVE_REGISTERS
+}
+
+/// Whether `id` reads its return address or frame. Only a `noinline`
+/// function can do so. Keep its original caller and frame intact.
+pub(crate) fn reads_return_address(m: &Module, id: FuncId) -> bool {
+    m.decls.func(id).inline == InlineHint::Never && m.body(id).is_some_and(|f| f.reads_frame(m.decls.frame_address()))
 }
 
 /// Whether `i` is half of a guaranteed WebAssembly tail call (Rust's
@@ -49,18 +59,29 @@ pub(crate) fn is_inline_asm_call(decls: &ModuleDecls, callee: FuncId) -> bool {
 /// `return_call`, the only tail call there is between some return
 /// conventions), its result read by that one call, and the call followed by
 /// the `return` of its results.
+///
+/// A call of Swift's `swifttailcc` ([`forge_ir::CallConv::SwiftTail`]) is one
+/// on every target: the `return` follows it.
 pub(crate) fn is_musttail_call(f: &Function, decls: &ModuleDecls, i: Inst) -> bool {
     let marker = |callee: FuncId| {
         let d = decls.func(callee);
         d.linkage == Linkage::Import && d.name == forge_ir::wasm_intrinsic::MUSTTAIL
     };
     match *f.inst(i) {
-        InstData::Call { callee, .. } => marker(callee),
+        InstData::Call { callee, .. } => marker(callee) || decls.func(callee).sig.is_swift_tail(),
+        InstData::CallIndirect { sig, .. } if f.sigs[sig.index()].is_swift_tail() => true,
         InstData::CallIndirect { callee, .. } => {
             matches!(f.value_inst_data(f.resolve(callee)), Some(&InstData::Call { callee, .. }) if marker(callee))
         }
         _ => false,
     }
+}
+
+/// Whether a call of `callee` belongs to the Swift asynchronous function it is
+/// in, whose frame it ends or writes in: no other function may hold it.
+pub(crate) fn is_swift_async_call(decls: &ModuleDecls, callee: FuncId) -> bool {
+    let d = decls.func(callee);
+    d.sig.is_swift_tail() || d.name == forge_ir::SWIFT_ASYNC_CONTEXT
 }
 
 /// Whether `d` is a pure register-to-register backend instruction intrinsic
@@ -72,6 +93,30 @@ pub(crate) fn is_pure_backend_intrinsic(d: &FuncDecl) -> bool {
         && (forge_ir::x86_intrinsic::is_pure_x86_intrinsic(&d.name)
             || forge_ir::wasm_intrinsic::is_pure(&d.name)
             || forge_ir::a64_intrinsic::is_pure(&d.name))
+}
+
+/// A prefetch can stay in the instruction stream without reading, writing
+/// or capturing any memory visible to the program.
+#[inline]
+pub(crate) fn is_prefetch_hint(d: &FuncDecl) -> bool {
+    d.linkage == Linkage::Import
+        && matches!(
+            d.name.as_str(),
+            "__forge_a64_prefetch" | "__forge_x86_prefetch"
+        )
+        && d.sig.returns.is_empty()
+        && d.sig
+            .params
+            .iter()
+            .map(|p| p.ty)
+            .eq([Type::PTR, Type::I32, Type::I32, Type::I32])
+}
+
+/// A call that can leave memory and floating-point facts intact. Unlike a
+/// pure intrinsic, a hardware hint should neither move nor disappear.
+#[inline]
+pub(crate) fn preserves_memory(d: &FuncDecl) -> bool {
+    is_pure_backend_intrinsic(d) || is_prefetch_hint(d)
 }
 
 /// Whether `callee` is a standard C99/libm deterministic floating-point math
@@ -781,8 +826,10 @@ pub fn use_counts_into(f: &Function, c: &mut Vec<u32>) {
                 | InstData::TlsAddr { .. }
                 | InstData::Trap { .. }
                 | InstData::LandingPad
+                | InstData::EhTypeId { .. }
                 | InstData::Fence { .. }
-                | InstData::VariadicStart => {}
+                | InstData::VariadicStart
+                | InstData::ReturnAddress => {}
                 InstData::Unary { arg, .. }
                 | InstData::Load { addr: arg, .. }
                 | InstData::AtomicLoad { addr: arg, .. }
@@ -1199,6 +1246,7 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         InstData::Iconst { .. }
         | InstData::Fconst { .. }
         | InstData::VariadicStart
+        | InstData::ReturnAddress
         | InstData::StackAddr { .. }
         | InstData::Lifetime { .. }
         | InstData::SymbolAddr { .. }
@@ -1206,6 +1254,7 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::Fence { .. }
         | InstData::Vconst { .. }
         | InstData::LandingPad
+        | InstData::EhTypeId { .. }
         | InstData::Trap { .. } => {}
         InstData::Unary { arg, .. }
         | InstData::Splat { arg, .. }
@@ -1298,6 +1347,7 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         InstData::Iconst { .. }
         | InstData::Fconst { .. }
         | InstData::VariadicStart
+        | InstData::ReturnAddress
         | InstData::StackAddr { .. }
         | InstData::Lifetime { .. }
         | InstData::SymbolAddr { .. }
@@ -1305,6 +1355,7 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         | InstData::Fence { .. }
         | InstData::Vconst { .. }
         | InstData::LandingPad
+        | InstData::EhTypeId { .. }
         | InstData::Trap { .. } => {}
         InstData::Unary { arg, .. }
         | InstData::Splat { arg, .. }
@@ -1545,6 +1596,14 @@ pub fn drop_unreferenced_lifetimes(f: &mut Function) -> bool {
         }
     }
     any && drop_lifetimes_where(f, |s| !referenced[s.index()])
+}
+
+/// Deletes the [`InstData::Lifetime`] markers of the slots smaller than
+/// [`SCOPED_SLOT_MIN_BYTES`](forge_ir::SCOPED_SLOT_MIN_BYTES). Returns true if
+/// any went.
+pub fn drop_small_lifetimes(f: &mut Function) -> bool {
+    let small: Vec<bool> = f.slots.iter().map(|s| s.size < forge_ir::SCOPED_SLOT_MIN_BYTES).collect();
+    small.contains(&true) && drop_lifetimes_where(f, |s| small[s.index()])
 }
 
 /// Deletes every [`InstData::Lifetime`] marker of the slots `drop` picks:

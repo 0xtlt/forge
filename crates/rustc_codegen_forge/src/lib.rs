@@ -392,6 +392,7 @@ impl CodegenBackend for ForgeCodegenBackend {
         if let Err(e) = lto::check_dylib_exports() {
             tcx.dcx().fatal(e);
         }
+        driver::init_session_allocator(tcx);
         // For the tests of what `forge` does when the plugin panics.
         if std::env::var("FORGE_TEST_PANIC").is_ok_and(|c| c == tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str()) {
             panic!("FORGE_TEST_PANIC: asked to panic in this crate");
@@ -401,6 +402,9 @@ impl CodegenBackend for ForgeCodegenBackend {
         }
         unit_report::expanded(tcx);
         driver::note_deferred_deps(tcx);
+        if let lto::Role::Write(path) = driver::lto_role(tcx) {
+            lto::c_ir::write(tcx, path);
+        }
         if let lto::Role::Link { paths, .. } = driver::lto_role(tcx)
             && std::env::var_os("FORGE_LTO_ONLY").is_none() {
                 // The crate's source, as rustc hashed it while reading: all

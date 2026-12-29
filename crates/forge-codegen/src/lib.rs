@@ -18,10 +18,12 @@
 //! The registry that maps a triple to a concrete ISA lives in the `forge`
 //! facade crate (it depends on all backends; this crate must not).
 
+pub mod eh;
 pub mod isa;
 pub mod legalize;
 pub mod lines;
 pub mod moves;
+pub mod objc;
 pub mod reg;
 pub mod regalloc;
 pub mod stack_protect;

@@ -3,7 +3,9 @@
 //! reads. A function's key covers its IR (SSA numbering, layout and unused
 //! table entries included), the phase's settings, the module flags, and
 //! the declarations the function reaches: the functions and data it names,
-//! what those data name in turn, and the module's personality routine.
+//! what those data name in turn, the types its landing pads catch, the
+//! module's personality routine, and what the module has under the names of
+//! [`LOOKED_UP`].
 //!
 //! The key and the saved work name those symbols by their position in the
 //! function's own table ([`BodyKey`]), never by their module ID. A function
@@ -218,7 +220,7 @@ const MAX_BYTES: u64 = 256 << 20;
 const PACKED: &[u8] = b"\xffLZ4";
 /// The format of the keys and of the entries: a snapshot without it, or
 /// with another one, is empty (every lookup misses).
-const FORMAT: &[u8] = b"forge-fn-cache-v9\0";
+const FORMAT: &[u8] = b"forge-fn-cache-v11\0";
 
 #[derive(Default)]
 struct Changes {
@@ -254,7 +256,8 @@ const ENTRY_BUDGET: usize = MAX_BYTES as usize - 9 - FORMAT.len();
 ///
 /// Position 0 is the function itself, then the personality routine (when
 /// the module has one), then every other symbol in the order the body first
-/// names it, then the symbols the relocations of those data name. The
+/// names it, then the types its landing pads catch, the symbols
+/// [`LOOKED_UP`] finds, and those the relocations of those data name. The
 /// digest covers the declaration of each one and nothing else of the
 /// module's symbol tables; [`FunctionCache`] saves and restores the work
 /// with symbols written as these positions.
@@ -306,7 +309,8 @@ impl BodyKey {
     /// key. A symbol it looks up by name ([`ModuleDecls::func_by_name`],
     /// [`ModuleDecls::data_by_name`]) is a declaration the key may not
     /// cover: when the key lacks it, or the name is not declared, the result
-    /// is not recorded.
+    /// is not recorded. (Every key covers the names of [`LOOKED_UP`],
+    /// declared or not.)
     pub fn track<R>(&self, work: impl FnOnce() -> R) -> R {
         struct Restore(Option<Vec<Option<Symbol>>>);
         impl Drop for Restore {
@@ -348,12 +352,32 @@ thread_local! {
     static LOOKUPS: RefCell<Option<Vec<Option<Symbol>>>> = const { RefCell::new(None) };
 }
 
-/// Notes a name lookup for the innermost [`BodyKey::track`].
+/// The names a cached phase may look up in the declarations, besides those
+/// of symbols its function reaches. What they find is in every key, so that a
+/// result computed after such a lookup can be recorded even when the module
+/// has no such symbol. A pass that needs another one adds it here.
+const LOOKED_UP: &[&str] = &[
+    // `alias`: whether the module defines `errno` itself.
+    "__errno_location",
+    "__error",
+    "_errno",
+    "___errno",
+    "__errno",
+    // x86-64: the type a catch funclet of `catch_unwind` names.
+    crate::unwind::MSVC_CATCH_TYPEINFO,
+    // Codegen: what `__forge_eh_resume` becomes (`forge_codegen::eh`).
+    "_Unwind_Resume",
+    // Codegen: the frames of Swift's asynchronous functions.
+    crate::SWIFT_ASYNC_FRAME_FLAG,
+];
+
+/// Notes a lookup of `name` for the innermost [`BodyKey::track`].
 #[inline]
-pub(crate) fn note_lookup(found: Option<Symbol>) {
+pub(crate) fn note_lookup(name: &str, found: Option<Symbol>) {
     let _ = LOOKUPS.try_with(|l| {
         if let Ok(mut l) = l.try_borrow_mut()
             && let Some(l) = l.as_mut()
+            && !LOOKED_UP.contains(&name)
         {
             l.push(found);
         }
@@ -396,11 +420,24 @@ impl SymbolRefs for Function {
                 _ => {}
             }
         }
+        for ty in self.eh.iter_mut().flat_map(|eh| &mut eh.types) {
+            match map(Symbol::Data(*ty)) {
+                Some(Symbol::Data(d)) => *ty = d,
+                _ => return false,
+            }
+        }
         true
     }
 }
 
-/// The symbols an instruction names.
+/// The symbols a function names: those of its instructions, then the types
+/// its landing pads catch.
+fn function_symbols(f: &Function) -> impl Iterator<Item = Symbol> + '_ {
+    let types = f.eh.iter().flat_map(|eh| &eh.types).map(|&t| Symbol::Data(t));
+    f.insts.iter().filter_map(inst_symbol).chain(types)
+}
+
+/// The symbol an instruction names.
 #[inline]
 fn inst_symbol(inst: &InstData) -> Option<Symbol> {
     match *inst {
@@ -455,6 +492,8 @@ pub struct FunctionCache {
     /// relocations name, which each key hashes by position.
     funcs: Vec<OnceLock<Digest>>,
     data: Vec<OnceLock<Digest>>,
+    /// The functions and data [`LOOKED_UP`] finds in this module.
+    looked_up: Vec<Symbol>,
     previous: Snapshot,
     changed: Mutex<Changes>,
 }
@@ -471,10 +510,33 @@ fn hash_value(value: &impl serde::Serialize) -> Digest {
     *digest.finalize().as_bytes()
 }
 
+/// The name of a symbol, without the number in the ones Forge makes up for
+/// its own local symbols (`__forge_alloc.12`, `__forge_alloc.12.m3` after a
+/// merge, `forge.param.340`, `forge_cold_args_340`): they count what the
+/// module has, so an edit changes them. The passes go by the rest of such a
+/// name, and the key tells its symbols apart by position.
+fn hashed_name(name: &str, linkage: crate::Linkage) -> &str {
+    const COLD_ARGS: &str = "forge_cold_args_";
+    if linkage != crate::Linkage::Local || !["__forge_", "forge.", COLD_ARGS].iter().any(|made_up| name.starts_with(made_up)) {
+        return name;
+    }
+    let without = |name: &'_ str, before: &str| {
+        let rest = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        (rest.len() < name.len() && rest.ends_with(before)).then_some(rest.len())
+    };
+    let name = without(name, ".m").map_or(name, |len| &name[..len - 2]);
+    without(name, ".").or_else(|| without(name, COLD_ARGS)).map_or(name, |len| &name[..len])
+}
+
 fn hash_func_decl(d: &crate::FuncDecl) -> Digest {
     let mut buf = Vec::with_capacity(64 + d.name.len());
     let mut w = crate::wire::Writer::new(&mut buf);
-    crate::wire::write_func_decl(&mut w, d);
+    let name = hashed_name(&d.name, d.linkage);
+    if name.len() == d.name.len() {
+        crate::wire::write_func_decl(&mut w, d);
+    } else {
+        crate::wire::write_func_decl(&mut w, &crate::FuncDecl { name: name.to_string(), ..d.clone() });
+    }
     w.varu32(d.nocapture);
     *blake3::hash(&buf).as_bytes()
 }
@@ -485,7 +547,7 @@ fn hash_data_shape(d: &crate::DataDecl) -> Digest {
     let none = SymbolPositions::default();
     let mut buf = Vec::with_capacity(32 + d.name.len() + d.bytes.len() + d.relocs.len() * 20);
     let mut w = crate::wire::Writer::positional(&mut buf, &none);
-    crate::wire::write_data_decl(&mut w, d);
+    crate::wire::write_data_decl_as(&mut w, hashed_name(&d.name, d.linkage), d);
     *blake3::hash(&buf).as_bytes()
 }
 
@@ -667,17 +729,26 @@ impl FunctionCache {
         // visibility mode. Bit 3: unordered zeros in `fmin` and `fmax`.
         // Bit 4: the module records where each body comes from (`home`).
         // Bit 5: the target has dot products (the vectorizer uses them).
+        // Bit 6: at most 4 KiB between stack probes.
+    // Bit 7: narrow loads may be joined.
         let flags2 = (d.x86_64 as u8)
             | ((d.aarch64 as u8) << 1)
             | ((d.whole_program as u8) << 2)
             | ((d.unordered_float_zeros as u8) << 3)
             | ((!d.home.is_empty() as u8) << 4)
-            | ((d.dot_product as u8) << 5);
+            | ((d.dot_product as u8) << 5)
+            | ((d.probe_stack_4k as u8) << 6)
+            | ((d.join_loads as u8) << 7);
         // Every wasm feature (`simd128` is also bit 5 of the flags): a body
         // optimized for one set is not another set's.
         common.update(&[flags, flags2, d.wasm_features.bits()]);
         let funcs = (0..d.funcs.len()).map(|_| OnceLock::new()).collect();
         let data = (0..d.datas.len()).map(|_| OnceLock::new()).collect();
+        let looked_up = LOOKED_UP
+            .iter()
+            .flat_map(|name| [d.func_by_name(name).map(Symbol::Func), d.data_by_name(name).map(Symbol::Data)])
+            .flatten()
+            .collect();
         let previous = match prefetched.0.take() {
             Some(h) => h.join().ok().flatten().unwrap_or_default(),
             None => read_snapshot(&path).unwrap_or_default(),
@@ -691,6 +762,7 @@ impl FunctionCache {
             common,
             funcs,
             data,
+            looked_up,
             previous,
             changed: Default::default(),
         })
@@ -758,10 +830,8 @@ impl FunctionCache {
         if let Some(p) = decls.personality {
             table.add(Symbol::Func(p))?;
         }
-        for inst in &f.insts {
-            if let Some(s) = inst_symbol(inst) {
-                table.add(s)?;
-            }
+        for s in function_symbols(f).chain(self.looked_up.iter().copied()) {
+            table.add(s)?;
         }
         // Late passes can read the data a symbol_addr names, and fold a
         // load of a relocation into a new symbol_addr (of a function too,
@@ -880,7 +950,7 @@ impl FunctionCache {
 
     /// Whether `f` names only symbols `key` covers.
     fn covers_function(key: &BodyKey, f: &Function) -> bool {
-        f.insts.iter().filter_map(inst_symbol).all(|s| key.covers(s))
+        function_symbols(f).all(|s| key.covers(s))
     }
 
     /// Restore a generic bincode-serialized cache payload (e.g. `CompiledFunction`).
@@ -1270,6 +1340,7 @@ mod tests {
                     offset: 0,
                     target: Symbol::Data(byte),
                     addend: 0,
+                    rel32: false,
                 }],
             );
             m.decls.define_data(byte, 1, vec![42], vec![]);
@@ -1319,6 +1390,9 @@ mod tests {
             m.bodies[0].as_mut().unwrap().opt_size = crate::OptSize::Size;
             assert_ne!(original, digest(&snapshot(&m, 3), &m));
             m.bodies[0].as_mut().unwrap().opt_size = crate::OptSize::None;
+            m.bodies[0].as_mut().unwrap().opt_speed = true;
+            assert_ne!(original, digest(&snapshot(&m, 3), &m));
+            m.bodies[0].as_mut().unwrap().opt_speed = false;
             let key_now = key(&snapshot(&m, 3), &m);
             let mut bytes = std::fs::read(&path).unwrap();
             bytes[0] ^= 1;
@@ -1516,12 +1590,14 @@ mod tests {
         // on the same body: each must give the body another key, or the body
         // recorded above is restored for a module it was not optimized for.
         type Flip = (&'static str, fn(&mut Module));
-        let flips: [Flip; 13] = [
+        let flips: [Flip; 15] = [
             ("unwind", |m| m.decls.unwind = true),
             ("unreachable_traps", |m| m.decls.unreachable_traps = true),
+            ("probe_stack_4k", |m| m.decls.probe_stack_4k = true),
             ("no_trap_after_noreturn", |m| m.decls.no_trap_after_noreturn = true),
             ("commute_float_nans", |m| m.decls.commute_float_nans = true),
             ("unordered_float_zeros", |m| m.decls.unordered_float_zeros = true),
+            ("join_loads", |m| m.decls.join_loads = true),
             ("personality", |m| m.decls.personality = Some(FuncId::new(1))),
             ("ptr_32", |m| m.decls.ptr_32 = true),
             ("wasm_simd", |m| m.decls.wasm_features.insert(crate::WasmFeatures::SIMD128)),
@@ -2026,6 +2102,387 @@ mod tests {
         let mut keys: Vec<_> = read_snapshot(&path).unwrap().into_keys().map(|k| k[0]).collect();
         keys.sort_unstable();
         assert_eq!(keys, [1, 3]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `f` calls `callee`, reads `table` (which points to `bytes` and to
+    /// `method`) and the thread-local `tls`. `other` and `unused` are not
+    /// reached. With `added`, a function and a data object come first: every
+    /// id is another one.
+    fn scoped_module(added: bool) -> Module {
+        let mut m = Module::new();
+        if added {
+            let id = m.declare_func("added", Signature::default(), Linkage::Export);
+            m.define_func(id, Function::new("added", Signature::default()));
+            m.declare_data("added_data", Linkage::Local, DataKind::ReadOnly);
+        }
+        let [f, callee, method, _] =
+            ["f", "callee", "method", "other"].map(|name| m.declare_func(name, Signature::default(), Linkage::Local));
+        let [table, bytes, tls, _] = [
+            ("table", DataKind::ReadOnly),
+            ("bytes", DataKind::ReadOnly),
+            ("tls", DataKind::ThreadLocal),
+            ("unused", DataKind::ReadOnly),
+        ]
+        .map(|(name, kind)| m.declare_data(name, Linkage::Local, kind));
+        let reloc = |offset, target| DataReloc { offset, target, addend: 0, rel32: false };
+        m.decls.define_data(table, 8, vec![0; 16], vec![reloc(0, Symbol::Data(bytes)), reloc(8, Symbol::Func(method))]);
+        m.decls.define_data(bytes, 1, vec![42], vec![]);
+        m.decls.home = vec![0; m.decls.funcs.len()];
+        let mut body = Function::new("f", Signature::default());
+        body.insts = vec![
+            InstData::Call { callee, args: Default::default() },
+            InstData::SymbolAddr { sym: Symbol::Data(table), offset: 0 },
+            InstData::TlsAddr { data: tls },
+        ];
+        body.results.resize(3, crate::Results::default());
+        m.define_func(f, body);
+        m
+    }
+
+    const SMALL: BodyCacheOptions =
+        BodyCacheOptions { allow_non_whole_program: true, allow_debug: true, min_funcs: 1, min_insts: 1 };
+
+    /// A function and a data object added in front renumber everything: the
+    /// keys stay, and what is restored has the ids of the new module.
+    #[test]
+    fn an_edit_elsewhere_keeps_the_key_and_renumbers_the_saved_value() {
+        let dir = scratch("renumber");
+        let path = dir.join("unit.fcache");
+        let run = |m: &Module, hits: bool| {
+            let f = func(m, "f");
+            let callee = func(m, "callee");
+            let body = m.body(f).unwrap();
+            // The late pipeline resolved the method of the table.
+            let mut late = body.clone();
+            late.insts.push(InstData::SymbolAddr { sym: Symbol::Func(func(m, "method")), offset: 0 });
+            late.results.push(crate::Results::default());
+            with_body_cache_opts(Some(path.clone()), SMALL, || {
+                let facts = |_: FuncId| (7u128, true);
+                let bodies = FunctionCache::open(m, "bodies", || 3u8).unwrap();
+                let key = bodies.key_with_state(f, body, &m.decls, 0, Some(&facts)).unwrap();
+                let saved = bodies.restore_function(&key);
+                assert_eq!(saved.is_some(), hits);
+                if let Some(saved) = saved {
+                    assert_eq!(wire(&saved), wire(&late));
+                }
+                bodies.record_function(&key, &late);
+                bodies.publish();
+
+                let early = FunctionCache::open(m, "early", || 3u8).unwrap();
+                let early_key = early.key(f, body, &m.decls).unwrap();
+                let meta = [callee, f].map(|g| early_key.position(Symbol::Func(g)).unwrap()).to_vec();
+                let saved = early.restore_with_function::<Vec<u32>>(&early_key);
+                assert_eq!(saved.is_some(), hits);
+                if let Some((saved_meta, saved)) = saved {
+                    assert_eq!(saved_meta, meta);
+                    assert_eq!(wire(&saved), wire(body));
+                }
+                early.record_with_function(&early_key, &meta, body);
+                early.publish();
+                (key.digest(), early_key.digest())
+            })
+            .0
+        };
+        let before = scoped_module(false);
+        let after = scoped_module(true);
+        assert_ne!(func(&before, "f"), func(&after, "f"));
+        let keys = run(&before, false);
+        assert_eq!(run(&after, true), keys);
+        // And back: the snapshot now has the ids of `after`.
+        assert_eq!(run(&before, true), keys);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Clean bits on either side of the 64-bit boundary must select
+    /// distinct entries for the same body.
+    #[test]
+    fn a_state_has_its_own_entry() {
+        let dir = scratch("state");
+        let m = scoped_module(false);
+        let f = func(&m, "f");
+        let body = m.body(f).unwrap();
+        with_body_cache_opts(Some(dir.join("test.bodies")), SMALL, || {
+            let open = || FunctionCache::open(&m, "bodies", || 1u8).unwrap();
+            let key = |cache: &FunctionCache, state| cache.key_with_state(f, body, &m.decls, state, None).unwrap();
+            let cache = open();
+            assert_eq!(cache.key(f, body, &m.decls).unwrap().digest(), key(&cache, 0).digest());
+            for state in [1u128, 1 << 63, 1 << 64, 1 << 127] {
+                let key = key(&cache, state);
+                assert_eq!(cache.restore::<Vec<u8>>(&key), None);
+                cache.record(&key, &state.to_le_bytes().to_vec());
+            }
+            cache.publish();
+            let cache = open();
+            for (state, saved) in [(1u128, true), (1 << 63, true), (1 << 64, true), (1 << 127, true), (0, false), (3, false)] {
+                let saved = saved.then(|| state.to_le_bytes().to_vec());
+                assert_eq!(cache.restore::<Vec<u8>>(&key(&cache, state)), saved, "{state}");
+            }
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Everything the cached phases can read about a symbol the function
+    /// reaches is in its key, and nothing about the ones it does not.
+    #[test]
+    fn function_cache_key_covers_every_declaration_the_function_reaches() {
+        let dir = scratch("reach");
+        let path = dir.join("unit.fcache");
+        let key = |m: &Module, facts: &dyn Fn(&str) -> (u128, bool)| {
+            with_body_cache_opts(Some(path.clone()), SMALL, || {
+                let c = FunctionCache::open(m, "bodies", || 3u8).unwrap();
+                let f = func(m, "f");
+                let facts = |g: FuncId| facts(&m.decls.func(g).name);
+                c.key_with_state(f, m.body(f).unwrap(), &m.decls, 0, Some(&facts)).unwrap().digest()
+            })
+            .0
+        };
+        let none = |_: &str| (0, false);
+        let m = scoped_module(false);
+        let base = key(&m, &none);
+
+        type Edit = (&'static str, fn(&mut crate::FuncDecl));
+        let edits: [Edit; 16] = [
+            ("signature", |d| d.sig = Signature::new(&[crate::Type::I64], &[])),
+            ("parameter attribute", |d| d.sig = Signature::new(&[crate::Type::I32], &[])),
+            ("linkage", |d| d.linkage = Linkage::Import),
+            ("weak", |d| d.linkage = Linkage::Weak),
+            ("odr", |d| d.linkage = Linkage::OnceOdr),
+            ("inline", |d| d.inline = crate::InlineHint::Never),
+            ("cold", |d| d.cold = true),
+            ("noreturn", |d| d.noreturn = true),
+            ("nounwind", |d| d.nounwind = true),
+            ("drop_glue", |d| d.drop_glue = true),
+            ("nocapture", |d| d.nocapture = 1),
+            ("target_features", |d| d.target_features = crate::TargetFeatures::new(vec!["avx2".into()])),
+            ("align", |d| d.align = 64),
+            ("addr_significant", |d| d.addr_significant = true),
+            ("used", |d| d.used = true),
+            ("name", |d| d.name.push('x')),
+        ];
+        // (Not the name of `f`, which its body has to agree with.)
+        for (what, edit) in edits {
+            for name in ["f", "callee", "method", "other"] {
+                if (name, what) == ("f", "name") {
+                    continue;
+                }
+                let mut m = m.clone();
+                let id = func(&m, name);
+                edit(&mut m.decls.funcs[id.index()]);
+                let reached = name != "other";
+                assert_eq!(key(&m, &none) != base, reached, "{what} of {name}");
+            }
+        }
+        for name in ["f", "callee", "method", "other"] {
+            let reached = name != "other";
+            for fact in [(1, false), (1 << 64, false), (0, true)] {
+                let k = key(&m, &|n| if n == name { fact } else { (0, false) });
+                assert_eq!(k != base, reached, "summary {fact:?} of {name}");
+            }
+            let mut m = m.clone();
+            let id = func(&m, name);
+            m.decls.home[id.index()] = 1;
+            assert_eq!(key(&m, &none) != base, reached, "home of {name}");
+        }
+
+        type DataEdit = (&'static str, fn(&mut crate::DataDecl));
+        let edits: [DataEdit; 8] = [
+            ("writable", |d| d.kind = DataKind::Writable),
+            ("linkage", |d| d.linkage = Linkage::Export),
+            ("align", |d| d.align = 64),
+            ("bytes", |d| d.bytes.push(1)),
+            ("section", |d| d.section = Some("x".into())),
+            ("used", |d| d.used = true),
+            ("compiler_used", |d| d.compiler_used = true),
+            ("name", |d| d.name.push('x')),
+        ];
+        for (what, edit) in edits {
+            for name in ["table", "bytes", "tls", "unused"] {
+                let mut m = m.clone();
+                let id = m.decls.data_by_name(name).unwrap();
+                edit(&mut m.decls.datas[id.index()]);
+                assert_eq!(key(&m, &none) != base, name != "unused", "{what} of {name}");
+            }
+        }
+        // A relocation to another symbol, or at another place.
+        let table = m.decls.data_by_name("table").unwrap().index();
+        let unused = Symbol::Data(m.decls.data_by_name("unused").unwrap());
+        for edit in [
+            (|r, _| r[0].offset = 4) as fn(&mut [DataReloc], Symbol),
+            |r, _| r[0].addend = 1,
+            |r, _| r[0].rel32 = true,
+            |r, unused| r[0].target = unused,
+            |r, _| r.swap(0, 1),
+        ] {
+            let mut m = m.clone();
+            edit(&mut m.decls.datas[table].relocs, unused);
+            assert_ne!(key(&m, &none), base);
+        }
+
+        // What the passes look up by name: here or not, and what it is.
+        for &name in LOOKED_UP {
+            let mut with = m.clone();
+            let id = with.declare_func(name, Signature::default(), Linkage::Import);
+            let imported = key(&with, &none);
+            assert_ne!(imported, base, "{name}");
+            with.decls.funcs[id.index()].linkage = Linkage::Local;
+            assert_ne!(key(&with, &none), imported, "{name}");
+            let mut with = m.clone();
+            with.declare_data(name, Linkage::Local, DataKind::ReadOnly);
+            assert_ne!(key(&with, &none), base, "{name}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn made_up_names_are_hashed_without_their_number() {
+        for (name, hashed) in [
+            ("__forge_alloc.12", "__forge_alloc."),
+            ("__forge_alloc.12.m3", "__forge_alloc."),
+            ("__forge_alloc.lut.7", "__forge_alloc.lut."),
+            ("__forge_alloc.crc4_00000012.m3", "__forge_alloc.crc4_00000012"),
+            ("__forge_alloc.c5", "__forge_alloc.c5"),
+            ("__forge_anon.4", "__forge_anon."),
+            ("forge.param.340", "forge.param."),
+            ("forge_cold_args_340", "forge_cold_args_"),
+            ("__forge_x86_vprol_128", "__forge_x86_vprol_128"),
+            ("table.12", "table.12"),
+            ("table.m3", "table.m3"),
+            ("12", "12"),
+            ("", ""),
+        ] {
+            assert_eq!(hashed_name(name, Linkage::Local), hashed, "{name}");
+            for linkage in [Linkage::Export, Linkage::Import, Linkage::Weak] {
+                assert_eq!(hashed_name(name, linkage), name);
+            }
+        }
+    }
+
+    /// The number of a symbol Forge made up is not in the key. Which of them
+    /// the function and its data name is.
+    #[test]
+    fn made_up_symbols_are_told_apart_by_position() {
+        let dir = scratch("made-up");
+        let path = dir.join("unit.fcache");
+        // `f` calls `helpers` and reads `table`, which points to `targets`.
+        let key = |numbers: [u32; 2], helpers: [usize; 2], targets: [usize; 2]| {
+            let mut m = Module::new();
+            let f = m.declare_func("f", Signature::default(), Linkage::Export);
+            let funcs = numbers.map(|n| m.declare_func(&format!("forge.param.{n}"), Signature::default(), Linkage::Local));
+            let datas = numbers.map(|n| m.declare_data(&format!("__forge_alloc.{n}"), Linkage::Local, DataKind::ReadOnly));
+            let table = m.declare_data("table", Linkage::Local, DataKind::ReadOnly);
+            for data in datas {
+                m.decls.define_data(data, 1, vec![1], vec![]);
+            }
+            let relocs = [(0, targets[0]), (8, targets[1])].map(|(offset, at)| DataReloc { offset, target: Symbol::Data(datas[at]), addend: 0, rel32: false });
+            m.decls.define_data(table, 8, vec![0; 16], relocs.to_vec());
+            let mut body = Function::new("f", Signature::default());
+            body.insts = helpers.map(|at| InstData::Call { callee: funcs[at], args: Default::default() }).to_vec();
+            body.insts.push(InstData::SymbolAddr { sym: Symbol::Data(table), offset: 0 });
+            body.results.resize(3, crate::Results::default());
+            m.define_func(f, body);
+            with_body_cache_opts(Some(path.clone()), SMALL, || {
+                FunctionCache::open(&m, "bodies", || 3u8).unwrap().key(f, m.body(f).unwrap(), &m.decls).unwrap().digest()
+            })
+            .0
+        };
+        let base = key([3, 4], [0, 1], [0, 1]);
+        assert_eq!(key([12, 7], [0, 1], [0, 1]), base);
+        assert_eq!(key([4, 3], [0, 1], [0, 1]), base, "the two are the same but for their number");
+        assert_ne!(key([3, 4], [1, 0], [1, 0]), base, "a pass can order the two by ID");
+        assert_ne!(key([3, 4], [0, 0], [0, 1]), base);
+        assert_ne!(key([3, 4], [0, 1], [0, 0]), base);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A result computed after a lookup of a name of [`LOOKED_UP`] is saved,
+    /// whether the module has that symbol or not: the key covers both.
+    #[test]
+    fn lookups_of_the_listed_names_are_in_the_key() {
+        let dir = scratch("looked-up");
+        let path = dir.join("unit.fcache");
+        let mut m = scoped_module(false);
+        m.declare_func("_Unwind_Resume", Signature::default(), Linkage::Import);
+        let f = func(&m, "f");
+        let body = m.body(f).unwrap();
+        // Whether a value recorded after `work` is restored.
+        let reused = |ext: &str, value: &Function, work: &dyn Fn()| {
+            let pass = |record: bool| {
+                with_body_cache_opts(Some(path.clone()), SMALL, || {
+                    let c = FunctionCache::open(&m, ext, || 3u8).unwrap();
+                    let key = c.key(f, body, &m.decls).unwrap();
+                    if record {
+                        key.track(work);
+                        c.record_function(&key, value);
+                        c.publish();
+                        return false;
+                    }
+                    c.restore_function(&key).is_some()
+                })
+                .0
+            };
+            pass(true);
+            pass(false)
+        };
+        assert!(reused("a", body, &|| {
+            m.decls.func_by_name("f");
+            for name in LOOKED_UP {
+                m.decls.func_by_name(name);
+                m.decls.data_by_name(name);
+            }
+        }));
+        assert!(!reused("b", body, &|| assert!(m.decls.func_by_name("other").is_some())));
+        // What such a lookup finds can be in the result.
+        let mut resumes = body.clone();
+        resumes.insts[0] = InstData::Call { callee: func(&m, "_Unwind_Resume"), args: Default::default() };
+        assert!(reused("c", &resumes, &|| {}));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The types the landing pads of a function catch are symbols it names:
+    /// in its key by position, and renumbered in what is restored.
+    #[test]
+    fn catch_types_are_in_the_key_and_renumbered() {
+        let dir = scratch("catch-types");
+        let path = dir.join("unit.fcache");
+        let module = |added: bool, edit: &dyn Fn(&mut Module)| {
+            let mut m = scoped_module(added);
+            let info = m.declare_data("info", Linkage::Export, DataKind::ReadOnly);
+            m.decls.define_data(info, 8, vec![1; 8], vec![]);
+            let f = func(&m, "f");
+            let eh = crate::EhTable { personality: crate::Personality::Cxx, types: vec![info], actions: Vec::new() };
+            m.bodies[f.index()].as_mut().unwrap().eh = Some(Box::new(eh));
+            edit(&mut m);
+            m
+        };
+        let run = |m: &Module| {
+            with_body_cache_opts(Some(path.clone()), SMALL, || {
+                let f = func(m, "f");
+                let c = FunctionCache::open(m, "bodies", || 3u8).unwrap();
+                let key = c.key(f, m.body(f).unwrap(), &m.decls).unwrap();
+                let saved = c.restore_function(&key);
+                if let Some(saved) = &saved {
+                    assert_eq!(wire(saved), wire(m.body(f).unwrap()));
+                }
+                c.record_function(&key, m.body(f).unwrap());
+                c.publish();
+                (key.digest(), saved.is_some())
+            })
+            .0
+        };
+        let (base, hit) = run(&module(false, &|_| {}));
+        assert!(!hit);
+        assert_eq!(run(&module(true, &|_| {})), (base, true));
+        let changed = module(false, &|m| {
+            let info = data(m, "info");
+            m.decls.datas[info.index()].bytes[0] = 2;
+        });
+        assert_ne!(run(&changed).0, base);
+        let other = module(false, &|m| {
+            let (f, unused) = (func(m, "f"), data(m, "unused"));
+            m.bodies[f.index()].as_mut().unwrap().eh.as_mut().unwrap().types[0] = unused;
+        });
+        assert_ne!(run(&other).0, base);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

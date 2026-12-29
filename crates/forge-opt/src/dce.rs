@@ -163,7 +163,8 @@ fn dce_inner<const RESOLVED: bool>(
                 | InstData::Trap { .. }
                 | InstData::LandingPad
                 | InstData::Fence { .. }
-                | InstData::VariadicStart => {}
+                | InstData::VariadicStart
+                | InstData::ReturnAddress => {}
                 InstData::Unary { arg, .. }
                 | InstData::Load { addr: arg, .. }
                 | InstData::AtomicLoad { addr: arg, .. }

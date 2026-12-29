@@ -383,6 +383,12 @@ impl DataRefInfo {
                     }
                 }
             }
+            // A catch type is a reference too.
+            for &id in f.eh.iter().flat_map(|eh| &eh.types) {
+                if id.index() < nd {
+                    ref_counts[id.index()] = ref_counts[id.index()].saturating_add(1);
+                }
+            }
         };
         for f in other_bodies.iter().flatten() {
             scan_func(f);
@@ -733,6 +739,7 @@ fn build_lut_data(
                             offset: (i * 8) as u32,
                             target,
                             addend: i64::from(addend),
+                            rel32: false,
                         });
                     }
                     ConstVal::Int(Type::I64, 0) => {
@@ -1726,6 +1733,7 @@ pub fn run(m: &mut Module) -> bool {
                 && dr.ref_count(did) == 0
                 && !dr.is_aliased(did)
                 && !m.decls.datas[did.index()].is_root()
+                && m.decls.datas[did.index()].comdat.is_none()
                 && dead.insert(did.index())
             {
                 any_dead = true;

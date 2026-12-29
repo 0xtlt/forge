@@ -13,7 +13,7 @@
 /// Calls to imported functions with this prefix are single aarch64
 /// instructions the backend emits in place of the call: CRC32 and crypto
 /// extensions, raw encodings, vector load/stores, and inline assembly.
-pub use forge_ir::a64_intrinsic::{A64_ASM_PREFIX, A64_INTRINSIC_PREFIX};
+pub use forge_ir::a64_intrinsic::{A64_ASM_PREFIX, A64_INTRINSIC_PREFIX, A64_SAVE_REGISTERS, A64_SYSCALL, SVC, XPACLRI};
 
 /// `FORGE_NO_NARROW_PEEPHOLE=1` turns off the narrow-operation cleanups:
 /// the bit-width tracking that drops redundant `uxtb` / `uxth`
@@ -41,6 +41,12 @@ pub use forge_ir::Aarch64Features;
 pub struct Aarch64Isa {
     triple: Triple,
     env: RegEnv,
+    /// For the functions that return a Swift error.
+    swift_error_env: RegEnv,
+    /// For functions of [`forge_ir::CallConv::Go`].
+    go_env: RegEnv,
+    /// `swifttailcc` functions ([`regs::swift_tail_env`]).
+    swift_tail_env: RegEnv,
     platform: abi::Platform,
     /// Targets guaranteed to run on 16 KiB-page Apple Silicon hardware
     /// (macOS, Catalyst, simulators, visionOS), excluding Armv8.0 iOS/tvOS
@@ -115,6 +121,9 @@ impl Aarch64Isa {
         Aarch64Isa {
             triple,
             env: regs::reg_env(x18),
+            swift_error_env: regs::swift_error_env(x18),
+            swift_tail_env: regs::swift_tail_env(x18),
+            go_env: regs::go_reg_env(),
             platform,
             apple_silicon,
             lse,
@@ -148,6 +157,21 @@ impl Aarch64Isa {
     pub fn with_ra_options(mut self, options: RaOptions) -> Self {
         self.ra_options = options;
         self
+    }
+}
+
+impl Aarch64Isa {
+    /// The deployment target is older than the systems whose unwinders know
+    /// extended frames ([`forge_codegen::ApplePlatform`]'s of 2021).
+    fn old_unwinders(&self) -> bool {
+        use forge_codegen::ApplePlatform::*;
+        let Some((major, ..)) = self.triple.os_version else { return false };
+        match self.triple.apple_platform {
+            Some(MacOS) => major < 12,
+            Some(IOS | IOSSimulator | MacCatalyst | TvOS | TvOSSimulator) => major < 15,
+            Some(WatchOS | WatchOSSimulator) => major < 8,
+            _ => false,
+        }
     }
 }
 
@@ -202,6 +226,13 @@ impl TargetIsa for Aarch64Isa {
                 func.name
             )));
         }
+        // The guaranteed tail calls of `swifttailcc`, each before a `return`.
+        let settled = forge_codegen::tail_call::settle(func, decls)?;
+        let func = settled.as_ref().unwrap_or(func);
+        let swift_tail = func.sig.is_swift_tail();
+        if swift_tail && self.platform != abi::Platform::Darwin {
+            return Err(CodegenError::Unsupported(format!("{}: swifttailcc on this platform", func.name)));
+        }
         let features = self.features_for(decls, func);
         // Unwind edges in the form the lowering expects (already the case
         // for modules compiled through `forge::compile_module`).
@@ -211,8 +242,13 @@ impl TargetIsa for Aarch64Isa {
             f
         });
         let func = split.as_ref().unwrap_or(func);
+        // Selectors' type numbers, `__forge_eh_resume`.
+        let prepared = forge_codegen::eh::prepare(func, decls)?;
+        let func = prepared.as_ref().unwrap_or(func);
         let legal = forge_codegen::legalize::legalize_i128(func, decls, &mut ctx.legalize)?;
         let func = legal.as_ref().unwrap_or(func);
+        let objc = (self.platform == abi::Platform::Darwin).then(|| forge_codegen::objc::takers_first(func, decls)).flatten();
+        let func = objc.as_ref().unwrap_or(func);
         // Stack protector: the canary checks are ordinary IR from here on;
         // the guard load and the canary's place in the frame are ours.
         let fail = if self.platform == abi::Platform::Windows {
@@ -220,19 +256,40 @@ impl TargetIsa for Aarch64Isa {
         } else {
             forge_codegen::stack_protect::FailHandler::StackChkFail
         };
-        let protected = forge_codegen::stack_protect::protect(func, fail);
+        let protected = forge_codegen::stack_protect::protect(func, decls, fail);
         let canary_slot = protected.as_ref().map(|(_, slot)| slot.0);
         let func = protected.as_ref().map_or(func, |(f, _)| f);
+        // The register save area and `va_list` of an AAPCS64 variadic
+        // definition are one more slot, which no IR instruction names: the
+        // frame layout never shares the bytes of such a slot.
+        let variadic = abi::needs_va_area(func, self.platform).then(|| {
+            let mut f = func.clone();
+            let slot = f.create_stack_slot(abi::VA_AREA_SIZE, 16);
+            (f, slot.0)
+        });
+        let va_area = variadic.as_ref().map(|&(_, slot)| slot);
+        let func = variadic.as_ref().map_or(func, |(f, _)| f);
         let mut s = ctx.take_isa_scratch::<Scratch>();
         s.emit.regalloc.set_options(self.ra_options);
         let r = (|| {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
             s.lower.darwin = self.apple_silicon;
+            s.lower.old_unwinders = self.old_unwinders();
             s.lower.canary_slot = canary_slot;
+            s.lower.va_area = va_area;
             s.lower.fast = ctx.fast;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: features.lse, crc: features.crc, dotprod: features.dotprod, fp16: features.fp16, x18: self.x18, cur_block: 0 };
             l.run()?;
-            emit::finish(&mut s.lower, &mut s.emit, &self.env, func, decls)
+            let env = if func.sig.call_conv == forge_ir::CallConv::Go {
+                &self.go_env
+            } else if swift_tail {
+                &self.swift_tail_env
+            } else if func.sig.has_swift_error() {
+                &self.swift_error_env
+            } else {
+                &self.env
+            };
+            emit::finish(&mut s.lower, &mut s.emit, env, func, decls)
         })();
         ctx.put_isa_scratch(s);
         r.map_err(|e| match e {

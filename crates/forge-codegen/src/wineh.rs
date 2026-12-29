@@ -154,8 +154,8 @@ impl WinEh {
 /// The `invoke` ending `b` and its invoking call.
 fn invoke(f: &Function, b: Block) -> Option<(Inst, Block, Block, bool)> {
     let t = f.terminator(b)?;
-    let InstData::Invoke { normal, unwind, catch } = *f.inst(t) else { return None };
-    Some((f.invoking_call(b)?, normal.block, unwind.block, catch))
+    let InstData::Invoke { normal, unwind, action } = *f.inst(t) else { return None };
+    Some((f.invoking_call(b)?, normal.block, unwind.block, action != forge_ir::ACTION_CLEANUP))
 }
 
 fn is_resume(f: &Function, decls: &ModuleDecls, call: Inst) -> bool {

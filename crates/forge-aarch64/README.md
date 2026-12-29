@@ -238,6 +238,7 @@ through the descriptor for thread-locals.
 |--------------------------|----------------------------|--------------------------------------|-------------------------------------|
 | x18                      | reserved                   | allocatable (not on Android)         | reserved (TEB)                      |
 | variadic arguments       | all on the stack           | like named ones (AAPCS64)            | floats in x registers, whole call   |
+| `variadic_start`         | first variadic stack slot  | `va_list` in the frame (below)       | x registers saved above the frame   |
 | stack arguments          | natural size and alignment | 8-byte slots                         | 8-byte slots                        |
 | i128 in registers        | any two                    | even-numbered first                  | even-numbered first                 |
 | address of a symbol      | GOT for imports and weak   | GOT for default visibility too       | always direct (no GOT)              |
@@ -258,6 +259,12 @@ initial-exec or local-exec in executables, and it is what a shared library
 needs. Per-function and session `-Ctarget-cpu` / `-Ctarget-feature` features
 (`lse`, `crc`, `dotprod`, `fp16`) are honored on non-Apple targets;
 `FORGE_AARCH64_{LSE,CRC,DOTPROD,FP16}=0/1` overrides them.
+
+On Linux a variadic definition that uses `variadic_start` has one more
+224-byte stack slot (`abi::VA_AREA_SIZE`). The prologue saves the argument
+registers the named parameters leave free to it (x0-x7, then the whole of
+v0-v7) and fills in the five fields of the AAPCS64 `va_list` after them;
+`variadic_start` is the address of that structure, for the front end to copy.
 
 ## Unsupported / known gaps
 

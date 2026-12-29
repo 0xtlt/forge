@@ -339,6 +339,7 @@ name = "forge"
 version = "0.2.4"
 dependencies = [
  "forge-aarch64",
+ "forge-alloc-core",
  "forge-codegen",
  "forge-interp",
  "forge-ir",
@@ -412,6 +413,28 @@ dependencies = [
  "serde",
  "serde_bytes",
  "smallvec",
+]
+
+[[package]]
+name = "forge-llvm-ir"
+version = "0.2.4"
+dependencies = [
+ "forge",
+ "forge-interp",
+ "forge-ir",
+ "forge-opt",
+ "object 0.37.3",
+ "rustc-hash",
+]
+
+[[package]]
+name = "forge-lto"
+version = "0.2.4"
+dependencies = [
+ "forge-interp",
+ "forge-ir",
+ "object 0.37.3",
+ "rustc-hash",
 ]
 
 [[package]]
@@ -1382,10 +1405,14 @@ dependencies = [
  "ar_archive_writer",
  "blake3",
  "forge",
+ "forge-alloc-core",
  "forge-interp",
  "forge-ir",
+ "forge-llvm-ir",
+ "forge-lto",
  "forge-wasm",
  "gimli",
+ "memchr",
  "object 0.37.3",
  "rustc-hash",
  "smallvec",

@@ -61,15 +61,20 @@ fn encodes(f: &Function) -> bool {
         layout: _,
         slots: _,
         debug_slot_map: _,
+        eh: _,
         sigs: _,
         switches: _,
         ro_args: _,
         noalias_args: _,
         deref_args: _,
+        entry_deref_args: _,
+        entry_read_args: _,
+        has_returns_twice: _,
         emit_order: _,
         heap_promoted: _,
         opt_cap,
         opt_size: _,
+        opt_speed: _,
         pre_opt: _,
         locs: _,
         pgo_entry_count,
@@ -155,6 +160,7 @@ fn packed_bodies_come_back_as_they_were() {
     for (i, f) in modules.iter_mut().flat_map(|m| m.bodies.iter_mut().flatten()).enumerate() {
         // Facts that only some bodies have, and one the encoding leaves out.
         f.locs = (0..i as u64 % 5).map(|l| l << 40 | i as u64).collect();
+        f.opt_speed = i % 2 == 0;
         f.debug_slot_map = if i % 3 == 0 { [crate::StackSlot::new(0)].into() } else { [].into() };
         f.stack_protector = crate::StackProtector::from_bits((i % 4) as u8);
         f.aarch64_fp16 = [None, Some(false), Some(true)][i % 3];

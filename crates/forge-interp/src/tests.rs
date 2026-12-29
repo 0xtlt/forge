@@ -1205,3 +1205,99 @@ block2:
     // Each activation has a slot of its own, dead until its start.
     assert_eq!(run(src, "recurse", &[Val::i64(5)]).unwrap(), vec![Val::i64(5)]);
 }
+
+/// C++ catch clauses: the first clause that matches the exception's type
+/// picks the selector; without one, a cleanup still runs (selector 0) and
+/// a pad that only catches is skipped.
+#[test]
+fn typed_catch_clauses_and_selectors() {
+    let src = r#"
+unwind
+data @_ZTIi import data align 8 zero 8
+data @_ZTI4Base import data align 8 zero 8
+data @_ZTI7Derived import data align 8 zero 8
+decl @__forge_test_throw_typed(i64, i64) import
+decl @__forge_eh_resume(ptr, i32) import cold
+func @throw_kind(i64) export {
+block0(v0: i64):
+  v1 = symbol_addr @_ZTIi
+  v2 = symbol_addr @_ZTI7Derived
+  v3 = symbol_addr @_ZTI4Base
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i64 2
+  v7 = icmp eq v0, v5
+  v8 = icmp eq v0, v6
+  v9 = iconst.i64 3
+  v10 = icmp eq v0, v9
+  v11 = select v10, v3, v4
+  v12 = select v8, v2, v11
+  v13 = select v7, v1, v12
+  call @__forge_test_throw_typed(v0, v13)
+  return
+}
+func @catcher(i64, i64) -> i64 export {
+  personality cxx
+  eh_type @_ZTIi
+  eh_type @_ZTI7Derived
+  eh_type @_ZTI4Base
+  eh_action catch 0 catch 1 catch 2 catch_all
+  eh_action catch 0 catch 2
+  eh_action cleanup catch 1
+  eh_action filter(0)
+block0(v0: i64, v1: i64):
+  v20 = iconst.i64 0
+  v21 = icmp eq v1, v20
+  v22 = iconst.i64 1
+  v23 = icmp eq v1, v22
+  v24 = iconst.i64 2
+  v25 = icmp eq v1, v24
+  brif v21, block1, block10
+block10:
+  brif v23, block2, block11
+block11:
+  brif v25, block3, block4
+block1:
+  call @throw_kind(v0)
+  invoke block9, action 2 block5
+block2:
+  call @throw_kind(v0)
+  invoke block9, action 3 block5
+block3:
+  call @throw_kind(v0)
+  invoke block9, action 4 block5
+block4:
+  call @throw_kind(v0)
+  invoke block9, action 5 block5
+block9:
+  v30 = iconst.i64 -100
+  return v30
+block5: cold
+  v2, v3 = landingpad
+  v4 = sext.i64 v3
+  v5 = eh_typeid 1
+  v6 = icmp eq v3, v5
+  v7 = iconst.i64 1000
+  v8 = iadd v4, v7
+  v9 = select v6, v8, v4
+  return v9
+}
+"#;
+    // Clauses `catch int, catch Derived, catch Base, catch (...)`.
+    let catch = |kind: i64, action: i64| run(src, "catcher", &[Val::i64(kind), Val::i64(action)]);
+    assert_eq!(catch(1, 0).unwrap(), vec![Val::i64(1)]);
+    assert_eq!(catch(2, 0).unwrap(), vec![Val::i64(1002)]);
+    assert_eq!(catch(3, 0).unwrap(), vec![Val::i64(3)]);
+    assert_eq!(catch(0, 0).unwrap(), vec![Val::i64(4)], "an untyped exception: the catch-all");
+    // `catch int, catch Base`: Derived is not caught here (no conversion
+    // in the interpreter), and nothing cleans up.
+    assert_eq!(catch(1, 1).unwrap(), vec![Val::i64(1)]);
+    assert_eq!(catch(3, 1).unwrap(), vec![Val::i64(3)]);
+    assert!(matches!(catch(2, 1), Err(Trap::Unwind(2))), "{:?}", catch(2, 1));
+    // `cleanup, catch Derived`: the cleanup gets the others, selector 0.
+    assert_eq!(catch(2, 2).unwrap(), vec![Val::i64(1002)]);
+    assert_eq!(catch(1, 2).unwrap(), vec![Val::i64(0)]);
+    // `throw(int)`: an int passes, anything else is the filter's (-1).
+    assert!(matches!(catch(1, 3), Err(Trap::Unwind(1))), "{:?}", catch(1, 3));
+    assert_eq!(catch(3, 3).unwrap(), vec![Val::i64(-1)]);
+}

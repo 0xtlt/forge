@@ -12,7 +12,8 @@
 //!   arms) whose normal exits all target a single hot merge block with scalar
 //!   register-returnable block parameters.
 //!
-//! Unwinding soundness: `LandingPad`, `VariadicStart`, `_Unwind_Resume`, and
+//! Unwinding soundness: landing pads, variadic setup, reads of the frame
+//! or return address, unwinding via `_Unwind_Resume`, and
 //! inline assembly calls are never outlined. When a cold region contains
 //! `Invoke` instructions whose unwind edges all target a single common landing
 //! pad outside the region, the outlined helper uses ordinary `Call`s (with
@@ -95,7 +96,7 @@ struct RegionPlan {
     entry: Block,
     blocks: Vec<Block>,
     exit: ExitKind,
-    outside_unwind: Option<(Block, bool)>,
+    outside_unwind: Option<(Block, u32)>,
     /// Live-in values defined outside `R` (excluding rematerializable constants/symbols).
     live_ins: Vec<Value>,
     /// Caller stack slots referenced via `StackAddr` inside `R` that are also used
@@ -131,6 +132,11 @@ pub fn run(m: &mut Module) -> PgoSplitStats {
                 && f.opt_size.level() < 2
                 && f.layout.len() >= 3
                 && f.sig.variadic_from.is_none()
+                // The cold half would return in Swift's error register
+                // without having it as a parameter.
+                && !f.sig.has_swift_error()
+                // It would end with a call the cold half cannot make.
+                && !f.sig.is_swift_tail()
                 && !m.decls.funcs[i].name.contains(".cold.")
                 && !crate::is_forge_cold_helper(&m.decls.funcs[i].name)
             {
@@ -249,6 +255,7 @@ fn find_cold_regions(f: &Function, decls: &ModuleDecls, proven_nounwind: &[bool]
     let mut is_pad_block = vec![false; nb];
     let mut has_forbidden = vec![false; nb];
     let mut has_any_call = false;
+    let frame_address = decls.frame_address();
 
     for &b in &f.layout {
         if !dt.is_reachable(b) {
@@ -269,13 +276,19 @@ fn find_cold_regions(f: &Function, decls: &ModuleDecls, proven_nounwind: &[bool]
                     is_pad_block[b.index()] = true;
                     has_forbidden[b.index()] = true;
                 }
-                InstData::VariadicStart => {
+                // A selector's type number is the function's own (see
+                // `Function::eh`): the cold function's table would be pruned
+                // on its own (`Function::prune_eh`) and number the types
+                // apart from the LSDA of the pad whose selector it tests.
+                // Return and frame addresses also belong to this function.
+                InstData::VariadicStart | InstData::ReturnAddress | InstData::EhTypeId { .. } => {
                     has_forbidden[b.index()] = true;
                 }
                 InstData::Call { callee, .. } => {
                     has_any_call = true;
                     let d = decls.func(callee);
-                    if d.name == "_Unwind_Resume"
+                    if Some(callee) == frame_address
+                        || forge_ir::unwind::is_resume_name(&d.name)
                         || d.name.contains(".cold.")
                         || crate::is_forge_cold_helper(&d.name)
                         || crate::util::is_inline_asm_call(decls, callee)
@@ -427,7 +440,7 @@ fn try_build_region(
     let mut has_return = false;
     let mut rejoin_target: Option<Block> = None;
     // `(representative_pad, catch, optional_canonical_forwarding_target)`
-    let mut outside_unwind: Option<(Block, bool, Option<Block>)> = None;
+    let mut outside_unwind: Option<(Block, u32, Option<Block>)> = None;
     let mut moved_insts = 0usize;
     let mut nounwind = true;
     let mut has_plain_unwinding_call = false;
@@ -469,7 +482,7 @@ fn try_build_region(
                 has_return = true;
             }
             InstData::Trap { .. } => {}
-            InstData::Invoke { normal, unwind, catch } => {
+            InstData::Invoke { normal, unwind, action } => {
                 if !in_r[normal.block.index()] {
                     match rejoin_target {
                         None => rejoin_target = Some(normal.block),
@@ -485,9 +498,9 @@ fn try_build_region(
                 }
                 let fwd = trivial_pad_target(f, unwind.block);
                 match outside_unwind {
-                    None => outside_unwind = Some((unwind.block, catch, fwd)),
-                    Some((prev_pad, prev_catch, prev_fwd)) => {
-                        let same = prev_catch == catch
+                    None => outside_unwind = Some((unwind.block, action, fwd)),
+                    Some((prev_pad, prev_action, prev_fwd)) => {
+                        let same = prev_action == action
                             && (prev_pad == unwind.block
                                 || (prev_fwd.is_some() && prev_fwd == fwd));
                         if !same {
@@ -676,7 +689,7 @@ fn try_build_region(
         entry: root,
         blocks,
         exit,
-        outside_unwind: outside_unwind.map(|(pad, catch, _)| (pad, catch)),
+        outside_unwind: outside_unwind.map(|(pad, action, _)| (pad, action)),
         live_ins,
         shared_slots,
         remats,
@@ -717,6 +730,9 @@ fn build_cold_function(f: &Function, plan: &RegionPlan, cold_name: &str) -> (Fun
     cold.stack_protector = f.stack_protector;
     cold.opt_cap = f.opt_cap;
     cold.opt_size = f.opt_size;
+    cold.opt_speed = f.opt_speed;
+    // (No table: a region has no landing pad, its unwinding calls unwind
+    // to the stub's `invoke`, and no `eh_typeid`.)
 
     let mut slot_map: SmallVec<[(StackSlot, StackSlot); 2]> = SmallVec::new();
     for &slot in &plan.private_slots {
@@ -958,7 +974,7 @@ fn rewrite_caller_for_region(f: &mut Function, plan: &RegionPlan, cold_id: FuncI
             let rlist = f.make_list(&call_results);
             f.make_inst(InstData::Return { args: rlist }, &[])
         }
-        (ExitKind::Return, Some((pad, catch))) => {
+        (ExitKind::Return, Some((pad, action))) => {
             let ret_blk = f.create_block();
             f.blocks[ret_blk.index()].cold = true;
             if !f.pgo_block_counts.is_empty() {
@@ -978,10 +994,10 @@ fn rewrite_caller_for_region(f: &mut Function, plan: &RegionPlan, cold_id: FuncI
 
             let normal = f.block_call(ret_blk, &call_results);
             let unwind = f.block_call(pad, &[]);
-            f.make_inst(InstData::Invoke { normal, unwind, catch }, &[])
+            f.make_inst(InstData::Invoke { normal, unwind, action }, &[])
         }
         (ExitKind::Diverge, None) => f.make_inst(InstData::Trap { code: TrapCode(1) }, &[]),
-        (ExitKind::Diverge, Some((pad, catch))) => {
+        (ExitKind::Diverge, Some((pad, action))) => {
             let trap_blk = f.create_block();
             f.blocks[trap_blk.index()].cold = true;
             if !f.pgo_block_counts.is_empty() {
@@ -996,16 +1012,16 @@ fn rewrite_caller_for_region(f: &mut Function, plan: &RegionPlan, cold_id: FuncI
 
             let normal = f.block_call(trap_blk, &[]);
             let unwind = f.block_call(pad, &[]);
-            f.make_inst(InstData::Invoke { normal, unwind, catch }, &[])
+            f.make_inst(InstData::Invoke { normal, unwind, action }, &[])
         }
         (ExitKind::Rejoin(x), None) => {
             let dest = f.block_call(x, &call_results);
             f.make_inst(InstData::Jump { dest }, &[])
         }
-        (ExitKind::Rejoin(x), Some((pad, catch))) => {
+        (ExitKind::Rejoin(x), Some((pad, action))) => {
             let normal = f.block_call(x, &call_results);
             let unwind = f.block_call(pad, &[]);
-            f.make_inst(InstData::Invoke { normal, unwind, catch }, &[])
+            f.make_inst(InstData::Invoke { normal, unwind, action }, &[])
         }
     };
 
@@ -1183,6 +1199,126 @@ block4:
         verify_module(&m).unwrap();
         assert_eq!(stats.regions_outlined, 1);
         assert_eq!(run_cases(&m), expected);
+    }
+
+    /// The cold dispatch of a pad that catches `int`, `Derived` and `Base`
+    /// (types 0, 1 and 2) tests the selector against `eh_typeid 2` and
+    /// `eh_typeid 1` only. Outlined, its function would have a table of
+    /// its own, which `Function::prune_eh` cuts down to those two types
+    /// and renumbers (Base 1, Derived 0) while the parent's LSDA keeps
+    /// all three: a `Derived` would land in the `Base` handler and a
+    /// `Base` in none. The dispatch stays in the parent.
+    #[test]
+    fn keeps_cold_eh_typeid_dispatch_with_its_landing_pad() {
+        let ir = r#"
+unwind
+data @_ZTIi import data align 8 zero 8
+data @_ZTI7Derived import data align 8 zero 8
+data @_ZTI4Base import data align 8 zero 8
+decl @__forge_test_throw_typed(i64, i64) import
+func @multi(i64, i64) -> i64 export {
+  personality cxx
+  eh_type @_ZTIi
+  eh_type @_ZTI7Derived
+  eh_type @_ZTI4Base
+  eh_action catch 0 catch 1 catch 2
+block0(x: i64, which: i64):
+  ti = symbol_addr @_ZTIi
+  td = symbol_addr @_ZTI7Derived
+  tb = symbol_addr @_ZTI4Base
+  one = iconst.i64 1
+  two = iconst.i64 2
+  is1 = icmp eq which, one
+  is2 = icmp eq which, two
+  t1 = select is1, td, ti
+  ty = select is2, tb, t1
+  call @__forge_test_throw_typed(x, ty)
+  invoke block1, action 2 block2
+block1:
+  z = iconst.i64 0
+  return z
+block2:
+  e, s = landingpad
+  i0 = eh_typeid 0
+  m0 = icmp eq s, i0
+  brif m0, block3, block4
+block3:
+  r0 = iconst.i64 100
+  return r0
+block4:
+  i2 = eh_typeid 2
+  m2 = icmp eq s, i2
+  brif m2, block5, block6
+block5:
+  k = iconst.i64 5
+  a1 = iadd x, k
+  a2 = imul a1, k
+  a3 = bxor a2, x
+  a4 = iadd a3, a1
+  a5 = imul a4, k
+  a6 = isub a5, x
+  a7 = iadd a6, a3
+  a8 = bxor a7, a5
+  kb = iconst.i64 2000
+  a9 = iadd a8, kb
+  return a9
+block6:
+  i1 = eh_typeid 1
+  m1 = icmp eq s, i1
+  brif m1, block7, block8
+block7:
+  c = iconst.i64 7
+  b1 = iadd x, c
+  b2 = imul b1, c
+  b3 = bxor b2, x
+  b4 = iadd b3, b1
+  b5 = imul b4, c
+  b6 = isub b5, x
+  b7 = iadd b6, b3
+  b8 = bxor b7, b5
+  kd = iconst.i64 1000
+  b9 = iadd b8, kd
+  return b9
+block8:
+  trap 1
+}
+"#;
+        let mut m = parse_module(ir).unwrap();
+        verify_module(&m).unwrap();
+        let fid = m.decls.func_by_name("multi").unwrap();
+        {
+            let f = m.bodies[fid.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(1000);
+            // The throw and the `int` handler are hot; the rest of the
+            // dispatch is cold.
+            f.pgo_block_counts = vec![1000, 990, 10, 10, 0, 0, 0, 0, 0];
+        }
+        // `int`, `Derived`, `Base`.
+        let eval = |m: &Module| -> Vec<i64> {
+            let mut interp = Interpreter::new(m);
+            (0..3).map(|which| interp.call("multi", &[Val::i64(3), Val::i64(which)]).unwrap()[0].bits as i64).collect()
+        };
+        let expected = eval(&m);
+        assert_eq!(expected[0], 100);
+        assert!(expected[1] > 1000 && expected[2] > 2000 && expected[1] != expected[2], "{expected:?}");
+        run(&mut m);
+        // What `forge` does once the module is optimized.
+        for body in m.bodies.iter_mut().flatten() {
+            body.prune_eh();
+        }
+        verify_module(&m).unwrap();
+        for (id, f) in m.defined_funcs() {
+            if id == fid {
+                continue;
+            }
+            let t = forge_ir::print::function_to_string(f, Some(&m.decls));
+            assert!(!t.contains("eh_typeid"), "{} tests a selector away from its pad:\n{t}", m.decls.func(id).name);
+        }
+        let t = forge_ir::print::function_to_string(m.body(fid).unwrap(), Some(&m.decls));
+        for k in 0..3 {
+            assert!(t.contains(&format!("eh_typeid {k}")), "{t}");
+        }
+        assert_eq!(eval(&m), expected);
     }
 
     #[test]

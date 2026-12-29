@@ -292,6 +292,13 @@ enum Byte {
 /// are joined into a wider load: other bytes have to be within one of the
 /// loads they come from.
 pub fn join_bytes(f: &mut Function) -> bool {
+    join_bytes_with_policy(f, false)
+}
+
+/// The C, LLVM IR and Go frontends also assemble words from individual bytes.
+/// Leave wider parts to `load_combine`: CSE can rebuild an early wide load
+/// from the original narrow loads before they are removed.
+pub(crate) fn join_bytes_with_policy(f: &mut Function, byte_loads: bool) -> bool {
     let mut changed = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
@@ -303,7 +310,9 @@ pub fn join_bytes(f: &mut Function) -> bool {
             if !matches!(ty, Type::I16 | Type::I32 | Type::I64) {
                 continue;
             }
-            let Some((source, swapped)) = find_source(f, b, k, ty) else { continue };
+            let Some((source, swapped)) = find_source(f, b, k, ty, byte_loads) else {
+                continue;
+            };
             let mut at = k;
             let mut v = match source {
                 Source::Value(v) => v,
@@ -340,7 +349,13 @@ enum Source {
 
 /// The source of the `or` of type `ty` at position `k` of `b`, and whether
 /// its bytes are in the reverse order.
-fn find_source(f: &Function, b: Block, k: usize, ty: Type) -> Option<(Source, bool)> {
+fn find_source(
+    f: &Function,
+    b: Block,
+    k: usize,
+    ty: Type,
+    byte_loads: bool,
+) -> Option<(Source, bool)> {
     let insts = &f.blocks[b.index()].insts;
     let all = bytes_of(f, f.first_result(insts[k]), &mut { BYTES_BUDGET })?;
     let n = ty.bytes() as usize;
@@ -389,7 +404,9 @@ fn find_source(f: &Function, b: Block, k: usize, ty: Type) -> Option<(Source, bo
         return None;
     }
     let (start, end) = (offsets[0], offsets[n - 1] + 1);
-    let window = if parts.iter().any(|&(lo, hi)| lo <= start && end <= hi) {
+    let window = if parts.iter().any(|&(lo, hi)| lo <= start && end <= hi)
+        || byte_loads && parts.iter().all(|&(lo, hi)| hi == lo + 1)
+    {
         BYTES_WINDOW
     } else if is_two_halves(f, insts[k], &loads) {
         WINDOW

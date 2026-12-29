@@ -266,6 +266,25 @@ fn fold_quiets_a_rounding_nan_operand() {
 }
 
 #[test]
+fn clean_mask_covers_early_and_late_passes_without_aliasing() {
+    for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        for &idx in pipeline_indices(level).0 {
+            assert!(idx < PassMask::BITS as usize, "{} needs a clean bit", PASSES[idx].name);
+        }
+    }
+
+    // On a single block the late branch passes are no-ops. They must
+    // never mark unrelated low-index passes clean via a wrapped shift.
+    let mut m = parse::parse_module("func @f() export {\nblock0:\n  return\n}\n").unwrap();
+    let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+    let f = m.bodies[0].as_mut().unwrap();
+    for (idx, pass) in PASSES.iter().enumerate().skip(u64::BITS as usize) {
+        let clean = run_pass_indices_with_clean([idx], f, &cx, 0);
+        assert_eq!(clean, 1 << idx, "{}", pass.name);
+    }
+}
+
+#[test]
 fn size_levels_leave_out_the_code_duplicating_passes() {
     for level in [OptLevel::O2, OptLevel::O3] {
         for names in [crate::pipeline_early(level), crate::pipeline_late(level)] {

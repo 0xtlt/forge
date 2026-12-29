@@ -1319,6 +1319,7 @@ impl<'a> TaintWalk<'a> {
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::VariadicStart
+            | InstData::ReturnAddress
             | InstData::Fence { .. }
             | InstData::Trap { .. }
             | InstData::Return { .. } => {}
@@ -1648,6 +1649,7 @@ impl<'a> TaintWalk<'a> {
                             | InstData::SymbolAddr { .. }
                             | InstData::TlsAddr { .. }
                             | InstData::VariadicStart
+                            | InstData::ReturnAddress
                             | InstData::LandingPad
                             | InstData::Fence { .. }
                             | InstData::Trap { .. }
@@ -1928,6 +1930,7 @@ fn compute_slot_flow<const RESOLVED: bool>(
                     | InstData::SymbolAddr { .. }
                     | InstData::TlsAddr { .. }
                     | InstData::VariadicStart
+                    | InstData::ReturnAddress
                     | InstData::Fence { .. }
                     | InstData::Trap { .. }
                     | InstData::Return { .. } => {}
@@ -2268,6 +2271,7 @@ fn slot_flow_caps<const RESOLVED: bool>(
                         | InstData::SymbolAddr { .. }
                         | InstData::TlsAddr { .. }
                         | InstData::VariadicStart
+                        | InstData::ReturnAddress
                         | InstData::LandingPad
                         | InstData::Fence { .. }
                         | InstData::Trap { .. }
@@ -2408,6 +2412,7 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::VariadicStart
+            | InstData::ReturnAddress
             | InstData::LandingPad
             | InstData::Fence { .. }
             | InstData::Trap { .. }
@@ -2683,6 +2688,7 @@ impl<'a> SlotWalk<'a> {
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::VariadicStart
+            | InstData::ReturnAddress
             | InstData::LandingPad
             | InstData::Fence { .. }
             | InstData::Trap { .. }
@@ -3170,6 +3176,7 @@ impl AliasInfo {
                             | InstData::SymbolAddr { .. }
                             | InstData::TlsAddr { .. }
                             | InstData::VariadicStart
+                            | InstData::ReturnAddress
                             | InstData::Fence { .. }
                             | InstData::Trap { .. }
                             | InstData::Fcmp { .. }
@@ -3851,8 +3858,9 @@ impl AliasInfo {
                     return false;
                 }
                 let d = cx.decls.data(id);
-                matches!(d.linkage, Linkage::Local | Linkage::Hidden)
-                    || (d.linkage == Linkage::Export && d.name != "errno")
+                d.linkage == Linkage::Local
+                    || d.linkage.is_hidden()
+                    || ((d.linkage == Linkage::Export || d.linkage.is_odr()) && d.name != "errno")
             }
             Base::Val(v) => {
                 if self.fresh_of(v).is_some()
@@ -3899,7 +3907,7 @@ impl AliasInfo {
             if crate::util::is_pure_math_libcall(cx.decls, callee) && self.cannot_be_errno(f, cx, l) {
                 return false;
             }
-            if crate::util::is_pure_backend_intrinsic(cx.decls.func(callee)) {
+            if crate::util::preserves_memory(cx.decls.func(callee)) {
                 return false;
             }
         }
@@ -3919,7 +3927,7 @@ impl AliasInfo {
     pub fn call_may_read(&self, f: &Function, cx: &crate::PassCtx, call: Inst, l: &Loc) -> bool {
         if let InstData::Call { callee, .. } = *f.inst(call)
             && (crate::util::is_pure_math_libcall(cx.decls, callee)
-                || crate::util::is_pure_backend_intrinsic(cx.decls.func(callee)))
+                || crate::util::preserves_memory(cx.decls.func(callee)))
         {
             return false;
         }

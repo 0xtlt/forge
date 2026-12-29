@@ -17,6 +17,7 @@ pub(crate) fn run(m: &mut Module) -> usize {
         let sig = &d.sig;
         if f.opt_cap == 1
             || d.linkage != Linkage::Local
+            || d.used
             || d.drop_glue
             || d.wasm_import.is_some()
             || f.sig != *sig
@@ -102,6 +103,8 @@ pub(crate) fn run(m: &mut Module) -> usize {
         }).collect();
         f.ro_args.retain_mut(|(p, _)| remap_index(p, &remap));
         f.deref_args.retain_mut(|(p, _)| remap_index(p, &remap));
+        f.entry_deref_args.retain_mut(|(p, _)| remap_index(p, &remap));
+        f.entry_read_args.retain_mut(|(p, _)| remap_index(p, &remap));
         f.noalias_args.retain_mut(|p| remap_index(p, &remap));
         let mut rm = live.iter();
         f.sig.params.retain(|_| *rm.next().unwrap());
@@ -152,6 +155,8 @@ func @inner(i64, i64, i64, i64, i64, i64, i64, f64) -> i64 local noinline {
   ro_args 0 8 5 16
   noalias_args 0 5
   deref_args 2 8 5 16
+  entry_deref_args 3 8 6 24
+  entry_read_args 2 7 5 15
 block0(a: i64, b: i64, c: i64, d: i64, e: i64, k: i64, g: i64, x: f64):
   r = iadd k, g
   return r
@@ -175,6 +180,8 @@ block0(p: i64, q: i64, x: f64):
         assert_eq!(f.sig.params.len(), 2);
         assert_eq!(f.ro_args, [(0, 16)]);
         assert_eq!(f.deref_args, [(0, 16)]);
+        assert_eq!(f.entry_deref_args, [(1, 24)]);
+        assert_eq!(f.entry_read_args, [(0, 15)]);
         assert_eq!(f.noalias_args, [0]);
         assert_eq!(m.decls.func(id).nocapture, 1);
         let g = m.body(m.decls.func_by_name("caller").unwrap()).unwrap();

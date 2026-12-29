@@ -497,6 +497,12 @@ impl<'a> P<'a> {
             sig.call_conv = CallConv::SysV64;
         } else if self.eat_ident("win64cc") {
             sig.call_conv = CallConv::Win64;
+        } else if self.eat_ident("swiftcc") {
+            sig.call_conv = CallConv::Swift;
+        } else if self.eat_ident("gocc") {
+            sig.call_conv = CallConv::Go;
+        } else if self.eat_ident("swifttailcc") {
+            sig.call_conv = CallConv::SwiftTail;
         }
         Ok(sig)
     }
@@ -512,10 +518,11 @@ impl<'a> P<'a> {
             } else if self.eat_ident("aggregate") {
                 let members = self.int()?;
                 let stride = self.int()?;
-                if !(1..=4).contains(&members) || !matches!(stride, 2 | 4 | 8 | 16) {
+                let align = if self.eat_ident("align") { self.int()? } else { stride };
+                if !(1..=4).contains(&members) || !matches!(stride, 2 | 4 | 8 | 16) || !matches!(align, 1 | 2 | 4 | 8 | 16) {
                     return self.err("invalid aggregate parameter layout");
                 }
-                p.purpose = ArgPurpose::Aggregate { members: members as u8, stride: stride as u8 };
+                p.purpose = ArgPurpose::Aggregate { members: members as u8, stride: stride as u8, align: align as u8 };
             } else if self.eat_ident("byval") {
                 let size = u32::try_from(self.int()?).ok();
                 let align = u32::try_from(self.int()?).ok();
@@ -526,6 +533,12 @@ impl<'a> P<'a> {
                 p.purpose = ArgPurpose::ByVal { size, align };
             } else if self.eat_ident("byref") {
                 p.purpose = ArgPurpose::ByRef
+            } else if self.eat_ident("swiftself") {
+                p.purpose = ArgPurpose::SwiftSelf
+            } else if self.eat_ident("swifterror") {
+                p.purpose = ArgPurpose::SwiftError
+            } else if self.eat_ident("swiftasync") {
+                p.purpose = ArgPurpose::SwiftAsync
             } else {
                 break;
             }
@@ -571,6 +584,12 @@ impl<'a> P<'a> {
                     return self.err("function alignment exceeds 2^29");
                 }
                 d.align = align;
+            } else if self.eat_ident("addr_significant") {
+                d.addr_significant = true;
+            } else if self.eat_ident("used") {
+                d.used = true;
+            } else if self.eat_ident("comdat") {
+                d.comdat = Some(self.sym()?.into());
             } else if self.eat_ident("wasmimport") {
                 d.wasm_import = Some(Box::new(crate::WasmImport { module: self.string()?, name: self.string()? }));
             } else {
@@ -609,7 +628,8 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     // Pass 1: declare all symbols, remember function body positions.
     let mut bodies: Vec<(FuncId, usize, usize)> = Vec::new();
     let mut datas: Vec<(DataId, usize, usize)> = Vec::new();
-    let mut data_aliases: Vec<(String, Linkage, String)> = Vec::new();
+    let mut data_aliases: Vec<(String, Linkage, String, u32)> = Vec::new();
+    let mut func_aliases: Vec<(String, Linkage, String)> = Vec::new();
     let mut personality: Option<String> = None;
     let mut dfuncs: Vec<(String, DebugFunc)> = Vec::new();
     for (ci, chunk) in chunks.iter().enumerate() {
@@ -627,8 +647,10 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 "unwind" => m.decls.unwind = true,
                 "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
                 "unreachable_traps" => m.decls.unreachable_traps = true,
+                "probe_stack_4k" => m.decls.probe_stack_4k = true,
                 "commute_float_nans" => m.decls.commute_float_nans = true,
                 "unordered_float_zeros" => m.decls.unordered_float_zeros = true,
+                "join_loads" => m.decls.join_loads = true,
                 "home" => {
                     while !p.at_eol() {
                         m.decls.home.push(p.integer("home module")?);
@@ -687,16 +709,22 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                         p.pos += 1
                     }
                 }
-                "data_alias" => {
+                "data_alias" | "func_alias" => {
                     let name = p.sym()?.to_string();
                     let linkage_s = p.ident()?;
                     let linkage = Linkage::from_name(linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
                     let target = p.sym()?.to_string();
+                    let offset: u32 = if kw == "data_alias" { p.offset()? } else { 0 };
                     if !p.at_eol() {
-                        return p.err("unexpected token after data_alias");
+                        return p.err(format!("unexpected token after {kw}"));
                     }
-                    data_aliases.push((name, linkage, target));
+                    if kw == "data_alias" {
+                        data_aliases.push((name, linkage, target, offset));
+                    } else {
+                        func_aliases.push((name, linkage, target));
+                    }
                 }
+                "undefined" => m.decls.undefined.push(p.sym()?.to_string()),
                 // `wasm_simd` and the other wasm feature keywords.
                 _ if let Some(feature) = crate::WasmFeatures::from_keyword(kw) => m.decls.wasm_features.insert(feature),
                 _ => return p.err(format!("unknown top-level item {kw}")),
@@ -723,7 +751,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         let mut p = P { lexed: &chunks[ci], pos };
         p.expect_ident("align")?;
         let align = p.alignment()?;
-        let zeroed = m.decls.data(id).kind == DataKind::Zeroed;
+        let zeroed = matches!(m.decls.data(id).kind, DataKind::Zeroed | DataKind::Common);
         let (bytes, mut relocs) = if p.eat_ident("zero") {
             let size: usize = p.integer("zero-fill size")?;
             if size > zero_fill_budget {
@@ -748,14 +776,19 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             }
             (bytes, Vec::new())
         };
-        while p.eat_ident("reloc") {
+        loop {
+            let rel32 = p.eat_ident("rel32");
+            if !rel32 && !p.eat_ident("reloc") {
+                break;
+            }
             let offset: u32 = p.integer("relocation offset")?;
-            if zeroed || bytes.len().saturating_sub(offset as usize) < m.decls.ptr_bytes() as usize {
+            let size = if rel32 { 4 } else { m.decls.ptr_bytes() as usize };
+            if zeroed || bytes.len().saturating_sub(offset as usize) < size {
                 return p.err("relocation has no initialized pointer-sized slot");
             }
             let target = symbol_ref(&mut p, &m.decls)?;
             let addend = p.offset()?;
-            relocs.push(DataReloc { offset, target, addend });
+            relocs.push(DataReloc { offset, target, addend, rel32 });
         }
         if p.eat_ident("used") {
             m.decls.datas[id.index()].used = true;
@@ -767,16 +800,26 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             let s = p.string()?;
             m.decls.datas[id.index()].section = Some(s);
         }
+        if p.eat_ident("comdat") {
+            m.decls.datas[id.index()].comdat = Some(p.sym()?.into());
+        }
         if !p.at_eol() {
             return p.err("unexpected token after data contents");
         }
         m.decls.define_data(id, align, bytes, relocs);
     }
-    for (name, linkage, target) in data_aliases {
+    for (name, linkage, target, offset) in data_aliases {
         let Some(target_id) = m.decls.data_by_name(&target) else {
             return Err(ParseError { line: 0, msg: format!("unknown data alias target @{target}") });
         };
-        m.decls.add_data_alias(&name, target_id, linkage);
+        m.decls.add_data_alias_at(&name, target_id, offset, linkage);
+    }
+    for (name, linkage, target) in func_aliases {
+        let Some(target_id) = m.decls.func_by_name(&target) else {
+            return Err(ParseError { line: 0, msg: format!("unknown function alias target @{target}") });
+        };
+        // (Pushed as it is: the verifier says what is wrong with it.)
+        m.decls.func_aliases.push(FuncAlias { name, target: target_id, linkage });
     }
     // Pass 3: function bodies.
     let parse_one = |&(id, ci, pos): &(FuncId, usize, usize)| {
@@ -958,9 +1001,20 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             f.stack_protector = mode;
             continue;
         }
+        if first == "has_returns_twice" && cur.is_none() {
+            f.has_returns_twice = true;
+            continue;
+        }
         if first == "opt_cap" && cur.is_none() {
             f.opt_cap = p.integer("optimization level")?;
             if f.opt_cap > 3 { return p.err("invalid optimization level"); }
+            continue;
+        }
+        if first == "opt_speed" && cur.is_none() {
+            if f.opt_size != crate::OptSize::None {
+                return p.err("conflicting speed and size preferences");
+            }
+            f.opt_speed = true;
             continue;
         }
         if first == "opt_size" && cur.is_none() {
@@ -968,6 +1022,9 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             let Some(mode) = crate::OptSize::from_name(mode) else {
                 return p.err(format!("unknown size optimization mode `{mode}` (none, s, z)"));
             };
+            if f.opt_speed && mode != crate::OptSize::None {
+                return p.err("conflicting speed and size preferences");
+            }
             f.opt_size = mode;
             continue;
         }
@@ -976,11 +1033,62 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             f.heap_promoted = p.integer("promoted size")?;
             continue;
         }
+        // The unwind tables: `personality cxx`, `eh_type @T` (in type
+        // number order), `eh_action [cleanup] clause..` (in action number
+        // order, from 2) with clauses `catch N`, `catch_all`, `filter(N, ..)`.
+        if first == "personality" && cur.is_none() {
+            let name = p.ident()?;
+            let Some(pers) = crate::Personality::from_name(name) else {
+                return p.err(format!("unknown personality `{name}` (rust, cxx, c)"));
+            };
+            f.eh.get_or_insert_with(Default::default).personality = pers;
+            continue;
+        }
+        if first == "eh_type" && cur.is_none() {
+            let name = p.sym()?;
+            let Some(id) = decls.data_by_name(name) else { return p.err(format!("unknown data @{name}")) };
+            f.eh.get_or_insert_with(Default::default).types.push(id);
+            continue;
+        }
+        if first == "eh_action" && cur.is_none() {
+            let mut action = crate::EhAction::default();
+            if p.eat_ident("cleanup") {
+                action.cleanup = true;
+            }
+            while !p.at_eol() {
+                let kind = p.ident()?;
+                action.clauses.push(match kind {
+                    "catch" => crate::EhClause::Catch(p.integer("type number")?),
+                    "catch_all" => crate::EhClause::CatchAll,
+                    "filter" => {
+                        p.expect_punct('(')?;
+                        let mut l = Vec::new();
+                        if !p.eat_punct(')') {
+                            loop {
+                                l.push(p.integer("type number")?);
+                                if p.eat_punct(')') {
+                                    break;
+                                }
+                                p.expect_punct(',')?;
+                            }
+                        }
+                        crate::EhClause::Filter(l)
+                    }
+                    _ => return p.err(format!("expected `catch`, `catch_all` or `filter`, found {kind}")),
+                });
+            }
+            f.eh.get_or_insert_with(Default::default).actions.push(action);
+            continue;
+        }
         if first == "heap_promoted" && cur.is_none() {
             f.heap_promoted = p.integer("promoted size")?;
             continue;
         }
-        if matches!(first, "ro_args" | "deref_args" | "noalias_args") && cur.is_none() {
+        if matches!(
+            first,
+            "ro_args" | "deref_args" | "entry_deref_args" | "entry_read_args" | "noalias_args"
+        ) && cur.is_none()
+        {
             let mut l = Vec::new();
             while !p.at_eol() {
                 l.push(p.integer("argument attribute")?);
@@ -991,6 +1099,8 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             match first {
                 "ro_args" => f.ro_args = l.chunks(2).map(|c| (c[0], c[1])).collect(),
                 "deref_args" => f.deref_args = l.chunks(2).map(|c| (c[0], c[1])).collect(),
+                "entry_deref_args" => f.entry_deref_args = l.chunks(2).map(|c| (c[0], c[1])).collect(),
+                "entry_read_args" => f.entry_read_args = l.chunks(2).map(|c| (c[0], c[1])).collect(),
                 _ => f.noalias_args = l,
             }
             continue;
@@ -1053,7 +1163,12 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
         } else {
             first
         };
-        let inst = parse_inst(p, &mut f, &mut cx, decls, b, opname)?;
+        // `exc, sel = landingpad`: the selector too.
+        let inst = if opname == "landingpad" && results.len() == 2 {
+            f.make_inst(InstData::LandingPad, &[f.ptr_ty(), Type::I32])
+        } else {
+            parse_inst(p, &mut f, &mut cx, decls, b, opname)?
+        };
         if f.num_results(inst) != results.len() {
             return p.err(format!("{opname}: expected {} results, got {}", f.num_results(inst), results.len()));
         }
@@ -1360,6 +1475,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             f.make_inst(InstData::Store { flags: fl, value, addr, offset }, &[])
         }
         "variadic_start" => f.make_inst(InstData::VariadicStart, &[f.ptr_ty()]),
+        "return_address" => f.make_inst(InstData::ReturnAddress, &[f.ptr_ty()]),
         "stack_addr" => {
             let s = p.ident()?;
             let slot = s.strip_prefix("ss").and_then(|n| n.parse::<usize>().ok()).map_or_else(|| p.err("bad stack slot"), Ok)?;
@@ -1509,13 +1625,18 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let normal = parse_bc(p, f, cx)?;
             comma!();
             let kind = p.ident()?;
-            let catch = match kind {
-                "catch" => true,
-                "unwind" => false,
-                _ => return p.err(format!("expected `unwind` or `catch`, found {kind}")),
+            let action = match kind {
+                "catch" => crate::ACTION_CATCH_ALL,
+                "unwind" => crate::ACTION_CLEANUP,
+                "action" => p.integer("unwind action")?,
+                _ => return p.err(format!("expected `unwind`, `catch` or `action`, found {kind}")),
             };
             let unwind = parse_bc(p, f, cx)?;
-            f.make_inst(InstData::Invoke { normal, unwind, catch }, &[])
+            f.make_inst(InstData::Invoke { normal, unwind, action }, &[])
+        }
+        "eh_typeid" => {
+            let ty = p.integer("type number")?;
+            f.make_inst(InstData::EhTypeId { ty }, &[Type::I32])
         }
         "trap" => {
             let code = if p.at_eol() { 0 } else { p.integer("trap code")? };

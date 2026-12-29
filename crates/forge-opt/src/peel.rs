@@ -21,8 +21,9 @@
 //! and `deadloop` runs: work of the last iteration that only fed the next
 //! one (syn's cursor walk computing `rest`) is dead.
 
-use forge_ir::analysis::{Cfg, LoopInfo};
+use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
@@ -90,7 +91,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 fn rodata(f: &Function, cx: &PassCtx, v: Value) -> bool {
     let (base, _) = decompose(f, v, 0);
     let Base::Sym(Symbol::Data(d)) = base else { return false };
-    cx.decls.datas.get(d.index()).is_some_and(|dd| dd.kind == DataKind::ReadOnly && !matches!(dd.linkage, Linkage::Import | Linkage::Weak))
+    cx.decls.datas.get(d.index()).is_some_and(|dd| dd.kind == DataKind::ReadOnly && dd.linkage != Linkage::Import && !dd.linkage.is_interposable())
 }
 
 fn strip(f: &Function, v: Value) -> Value {
@@ -292,6 +293,7 @@ fn analyze_first_iter(
     f: &Function,
     h: Block,
     cfg: &Cfg,
+    dt: &DomTree,
     li: &LoopInfo,
 ) -> Option<(Vec<Block>, Inst, usize)> {
     let l = li.loops.iter().find(|l| l.header == h)?;
@@ -384,13 +386,134 @@ fn analyze_first_iter(
             break;
         }
     }
-    if !found {
+    if !found || !first_iter_settles(f, h, dt, &l.blocks, &in_loop, &entry_args) {
         return None;
     }
     let mut blocks = l.blocks.clone();
     blocks.retain(|&b| b != h);
     blocks.insert(0, h);
     Some((blocks, t, e))
+}
+
+/// Whether some param of the innermost loop `h` has one value from its second
+/// iteration on. Peeling the first iteration makes it that value in the loop
+/// and pays. Otherwise the loop stays as it was: a `found` flag that an
+/// iteration may leave alone is still tested in all the others.
+///
+/// Follows the edges that the first iteration can take, given the constants
+/// among its `entry_args`: a walk over the loop, where a trial costs a copy of
+/// the function and several passes over it.
+fn first_iter_settles(f: &Function, h: Block, dt: &DomTree, blocks: &[Block], in_loop: &BitSet, entry_args: &[Value]) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Val {
+        Const(Type, u128),
+        /// A value from before the loop.
+        Fixed(Value),
+        Varies,
+    }
+    let mut order: SmallVec<[Block; 16]> = SmallVec::from_slice(blocks);
+    order.sort_unstable_by_key(|b| dt.rpo_index[b.index()]);
+    let params = f.block_params(h);
+    let outer = |v: Value| match const_of(f, v) {
+        Some((ty, c)) => Val::Const(ty, c),
+        None => Val::Fixed(v),
+    };
+    // What each value of the loop is. For the back edges in general, then
+    // for the first iteration.
+    let mut vals: FxHashMap<Value, Val> = FxHashMap::default();
+    for &b in &order {
+        vals.extend(f.block_params(b).iter().map(|&p| (p, Val::Varies)));
+        for &i in f.block_insts(b) {
+            vals.extend(f.inst_results(i).filter(|&r| const_of(f, r).is_none()).map(|r| (r, Val::Varies)));
+        }
+    }
+    let get = |vals: &FxHashMap<Value, Val>, v: Value| {
+        let v = f.resolve(v);
+        vals.get(&v).copied().unwrap_or_else(|| outer(v))
+    };
+    // The value of each param after an iteration.
+    let mut next: SmallVec<[Option<Val>; 8]> = SmallVec::from_elem(None, params.len());
+    let mut meet = |k: usize, v: Val| {
+        let old = *next[k].get_or_insert(v);
+        if old != v {
+            next[k] = Some(Val::Varies);
+        }
+    };
+    for &b in &order {
+        let Some(t) = f.terminator(b) else { return true };
+        f.for_each_dest(t, |bc| {
+            if bc.block == h {
+                for (k, &a) in f.list(bc.args).iter().enumerate() {
+                    // (The param itself is the value it already had.)
+                    if f.resolve(a) != params[k] {
+                        meet(k, get(&vals, a));
+                    }
+                }
+            }
+        });
+    }
+    let mut reached = BitSet::new(f.blocks.len());
+    reached.insert(h.index());
+    vals.extend(params.iter().zip(entry_args).map(|(&p, &a)| (p, outer(f.resolve(a)))));
+    for &b in &order {
+        if !reached.contains(b.index()) {
+            continue;
+        }
+        let known = |vals: &FxHashMap<Value, Val>, v: Value| match get(vals, v) {
+            Val::Const(ty, c) => Some((ty, c)),
+            _ => None,
+        };
+        for &i in f.block_insts(b) {
+            let c = match *f.inst(i) {
+                InstData::Unary { op, ty, arg } => known(&vals, arg).and_then(|(from, x)| Some((ty, crate::fold::unary(op, from, ty, x)?))),
+                InstData::Binary { op, args: [x, y] } => {
+                    known(&vals, x).zip(known(&vals, y)).and_then(|((ty, x), (_, y))| Some((ty, crate::fold::binary(op, ty, x, y)?)))
+                }
+                InstData::Icmp { cc, args: [x, y] } => {
+                    known(&vals, x).zip(known(&vals, y)).map(|((ty, x), (_, y))| (Type::I8, u128::from(crate::fold::icmp(cc, ty, x, y))))
+                }
+                InstData::Select { cond, args: [x, y] } => known(&vals, cond).and_then(|(_, c)| known(&vals, if c != 0 { x } else { y })),
+                _ => None,
+            };
+            if let Some((ty, c)) = c {
+                vals.insert(f.first_result(i), Val::Const(ty, c));
+            }
+        }
+        let Some(t) = f.terminator(b) else { return true };
+        let taken = match *f.inst(t) {
+            InstData::Brif { cond, .. } => known(&vals, cond).map(|(_, c)| usize::from(c == 0)),
+            InstData::Switch { arg, table } => known(&vals, arg).map(|(_, c)| {
+                let cases = &f.switches[table.index()].cases;
+                cases.iter().position(|&(k, _)| u128::from(k) == c).unwrap_or(cases.len())
+            }),
+            _ => None,
+        };
+        for e in 0..num_edges(f, t) {
+            let bc = edge(f, t, e);
+            let s = bc.block;
+            if taken.is_some_and(|only| only != e) || !in_loop.contains(s.index()) {
+                continue;
+            }
+            if s == h {
+                for (k, &a) in f.list(bc.args).iter().enumerate() {
+                    meet(k, get(&vals, a));
+                }
+                continue;
+            }
+            if dt.rpo_index[s.index()] <= dt.rpo_index[b.index()] {
+                return true; // a cycle that is no natural loop: try it
+            }
+            let first = !reached.contains(s.index());
+            reached.insert(s.index());
+            for (&p, &a) in f.block_params(s).iter().zip(f.list(bc.args)) {
+                let v = get(&vals, a);
+                if first || vals[&p] != v {
+                    vals.insert(p, if first { v } else { Val::Varies });
+                }
+            }
+        }
+    }
+    next.iter().any(|v| *v != Some(Val::Varies))
 }
 
 fn count_loop_branches(f: &Function, blocks: &[Block]) -> usize {
@@ -412,7 +535,7 @@ fn peel_first_iter_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) 
         if tried.contains(&l.header) {
             return None;
         }
-        let (blocks, t, e) = analyze_first_iter(f, l.header, cfg, li)?;
+        let (blocks, t, e) = analyze_first_iter(f, l.header, cfg, dt, li)?;
         Some((l.header, blocks, t, e))
     })?;
     tried.push(h);
@@ -547,5 +670,57 @@ block5:
         let id2 = m2.decls.func_by_name("f").unwrap();
         let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O2, attrs: None };
         assert!(!run(m2.bodies[id2.index()].as_mut().unwrap(), &cx2));
+    }
+
+    /// Whether the first loop of `src` is one whose first iteration differs
+    /// from all the others, and what peeling it does.
+    fn first_iteration(src: &str) -> (bool, bool) {
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let settles = {
+            let ana = crate::util::analyses_loops(f);
+            analyze_first_iter(f, ana.li().loops[0].header, &ana.cfg, ana.dt(), ana.li()).is_some()
+        };
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        let changed = run(f, &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        (settles, changed)
+    }
+
+    #[test]
+    fn a_flag_that_an_iteration_may_leave_alone_is_not_tried() {
+        // `if (found) ..; if (a[i] == x) found = 1;`: the flag is still 0
+        // after a first iteration that finds nothing.
+        let found = r#"
+func @f(i64, i64) -> i64 export {
+block0(n: i64, x: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z, z, z)
+block1(i: i64, found: i64, acc: i64):
+  done = icmp uge i, n
+  brif done, block6, block2
+block2:
+  ni = iadd i, one
+  brif found, block3, block4
+block3:
+  nacc = iadd acc, i
+  jump block1(ni, found, nacc)
+block4:
+  hit = icmp eq i, x
+  brif hit, block5, block1(ni, found, acc)
+block5:
+  jump block1(ni, one, acc)
+block6:
+  return acc
+}
+"#;
+        assert_eq!(first_iteration(found), (false, false));
+        // The same with a flag that the first iteration always sets, through
+        // a value it computes and a block of its own.
+        let first = found.replace("hit = icmp eq i, x", "hit = icmp eq i, z");
+        assert_eq!(first_iteration(&first), (true, true));
     }
 }

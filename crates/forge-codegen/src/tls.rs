@@ -43,9 +43,8 @@ impl TlsOptions {
     /// The model of a thread-local variable with this linkage.
     pub fn model_for(&self, linkage: Linkage) -> TlsModel {
         let local = match linkage {
-            Linkage::Local | Linkage::Hidden => true,
-            Linkage::Export | Linkage::Weak => self.local_definitions,
-            Linkage::Import | Linkage::WeakImport => false,
+            l if l.binds_locally() => true,
+            l => l.is_definition() && self.local_definitions,
         };
         let computed = match (self.shared, local) {
             (true, true) => TlsModel::LocalDynamic,

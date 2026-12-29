@@ -110,7 +110,7 @@ fn edit_uses_defs(e: &Edit) -> (u64, u64) {
 
 /// Successors (block ids) of a block's last instruction; `None` when it is
 /// not a known terminator (then everything counts as live after it).
-fn succs(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
+pub(super) fn succs(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
     out.clear();
     match *mi {
         MInst::Jump { target } => out.push(target),
@@ -872,7 +872,7 @@ mod tests {
     fn a_landing_pad_reads_what_its_call_leaves() {
         // The other side invokes; its pad reads rbx.
         let call = MInst::CallInd { rn: r(R10), info: 1 };
-        let invoke = MInst::Invoke { normal: 4, pad: 5, catch: false, noreturn: false };
+        let invoke = MInst::Invoke { normal: 4, pad: 5, action: 0, noreturn: false };
         let blocks: [&[MInst]; 6] = [&[cmp(RDI, RSI), br(3, 1)], &[call, invoke], &[add(RAX, RAX, RDX), RET], &[JUMP], &[RET], &[add(RAX, RBX, RBX), RET]];
         let mut lc = build(&blocks);
         let g = lc.mblocks[3].start;

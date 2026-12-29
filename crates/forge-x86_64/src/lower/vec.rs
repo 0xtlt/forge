@@ -2432,7 +2432,10 @@ impl<'a> Lower<'a> {
         let Some(depth) = depth.checked_sub(1) else { return false };
         let Some(&d) = self.f.value_inst_data(self.f.resolve(v)) else { return false };
         match d {
-            InstData::Shuffle { args, idx } => !signed && self.widens_low_dwords(args, idx),
+            // The high dword of both lanes comes from a zero.
+            InstData::Shuffle { args, idx } => {
+                !signed && self.splat_const(args[1], VecShape::I64x2) == Some(0) && idx.chunks(8).all(|lane| lane[4..].iter().all(|&b| b >= 16))
+            }
             InstData::Splat { shape: VecShape::I64x2 | VecShape::I64x4, arg } => {
                 let ext = if signed { UnaryOp::Sext } else { UnaryOp::Uext };
                 matches!(self.f.value_inst_data(self.f.resolve(arg)), Some(InstData::Unary { op, arg, .. }) if *op == ext && self.ty(*arg).bits() <= 32)
@@ -2451,12 +2454,28 @@ impl<'a> Lower<'a> {
                 };
                 self.splat_const_of(n, shape).is_some_and(|n| n % 64 >= least)
             }
+            InstData::VBinary { op: BinaryOp::Isub, .. } if signed => self.sign_extended_lanes(v).is_some_and(|x| self.lanes_fit(x, false, depth)),
             InstData::VConcat { args: [lo, hi] } => self.lanes_fit(lo, signed, depth) && self.lanes_fit(hi, signed, depth),
             InstData::Call { callee, .. } => {
                 self.decls.func(callee).name == if signed { "__forge_x86_vpmovsxdq_256" } else { "__forge_x86_vpmovzxdq_256" }
             }
             _ => false,
         }
+    }
+
+    /// `x` when `v` is `(x ^ 0x8000_0000) - 0x8000_0000` in 64-bit lanes: the
+    /// low 32 bits of `x`, sign-extended, if `x` has no others. Either way
+    /// the low 32 bits of `v` are those of `x`.
+    fn sign_extended_lanes(&self, v: Value) -> Option<Value> {
+        let bias = |m: Value| self.const_qwords(m).is_some_and(|q| q.iter().all(|&q| q == 1 << 31));
+        let InstData::VBinary { op: BinaryOp::Isub, shape: VecShape::I64x2 | VecShape::I64x4, args: [flipped, m] } = *self.f.value_inst_data(self.f.resolve(v))? else {
+            return None;
+        };
+        let InstData::VBinary { op: BinaryOp::Bxor, args: [x, y], .. } = *self.f.value_inst_data(self.f.resolve(flipped))? else { return None };
+        if !bias(m) {
+            return None;
+        }
+        if bias(y) { Some(x) } else { bias(x).then_some(y) }
     }
 
     /// The 64-bit words of a constant vector: two of a `v128`, four of a `v256`.
@@ -2534,6 +2553,7 @@ impl<'a> Lower<'a> {
                         break;
                     };
                 }
+                InstData::VBinary { op: BinaryOp::Isub, .. } if k % 2 == 0 && let Some(x) = self.sign_extended_lanes(v) => v = x,
                 // The low half of a lane shifted right by 32 is its high half.
                 InstData::VBinary { op: BinaryOp::Ushr | BinaryOp::Sshr, shape: shape @ (VecShape::I64x2 | VecShape::I64x4), args: [x, n] }
                     if k % 2 == 0 && self.splat_const_of(n, shape).is_some_and(|n| n % 64 == 32) =>
@@ -4671,6 +4691,44 @@ block0(p: ptr, seed: {ty}):
     }
 
     #[test]
+    fn early_lane_permutations_preserve_dependencies_and_locations() {
+        let [a, b, d, x, y] = [0, 1, 2, 3, 4].map(|i| Reg::vreg(VReg(i)));
+        let perm = MInst::VexAluImm256 { op: sse::VPERM2I128, rd: d, rn: a, rm: b, imm: 0x21 };
+        let and = |rd, rn, rm| MInst::VexAlu256 { op: sse::PAND, rd, rn, rm };
+        for fence in [
+            and(a, x, y), and(b, x, y), and(d, x, y), and(x, d, y), and(x, y, d),
+            MInst::Load { op: LoadOp::V256, rd: x, mem: AMode::Base { base: y, disp: 0 } },
+        ] {
+            let mut insts = [fence, and(y, x, x), perm, and(x, d, y)];
+            let mut locs = [10, 20, 30, 40];
+            schedule_lane_permutations(&mut insts, &mut locs);
+            assert_eq!(locs, [10, 30, 20, 40]);
+            assert!(matches!(insts[1], MInst::VexAluImm256 { op: sse::VPERM2I128, .. }));
+        }
+    }
+
+    #[test]
+    fn interleave_byte_alignment_without_crossing_its_inputs() {
+        let [a, b, d, x, y, z] = [0, 1, 2, 3, 4, 5].map(|i| Reg::vreg(VReg(i)));
+        let perm = MInst::VexAluImm256 { op: sse::VPERM2I128, rd: d, rn: a, rm: b, imm: 0x21 };
+        let align = MInst::VexAluImm256 { op: sse::PALIGNR, rd: z, rn: b, rm: d, imm: 7 };
+        let and = |rd, rn, rm| MInst::VexAlu256 { op: sse::PAND, rd, rn, rm };
+        let mut insts = [and(a, x, y), perm, and(x, y, y), and(y, x, x), and(x, y, b), align];
+        let mut locs = [1, 2, 3, 4, 5, 6];
+        schedule_lane_permutations(&mut insts, &mut locs);
+        assert_eq!(locs, [1, 2, 3, 4, 6, 5]);
+        assert_eq!(insts[4], align);
+        for fence in [
+            and(b, x, y), and(d, x, y), and(z, x, y), and(x, z, y), and(x, y, z),
+            MInst::Load { op: LoadOp::V256, rd: x, mem: AMode::Base { base: y, disp: 0 } },
+        ] {
+            let mut insts = [and(a, x, y), perm, and(x, y, y), and(y, x, x), fence, align];
+            schedule_lane_permutations(&mut insts, &mut []);
+            assert_eq!(insts[5], align);
+        }
+    }
+
+    #[test]
     fn delayed_pointer_updates_respect_dependencies_and_locations() {
         let [p, q, d] = [0, 1, 2].map(|i| Reg::vreg(VReg(i)));
         let add = MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: q, rn: p, imm: 64 };
@@ -5042,6 +5100,41 @@ block0(p: ptr, seed: {ty}):
         assert_eq!(ptests(&insts).0, 0, "{insts:#?}");
         let insts = zero_test("v128", "", "  l0 = extractlane.i64x2 a, 1\n  l1 = extractlane.i64x2 a, 1\n  x = bor l0, l1", "eq");
         assert_eq!(ptests(&insts).0, 0, "{insts:#?}");
+    }
+
+    #[test]
+    fn ptest_requires_a_full_zero_comparison_mask() {
+        let test = |lanes: &str, mask: &str, cmp: &str, scalar: &str, expected: u64, shared: bool| {
+            let wide = VecShape::from_name(lanes).unwrap().bits() == 256;
+            let (ty, zero) = if wide { ("v256", "vconcat h, h") } else { ("v128", "vconst 0, 0") };
+            let ret = if shared { "r = bxor bit, m\n  return r" } else { "return bit" };
+            lower(&format!("func @f({ty}) -> i32 export {{
+block0(a: {ty}):
+  h = vconst 0, 0
+  z = {zero}
+  v = vicmp.{lanes} {cmp} z, a
+  m = vbitmask.{mask} v
+  k = iconst.i32 {expected}
+  c = icmp {scalar} m, k
+  bit = uext.i32 c
+  {ret}
+}}"))
+        };
+        for (shape, all, counts) in [("i8x32", 0xffff_ffff, (0, 1, false)), ("i16x8", 255, (1, 0, false))] {
+            for (cmp, expected) in [("eq", all), ("ne", 0)] {
+                for (scalar, cc) in [("eq", Cc::E), ("ne", Cc::Ne)] {
+                    let insts = test(shape, shape, cmp, scalar, expected, false);
+                    assert_eq!(ptests(&insts), counts, "{insts:#?}");
+                    assert!(insts.iter().any(|i| matches!(i, MInst::Setcc { cc: got, .. } if *got == cc)), "{insts:#?}");
+                }
+            }
+            for (cmp, expected, shared) in [("eq", all - 1, false), ("ne", all, false), ("eq", all, true)] {
+                let insts = test(shape, shape, cmp, "eq", expected, shared);
+                assert_eq!(ptests(&insts), (0, 0, false), "{insts:#?}");
+            }
+        }
+        let mixed = test("i8x32", "i16x16", "eq", "eq", 65535, false);
+        assert_eq!(ptests(&mixed).0 + ptests(&mixed).1, 0, "{mixed:#?}");
     }
 
     /// `vreduce_{op}.{shape}` of the argument (`v256` under AVX2).

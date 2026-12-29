@@ -9,6 +9,7 @@ use forge_ir::{
     StackSlot, Symbol as IrSym, Type, UnaryOp, Value,
 };
 use rustc_abi::{BackendRepr, FieldIdx, Primitive, Scalar, Size, TagEncoding, VariantIdx, Variants};
+use rustc_attr_ir::OptimizeAttr;
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexSet};
 use rustc_index::{Idx, IndexVec};
@@ -487,7 +488,7 @@ impl<'tcx> ModuleCx<'tcx> {
         }
         let id = self.module.decls.declare_func(name, sig, Linkage::Import);
         // C functions do not unwind (the unwinder's own entry point aside).
-        self.module.decls.funcs[id.index()].nounwind = name != "_Unwind_Resume";
+        self.module.decls.funcs[id.index()].nounwind = !forge_ir::unwind::is_resume_name(name);
         id
     }
 
@@ -1370,7 +1371,7 @@ fn record_debug_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, fun
     });
 }
 
-pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) {
+pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, optimize: OptimizeAttr) {
     let tcx = mcx.tcx;
     let func_id = mcx.get_func(instance);
     let mir = tcx.instance_mir(instance.def);
@@ -1407,6 +1408,13 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
         func.aarch64_fp16 = Some(fp16);
     }
     func.stack_protector = mcx.stack_protector;
+    // Match rustc_codegen_llvm: size selects both optsize and minsize.
+    // Speed cancels a crate's size preference without raising its level.
+    match optimize {
+        OptimizeAttr::Size => func.opt_size = forge_ir::OptSize::MinSize,
+        OptimizeAttr::Speed => func.opt_speed = true,
+        OptimizeAttr::Default | OptimizeAttr::DoNotOptimize => {}
+    }
     if mcx.module.decls.debug.is_some() {
         func.locs.reserve(est_insts);
         record_debug_fn(mcx, instance, func_id, &func.name, mir.span);
@@ -2136,7 +2144,7 @@ pub(crate) fn define_msvc_catch_typeinfo(mcx: &mut ModuleCx<'_>) {
     let d = &mut mcx.module.decls.datas[id.index()];
     d.align = 8;
     d.bytes = [&[0u8; 16][..], b"rust_panic\0"].concat();
-    d.relocs = vec![DataReloc { offset: 0, target: Symbol::Data(vtable), addend: 0 }];
+    d.relocs = vec![DataReloc { offset: 0, target: Symbol::Data(vtable), addend: 0, rel32: false }];
 }
 
 /// Ends the current block after a call that may unwind to the current

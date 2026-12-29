@@ -12,13 +12,17 @@ crate-type = ["dylib"]
 forge = { workspace = true, optional = true }
 forge-wasm = { workspace = true, optional = true }
 forge-ir.workspace = true
+forge-lto.workspace = true
+forge-alloc-core.workspace = true
 smallvec.workspace = true
 rustc-hash.workspace = true
+memchr = { version = "2", default-features = false }
 object = { workspace = true, features = ["read_core", "archive"] }
 
 [dev-dependencies]
 gimli = { version = "0.32", default-features = false, features = ["read"] }
 forge-interp = { path = "../forge-interp" }
+forge-llvm-ir.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
 blake3 = "1"

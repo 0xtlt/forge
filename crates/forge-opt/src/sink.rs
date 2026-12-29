@@ -13,6 +13,9 @@
 //! computed there instead: the other paths out of the block no longer pay
 //! for it (nor keep its result in a register or a stack slot).
 //!
+//! What a loop computes for the code behind it alone goes there even if the
+//! loop is left in several places (see `past_loops`).
+//!
 //! A cycle through the target must pass through its sole predecessor too,
 //! so sinking cannot move the computation into a deeper loop. Nonvolatile
 //! `readonly notrap` loads can also sink through an ordinary branch when
@@ -28,7 +31,7 @@ use crate::util::{iconst_of, make1, resolve_args};
 /// cloned when it is unused in the defining block and on at least one other arm.
 const MAX_CONST_CLONE_ARMS: usize = 3;
 
-fn sinkable(d: &InstData, loads_ok: bool) -> bool {
+pub(crate) fn sinkable(d: &InstData, loads_ok: bool) -> bool {
     if let InstData::Load { flags, .. } = *d {
         return loads_ok && flags.contains(MemFlags::READONLY);
     }
@@ -45,7 +48,256 @@ fn sinkable(d: &InstData, loads_ok: bool) -> bool {
         )
 }
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    let past = past_loops(f, cx.decls.x86_64);
+    into_arms(f, cx.decls.x86_64 && cx.level == crate::OptLevel::O3) || past
+}
+
+/// A base plus a widened index can occupy a register across an entire
+/// search even though only the code following it needs the address. Defer
+/// the addition when both operands have other users. Walk up from one use
+/// to the nearest common dominator outside all loops, with bounded work.
+fn deferred_address(
+    f: &Function,
+    ana: &crate::util::Analyses,
+    users: &[SmallVec<[Inst; 2]>],
+    blocks: &[Block],
+    from: Block,
+    i: Inst,
+) -> Option<Block> {
+    let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(i) else { return None };
+    let dt = ana.dt();
+    let value = f.first_result(i);
+    let reads = &users[value.index()];
+    if f.value_type(value) != Type::I64 || !(2..=12).contains(&reads.len()) {
+        return None;
+    }
+    let args = args.map(|v| f.resolve(v));
+    if !args.iter().any(|&v| matches!(f.value_inst_data(v), Some(InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, .. })))
+        || args.iter().any(|&v| users[v.index()].len() <= 1 || iconst_of(f, v).is_some())
+        || reads.iter().any(|u| !dt.is_reachable(blocks[u.index()]))
+    {
+        return None;
+    }
+    let mut to = blocks[reads[0].index()];
+    for _ in 0..32 {
+        if to == from || !dt.dominates(from, to) {
+            return None;
+        }
+        if ana.li().block_loop[to.index()].is_none() && reads.iter().all(|u| dt.dominates(to, blocks[u.index()])) {
+            return Some(to);
+        }
+        to = dt.idom(to)?;
+    }
+    None
+}
+
+/// Computes behind a loop what only the code there reads:
+///
+/// ```text
+/// loop(p): ...                          loop(p): ...
+///          n = isub p, start                     brif .., next, exit
+///          brif .., next, exit    =>    next:    ... brif .., loop(q), exit
+/// next:    ... brif .., loop(q), exit   exit:    n = isub p, start
+/// exit:    ... n ...                             ... n ...
+/// ```
+/// Several ways out lead to `exit`, so it is not the arm of one branch. An
+/// operand from outside the loop is in a register all through it as long as
+/// the loop reads it; of those the loop computes, one at most may have to
+/// last to the exit, in place of the result.
+fn past_loops(f: &mut Function, mut x86_moves: bool) -> bool {
+    if !crate::util::may_have_loops(f) {
+        return false;
+    }
+    let ana = crate::util::analyses_loops(f);
+    let (dt, li) = (ana.dt(), ana.li());
+    if li.loops.is_empty() {
+        return false;
+    }
+    let within = |mut inner: Option<u32>, l: u32| {
+        while let Some(i) = inner {
+            if i == l {
+                return true;
+            }
+            inner = li.loops[i as usize].parent;
+        }
+        false
+    };
+    let mut inst_block = vec![Block::INVALID; f.insts.len()];
+    let mut param_block = vec![Block::INVALID; f.values.len()];
+    let mut users: Vec<SmallVec<[Inst; 2]>> = vec![SmallVec::new(); f.values.len()];
+    for &b in &f.layout {
+        for &p in f.block_params(b) {
+            param_block[p.index()] = b;
+        }
+        for &i in f.block_insts(b) {
+            inst_block[i.index()] = b;
+            if matches!(f.inst(i), InstData::Invoke { .. }) {
+                x86_moves = false;
+            }
+            f.for_each_arg(i, |v| users[f.resolve(v).index()].push(i));
+        }
+    }
+    let mut moved: Vec<(Inst, Block)> = Vec::new();
+    let move_tests = x86_moves && f.opt_size == OptSize::None && !crate::pgo::has_hot_pgo(f);
+    let mut before_branch = Vec::new();
+    let mut addresses = 0;
+    // What reads a value comes before what computes it.
+    for &b in dt.rpo.iter().rev() {
+        let Some(l) = li.block_loop[b.index()] else {
+            if x86_moves {
+                for &i in f.block_insts(b).iter().rev() {
+                    if addresses == 8 {
+                        break;
+                    }
+                    if let Some(to) = deferred_address(f, &ana, &users, &inst_block, b, i) {
+                        inst_block[i.index()] = to;
+                        moved.push((i, to));
+                        addresses += 1;
+                    }
+                }
+            }
+            continue;
+        };
+        for &i in f.block_insts(b).iter().rev() {
+            let d = f.inst(i);
+            if !sinkable(d, false) || matches!(d, InstData::Iconst { .. }) {
+                continue;
+            }
+            // A test on a loop-carried counter may precede a long stretch
+            // of work. Compare the counter directly at its sole branch
+            // instead of keeping a second, boolean value live across it.
+            if move_tests
+                && let InstData::Icmp { args, .. } = *d
+                && let [u] = users[f.first_result(i).index()].as_slice()
+                && let InstData::Brif { cond, .. } = *f.inst(*u)
+                && f.resolve(cond) == f.first_result(i)
+                && let Some(v) = counter_operand(f, args)
+                && param_block[v.index()] == li.loops[l as usize].header
+                && users[v.index()].len() > 1
+            {
+                let target = inst_block[u.index()];
+                if target != b && li.block_loop[target.index()] == Some(l)
+                    && dt.is_reachable(target) && dt.dominates(b, target)
+                {
+                    inst_block[i.index()] = target;
+                    before_branch.push((i, target));
+                    continue;
+                }
+            }
+            let mut to = None;
+            let outside = f.inst_results(i).flat_map(|r| &users[r.index()]).all(|u| {
+                let at = inst_block[u.index()];
+                if !at.is_valid() || !dt.is_reachable(at) || within(li.block_loop[at.index()], l) {
+                    return false;
+                }
+                to = match to {
+                    None => Some(at),
+                    Some(other) => crate::late_sink::nca(dt, other, at),
+                };
+                to.is_some()
+            });
+            let Some(mut to) = to.filter(|_| outside) else { continue };
+            // Not into a loop next to this one.
+            while li.block_loop[to.index()].is_some_and(|t| !within(Some(l), t))
+                && let Some(up) = dt.idom(to)
+            {
+                to = up;
+            }
+            if within(li.block_loop[to.index()], l) {
+                continue;
+            }
+            let mut carried: SmallVec<[Value; 2]> = SmallVec::new();
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                let at = f.value_inst(v).map_or(param_block[v.index()], |i| inst_block[i.index()]);
+                if iconst_of(f, v).is_none() && !carried.contains(&v) && (!at.is_valid() || within(li.block_loop[at.index()], l)) {
+                    carried.push(v);
+                }
+            });
+            if carried.len() <= 1 {
+                inst_block[i.index()] = to;
+                moved.push((i, to));
+            }
+        }
+    }
+    for &b in &f.layout {
+        f.blocks[b.index()].insts.retain(|i| inst_block[i.index()] == b);
+    }
+    for &(i, to) in &moved {
+        // Capture the exception register before any sunk code.
+        let at = usize::from(f.block_insts(to).first().is_some_and(|&i| matches!(f.inst(i), InstData::LandingPad)));
+        f.blocks[to.index()].insts.insert(at, i);
+    }
+    // At most one test per terminator. Only the terminator shifts.
+    for &(i, target) in &before_branch {
+        let insts = &mut f.blocks[target.index()].insts;
+        insts.insert(insts.len() - 1, i);
+    }
+    !moved.is_empty() || !before_branch.is_empty()
+}
+
+/// Non-immediate operand of an integer comparison with an encodable
+/// immediate. Preserve both the predicate and operand order in the IR.
+fn counter_operand(f: &Function, [a, b]: [Value; 2]) -> Option<Value> {
+    if !matches!(f.value_type(a), Type::I32 | Type::I64) {
+        return None;
+    }
+    let fits = |v| crate::util::iconst_sext(f, v).is_some_and(|k| i32::try_from(k).is_ok());
+    if fits(a) {
+        Some(f.resolve(b))
+    } else {
+        fits(b).then(|| f.resolve(a))
+    }
+}
+
+/// A zero-test of an intersection can use PTEST on the two operands.
+/// When only the other arm extracts lanes, materialize the intersection
+/// there and give the test its own single-use AND. Require the complete
+/// test chain in this block and a single dominating arm for every reader.
+fn split_mask_test(
+    f: &Function,
+    users: &[SmallVec<[Inst; 2]>],
+    blocks: &[Block],
+    b: Block,
+    r: Value,
+    term: Inst,
+) -> Option<Inst> {
+    let single = |i| match users[f.first_result(i).index()].as_slice() {
+        &[u] if blocks[u.index()] == b => Some(u),
+        _ => None,
+    };
+    let mut local = users[r.index()].iter().copied().filter(|u| blocks[u.index()] == b);
+    let cmp = local.next()?;
+    if local.next().is_some() {
+        return None;
+    }
+    let InstData::VIcmp { cc, shape, args: [x, y] } = *f.inst(cmp) else { return None };
+    let z = if f.resolve(x) == r { y } else { x };
+    let zero = |v| matches!(f.value_inst_data(f.resolve(v)), Some(InstData::Vconst { bits: [0, 0] }));
+    if !(zero(z) || matches!(f.value_inst_data(f.resolve(z)),
+        Some(&InstData::VConcat { args: [a, b] }) if zero(a) && zero(b)))
+    {
+        return None;
+    }
+    let mask = single(cmp)?;
+    if !matches!(*f.inst(mask), InstData::VBitmask { shape: s, .. } if shape == s) {
+        return None;
+    }
+    let test = single(mask)?;
+    let InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [a, k] } = *f.inst(test) else { return None };
+    let expected = match cc {
+        IntCC::Eq => (1u128 << shape.lanes()) - 1,
+        IntCC::Ne => 0,
+        _ => return None,
+    };
+    if f.resolve(a) != f.first_result(mask) || iconst_of(f, k)?.1 != expected || single(test)? != term {
+        return None;
+    }
+    matches!(*f.inst(term), InstData::Brif { cond, .. } if f.resolve(cond) == f.first_result(test)).then_some(cmp)
+}
+
+fn into_arms(f: &mut Function, x86_speed: bool) -> bool {
     let ana = crate::util::analyses(f);
     let cfg = &ana.cfg;
     let target_of = |b: Block, t: Block| t != b && cfg.preds(t).len() == 1;
@@ -155,6 +407,39 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
                         }
                     }
                 }
+            }
+            if x86_speed && may_loop && has_in_b_use
+                && let InstData::VBinary { op: BinaryOp::Band, shape, args } = d
+                && matches!(shape.bits(), 128 | 256)
+                && let [t] = used_targets.as_slice()
+                && let Some(term) = b_term
+                && let r = f.first_result(i)
+                && let Some(cmp) = split_mask_test(f, &users, &inst_block, b, r, term)
+                && users[r.index()].iter().all(|&u| {
+                    let ub = inst_block[u.index()];
+                    u == cmp || (ub.is_valid() && dt.is_reachable(ub) && dt.dominates(*t, ub)
+                        && matches!(f.inst(u), InstData::ExtractLane { .. } | InstData::VHalf { .. }))
+                })
+            {
+                let (ci, cv) = make1(f, d, f.value_type(r));
+                f.copy_loc(i, ci);
+                inst_block.resize(ci.index() + 1, Block::INVALID);
+                inst_block[ci.index()] = *t;
+                users.resize_with(cv.index() + 1, SmallVec::new);
+                for v in args {
+                    users[f.resolve(v).index()].push(ci);
+                }
+                let reads = std::mem::take(&mut users[r.index()]);
+                for u in reads {
+                    if u == cmp {
+                        users[r.index()].push(u);
+                    } else {
+                        f.map_args(u, |_| cv);
+                        users[cv.index()].push(u);
+                    }
+                }
+                moved.push((ci, *t));
+                continue;
             }
             // Case C2: `base +/- idx` used only as Load/Store address(es) in a
             // loop block `b`, plus uses dominated by one exit/cold/call single-
@@ -668,6 +953,177 @@ mod tests {
     use forge_interp::{Interpreter, Val};
     use forge_ir::{parse::parse_module, verify::verify_module};
 
+    #[test]
+    fn counter_tests_stay_in_their_loop_and_keep_signedness() {
+        use forge_interp::{check_refines, run_outcome};
+        let src = r#"
+func @check(i64, i32) -> i64 export {
+block0(seed: i64, trips: i32):
+  one = iconst.i32 1
+  zero = iconst.i32 0
+  k = iconst.i64 -1
+  jump block1(seed, trips)
+block1(i: i64, n: i32):
+  test = icmp slt i, k
+  brif n, block2, block7
+block2:
+  next = isub n, one
+  jump block3(i, one)
+block3(x: i64, inner: i32):
+  add = iadd x, k
+  brif test, block4, block5
+block4:
+  jump block6(add)
+block5:
+  sub = isub x, k
+  jump block6(sub)
+block6(y: i64):
+  jump block1(y, next)
+block7:
+  return i
+}
+"#;
+        for (text, x86, dest) in [
+            (src.to_owned(), true, 3),
+            (src.replace("slt i, k", "ult k, i"), true, 3),
+            (src.replace("slt i, k", "eq n, one"), true, 3),
+            (src.replace("slt i, k", "ne one, n"), true, 3),
+            (src.replace("slt i, k", "slt seed, k"), true, 1),
+            (src.replace("iconst.i64 -1", "iconst.i64 2147483648"), true, 1),
+            (src.replace("iadd x, k", "select test, x, k"), true, 1),
+            (src.replace("jump block6(add)", "brif inner, block3(x, zero), block6(add)"), true, 1),
+            (src.to_owned(), false, 1),
+        ] {
+            let orig = parse_module(&text).unwrap();
+            verify_module(&orig).unwrap();
+            let id = orig.decls.func_by_name("check").unwrap();
+            let mut m = orig.clone();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let cmp = f.block_insts(f.layout[1])[0];
+            past_loops(f, x86);
+            let target = f.block_insts(f.layout[dest]);
+            assert_eq!(target[target.len() - 2], cmp, "{text}");
+            verify_module(&m).unwrap();
+            for x in [i64::MIN, -2, -1, 0, 1, i64::MAX] {
+                for n in 0..6 {
+                    let args = [Val::i64(x), Val::i32(n)];
+                    check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn address_sums_stop_before_shared_uses_and_never_enter_a_loop() {
+        use forge_interp::{check_refines, run_outcome};
+        let src = r#"
+func @advance(i64, i32, i64) -> i64 export {
+block0(base: i64, off: i32, n: i64):
+  wide = uext.i64 off
+  addr = iadd base, wide
+  mixed = bxor base, wide
+  one = iconst.i64 1
+  jump block1(n, mixed)
+block1(i: i64, acc: i64):
+  brif i, block2, block3
+block2:
+  next = isub i, one
+  sum = iadd acc, i
+  jump block1(next, sum)
+block3:
+  odd = band acc, one
+  brif odd, block4, block5
+block4:
+  left = iadd addr, acc
+  return left
+block5:
+  right = isub addr, acc
+  return right
+}
+"#;
+        for extension in ["uext", "sext"] {
+            let src = src.replace("uext", extension);
+            for (input, target) in [
+                (src.clone(), 3),
+                (src.replace("iadd acc, i", "iadd acc, addr"), 0),
+                (src.replace("bxor base, wide", "bxor base, n"), 0),
+                (src.replace("bxor base, wide", "bxor addr, wide"), 0),
+            ] {
+                let orig = parse_module(&input).unwrap();
+                verify_module(&orig).unwrap();
+                let id = orig.decls.func_by_name("advance").unwrap();
+                let mut m = orig.clone();
+                let f = m.bodies[id.index()].as_mut().unwrap();
+                let add = f.block_insts(f.layout[0])[1];
+                past_loops(f, true);
+                assert!(f.block_insts(f.layout[target]).contains(&add), "{input}");
+                verify_module(&m).unwrap();
+                for base in [0, 1, u64::MAX] {
+                    for off in [0, 63, i32::MIN, -1] {
+                        for n in 0..5 {
+                            let args = [Val::u64(base), Val::i32(off), Val::u64(n)];
+                            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn materializes_the_intersection_only_for_a_dominated_lane_reader() {
+        let source = r#"func @f(v128, v128, i32) -> i64 export {
+block0(x: v128, y: v128, n: i32):
+  z = vconst 0, 0
+  k = iconst.i32 65535
+  one = iconst.i32 1
+  none = iconst.i64 0
+  jump block1(n)
+block1(left: i32):
+  bits = vband.i64x2 x, y
+  eq = vicmp.i8x16 eq bits, z
+  mask = vbitmask.i8x16 eq
+  empty = icmp eq mask, k
+  brif empty, block2, block3
+block2:
+  next = isub left, one
+  brif next, block1(next), block4
+block3:
+  first = extractlane.i64x2 bits, 0
+  return first
+block4:
+  return none
+}"#;
+        for (x86, bound, both, expected) in [
+            (true, "65535", false, 2),
+            (false, "65535", false, 1),
+            (true, "65534", false, 1),
+            (true, "65535", true, 1),
+        ] {
+            let mut input = source.replace("65535", bound);
+            if both {
+                input = input.replace("return none", "last = extractlane.i64x2 bits, 1\n  return last");
+            }
+            let mut orig = parse_module(&input).unwrap();
+            orig.decls.x86_64 = x86;
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            run(f, &cx);
+            assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i),
+                InstData::VBinary { op: BinaryOp::Band, .. }
+            )).count(), expected, "{f}");
+            verify_module(&m).unwrap();
+            for bits in [0, 1, 1 << 127, u128::MAX] {
+                let args = [Val::new(Type::V128, bits), Val::new(Type::V128, u128::MAX), Val::i32(3)];
+                let before = Interpreter::new(&orig).call("f", &args).unwrap();
+                assert_eq!(before, Interpreter::new(&m).call("f", &args).unwrap());
+            }
+        }
+    }
+
     fn apply(src: &str) -> (Module, Module, bool) {
         let orig = parse_module(src).unwrap();
         verify_module(&orig).unwrap();
@@ -677,6 +1133,77 @@ mod tests {
         let changed = crate::run_pass("sink", m.bodies[id.index()].as_mut().unwrap(), &cx);
         verify_module(&m).unwrap();
         (orig, m, changed)
+    }
+
+    /// A loop with two ways out to block 5, which `past` is the code of. The
+    /// loop has `body` on each turn; block 6 is a way out of its own.
+    fn left_twice(body: &str, past: &str) -> String {
+        format!(
+            "func @f(i64, i64, i64) -> i64 export {{\nblock0(n: i64, x: i64, y: i64):\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(zero, y)\n\
+             block1(i: i64, s: i64):\n  j = iadd i, one\n  t = imul s, x\n{body}  c = icmp ult j, n\n  brif c, block2, block5\n\
+             block2:\n  e = icmp eq t, y\n  brif e, block5, block3\nblock3:\n  jump block1(j, t)\nblock5:\n{past}}}\n"
+        )
+    }
+
+    /// The block of the layout that computes with `op`, after the pass.
+    fn block_of(m: &Module, op: BinaryOp) -> Block {
+        let f = m.bodies.iter().flatten().next().unwrap();
+        f.layout_insts().find(|&(_, i)| matches!(*f.inst(i), InstData::Binary { op: o, .. } if o == op)).unwrap().0
+    }
+
+    #[test]
+    fn a_result_for_the_code_past_the_loop_is_computed_there() {
+        let runs = |old: &Module, new: &Module| {
+            for args in [[0, 1, 2], [5, 3, 7], [9, 1, 4], [3, -1, 1]] {
+                let args = args.map(Val::i64);
+                let (a, b) = (Interpreter::new(old).call("f", &args), Interpreter::new(new).call("f", &args));
+                assert_eq!(a.unwrap(), b.unwrap(), "{args:?}\n{new}");
+            }
+        };
+        // (Blocks are numbered in the order of their first mention.)
+        let exit = Block::new(3);
+        // From one value of the loop and one from outside.
+        let one = left_twice("  d = isub t, y\n", "  return d\n");
+        let (old, new, changed) = apply(&one);
+        assert!(changed);
+        assert_eq!(block_of(&new, BinaryOp::Isub), exit, "{new}");
+        runs(&old, &new);
+        // A chain: the last one frees the others.
+        let chain = left_twice("  d = isub t, y\n  g = bxor d, x\n  h = bor g, n\n", "  return h\n");
+        let (old, new, changed) = apply(&chain);
+        assert!(changed);
+        for op in [BinaryOp::Isub, BinaryOp::Bxor, BinaryOp::Bor] {
+            assert_eq!(block_of(&new, op), exit, "{new}");
+        }
+        runs(&old, &new);
+        // The same with its middle in the next block, and a constant of the loop
+        // as an operand.
+        let across = left_twice("  k = iconst.i64 77\n  d = isub t, y\n", "  return h\n").replace("  e = icmp eq t, y\n", "  g = bxor d, k\n  h = bor g, k\n  e = icmp eq t, y\n");
+        let across = across.replace("brif c, block2, block5", "brif c, block2, block6").replace("block5:\n", "block6:\n  return t\nblock5:\n").replace("brif e, block5, block3\nblock3:\n", "brif e, block5, block4\nblock4:\n  o = icmp eq i, x\n  brif o, block5, block3\nblock3:\n");
+        let (old, new, changed) = apply(&across);
+        assert!(changed);
+        let past = block_of(&new, BinaryOp::Bor);
+        assert_eq!([BinaryOp::Isub, BinaryOp::Bxor].map(|op| block_of(&new, op)), [past; 2], "{new}");
+        runs(&old, &new);
+        // Two values of the loop would both have to last to the exit.
+        let two = left_twice("  d = isub t, j\n", "  return d\n");
+        assert!(!apply(&two).2);
+        // The next turn, or the loop itself, reads it.
+        let read = left_twice("  d = isub t, y\n", "  return d\n").replace("icmp eq t, y", "icmp eq d, y");
+        assert!(!apply(&read).2);
+    }
+
+    #[test]
+    fn a_result_for_the_loop_behind_goes_in_front_of_it() {
+        let src = left_twice("  d = isub t, y\n", "  jump block6(zero, n)\nblock6(a: i64, b: i64):\n  g = bxor a, d\n  h = iadd b, one\n  w = icmp ult h, x\n  brif w, block6(g, h), block7\nblock7:\n  return g\n");
+        let (old, new, changed) = apply(&src);
+        assert!(changed);
+        assert_eq!(block_of(&new, BinaryOp::Isub), Block::new(3), "{new}");
+        for args in [[0, 1, 2], [5, 3, 7], [9, 20, 4]] {
+            let args = args.map(Val::i64);
+            let (a, b) = (Interpreter::new(&old).call("f", &args), Interpreter::new(&new).call("f", &args));
+            assert_eq!(a.unwrap(), b.unwrap(), "{args:?}\n{new}");
+        }
     }
 
     #[test]

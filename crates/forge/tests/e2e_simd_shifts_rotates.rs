@@ -15,9 +15,9 @@ fn interp_run_bytes(ir: &str, a: &[u8], b: Option<&[u8]>, cnt: Option<i64>, out_
         let mut it = Interpreter::new(module);
         let pa = it.mem.malloc(a.len() as u64).unwrap();
         it.mem.slice_mut(pa, a.len() as u64).unwrap().copy_from_slice(a);
-        let pb = b.map(|bs| {
-            let p = it.mem.malloc(bs.len() as u64).unwrap();
-            it.mem.slice_mut(p, bs.len() as u64).unwrap().copy_from_slice(bs);
+        let pb = b.map(|bytes| {
+            let p = it.mem.malloc(bytes.len() as u64).unwrap();
+            it.mem.slice_mut(p, bytes.len() as u64).unwrap().copy_from_slice(bytes);
             p
         });
         let pd = it.mem.malloc(out_len as u64).unwrap();

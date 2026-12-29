@@ -35,6 +35,10 @@ const MAX_REGION: usize = 400;
 const MAX_PLAIN_REGION: usize = 160;
 const MAX_PLAIN_CALL_REGION: usize = 100;
 const MAX_COPIES: usize = 2;
+/// From this size on, the passes that fold the copies run once, after the
+/// last split, rather than after each one: they go over the whole function.
+const LARGE_FUNCTION: usize = 8192;
+const CLEANUP: &[&str] = &["cfg_simplify", "instcombine", "dce", "cfg_simplify"];
 
 /// The edge passes a `__rust_alloc` result, possibly wrapped in `nonnull`.
 fn edge_carries_alloc(f: &Function, decls: &ModuleDecls, args: ValueList) -> bool {
@@ -96,14 +100,21 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !f.layout.iter().skip(1).any(|&b| !f.block_params(b).is_empty()) {
         return false;
     }
-    let limit = f.num_live_insts() * 3 / 2 + 200;
+    let size = f.num_live_insts();
+    let limit = size * 3 / 2 + 200;
+    let large = size >= LARGE_FUNCTION;
     let mut changed = false;
     for _ in 0..4 {
         if (changed && f.num_live_insts() > limit) || !split_one(f, cx.decls) {
             break;
         }
         changed = true;
-        crate::run_passes(&["cfg_simplify", "instcombine", "dce", "cfg_simplify"], f, cx);
+        if !large {
+            crate::run_passes(CLEANUP, f, cx);
+        }
+    }
+    if changed && large {
+        crate::run_passes(CLEANUP, f, cx);
     }
     changed
 }
@@ -884,5 +895,51 @@ block4:
         let f = with_free.bodies.iter_mut().flatten().next().unwrap();
         assert!(split_one(f, &with_free.decls), "region with __rust_dealloc keeps full MAX_REGION cap");
         forge_ir::verify::verify_module(&with_free).unwrap();
+    }
+
+    #[test]
+    fn a_large_function_is_split_as_a_small_one() {
+        use forge_interp::{Val, check_refines, run_outcome};
+        // Two merges whose tag is tested twice each, one after the other.
+        let source = |padding: usize| {
+            let mut s = String::from(
+                "func @f(i64, i64, i64) -> i64 export {\nblock0(a: i64, b: i64, x: i64):\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  two = iconst.i64 2\n",
+            );
+            let mut last = "x".to_string();
+            for k in 0..padding {
+                s += &format!("  p{k} = {} {last}, {}\n", if k % 2 == 0 { "iadd" } else { "bxor" }, if k % 3 == 0 { "a" } else { "b" });
+                last = format!("p{k}");
+            }
+            for (k, (cond, input, exit)) in [("a", last.as_str(), "r0"), ("b", "r0", "r1")].into_iter().enumerate() {
+                let n = 10 * k + 1;
+                let b = |i: usize| n + i;
+                s += &format!("  brif {cond}, block{}, block{}(one, {input})\n", b(0), b(1));
+                s += &format!("block{}:\n  d{k} = udiv {input}, two\n  jump block{}(zero, d{k})\n", b(0), b(1));
+                s += &format!("block{}(t{k}: i64, v{k}: i64):\n  brif t{k}, block{}, block{}(v{k})\n", b(1), b(2), b(3));
+                s += &format!("block{}:\n  m{k} = imul v{k}, v{k}\n  jump block{}(m{k})\n", b(2), b(3));
+                s += &format!("block{}(w{k}: i64):\n  q{k} = icmp eq t{k}, one\n  brif q{k}, block{}, block{}(w{k})\n", b(3), b(4), b(5));
+                s += &format!("block{}:\n  s{k} = iadd w{k}, two\n  jump block{}(s{k})\n", b(4), b(5));
+                s += &format!("block{}({exit}: i64):\n", b(5));
+            }
+            s + "  return r1\n}\n"
+        };
+        let left = [0, LARGE_FUNCTION].map(|padding| {
+            let original = forge_ir::parse::parse_module(&source(padding)).unwrap();
+            forge_ir::verify::verify_module(&original).unwrap();
+            let mut m = original.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx), "{padding}");
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.body(id).unwrap();
+            let tests = f.layout.iter().filter(|&&b| f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Brif { .. }))).count();
+            for (a, b, x) in [(0, 0, 9), (0, 1, 8), (1, 0, 7), (5, 6, u64::MAX)] {
+                let args = [Val::u64(a), Val::u64(b), Val::u64(x)];
+                check_refines(&run_outcome(&original, id, &args, 100_000), &run_outcome(&m, id, &args, 100_000)).unwrap();
+            }
+            tests
+        });
+        // Of 6 branches.
+        assert_eq!(left, [3, 3]);
     }
 }

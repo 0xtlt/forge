@@ -486,6 +486,32 @@ impl Pipe {
         self.shared.changed.notify_all();
     }
 
+    /// Ends the helper, and returns once every token nothing took is back
+    /// in the pipe.
+    fn close(&self) {
+        let shared = &self.shared;
+        let mut state = shared.lock();
+        state.closing = true;
+        shared.changed.notify_all();
+        let mut state = shared.settle(state);
+        let helper = state.helper.take();
+        // A helper still in a read nothing can interrupt is left to end on
+        // its own (it has its reference to the descriptors).
+        let stuck = state.busy;
+        let back = std::mem::take(&mut state.ready);
+        // A pool that ends right now may still be writing its own.
+        while state.taken != 0 {
+            state = shared.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(state);
+        for token in back {
+            shared.write(token);
+        }
+        if let Some(helper) = helper.filter(|_| !stuck) {
+            let _ = helper.join();
+        }
+    }
+
     /// Has the helper read tokens until the guard is dropped.
     fn want(&self) -> Want<'_> {
         let mut state = self.shared.lock();
@@ -502,25 +528,9 @@ impl Pipe {
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 impl Drop for Pipe {
-    /// Ends the helper; the descriptors are closed with the last reference.
+    /// The descriptors are closed with the last reference.
     fn drop(&mut self) {
-        let shared = &self.shared;
-        let mut state = shared.lock();
-        state.closing = true;
-        shared.changed.notify_all();
-        let mut state = shared.settle(state);
-        let helper = state.helper.take();
-        // A helper still in a read nothing can interrupt is left to end on
-        // its own (it has its reference to the descriptors).
-        let stuck = state.busy;
-        let back = std::mem::take(&mut state.ready);
-        drop(state);
-        for token in back {
-            shared.write(token);
-        }
-        if let Some(helper) = helper.filter(|_| !stuck) {
-            let _ = helper.join();
-        }
+        self.close();
     }
 }
 
@@ -566,6 +576,9 @@ impl Pipe {
         match *self {}
     }
     fn want(&self) {
+        match *self {}
+    }
+    fn close(&self) {
         match *self {}
     }
 }
@@ -672,11 +685,17 @@ struct Budget {
     fifo: Option<Arc<File>>,
     pipe: Option<Arc<Pipe>>,
     semaphore: Option<Arc<Semaphore>>,
+    held: Held,
 }
+
+/// The tokens of the permits. `None`: they are all given back, and there are
+/// no more ([`surrender`]). Locked while a permit takes or gives its token.
+type Held = Arc<Mutex<Option<Vec<u8>>>>;
 
 /// The right to run one more thread.
 struct Permit {
     extra: Arc<AtomicUsize>,
+    held: Held,
     fifo: Option<Arc<File>>,
     pipe: Option<Arc<Pipe>>,
     semaphore: Option<Arc<Semaphore>>,
@@ -685,17 +704,25 @@ struct Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        if let Some(token) = self.token {
-            if let Some(fifo) = &self.fifo {
-                let mut f = &**fifo;
-                let _ = f.write_all(&[token]);
-            } else if let Some(pipe) = &self.pipe {
-                pipe.give(token);
-            } else if let Some(semaphore) = &self.semaphore {
-                semaphore.give();
-            }
+        if let Some(token) = self.token
+            && let Some(held) = &mut *self.held.lock().unwrap_or_else(|e| e.into_inner())
+            && let Some(at) = held.iter().position(|t| *t == token)
+        {
+            held.swap_remove(at);
+            give_back(&self.fifo, &self.pipe, &self.semaphore, token);
         }
         self.extra.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn give_back(fifo: &Option<Arc<File>>, pipe: &Option<Arc<Pipe>>, semaphore: &Option<Arc<Semaphore>>, token: u8) {
+    if let Some(fifo) = fifo {
+        let mut f = &**fifo;
+        let _ = f.write_all(&[token]);
+    } else if let Some(pipe) = pipe {
+        pipe.give(token);
+    } else if let Some(semaphore) = semaphore {
+        semaphore.give();
     }
 }
 
@@ -911,6 +938,17 @@ impl Budget {
             fifo,
             pipe,
             semaphore,
+            held: Arc::new(Mutex::new(Some(Vec::new()))),
+        }
+    }
+
+    fn surrender(&self) {
+        let tokens = self.held.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for token in tokens.unwrap_or_default() {
+            give_back(&self.fifo, &self.pipe, &self.semaphore, token);
+        }
+        if let Some(pipe) = &self.pipe {
+            pipe.close();
         }
     }
 
@@ -920,6 +958,7 @@ impl Budget {
             fifo: self.fifo.clone(),
             pipe: self.pipe.clone(),
             semaphore: self.semaphore.clone(),
+            held: self.held.clone(),
             token,
         }
     }
@@ -928,6 +967,8 @@ impl Budget {
     fn try_permit(&self) -> Option<Permit> {
         self.extra.try_update(Ordering::Acquire, Ordering::Relaxed, |n| (n + 1 < self.cap).then_some(n + 1)).ok()?;
         let mut permit = self.make_permit(None);
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let held = held.as_mut()?;
         if let Some(fifo) = &self.fifo {
             let mut f = &**fifo;
             let mut byte = [0];
@@ -943,6 +984,7 @@ impl Budget {
             }
             permit.token = Some(0);
         }
+        held.extend(permit.token);
         Some(permit)
     }
 
@@ -959,6 +1001,12 @@ impl Budget {
             return;
         };
         let reserved = want.min(available(previous));
+        let first = out.len();
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(held) = held.as_mut() else {
+            self.extra.fetch_sub(reserved, Ordering::Release);
+            return;
+        };
         if let Some(fifo) = &self.fifo {
             let mut buf = [0u8; 64];
             let mut left = reserved;
@@ -1015,6 +1063,7 @@ impl Budget {
                 out.push(self.make_permit(None));
             }
         }
+        held.extend(out[first..].iter().filter_map(|permit| permit.token));
     }
 
     /// `f` on a thread of its own, which has its permit until it ends.
@@ -1026,6 +1075,29 @@ impl Budget {
                 f()
             })
             .ok()
+    }
+
+    fn join<A: Send, B: Send>(&self, a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+        let caller = std::thread::current().id();
+        let (a, b) = (Mutex::new(Some(a)), Mutex::new(Some(b)));
+        let (first, second) = (Mutex::new(None), Mutex::new(None));
+        // (No lock is held while `a` or `b` runs.)
+        fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+        }
+        self.run(2, || {
+            if std::thread::current().id() == caller
+                && let Some(a) = take(&a)
+            {
+                let result = a();
+                *first.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            }
+            if let Some(b) = take(&b) {
+                let result = b();
+                *second.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            }
+        });
+        (take(&first).expect("the calling thread ran `a`"), take(&second).expect("some thread ran `b`"))
     }
 
     fn run(&self, max: usize, worker: impl Fn() + Sync) -> usize {
@@ -1146,10 +1218,23 @@ pub fn run(max: usize, worker: impl Fn() + Sync) -> usize {
     budget().run(max, worker)
 }
 
+/// Runs `a` on the calling thread and `b` beside it, on another one, if the
+/// process has one to spare before `a` is done. If not, `b` runs after `a`.
+pub fn join<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+    budget().join(a, b)
+}
+
 /// Runs `f` ahead, on another thread, if the process has one to spare now.
 /// The pools `f` runs count that thread as their calling one.
 pub fn try_spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<JoinHandle<T>> {
     budget().try_spawn(f)
+}
+
+/// Gives back every token this process took, and takes no more, whatever its
+/// threads go on doing: for a process that is about to end, or to become
+/// another program, while pools still run. Nothing else would give them back.
+pub fn surrender() {
+    budget().surrender();
 }
 
 /// [`run`] on exactly `threads` threads: for a caller that was told how many.
@@ -1291,6 +1376,31 @@ mod tests {
         assert_eq!(used, 3);
         assert!(peak <= 3);
         assert_eq!(observe(&budget, 2, 10).0, 2);
+    }
+
+    #[test]
+    fn join_runs_side_by_side_only_with_a_thread_to_spare() {
+        let budget = |cap| Budget::new(Config { cap, without_fifo: cap, fifo: None, pipe: None, semaphore: None });
+        let here = || std::thread::current().id();
+        // None to spare: one after the other, on this thread.
+        let order = Mutex::new(Vec::new());
+        let note = |name: &'static str| {
+            order.lock().unwrap().push(name);
+            here()
+        };
+        assert_eq!(budget(1).join(|| note("a"), || note("b")), (here(), here()));
+        assert_eq!(*order.lock().unwrap(), ["a", "b"]);
+        // One to spare: each waits for the other to have started.
+        let (two, both) = (budget(2), std::sync::Barrier::new(2));
+        let meet = || {
+            both.wait();
+            here()
+        };
+        let (a, b) = two.join(meet, meet);
+        assert!(a == here() && b != here());
+        assert_eq!(two.extra.load(Ordering::SeqCst), 0, "a permit was not given back");
+        // What `a` has the process do does not keep `b` waiting for ever.
+        assert_eq!(two.join(|| two.join(|| 1, || 2), || 3), ((1, 2), 3));
     }
 
     #[test]
@@ -1560,6 +1670,98 @@ mod tests {
         assert_eq!(used, 2);
         assert!(peak <= 2);
         assert_eq!(tokens_left(&capped, &jobserver), b"abc");
+    }
+
+    /// Budgets on a pipe and on a FIFO that have the tokens `abc`, and what
+    /// tells the tokens there.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    fn on_a_pipe_and_a_fifo(name: &str, check: impl Fn(&dyn Fn() -> Budget, &dyn Fn() -> Vec<u8>)) {
+        let jobserver = Jobserver::new(b"abc");
+        let on_pipe = || Budget::new(Config { cap: 5, without_fifo: 1, fifo: None, pipe: Some(jobserver.fds()), semaphore: None });
+        check(&on_pipe, &|| jobserver.tokens());
+
+        let path = std::env::temp_dir().join(format!("forge-ir-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let server = open_fifo(&path).unwrap();
+        (&server).write_all(b"abc").unwrap();
+        let on_fifo = || Budget::new(Config { cap: 5, without_fifo: 1, fifo: Some(path.clone()), pipe: None, semaphore: None });
+        check(&on_fifo, &|| {
+            let mut tokens = vec![0; 8];
+            let n = (&server).read(&mut tokens).unwrap_or(0);
+            tokens.truncate(n);
+            (&server).write_all(&tokens).unwrap();
+            tokens.sort();
+            tokens
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn a_process_that_surrenders_has_no_token_while_its_pools_run() {
+        on_a_pipe_and_a_fifo("surrender", |budget, tokens| {
+            let budget = budget();
+            let (running, over) = (AtomicUsize::new(0), AtomicBool::new(false));
+            let (mut had, mut back, mut later) = (vec![b'?'], Vec::new(), 0);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    budget.run(8, || {
+                        running.fetch_add(1, Ordering::SeqCst);
+                        while !over.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    })
+                });
+                for _ in 0..5000 {
+                    if running.load(Ordering::SeqCst) == 4 {
+                        had = tokens();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                budget.surrender();
+                back.push(tokens());
+                // Neither that pool, which still wants threads, nor another
+                // one takes them again.
+                later = budget.run(8, || std::thread::sleep(Duration::from_millis(20)));
+                back.push(tokens());
+                over.store(true, Ordering::SeqCst);
+            });
+            back.push(tokens());
+            assert_eq!((had, later), (Vec::new(), 1));
+            assert_eq!(back, [b"abc", b"abc", b"abc"]);
+            assert_eq!(budget.extra.load(Ordering::SeqCst), 0);
+            assert!(budget.try_permit().is_none());
+        });
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn no_moment_to_surrender_loses_a_token() {
+        on_a_pipe_and_a_fifo("moments", |budget, tokens| {
+            for moment in 0..200 {
+                let budget = budget();
+                let over = AtomicBool::new(false);
+                let back = std::thread::scope(|s| {
+                    for _ in 0..2 {
+                        s.spawn(|| {
+                            while !over.load(Ordering::SeqCst) {
+                                budget.run(4, || std::thread::sleep(Duration::from_micros(50)));
+                            }
+                        });
+                    }
+                    std::thread::sleep(Duration::from_micros(moment * 10));
+                    budget.surrender();
+                    // The process could be gone now.
+                    let back = tokens();
+                    over.store(true, Ordering::SeqCst);
+                    back
+                });
+                assert_eq!(back, b"abc", "{moment}");
+                assert_eq!(tokens(), b"abc", "{moment}");
+            }
+        });
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]

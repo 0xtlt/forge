@@ -44,16 +44,65 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     let uses = crate::util::use_counts(f);
+    // Prove both shortcuts on the original CFG, before any site is split.
+    let cfg = forge_ir::analysis::Cfg::compute(f);
+    let paths: Vec<_> = sites.iter().map(|&(b, i, [_, _, len])| {
+        let nonempty = matches!(cfg.preds(b), &[p]
+            if p != b && Some(b) != f.entry_block() && f.terminator(p).is_some_and(|t|
+                matches!(*f.inst(t), InstData::Brif { cond, then_dest, else_dest }
+                    if f.resolve(cond) == f.resolve(len) && then_dest.block == b && else_dest.block != b)));
+        let branch = result_branch(f, b, i, &uses, &cfg);
+        Paths { nonempty, branch }
+    }).collect();
     // Split from the end so earlier sites stay in the original block.
     // The inline short compare costs ~35 instructions per site: O3 only,
     // and not on wasm32, where it grows a module by kilobytes (every sort
     // of strings) and runs more instructions than the `memcmp` call.
     let short = cx.level == crate::OptLevel::O3 && f.ptr_ty() == Type::I64;
-    for &(b, i, args) in sites.iter().rev() {
-        expand(f, b, i, args, &uses, short);
+    for (&(b, i, args), path) in sites.iter().zip(paths).rev() {
+        expand(f, b, i, args, &uses, short, path);
     }
     crate::util::resolve_aliases(f);
     true
+}
+
+struct Paths {
+    nonempty: bool,
+    branch: Option<BlockCall>,
+}
+
+/// A nonzero byte difference decides a branch on the result. All uses
+/// must travel through the terminator, including any edge arguments.
+fn result_branch(f: &mut Function, b: Block, call: Inst, uses: &[u32], cfg: &analysis::Cfg) -> Option<BlockCall> {
+    let &[.., prev, term] = f.block_insts(b) else { return None };
+    if prev != call { return None; }
+    let old = f.first_result(call);
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { return None };
+    if cond != old { return None; }
+    let mut n = 0;
+    f.for_each_arg(term, |v| n += u32::from(f.resolve(v) == old));
+    if n == uses[old.index()] {
+        return Some(then_dest);
+    }
+
+    // A private successor often checks the sign directly. Pass its sole
+    // remaining use on the edge so both paths can enter with their own
+    // result. The CFG and the old result's use count stay unchanged.
+    let target = then_dest.block;
+    if uses[old.index()] != 2 || target == b || target == else_dest.block || Some(target) == f.entry_block()
+        || cfg.preds(target) != [b] || !f.block_params(target).is_empty()
+    {
+        return None;
+    }
+    let test = f.block_insts(target).iter().copied().take(4).find(|&i| {
+        matches!(*f.inst(i), InstData::Icmp { args, .. } if args.contains(&old))
+    })?;
+    let param = f.append_block_param(target, Type::I32);
+    let InstData::Icmp { args, .. } = f.inst_mut(test) else { unreachable!() };
+    args[usize::from(args[1] == old)] = param;
+    let then_dest = f.block_call(target, &[old]);
+    *f.inst_mut(term) = InstData::Brif { cond, then_dest, else_dest };
+    Some(then_dest)
 }
 
 fn emit(f: &mut Function, b: Block, data: InstData, ty: Type) -> Value {
@@ -141,7 +190,7 @@ fn sign_compared(f: &Function, v: Value) -> bool {
     true
 }
 
-fn expand(f: &mut Function, b: Block, call: Inst, [a, rhs, len]: [Value; 3], uses: &[u32], can_short: bool) {
+fn expand(f: &mut Function, b: Block, call: Inst, [a, rhs, len]: [Value; 3], uses: &[u32], can_short: bool, Paths { nonempty, branch }: Paths) {
     let pos = f.block_insts(b).iter().position(|&i| i == call).unwrap();
     let tie = tie_break(f, &f.block_insts(b)[pos + 1..], f.first_result(call), uses);
     let last = tie.map_or(call, |t| t.select);
@@ -156,16 +205,19 @@ fn expand(f: &mut Function, b: Block, call: Inst, [a, rhs, len]: [Value; 3], use
     let ty = f.value_type(old);
     let tail = f.blocks[b.index()].insts.split_off(after);
     f.blocks[b.index()].insts.truncate(pos);
-    let [first, fallback, cont] = [(); 3].map(|_| f.create_block());
+    let first = if nonempty { b } else { f.create_block() };
+    let [fallback, cont] = [(); 2].map(|_| f.create_block());
     let at = f.layout.iter().position(|&blk| blk == b).unwrap() + 1;
-    f.layout.splice(at..at, [first, fallback, cont]);
+    f.layout.splice(at..at, (!nonempty).then_some(first).into_iter().chain([fallback, cont]));
     f.emit_order.clear();
     f.blocks[cont.index()].insts = tail;
     let result = f.append_block_param(cont, ty);
-    let empty = tie.map_or_else(|| emit(f, b, InstData::Iconst { ty: Type::I32, imm: 0 }, Type::I32), |t| t.equal);
-    let then_dest = f.block_call(first, &[]);
-    let else_dest = f.block_call(cont, &[empty]);
-    finish(f, b, InstData::Brif { cond: len, then_dest, else_dest });
+    if !nonempty {
+        let empty = tie.map_or_else(|| emit(f, b, InstData::Iconst { ty: Type::I32, imm: 0 }, Type::I32), |t| t.equal);
+        let then_dest = f.block_call(first, &[]);
+        let else_dest = f.block_call(cont, &[empty]);
+        finish(f, b, InstData::Brif { cond: len, then_dest, else_dest });
+    }
 
     let [x, y] = [a, rhs].map(|addr| {
         let byte = emit(
@@ -192,7 +244,7 @@ fn expand(f: &mut Function, b: Block, call: Inst, [a, rhs, len]: [Value; 3], use
     });
     let (cond, then_dest) = if let Some(targets) = targets {
         let unequal = f.create_block();
-        f.layout.insert(at + 1, unequal);
+        f.layout.insert(at + usize::from(!nonempty), unequal);
         let less = emit(f, unequal, InstData::Icmp { cc: IntCC::Ult, args: [x, y] }, Type::I8);
         let [then_dest, else_dest] = targets.map(|edge| {
             let args: smallvec::SmallVec<[Value; 4]> = f.list(edge.args).iter().copied().collect();
@@ -203,7 +255,14 @@ fn expand(f: &mut Function, b: Block, call: Inst, [a, rhs, len]: [Value; 3], use
         (ne, f.block_call(unequal, &[]))
     } else {
         let diff = emit(f, first, InstData::Binary { op: BinaryOp::Isub, args: [x, y] }, ty);
-        (diff, f.block_call(cont, &[diff]))
+        let dest = if let Some(edge) = branch {
+            let args: smallvec::SmallVec<[Value; 4]> = f.list(edge.args).iter()
+                .map(|&v| if f.resolve(v) == old { diff } else { v }).collect();
+            f.block_call(edge.block, &args)
+        } else {
+            f.block_call(cont, &[diff])
+        };
+        (diff, dest)
     };
     let else_dest = f.block_call(fallback, &[]);
     finish(

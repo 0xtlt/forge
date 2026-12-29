@@ -2152,7 +2152,9 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                                 mem.extend(pmem.iter().filter(|m| m.readonly));
                             }
                             if let Some(alias) = &alias {
-                                if cx.level == crate::OptLevel::O3 && f.opt_size.level() == 0 {
+                                if f.opt_size.level() == 0
+                                    && (cx.level == crate::OptLevel::O3 || ((track_local || has_exposed) && cx.level == crate::OptLevel::O2))
+                                {
                                     preserve_region_load_facts(f, cx, alias, cfg, dt, b, pmem, &mut mem, &mut region_budget);
                                 }
                                 changed |= merge_loads(f, cx, alias, cfg, dt, b, p, pmem, &mut mem, &mut clobbers, &mut clean);
@@ -3295,14 +3297,14 @@ fn preserve_region_load_facts(
     if *budget == 0 || !pmem.iter().any(|m| !m.readonly && matches!(m.loc.base, Base::Val(_))) {
         return;
     }
+    let mut cyclic = false;
     let Some(d) = dt.idom(b) else { return };
     let mut seen: SmallVec<[Block; 24]> = SmallVec::new();
     let mut pending: SmallVec<[(Block, Block); 8]> = cfg.preds(b).iter().map(|&p| (p, b)).collect();
     let mut effects: SmallVec<[(Block, Inst, Option<Loc>); 16]> = SmallVec::new();
     while let Some((q, succ)) = pending.pop() {
         if q == d || !dt.is_reachable(q) { continue; }
-        // Do not carry a fact from a previous dynamic iteration through a cycle.
-        if dt.rpo_index[q.index()] >= dt.rpo_index[succ.index()] { return; }
+        cyclic |= dt.rpo_index[q.index()] >= dt.rpo_index[succ.index()];
         if seen.contains(&q) { continue; }
         if seen.len() == 24 || !dt.dominates(d, q) { return; }
         seen.push(q);
@@ -3325,14 +3327,41 @@ fn preserve_region_load_facts(
         }
         pending.extend(cfg.preds(q).iter().map(|&p| (p, q)));
     }
+    // A disjoint range computed for this iteration need not remain
+    // disjoint on another trip. Across cycles, require a stronger proof:
+    // every write goes into a noncaptured stack object, and the incoming
+    // address cannot refer to any such object. No loop bounds required.
+    if cyclic {
+        if effects.is_empty()
+            || f.slots.is_empty()
+            || !effects.iter().all(|&(_, i, _)| match *f.inst(i) {
+                InstData::Store { addr, .. } => matches!(alias.private_slot_of(f, addr),
+                    Ok(Some(slot)) if !alias.is_captured(slot)),
+                InstData::Call { callee, .. } => {
+                    crate::util::is_prefetch_hint(cx.decls.func(callee))
+                }
+                _ => false,
+            })
+        {
+            return;
+        }
+    } else if cx.level != crate::OptLevel::O3 {
+        return;
+    }
     let mut added = 0;
     for m in pmem.iter().rev() {
         if added == 8 || mem.len() == MAX_MEM_FACTS { break; }
-        if m.readonly || !matches!(m.loc.base, Base::Val(_)) || mem.iter().any(|k| k.loc == m.loc) { continue; }
-        if effects.iter().all(|&(q, i, w)| match w {
-            Some(w) => !may_alias_at(alias, q, i, &w, &m.loc),
-            None => !alias.call_may_write(f, cx, i, &m.loc),
-        }) {
+        if m.readonly || mem.iter().any(|k| k.loc == m.loc) { continue; }
+        let Base::Val(v) = m.loc.base else { continue };
+        let disjoint = if cyclic {
+            matches!(alias.private_slot_of(f, v), Ok(None))
+        } else {
+            effects.iter().all(|&(q, i, w)| match w {
+                Some(w) => !may_alias_at(alias, q, i, &w, &m.loc),
+                None => !alias.call_may_write(f, cx, i, &m.loc),
+            })
+        };
+        if disjoint {
             push_fact(mem, *m);
             added += 1;
         }
@@ -3438,7 +3467,7 @@ fn math_clobbers_at(f: &Function, cx: &PassCtx, flags: &mut [u8], q: Block) -> b
         _ => {
             let w = f.blocks[q.index()].insts.iter().any(|&i| match *f.inst(i) {
                 InstData::Call { callee, .. } => {
-                    !is_pure_math_libcall(cx.decls, callee) && !is_pure_backend_intrinsic(cx.decls.func(callee))
+                    !is_pure_math_libcall(cx.decls, callee) && !preserves_memory(cx.decls.func(callee))
                 }
                 InstData::CallIndirect { .. }
                 | InstData::AtomicLoad { .. }
@@ -3557,6 +3586,7 @@ fn process_block(
                     | InstData::LandingPad
                     | InstData::Fence { .. }
                     | InstData::VariadicStart
+                    | InstData::ReturnAddress
             )
         {
             let mut subst: SmallVec<[(Value, Value); 2]> = SmallVec::new();
@@ -3918,7 +3948,7 @@ fn process_block(
                         math.push(MathCallFact { callee, args: a, nargs, val: f.first_result(inst) });
                     }
                 }
-                InstData::Call { callee, .. } if !is_pure_backend_intrinsic(cx.decls.func(callee)) => {
+                InstData::Call { callee, .. } if !preserves_memory(cx.decls.func(callee)) => {
                     math.clear();
                 }
                 InstData::CallIndirect { .. }

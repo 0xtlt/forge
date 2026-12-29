@@ -33,18 +33,6 @@ pub fn have_cc() -> bool {
     env_command("FORGE_TEST_CC", "cc").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
-/// True when the C compiler is GCC rather than Clang: on Win64 the two pass
-/// `_Float16` differently (see `win64`).
-pub fn cc_is_gcc() -> bool {
-    static GCC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *GCC.get_or_init(|| {
-        env_command("FORGE_TEST_CC", "cc")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("clang"))
-    })
-}
-
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 pub fn tmpdir() -> PathBuf {
@@ -222,6 +210,38 @@ pub fn link_objects(name: &str, objects: Vec<Vec<u8>>, c_src: &str, ext: &str) -
 }
 
 impl Driver {
+    /// Runs the program with `args` for at most `limit` (killed after it:
+    /// a panic) and returns what it did, failed or not.
+    pub fn output_within(&self, args: &[&str], limit: std::time::Duration) -> std::process::Output {
+        let mut program = if std::env::var_os("FORGE_TEST_RUNNER").is_some() {
+            let mut runner = env_command("FORGE_TEST_RUNNER", "env");
+            runner.arg(&self.exe);
+            runner
+        } else {
+            Command::new(&self.exe)
+        };
+        let mut child = program
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("running test program");
+        let start = std::time::Instant::now();
+        while child.try_wait().expect("waiting for the test program").is_none() {
+            if start.elapsed() > limit {
+                let _ = child.kill();
+                let out = child.wait_with_output().unwrap();
+                panic!(
+                    "{}: still running after {limit:?}\nstdout:\n{}",
+                    self.exe.display(),
+                    String::from_utf8_lossy(&out.stdout)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child.wait_with_output().unwrap()
+    }
+
     pub fn run(&self, args: &[&str]) -> String {
         let mut program = if std::env::var_os("FORGE_TEST_RUNNER").is_some() {
             let mut runner = env_command("FORGE_TEST_RUNNER", "env");

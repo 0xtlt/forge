@@ -885,7 +885,18 @@ pub enum InstData {
     Lifetime { kind: LifetimeKind, slot: StackSlot },
     /// Initial cursor for the calling convention's pointer-based va_list.
     /// Its address is relative to this invocation's incoming argument area.
+    /// Where the list is a structure (System V x86-64 and AAPCS64 outside
+    /// Darwin and Windows), the address of the one the prologue fills in.
     VariadicStart,
+    /// The address this invocation of the function returns to: the one after
+    /// the call in its caller (`@returnAddress()`,
+    /// `__builtin_return_address(0)`). One result of pointer type.
+    ///
+    /// It names the frame it runs in, so it stays in its function: a
+    /// function that has one is `noinline` (the verifier asks for it), no
+    /// pass takes it into an outlined function, and two calls of such a
+    /// function give two values.
+    ReturnAddress,
     /// Address of a function or data object plus a constant offset.
     SymbolAddr { sym: Symbol, offset: i32 },
     /// Address of a thread-local data object for the current thread.
@@ -946,9 +957,18 @@ pub enum InstData {
     /// of a `v256`, or a `v256` of a `v512`.
     VHalf { hi: bool, arg: Value },
     /// The exception pointer of the unwind edge the block was entered
-    /// through (see [`InstData::Invoke`]). Only valid in a block reached by
-    /// unwind edges; one result of pointer type.
+    /// through (see [`InstData::Invoke`]), and optionally the selector the
+    /// personality routine chose (`i32`: the type number of the catch clause
+    /// that matched, 0 for a cleanup, negative for a filter; see
+    /// [`InstData::EhTypeId`]). Only valid in a block reached by unwind
+    /// edges; one result of pointer type, or that and an `i32`. The selector
+    /// needs a function with an [`EhTable`](crate::EhTable).
     LandingPad,
+    /// The selector value of the catch clauses that name type `ty` of the
+    /// function's [`EhTable`](crate::EhTable) (`llvm.eh.typeid.for`): what
+    /// a landing pad's selector equals when such a clause matched. One
+    /// result of type `i32`.
+    EhTypeId { ty: u32 },
 
     // ---- terminators ----
     Jump { dest: BlockCall },
@@ -962,10 +982,14 @@ pub enum InstData {
     /// instruction sits between that call and the terminator, the call's
     /// results are not available on the unwind path, and every other call
     /// of the block does not unwind. Without a call in the block, this is
-    /// a jump to `normal`. `catch`: the unwind edge stops the unwinder's
-    /// search phase (`catch_unwind`); otherwise it is a cleanup, which must
-    /// end by resuming the unwind.
-    Invoke { normal: BlockCall, unwind: BlockCall, catch: bool },
+    /// a jump to `normal`. `action` says what the landing pad does with an
+    /// exception: [`ACTION_CLEANUP`](crate::ACTION_CLEANUP) (0), a cleanup,
+    /// which must end by resuming the unwind;
+    /// [`ACTION_CATCH_ALL`](crate::ACTION_CATCH_ALL) (1), it stops the
+    /// unwinder's search phase for every exception (`catch_unwind`,
+    /// `catch (...)`); `n >= 2`, the clauses of action `n - 2` of the
+    /// function's [`EhTable`](crate::EhTable).
+    Invoke { normal: BlockCall, unwind: BlockCall, action: u32 },
 }
 
 impl InstData {
@@ -1012,7 +1036,8 @@ impl InstData {
             | InstData::VReduce { .. }
             | InstData::VBitmask { .. }
             | InstData::VConcat { .. }
-            | InstData::VHalf { .. } => true,
+            | InstData::VHalf { .. }
+            | InstData::EhTypeId { .. } => true,
             InstData::TlsAddr { .. } => true,
             InstData::Binary { op, .. } => !op.can_trap(),
             _ => false,
@@ -1024,7 +1049,7 @@ impl InstData {
     pub fn is_removable_if_unused(&self) -> bool {
         match self {
             InstData::Load { flags, .. } => !flags.contains(MemFlags::VOLATILE),
-            InstData::Binary { .. } | InstData::TlsAddr { .. } => true,
+            InstData::Binary { .. } | InstData::TlsAddr { .. } | InstData::ReturnAddress => true,
             _ => self.is_pure(),
         }
     }
@@ -1103,6 +1128,7 @@ impl InstData {
             InstData::Load { .. } => "load",
             InstData::Store { .. } => "store",
             InstData::VariadicStart => "variadic_start",
+            InstData::ReturnAddress => "return_address",
             InstData::StackAddr { .. } => "stack_addr",
             InstData::Lifetime { kind, .. } => kind.name(),
             InstData::SymbolAddr { .. } => "symbol_addr",
@@ -1131,6 +1157,7 @@ impl InstData {
             InstData::VConcat { .. } => "vconcat",
             InstData::VHalf { .. } => "vhalf",
             InstData::LandingPad => "landingpad",
+            InstData::EhTypeId { .. } => "eh_typeid",
             InstData::Jump { .. } => "jump",
             InstData::Brif { .. } => "brif",
             InstData::Switch { .. } => "switch",

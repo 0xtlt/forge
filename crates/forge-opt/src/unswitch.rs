@@ -449,6 +449,33 @@ fn own_switch_tables(f: &mut Function) {
     }
 }
 
+/// A copy also knows the outcome of every other test of its invariant
+/// guard. Do not substitute an integer one for the condition itself: the
+/// true edge accepts any nonzero value.
+fn specialize_tests(f: &mut Function, b: Block, guard: Value, taken: bool) {
+    for k in (0..f.block_insts(b).len()).rev() {
+        let i = f.block_insts(b)[k];
+        match *f.inst(i) {
+            InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } if f.resolve(cond) == guard => {
+                let dest = if taken { then_dest } else { else_dest };
+                f.insts[i.index()] = InstData::Jump { dest };
+            }
+            InstData::Select {
+                cond,
+                args: [yes, no],
+            } if f.resolve(cond) == guard => {
+                f.replace_uses(f.first_result(i), if taken { yes } else { no });
+                f.blocks[b.index()].insts.remove(k);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
     let h = c.header;
     if !c.outs.is_empty() {
@@ -486,6 +513,20 @@ fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
         }
         _ => unreachable!(),
     };
+    if let InstData::Brif {
+        cond,
+        then_dest,
+        else_dest,
+    } = term
+        && then_dest.block != else_dest.block
+    {
+        let guard = f.resolve(cond);
+        let taken = then_dest.block == h;
+        for &b in &c.blocks {
+            specialize_tests(f, b, guard, taken);
+            specialize_tests(f, bmap[&b], guard, !taken);
+        }
+    }
     let j = f.make_inst(term, &[]);
     f.append_inst(ph, j);
     edge_mut(f, c.entry.0, c.entry.1).block = ph;

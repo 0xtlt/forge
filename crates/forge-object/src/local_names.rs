@@ -173,7 +173,7 @@ fn name_fragments(
         // name. A fragment has no fragments.
         let d = decls.func(*id);
         let parent =
-            d.linkage != Linkage::Weak && !is_forwarder(d) && fragment(k as usize).is_none();
+            !d.linkage.is_weak() && !is_forwarder(d) && fragment(k as usize).is_none();
         for r in &cf.relocs {
             if let RelocTarget::Func(f) = r.target
                 && slot[f.index()] != k
@@ -587,6 +587,7 @@ mod tests {
                 offset: 0,
                 target,
                 addend: 0,
+                rel32: false,
             }],
         );
         check(&with_table, &calls, None, &["a.forge_cold.0"]);

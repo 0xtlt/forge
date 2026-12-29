@@ -4,16 +4,21 @@
 //! * Functions and data objects normally get their own sections
 //!   (`.text.<name>`, `.rodata.<name>`, ...), so `--gc-sections` drops what
 //!   the link does not reach. With `-Zfunction-sections=no` they share one
-//!   section per kind (`.text`, `.rodata`, ...), as with LLVM. Data objects
-//!   with the same `#[link_section]` name share that section instead.
-//!   `Weak` definitions are weak symbols
-//!   without a COMDAT group (the
-//!   `object` crate leaves relocation sections out of groups, which GNU ld
-//!   rejects): the linker binds every reference to one copy and garbage
-//!   collection drops the sections of the others.
+//!   section per kind (`.text`, `.rodata`, ...), as with LLVM, or one per
+//!   kind and set of definitions that the link keeps or drops together
+//!   ([`ObjectOptions::section_groups`]). Small functions, and data, that
+//!   keep nothing else alive stay in the plain ones. Data objects with the same
+//!   `#[link_section]` name share that section instead.
+//!   `Weak` definitions are weak symbols without a COMDAT group: the linker
+//!   binds every reference to one copy and garbage collection drops the
+//!   sections of the others.
+//! * C++'s ODR definitions (and whatever has a [`forge_ir::FuncDecl::comdat`]
+//!   key) are in COMDAT groups (see [`Groups`]): the linker keeps the group
+//!   of one object, whichever compiler wrote it.
 //! * The constants x86-64 code reads are in `.rodata.cst4` to
 //!   `.rodata.cst64`, mergeable by the linker, or in `.rodata.<name>` (see
-//!   `constants.rs`).
+//!   `constants.rs`). They are in no COMDAT group: functions of several
+//!   groups can share one.
 //! * Symbols carry no prefix. `Import` declarations only become undefined
 //!   symbols when a relocation refers to them (`symbols.rs`).
 //! * Unwind information is `.eh_frame` (see [`eh_frame`]). Functions with
@@ -24,25 +29,150 @@
 use std::borrow::Cow;
 
 use forge_codegen::{Arch, CompiledFunction, RelocKind, RelocTarget, Triple, UnwindInfo};
-use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
-use object::write::{Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection, WritableBuffer};
+use forge_ir::{DataDecl, DataId, DataKind, FuncDecl, FuncId, Linkage, ModuleDecls, Personality, Symbol as IrSymbol};
+use object::write::{Comdat, Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection, WritableBuffer};
 use object::{
-    Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope, elf,
+    Architecture, BinaryFormat, ComdatKind, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope, elf,
 };
 
+use crate::retention::retention;
 use crate::symbols::Symbols;
 use crate::fold::{ANON_DATA_PREFIX, fold_identical_tagged, is_anon_const};
 use crate::{ObjectError, ObjectOptions};
 
 /// ELF section type for the address-significance table read by `lld --icf=safe`.
 const SHT_LLVM_ADDRSIG: u32 = 0x6fff_4c03;
+/// Code that the linker cannot drop on its own rather than have it read one
+/// more section: no more than the header of that section.
+const NEGLIGIBLE_CODE: usize = 64;
+/// Size of the header of an ELF64 file.
+const EHDR_SIZE: usize = 64;
 
 fn scope_of(l: Linkage) -> (SymbolScope, bool) {
-    match l {
-        Linkage::Export | Linkage::Import => (SymbolScope::Dynamic, false),
-        Linkage::Hidden => (SymbolScope::Linkage, false),
-        Linkage::Local => (SymbolScope::Compilation, false),
-        Linkage::Weak | Linkage::WeakImport => (SymbolScope::Dynamic, true),
+    let scope = match l {
+        Linkage::Local => SymbolScope::Compilation,
+        l if l.is_hidden() => SymbolScope::Linkage,
+        _ => SymbolScope::Dynamic,
+    };
+    (scope, l.is_weak() || l == Linkage::WeakImport)
+}
+
+/// The COMDAT groups of an object (`SHT_GROUP` sections with `GRP_COMDAT`).
+///
+/// The linker keeps one group per signature and drops the sections of the
+/// others, so a group lists every section that only makes sense with its
+/// symbols: the code or the data, the jump tables (which point back into the
+/// code), and the relocation sections of them all. `.eh_frame` stays outside:
+/// its entries name the function by its section symbol, and the linker drops
+/// the ones of a discarded section.
+///
+/// `object` writes groups without the relocation sections, which GNU ld
+/// rejects. It numbers the relocation section of a section right after it, so
+/// a section that has one is listed twice here, and [`fix_group_entries`] adds
+/// one to the second entry in the finished bytes.
+#[derive(Default)]
+struct Groups {
+    list: Vec<Group>,
+    by_key: rustc_hash::FxHashMap<String, usize>,
+}
+
+struct Group {
+    /// The symbol named like the group, when the object has it.
+    signature: Option<SymbolId>,
+    sections: Vec<SectionId>,
+}
+
+impl Groups {
+    /// Adds a section to the group `key`.
+    fn add(&mut self, obj: &mut Object<'_>, key: &str, sec: SectionId, has_relocs: bool) {
+        let object::SectionFlags::Elf { sh_flags } = obj.section_flags_mut(sec) else { unreachable!() };
+        *sh_flags |= u64::from(elf::SHF_GROUP);
+        let i = *self.by_key.entry(key.to_string()).or_insert_with(|| {
+            self.list.push(Group { signature: None, sections: Vec::new() });
+            self.list.len() - 1
+        });
+        self.list[i].sections.extend(std::iter::repeat_n(sec, 1 + usize::from(has_relocs)));
+    }
+
+    /// Takes note of a symbol the object defines.
+    fn symbol(&mut self, name: &str, sym: SymbolId) {
+        if let Some(&i) = self.by_key.get(name) {
+            self.list[i].signature = Some(sym);
+        }
+    }
+
+    /// Writes the groups in `obj`. Returns the size of their sections, which
+    /// follow the header of the file.
+    fn finish(self, obj: &mut Object<'_>, all_syms: &mut rustc_hash::FxHashSet<SymbolId>) -> usize {
+        let mut names: Vec<(usize, String)> = self.by_key.into_iter().map(|(key, i)| (i, key)).collect();
+        names.sort_unstable();
+        let mut size = 0;
+        for (group, (_, key)) in self.list.into_iter().zip(names) {
+            // (`_ZN1SC5Ev` names no function: only the symbol table has it.)
+            let symbol = group.signature.unwrap_or_else(|| {
+                let label = obj.add_symbol(Symbol {
+                    name: key.into_bytes(),
+                    value: 0,
+                    size: 0,
+                    kind: SymbolKind::Label,
+                    scope: SymbolScope::Compilation,
+                    weak: false,
+                    section: SymbolSection::Section(group.sections[0]),
+                    flags: SymbolFlags::None,
+                });
+                all_syms.insert(label);
+                label
+            });
+            size += 4 * (group.sections.len() + 1);
+            obj.add_comdat(Comdat { kind: ComdatKind::Any, symbol, sections: group.sections });
+        }
+        size
+    }
+}
+
+/// Makes the second entry of each pair of equal ones in the group sections of
+/// an object name the relocation section that follows the first one.
+fn fix_group_entries(groups: &mut [u8]) {
+    let mut before = 0;
+    // (`GRP_COMDAT` is 1, and section 1 is a group: never equal to the entry
+    // before or after it.)
+    for word in groups.as_chunks_mut::<4>().0 {
+        let entry = u32::from_le_bytes(*word);
+        if entry == before {
+            *word = (entry + 1).to_le_bytes();
+        }
+        before = entry;
+    }
+}
+
+/// Marks the relocation sections of grouped sections as grouped, given the
+/// section headers of an object with groups.
+fn mark_group_relocs(shdrs: &mut [u8]) {
+    const SHDR_SIZE: usize = 64;
+    let grouped: Vec<bool> = shdrs
+        .as_chunks::<SHDR_SIZE>()
+        .0
+        .iter()
+        .map(|h| u64::from_le_bytes(h[8..16].try_into().unwrap()) & u64::from(elf::SHF_GROUP) != 0)
+        .collect();
+    for h in shdrs.as_chunks_mut::<SHDR_SIZE>().0 {
+        let of = u32::from_le_bytes(h[44..48].try_into().unwrap()) as usize;
+        if h[4..8] == elf::SHT_RELA.to_le_bytes() && grouped.get(of) == Some(&true) {
+            let flags = u64::from_le_bytes(h[8..16].try_into().unwrap()) | u64::from(elf::SHF_GROUP);
+            h[8..16].copy_from_slice(&flags.to_le_bytes());
+        }
+    }
+}
+
+/// A link_section static can use TLS through assembly (e.g. the allocator)
+/// even when the IR declaration itself is ordinary data.
+fn elf_tls_kind(name: &str) -> Option<SectionKind> {
+    if name == ".tbss" || name.starts_with(".tbss.") {
+        Some(SectionKind::UninitializedTls)
+    } else if name == ".tdata" || name.starts_with(".tdata.") {
+        Some(SectionKind::Tls)
+    } else {
+        None
     }
 }
 
@@ -68,13 +198,15 @@ struct ElfBuilt<'a> {
     addrsig_syms: rustc_hash::FxHashSet<SymbolId>,
     all_syms: rustc_hash::FxHashSet<SymbolId>,
     dwarf_local_syms: usize,
+    /// The bytes of the group sections, right after the header of the file.
+    groups_size: usize,
 }
 
 fn build<'a>(
     triple: &Triple,
     decls: &'a ModuleDecls,
     funcs: &'a [(FuncId, CompiledFunction)],
-    opts: &ObjectOptions,
+    opts: &'a ObjectOptions,
 ) -> Result<ElfBuilt<'a>, ObjectError> {
     let x86 = match triple.arch {
         Arch::Aarch64 => false,
@@ -85,11 +217,12 @@ fn build<'a>(
     let arch = if x86 { Architecture::X86_64 } else { Architecture::Aarch64 };
     let min_func_align = crate::min_func_align(arch);
     let abs64 = if x86 { elf::R_X86_64_64 } else { elf::R_AARCH64_ABS64 };
+    let pc32 = if x86 { elf::R_X86_64_PC32 } else { elf::R_AARCH64_PREL32 };
     let mut obj = Object::new(BinaryFormat::Elf, arch, Endianness::Little);
     // `SHF_GNU_RETAIN` (set on a `#[used]` static below) is a GNU extension:
     // GNU ld only honors OS-specific section flags of an object that declares
     // the GNU ABI, as GCC's objects do, and otherwise drops the section.
-    if decls.datas.iter().any(|d| d.used) {
+    if decls.datas.iter().any(|d| d.used) || opts.section_groups && funcs.iter().any(|(id, _)| decls.func(*id).used) {
         obj.flags = object::FileFlags::Elf { os_abi: elf::ELFOSABI_GNU, abi_version: 0, e_flags: 0 };
     }
     let mut syms = Symbols::new(decls, SymbolScope::Unknown);
@@ -97,7 +230,13 @@ fn build<'a>(
         rustc_hash::FxHashSet::with_capacity_and_hasher(funcs.len() + decls.datas.len(), Default::default());
 
     let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
-    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, opts.keep_functions, &fold_tags);
+    let (fcanon, dcanon) = fold_identical_tagged(
+        decls,
+        funcs,
+        opts.fold_identical,
+        opts.keep_functions || !opts.function_section_names.is_empty(),
+        &fold_tags,
+    );
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
     // The linker keeps the local symbols of each object together, after its
     // `STT_FILE` symbol. When several objects have a local `f` (one copy per
@@ -111,15 +250,54 @@ fn build<'a>(
     // so the suffix is never used (see `ObjectOptions::function_sections`).
     let split = opts.function_sections;
     let unique = |name: &[u8]| -> Vec<u8> {
-        if !split || opts.no_unique_section_names { Vec::new() } else { name.to_vec() }
+        if opts.no_unique_section_names { Vec::new() } else { name.to_vec() }
     };
+    // With `section_groups`, the set that each function, then each data
+    // object, lives and dies with. Its definitions share their sections.
+    // `None`: not worth sections, they stay in the ones of the object.
+    let sets = (opts.section_groups && !split).then(|| {
+        let mut named = rustc_hash::FxHashSet::default();
+        named.extend(decls.func_aliases.iter().map(|a| &decls.func(a.target).name));
+        named.extend(decls.data_aliases.iter().map(|a| &decls.datas[a.target.index()].name));
+        let placed = |d: &FuncDecl| d.group().is_some() || d.used || opts.function_section_names.contains_key(&d.name);
+        let placed_data = |d: &DataDecl| d.group().is_some() || d.used || d.section.is_some();
+        let retention = retention(
+            decls,
+            funcs,
+            &fcanon,
+            &dcanon,
+            |d| d.linkage != Linkage::Local || named.contains(&d.name) || placed(d),
+            |d| d.linkage != Linkage::Local || named.contains(&d.name) || placed_data(d),
+        );
+        let negligible = retention.negligible(NEGLIGIBLE_CODE, |i| match funcs.get(i) {
+            Some((id, cf)) => {
+                let own = placed(decls.func(*id)) || !cf.jump_tables.is_empty() || !cf.lsda.is_empty();
+                (!own).then_some(cf.code.len())
+            }
+            None => (!placed_data(&decls.datas[i - funcs.len()])).then_some(0),
+        });
+        retention.sets.iter().map(|&set| (!negligible[set]).then_some(set)).collect::<Vec<_>>()
+    });
+    // An object without relocations keeps nothing else alive: it is not
+    // worth a section, and stays in the one of its kind.
+    let data_set = |i: usize| sets.as_ref().filter(|_| !decls.datas[i].relocs.is_empty()).and_then(|s| s[funcs.len() + i]);
+    let mut shared_secs: rustc_hash::FxHashMap<(StandardSection, Option<usize>), SectionId> = Default::default();
+    // (`section_id` gives the first section with the name of its kind, which
+    // can be the one of a set.)
+    let mut shared = |obj: &mut Object<'a>, std: StandardSection, set: Option<usize>| match &sets {
+        Some(_) => *shared_secs.entry((std, set)).or_insert_with(|| obj.add_subsection(std, b"")),
+        None => obj.section_id(std),
+    };
+    let mut groups = Groups::default();
+    let group_key = |key: Option<&'a str>| key.map(|key| crate::parse_symbol_name(key).0);
 
     // Functions: one section each (`.text.<name>` for hot, `.text.unlikely.<name>`
     // for cold) so `--gc-sections` and `lld --icf` operate per function.
+    let mut named_text = rustc_hash::FxHashMap::default();
     let mut func_sec: Vec<SectionId> = Vec::with_capacity(funcs.len());
     // Start of each function in its section (0: a section of its own).
     let mut func_off: Vec<u64> = Vec::with_capacity(funcs.len());
-    let (mut text, mut cold_text): (Option<SectionId>, Option<SectionId>) = (None, None);
+    let mut cold_text: rustc_hash::FxHashMap<Option<usize>, SectionId> = Default::default();
     for (k, (id, cf)) in funcs.iter().enumerate() {
         let d = decls.func(*id);
         if syms.funcs[id.index()].is_some() {
@@ -180,7 +358,18 @@ fn build<'a>(
             continue;
         }
         let align = u64::from(cf.align.max(min_func_align));
-        let (sec, off) = if split {
+        let group = group_key(d.group());
+        let own = split || group.is_some();
+        let set = sets.as_ref().and_then(|s| s[k]);
+        let (sec, off) = if let Some(name) = opts.function_section_names.get(&d.name) {
+            let sec = *named_text.entry(name).or_insert_with(|| {
+                obj.add_section(Vec::new(), name.as_bytes().to_vec(), SectionKind::Text)
+            });
+            if x86 {
+                crate::pad_x86_text(&mut obj, sec, align);
+            }
+            (sec, obj.append_section_data(sec, cf.code.as_slice(), align))
+        } else if own {
             let sec = if cf.cold {
                 let mut name = b".text.unlikely.".to_vec();
                 name.extend_from_slice(&unique(crate::parse_symbol_name(&d.name).0.as_bytes()));
@@ -198,8 +387,9 @@ fn build<'a>(
             // One `.text` (`.text.unlikely.` for cold code), as LLVM lays out
             // a module without function sections: functions follow each
             // other, each aligned, and symbols point into the section.
+            // With `section_groups`, one of each per set that is worth it.
             let sec = if cf.cold {
-                *cold_text.get_or_insert_with(|| {
+                *cold_text.entry(set).or_insert_with(|| {
                     let sec = obj.add_section(Vec::new(), b".text.unlikely.".to_vec(), SectionKind::Text);
                     obj.section_mut(sec).flags = object::SectionFlags::Elf {
                         sh_flags: u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR),
@@ -207,20 +397,34 @@ fn build<'a>(
                     sec
                 })
             } else {
-                *text.get_or_insert_with(|| obj.section_id(StandardSection::Text))
+                shared(&mut obj, StandardSection::Text, set)
             };
+            // In one section with the rest of the code, a function that
+            // nothing refers to stays. Alone in its own, it has to ask.
+            if d.used && set.is_some() {
+                let object::SectionFlags::Elf { sh_flags } = obj.section_flags_mut(sec) else { unreachable!() };
+                *sh_flags |= u64::from(elf::SHF_GNU_RETAIN);
+            }
             if x86 {
                 crate::pad_x86_text(&mut obj, sec, align);
             }
             (sec, obj.append_section_data(sec, cf.code.as_slice(), align))
         };
         obj.set_symbol_data(sym, sec, off, cf.code.len() as u64);
+        if let Some(key) = group {
+            groups.add(&mut obj, key, sec, !cf.relocs.is_empty() || !cf.jump_tables.is_empty());
+        }
         if !cf.jump_tables.is_empty() {
-            let ro = if split {
+            let ro = if own {
                 obj.add_subsection(StandardSection::ReadOnlyData, &unique(crate::parse_symbol_name(&d.name).0.as_bytes()))
             } else {
-                obj.section_id(StandardSection::ReadOnlyData)
+                // (The tables point back into the code: in a section of all
+                // the code, they would keep it all.)
+                shared(&mut obj, StandardSection::ReadOnlyData, set)
             };
+            if let Some(key) = group {
+                groups.add(&mut obj, key, ro, cf.jump_tables.iter().any(|t| !t.targets.is_empty()));
+            }
             // Section symbols keep references local even for interposable
             // functions. The two directions also keep section GC paired.
             let code = obj.section_symbol(sec);
@@ -255,11 +459,38 @@ fn build<'a>(
     // Data named by its section symbol (an anonymous allocation in a shared
     // section): references to it add `data_base` to their addend.
     let mut section_symbol_data: Vec<bool> = vec![false; decls.datas.len()];
+    // The distance between two addresses in one link unit is independent
+    // of its load address. Only the static linker writes these fields.
+    let needs_fixup = |d: &forge_ir::DataDecl| {
+        d.relocs.iter().any(|r| {
+            !r.rel32 || !match r.target {
+                IrSymbol::Func(id) => decls.func(id).linkage.binds_locally(),
+                IrSymbol::Data(id) => {
+                    let t = decls.data(id);
+                    t.kind != DataKind::ThreadLocal && (t.linkage.binds_locally() || t.elf_hidden)
+                }
+            }
+        })
+    };
     let mut section_writable: rustc_hash::FxHashMap<&str, bool> = Default::default();
+    let mut section_strings: rustc_hash::FxHashMap<&str, bool> = Default::default();
+    for alias in &decls.data_aliases {
+        if let Some(name) = decls.data(alias.target).section.as_deref() {
+            section_strings.insert(name, false);
+        }
+    }
     let mut section_used: rustc_hash::FxHashMap<&str, bool> = Default::default();
     for d in decls.datas.iter().filter(|d| d.linkage.is_definition()) {
         if let Some(name) = d.section.as_deref() {
-            let writable = matches!(d.kind, DataKind::Writable | DataKind::Zeroed) || !d.relocs.is_empty();
+            let writable = d.kind != DataKind::ReadOnly || needs_fixup(d);
+            // The linker can discard individual strings in a mergeable
+            // section. Never split an object at an interior zero or change
+            // the layout of a section containing any other kind of data.
+            *section_strings.entry(name).or_insert(true) &= d.mergeable_string
+                && d.kind == DataKind::ReadOnly && d.align == 1 && d.relocs.is_empty()
+                && !d.used && !d.compiler_used && d.group().is_none()
+                && matches!(d.linkage, Linkage::Local | Linkage::Hidden)
+                && d.bytes.strip_suffix(&[0]).is_some_and(|s| !s.contains(&0));
             *section_writable.entry(name).or_insert(false) |= writable;
             *section_used.entry(name).or_insert(false) |= d.used;
         }
@@ -276,22 +507,26 @@ fn build<'a>(
             section_symbol_data[i] = section_symbol_data[dcanon[i] as usize];
             continue;
         }
-        let tls = d.kind == DataKind::ThreadLocal;
+        let named_tls = d.section.as_deref().and_then(elf_tls_kind);
+        let tls = d.kind == DataKind::ThreadLocal || named_tls.is_some();
         let align = d.align.max(1) as u64;
         // An anonymous allocation has no symbol of its own (it would end up
         // in the linked symbol table): it is the start of its section.
+        let group = group_key(d.group());
+        let own = split || group.is_some();
         if d.linkage == Linkage::Local
+            && group.is_none()
             && d.section.is_none()
             && d.name.starts_with(ANON_DATA_PREFIX)
             && matches!(d.kind, DataKind::ReadOnly | DataKind::Writable)
             && !d.bytes.is_empty()
         {
             let std = match d.kind {
-                DataKind::ReadOnly if d.relocs.is_empty() || opts.static_reloc => StandardSection::ReadOnlyData,
+                DataKind::ReadOnly if opts.static_reloc || !needs_fixup(d) => StandardSection::ReadOnlyData,
                 DataKind::ReadOnly => StandardSection::ReadOnlyDataWithRel,
                 _ => StandardSection::Data,
             };
-            let sec = if split { obj.add_subsection(std, &unique(d.name.as_bytes())) } else { obj.section_id(std) };
+            let sec = if split { obj.add_subsection(std, &unique(d.name.as_bytes())) } else { shared(&mut obj, std, data_set(i)) };
             data_base[i] = if split {
                 obj.set_section_data(sec, d.bytes.as_slice(), align);
                 0
@@ -307,6 +542,21 @@ fn build<'a>(
         }
         let (scope, weak) = scope_of(d.linkage);
         let raw_name = crate::parse_symbol_name(&d.name).0;
+        if d.kind == DataKind::Common {
+            let sym = obj.add_symbol(Symbol {
+                name: raw_name.as_bytes().to_vec(),
+                value: align,
+                size: d.bytes.len() as u64,
+                kind: SymbolKind::Data,
+                scope,
+                weak: false,
+                section: SymbolSection::Common,
+                flags: SymbolFlags::None,
+            });
+            all_syms.insert(sym);
+            syms.datas[i] = Some(sym);
+            continue;
+        }
         let sym = obj.add_symbol(Symbol {
             name: raw_name.as_bytes().to_vec(),
             value: 0,
@@ -320,7 +570,7 @@ fn build<'a>(
         all_syms.insert(sym);
         syms.datas[i] = Some(sym);
         if let Some(name) = d.section.as_deref() {
-            if tls {
+            if tls && named_tls.is_none() {
                 return Err(ObjectError(format!("link_section \"{name}\" on `{}`: not supported on a thread-local static", d.name)));
             }
             if d.kind.is_macho_initializer() {
@@ -329,42 +579,66 @@ fn build<'a>(
             if name.is_empty() {
                 return Err(ObjectError(format!("link_section \"\" on `{}`: empty section name", d.name)));
             }
-            let sec = *named_secs.entry(name).or_insert_with(|| {
-                let writable = section_writable.get(name).copied().unwrap_or(false);
-                let kind = match elf_array_type(name) {
+            if named_tls == Some(SectionKind::UninitializedTls) && (!d.relocs.is_empty() || d.bytes.iter().any(|&b| b != 0)) {
+                return Err(ObjectError(format!("link_section \"{name}\" on `{}`: TLS BSS cannot hold initialized data or relocations", d.name)));
+            }
+            let new_section = |obj: &mut Object<'a>| {
+                let writable = tls || section_writable.get(name).copied().unwrap_or(false);
+                let kind = named_tls.unwrap_or_else(|| match elf_array_type(name) {
                     Some(sh_type) => SectionKind::Elf(sh_type),
                     None if writable => SectionKind::Data,
                     None => SectionKind::ReadOnlyData,
-                };
+                });
                 let sec = obj.add_section(Vec::new(), name.as_bytes().to_vec(), kind);
                 let mut sh_flags = u64::from(elf::SHF_ALLOC);
                 if writable {
                     sh_flags |= u64::from(elf::SHF_WRITE);
+                }
+                if tls {
+                    sh_flags |= u64::from(elf::SHF_TLS);
+                }
+                if kind == SectionKind::ReadOnlyData && section_strings.get(name) == Some(&true) {
+                    sh_flags |= u64::from(elf::SHF_MERGE | elf::SHF_STRINGS);
                 }
                 if section_used.get(name).copied().unwrap_or(false) {
                     sh_flags |= u64::from(elf::SHF_GNU_RETAIN);
                 }
                 obj.section_mut(sec).flags = object::SectionFlags::Elf { sh_flags };
                 sec
-            });
-            data_base[i] = obj.add_symbol_data(sym, sec, d.bytes.as_slice(), align);
+            };
+            let sec = match group {
+                Some(_) => new_section(&mut obj),
+                None => *named_secs.entry(name).or_insert_with(|| new_section(&mut obj)),
+            };
+            if let Some(key) = group {
+                groups.add(&mut obj, key, sec, !d.relocs.is_empty());
+            }
+            data_base[i] = if named_tls == Some(SectionKind::UninitializedTls) {
+                obj.add_symbol_bss(sym, sec, d.bytes.len() as u64, align)
+            } else {
+                obj.add_symbol_data(sym, sec, d.bytes.as_slice(), align)
+            };
             data_sec[i] = Some(sec);
             continue;
         }
         let all_zero = d.relocs.is_empty() && d.bytes.iter().all(|&b| b == 0);
         let std = match d.kind {
-            DataKind::ReadOnly if d.relocs.is_empty() || opts.static_reloc => StandardSection::ReadOnlyData,
+            DataKind::ReadOnly if opts.static_reloc || !needs_fixup(d) => StandardSection::ReadOnlyData,
             DataKind::ReadOnly => StandardSection::ReadOnlyDataWithRel,
             DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => return Err(ObjectError("Mach-O initializers require a Mach-O target".into())),
             DataKind::Writable => StandardSection::Data,
             DataKind::Zeroed => StandardSection::UninitializedData,
+            DataKind::Common => unreachable!(),
             DataKind::ThreadLocal if all_zero => StandardSection::UninitializedTls,
             DataKind::ThreadLocal => StandardSection::Tls,
         };
-        let sec = if split { obj.add_subsection(std, &unique(raw_name.as_bytes())) } else { obj.section_id(std) };
+        let sec = if own { obj.add_subsection(std, &unique(raw_name.as_bytes())) } else { shared(&mut obj, std, data_set(i)) };
+        if let Some(key) = group {
+            groups.add(&mut obj, key, sec, !d.relocs.is_empty());
+        }
         if matches!(std, StandardSection::UninitializedData | StandardSection::UninitializedTls) {
-            obj.add_symbol_bss(sym, sec, d.bytes.len() as u64, align);
-        } else if split {
+            data_base[i] = obj.add_symbol_bss(sym, sec, d.bytes.len() as u64, align);
+        } else if own {
             obj.set_section_data(sec, d.bytes.as_slice(), align);
             obj.set_symbol_data(sym, sec, 0, d.bytes.len() as u64);
         } else {
@@ -387,13 +661,13 @@ fn build<'a>(
             )));
         };
         let target = &decls.datas[target_idx];
-        let tls = target.kind == DataKind::ThreadLocal;
+        let tls = target.kind == DataKind::ThreadLocal || target.section.as_deref().and_then(elf_tls_kind).is_some();
         let (scope, weak) = scope_of(alias.linkage);
         let raw_name = crate::parse_symbol_name(&alias.name).0;
         let sym = obj.add_symbol(Symbol {
             name: raw_name.as_bytes().to_vec(),
-            value: data_base[target_idx],
-            size: target.bytes.len() as u64,
+            value: data_base[target_idx] + u64::from(alias.offset),
+            size: (target.bytes.len() as u64).saturating_sub(u64::from(alias.offset)),
             kind: if tls { SymbolKind::Tls } else { SymbolKind::Data },
             scope,
             weak,
@@ -407,6 +681,41 @@ fn build<'a>(
             syms.datas[import_id.index()] = Some(sym);
         }
     }
+
+    // Function symbol aliases (the two constructors of a C++ class).
+    if !decls.func_aliases.is_empty() {
+        let at: rustc_hash::FxHashMap<FuncId, usize> = funcs.iter().enumerate().map(|(k, (id, _))| (*id, k)).collect();
+        for alias in &decls.func_aliases {
+            let k = at[&alias.target];
+            let (scope, weak) = scope_of(alias.linkage);
+            let raw_name = crate::parse_symbol_name(&alias.name).0;
+            let sym = obj.add_symbol(Symbol {
+                name: raw_name.as_bytes().to_vec(),
+                value: func_off[k],
+                size: funcs[k].1.code.len() as u64,
+                kind: SymbolKind::Text,
+                scope,
+                weak,
+                section: SymbolSection::Section(func_sec[k]),
+                flags: SymbolFlags::None,
+            });
+            all_syms.insert(sym);
+            groups.symbol(raw_name, sym);
+            if let Some(import) = decls.func_by_name(&alias.name) {
+                syms.funcs[import.index()] = Some(sym);
+            }
+        }
+    }
+    if !groups.list.is_empty() {
+        let funcs = decls.funcs.iter().zip(&syms.funcs).filter(|(f, _)| f.linkage.is_definition()).map(|(f, &sym)| (&f.name, sym));
+        let datas = decls.datas.iter().zip(&syms.datas).filter(|(d, _)| d.linkage.is_definition()).map(|(d, &sym)| (&d.name, sym));
+        for (name, sym) in funcs.chain(datas) {
+            if let Some(sym) = sym {
+                groups.symbol(crate::parse_symbol_name(name).0, sym);
+            }
+        }
+    }
+    all_syms.extend(syms.asked(&mut obj));
 
     // The constants of the code. A relocation to a mergeable section must
     // name a symbol in it: a linker finds the merged entry from the symbol's
@@ -441,7 +750,7 @@ fn build<'a>(
                 let owner = &decls.func(funcs[c.owner].0).name;
                 obj.add_subsection(StandardSection::ReadOnlyData, &unique(crate::parse_symbol_name(owner).0.as_bytes()))
             } else {
-                obj.section_id(StandardSection::ReadOnlyData)
+                shared(&mut obj, StandardSection::ReadOnlyData, None)
             };
             let off = obj.append_section_data(sec, c.bytes, u64::from(c.align));
             (obj.section_symbol(sec), off as i64)
@@ -528,8 +837,13 @@ fn build<'a>(
             // allocations (`__forge_alloc.*`, which include Rust vtables and
             // promoted constants) keep referenced non-anonymous statics unique,
             // while leaving vtable function targets foldable (matching rustc's
-            // `unnamed_addr` on Rust functions).
-            if !anon_const || matches!(r.target, IrSymbol::Data(_)) {
+            // `unnamed_addr` on Rust functions) unless the function itself is
+            // address-significant.
+            let significant = match r.target {
+                IrSymbol::Data(_) => true,
+                IrSymbol::Func(f) => decls.func(f).addr_significant,
+            };
+            if !anon_const || significant {
                 addrsig_syms.insert(symbol);
             }
             obj.add_relocation(
@@ -538,7 +852,7 @@ fn build<'a>(
                     offset: data_base[i] + r.offset as u64,
                     symbol,
                     addend,
-                    flags: RelocationFlags::Elf { r_type: abs64 },
+                    flags: RelocationFlags::Elf { r_type: if r.rel32 { pc32 } else { abs64 } },
                 },
             )
             .map_err(|e| ObjectError(e.to_string()))?;
@@ -546,8 +860,9 @@ fn build<'a>(
     }
 
     if opts.unwind_info && !funcs.is_empty() {
-        eh_frame(&mut obj, decls, &mut syms, &mut all_syms, funcs, &func_sec, &func_off, &fcanon, x86, split && !opts.no_unique_section_names)?;
+        eh_frame(&mut obj, decls, &mut syms, &mut all_syms, &mut groups, funcs, &func_sec, &func_off, &fcanon, x86, (split, !opts.no_unique_section_names))?;
     }
+    let groups_size = groups.finish(&mut obj, &mut all_syms);
 
     let mut dwarf_local_syms = 0usize;
     if let Some(dbg) = &decls.debug {
@@ -563,7 +878,16 @@ fn build<'a>(
             .iter()
             .filter_map(|f| {
                 let k = *at.get(&f.func)?;
-                let sym = syms.funcs[f.func.index()]?;
+                // (The symbol of a grouped function may be another object's:
+                // only the section symbol says that this copy went.)
+                let sym = match decls.func(f.func).group() {
+                    Some(_) => {
+                        let sym = obj.section_symbol(func_sec[k]);
+                        all_syms.insert(sym);
+                        sym
+                    }
+                    None => syms.funcs[f.func.index()]?,
+                };
                 Some(crate::dwarf::DebugRange {
                     sym,
                     addend: 0,
@@ -580,8 +904,23 @@ fn build<'a>(
         dwarf_local_syms = crate::dwarf::emit(&mut obj, dbg, &ranges, &[])?;
     }
 
+    // Imports are created lazily and may refer to a definition via an alias.
+    // Apply the declaration's visibility to the symbol the object actually uses.
+    for (d, &id) in decls.datas.iter().zip(&syms.datas) {
+        if d.elf_hidden && let Some(id) = id {
+            let symbol = obj.symbol_mut(id);
+            if symbol.scope != SymbolScope::Compilation {
+                symbol.scope = SymbolScope::Linkage;
+            }
+        }
+    }
+
     // Non-executable stack.
     obj.add_section(Vec::new(), b".note.GNU-stack".to_vec(), SectionKind::Other);
+
+    if let Some(payload) = &opts.ir_payload {
+        crate::payload::add(&mut obj, payload);
+    }
 
     // Address-significance table for `lld --icf=safe`: `object::write` sets
     // `sh_link: 0` on custom sections and reorders local/global symbols during
@@ -590,7 +929,7 @@ fn build<'a>(
     let addrsig_sec = obj.add_section(Vec::new(), b".llvm_addrsig".to_vec(), SectionKind::Elf(SHT_LLVM_ADDRSIG));
     obj.section_mut(addrsig_sec).flags = object::SectionFlags::Elf { sh_flags: u64::from(elf::SHF_EXCLUDE) };
 
-    Ok(ElfBuilt { obj, addrsig_syms, all_syms, dwarf_local_syms })
+    Ok(ElfBuilt { obj, addrsig_syms, all_syms, dwarf_local_syms, groups_size })
 }
 
 pub(crate) fn write(
@@ -614,6 +953,12 @@ pub(crate) fn write(
 
     let mut bytes = built.obj.write().map_err(|e| ObjectError(e.to_string()))?;
     populate_addrsig(&mut bytes, &wanted_addrsig)?;
+    if built.groups_size != 0 {
+        fix_group_entries(&mut bytes[EHDR_SIZE..EHDR_SIZE + built.groups_size]);
+        // The section headers end the file (`populate_addrsig`).
+        let shdrs = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+        mark_group_relocs(&mut bytes[shdrs..]);
+    }
     Ok(bytes)
 }
 
@@ -627,7 +972,7 @@ pub(crate) fn write_to<W: std::io::Write>(
     let built = build(triple, decls, funcs, opts)?;
     let (payload, predicted_num_local, predicted_num_total) =
         compute_addrsig_payload(&built.obj, &built.addrsig_syms, built.all_syms, built.dwarf_local_syms)?;
-    let mut stream = ElfAddrsigStream::new(writer, payload, predicted_num_local, predicted_num_total);
+    let mut stream = ElfAddrsigStream::new(writer, payload, predicted_num_local, predicted_num_total, built.groups_size);
     built.obj.emit(&mut stream).map_err(|e| ObjectError(e.to_string()))?;
     stream.finish()
 }
@@ -727,6 +1072,9 @@ struct ElfAddrsigStream<'a, W: std::io::Write> {
     predicted_num_total: u64,
     total_size: usize,
     pos: usize,
+    /// The group sections, which end at `groups_end`, until they are complete.
+    groups: Vec<u8>,
+    groups_end: usize,
     ehdr: [u8; 64],
     e_shoff: usize,
     e_shnum_raw: u16,
@@ -741,6 +1089,7 @@ impl<'a, W: std::io::Write> ElfAddrsigStream<'a, W> {
         payload: Vec<u8>,
         predicted_num_local: u32,
         predicted_num_total: u64,
+        groups_size: usize,
     ) -> Self {
         Self {
             writer,
@@ -749,6 +1098,8 @@ impl<'a, W: std::io::Write> ElfAddrsigStream<'a, W> {
             predicted_num_total,
             total_size: 0,
             pos: 0,
+            groups: Vec::with_capacity(groups_size),
+            groups_end: EHDR_SIZE + groups_size,
             ehdr: [0; 64],
             e_shoff: 0,
             e_shnum_raw: 0,
@@ -835,6 +1186,9 @@ impl<'a, W: std::io::Write> ElfAddrsigStream<'a, W> {
             shdrs[hdr + 32..hdr + 40].copy_from_slice(&(self.payload.len() as u64).to_le_bytes());
             shdrs[hdr + 40..hdr + 44].copy_from_slice(&symtab_link.to_le_bytes());
         }
+        if self.groups_end != EHDR_SIZE {
+            mark_group_relocs(&mut shdrs);
+        }
         self.writer.write_all(&shdrs).map_err(|e| ObjectError(e.to_string()))?;
         Ok(())
     }
@@ -906,6 +1260,19 @@ impl<W: std::io::Write> WritableBuffer for ElfAddrsigStream<'_, W> {
                         return;
                     }
                 }
+            } else if self.pos < self.groups_end {
+                let take = val.len().min(self.groups_end - self.pos);
+                self.groups.extend_from_slice(&val[..take]);
+                self.pos += take;
+                val = &val[take..];
+                if self.pos == self.groups_end {
+                    fix_group_entries(&mut self.groups);
+                    if let Err(e) = self.writer.write_all(&self.groups) {
+                        self.io_err = Some(e);
+                        self.pos += val.len();
+                        return;
+                    }
+                }
             } else if self.pos < self.e_shoff {
                 let take = val.len().min(self.e_shoff - self.pos);
                 if let Err(e) = self.writer.write_all(&val[..take]) {
@@ -944,7 +1311,6 @@ fn populate_addrsig(
     bytes: &mut Vec<u8>,
     wanted: &rustc_hash::FxHashSet<(&[u8], u8, bool)>,
 ) -> Result<(), ObjectError> {
-    const EHDR_SIZE: usize = 64;
     const SHDR_SIZE: usize = 64;
     const SYM_SIZE: usize = 24;
     let u16_at = |buf: &[u8], off: usize| -> Result<u16, ObjectError> {
@@ -1080,7 +1446,6 @@ fn populate_addrsig(
 /// to an empty excluded `SHT_PROGBITS` section so final links stay quiet and
 /// conservatively preserve the joined object.
 pub fn neutralize_unlinked_addrsig(bytes: &mut [u8]) {
-    const EHDR_SIZE: usize = 64;
     const SHDR_SIZE: usize = 64;
     if bytes.len() < EHDR_SIZE || &bytes[0..6] != b"\x7fELF\x02\x01" {
         return;
@@ -1442,39 +1807,48 @@ fn cie(data: &mut Vec<u8>, personality: bool, x86: bool) -> Option<u64> {
 /// `R_X86_64_PC32`),
 /// so the linker drops the FDE along with a discarded function section.
 ///
-/// Functions with landing pads (`panic=unwind`) use a second CIE with the
-/// augmentation "zPLR": it names the personality routine through a pointer
-/// slot (`DW.ref.<personality>`, a hidden weak data object like the ones
-/// GCC and LLVM emit, so the read-only `.eh_frame` needs no dynamic
+/// Functions with landing pads (`panic=unwind`, C++ exceptions) use a CIE
+/// with the augmentation "zPLR", one per personality routine of the
+/// module's functions: it names the routine through a pointer slot
+/// (`DW.ref.<personality>`, a hidden weak data object like the ones GCC
+/// and LLVM emit, so the read-only `.eh_frame` needs no dynamic
 /// relocation), and each FDE points to the function's LSDA, which lives in
 /// a garbage-collectable section shared by functions with identical tables.
+/// The type table of an LSDA (C++ `catch`) refers to the type information
+/// objects the same way, through `DW.ref.<type>` slots.
 #[allow(clippy::too_many_arguments)]
 fn eh_frame<'a>(
     obj: &mut Object<'a>,
     decls: &ModuleDecls,
     syms: &mut Symbols<'_>,
     all_syms: &mut rustc_hash::FxHashSet<SymbolId>,
+    groups: &mut Groups,
     funcs: &'a [(FuncId, CompiledFunction)],
     func_sec: &[SectionId],
     func_off: &[u64],
     fcanon: &[u32],
     x86: bool,
-    unique_names: bool,
+    (split, unique_names): (bool, bool),
 ) -> Result<(), ObjectError> {
     let mut data: Vec<u8> = Vec::with_capacity(32 + 40 * funcs.len());
     let mut last_record = data.len();
     cie(&mut data, false, x86);
     let has_unwind = |cf: &CompiledFunction| cf.unwind.compact_unwind().is_some() || matches!(cf.unwind, UnwindInfo::DwarfCfi(_));
     let has_lsda = |cf: &CompiledFunction| !cf.lsda.is_empty() && has_unwind(cf);
-    let lsda_cie = data.len();
-    let personality_at = if funcs.iter().any(|(_, cf)| has_lsda(cf)) {
-        last_record = lsda_cie;
-        cie(&mut data, true, x86)
-    } else {
-        None
-    };
+    // (personality, offset of its CIE, of its personality pointer)
+    let mut personality_cies: Vec<(Personality, usize, u64)> = Vec::new();
+    for p in Personality::ALL {
+        if funcs.iter().any(|(_, cf)| has_lsda(cf) && cf.personality == p) {
+            let at = data.len();
+            last_record = at;
+            let ptr = cie(&mut data, true, x86).expect("a personality CIE has a pointer");
+            personality_cies.push((p, at, ptr));
+        }
+    }
 
     let mut tables = rustc_hash::FxHashMap::default();
+    // (LSDA section, offset in it, type information object)
+    let mut type_relocs: Vec<(SectionId, u64, DataId)> = Vec::new();
     // (offset in .eh_frame, section the 32-bit pc-relative field points to,
     // the function's offset in it)
     let mut relocs: Vec<(u64, SectionId, i64)> = Vec::with_capacity(funcs.len());
@@ -1495,7 +1869,7 @@ fn eh_frame<'a>(
         };
         let lsda = has_lsda(cf);
         let start = data.len();
-        let cie_at = if lsda { lsda_cie } else { 0 };
+        let cie_at = if lsda { personality_cies.iter().find(|c| c.0 == cf.personality).map_or(0, |c| c.1) } else { 0 };
         data.extend_from_slice(&0u32.to_le_bytes()); // length, patched below
         data.extend_from_slice(&((start + 4 - cie_at) as u32).to_le_bytes()); // distance back to the CIE
         relocs.push((data.len() as u64, func_sec[k], func_off[k] as i64));
@@ -1504,16 +1878,29 @@ fn eh_frame<'a>(
         if lsda {
             // Forge encodes call sites relative to their function. Equal tables
             // have no function-specific relocation and can share one section.
-            let et = *tables.entry(cf.lsda.as_slice()).or_insert_with(|| {
+            let d = decls.func(*id);
+            let mut new_table = |own: bool| {
                 let mut name = b".gcc_except_table".to_vec();
-                if unique_names {
+                if own && unique_names {
                     name.push(b'.');
-                    name.extend_from_slice(decls.func(*id).name.as_bytes());
+                    name.extend_from_slice(d.name.as_bytes());
                 }
                 let et = obj.add_section(Vec::new(), name, SectionKind::ReadOnlyData);
                 obj.set_section_data(et, cf.lsda.as_slice(), crate::lsda_align(&cf.lsda));
+                type_relocs.extend(cf.lsda_relocs.iter().map(|&(at, ty)| (et, u64::from(at), ty)));
                 et
-            });
+            };
+            // The table of a grouped function goes with it, so nothing shares
+            // it.
+            let et = match d.group() {
+                Some(key) => {
+                    let et = new_table(true);
+                    groups.add(obj, crate::parse_symbol_name(key).0, et, false);
+                    et
+                }
+                // (Equal bytes with other types are another table.)
+                None => *tables.entry((cf.lsda.as_slice(), cf.lsda_relocs.as_slice(), cf.personality)).or_insert_with(|| new_table(split)),
+            };
             data.push(4); // augmentation data length
             relocs.push((data.len() as u64, et, 0));
             data.extend_from_slice(&0u32.to_le_bytes()); // LSDA (relocated)
@@ -1548,11 +1935,46 @@ fn eh_frame<'a>(
     let abs64 = RelocationFlags::Elf { r_type: if x86 { elf::R_X86_64_64 } else { elf::R_AARCH64_ABS64 } };
     // Relocations in address order: GNU ld reads `.eh_frame` and its
     // relocations in one pass (out of order, it gives up on `.eh_frame_hdr`).
-    if let Some(at) = personality_at {
-        let personality = match decls.personality.or_else(|| decls.func_by_name("rust_eh_personality")) {
-            Some(p) => syms.func(obj, p),
+    // One slot per object and symbol; the linker binds every reference to
+    // one copy (weak, hidden), which also lets it merge the CIEs.
+    let mut slots: rustc_hash::FxHashMap<SymbolId, SymbolId> = rustc_hash::FxHashMap::default();
+    let mut slot_of = |obj: &mut Object<'a>, all_syms: &mut rustc_hash::FxHashSet<SymbolId>, target: SymbolId| -> Result<SymbolId, ObjectError> {
+        if let Some(&slot) = slots.get(&target) {
+            return Ok(slot);
+        }
+        all_syms.insert(target);
+        let mut name = forge_ir::unwind::ELF_SLOT.as_bytes().to_vec();
+        name.extend_from_slice(&obj.symbol(target).name);
+        // (A local object's slot is local too: other objects may have
+        // their own of that name.)
+        let local = obj.symbol(target).scope == SymbolScope::Compilation;
+        let slot = obj.add_symbol(Symbol {
+            name: name.clone(),
+            value: 0,
+            size: 0,
+            kind: SymbolKind::Data,
+            scope: if local { SymbolScope::Compilation } else { SymbolScope::Linkage },
+            weak: !local,
+            section: SymbolSection::Undefined,
+            flags: SymbolFlags::None,
+        });
+        all_syms.insert(slot);
+        let slot_sec = obj.add_subsection(StandardSection::Data, &name);
+        obj.add_symbol_data(slot, slot_sec, &[0; 8], 8);
+        obj.add_relocation(slot_sec, Relocation { offset: 0, symbol: target, addend: 0, flags: abs64 })
+            .map_err(|e| ObjectError(e.to_string()))?;
+        slots.insert(target, slot);
+        Ok(slot)
+    };
+    for &(p, _, at) in &personality_cies {
+        let known = match p {
+            Personality::Rust => decls.personality.or_else(|| decls.func_by_name(p.symbol())),
+            _ => decls.func_by_name(p.symbol()),
+        };
+        let personality = match known {
+            Some(f) => syms.func(obj, f),
             None => obj.add_symbol(Symbol {
-                name: b"rust_eh_personality".to_vec(),
+                name: p.symbol().as_bytes().to_vec(),
                 value: 0,
                 size: 0,
                 kind: SymbolKind::Text,
@@ -1562,29 +1984,7 @@ fn eh_frame<'a>(
                 flags: SymbolFlags::None,
             }),
         };
-        all_syms.insert(personality);
-        let mut name = b"DW.ref.".to_vec();
-        name.extend_from_slice(&obj.symbol(personality).name);
-        // One slot per object; the linker binds every reference to one
-        // copy (weak, hidden), which also lets it merge the CIEs.
-        let slot = obj.add_symbol(Symbol {
-            name: name.clone(),
-            value: 0,
-            size: 0,
-            kind: SymbolKind::Data,
-            scope: SymbolScope::Linkage,
-            weak: true,
-            section: SymbolSection::Undefined,
-            flags: SymbolFlags::None,
-        });
-        all_syms.insert(slot);
-        let slot_sec = obj.add_subsection(StandardSection::Data, &name);
-        obj.add_symbol_data(slot, slot_sec, &[0; 8], 8);
-        obj.add_relocation(
-            slot_sec,
-            Relocation { offset: 0, symbol: personality, addend: 0, flags: abs64 },
-        )
-        .map_err(|e| ObjectError(e.to_string()))?;
+        let slot = slot_of(obj, all_syms, personality)?;
         obj.add_relocation(sec, Relocation { offset: at, symbol: slot, addend: 0, flags: prel32 })
             .map_err(|e| ObjectError(e.to_string()))?;
     }
@@ -1592,6 +1992,14 @@ fn eh_frame<'a>(
         let symbol = obj.section_symbol(target);
         all_syms.insert(symbol);
         obj.add_relocation(sec, Relocation { offset: at, symbol, addend, flags: prel32 })
+            .map_err(|e| ObjectError(e.to_string()))?;
+    }
+    // The type tables: `DW_EH_PE_indirect | DW_EH_PE_pcrel |
+    // DW_EH_PE_sdata4` entries (see `forge_codegen::build_lsda_eh`).
+    for (et, at, ty) in type_relocs {
+        let target = syms.data(obj, ty);
+        let slot = slot_of(obj, all_syms, target)?;
+        obj.add_relocation(et, Relocation { offset: at, symbol: slot, addend: 0, flags: prel32 })
             .map_err(|e| ObjectError(e.to_string()))?;
     }
     Ok(())
@@ -2087,6 +2495,86 @@ block0(v0: i64):
     }
 
     #[test]
+    fn only_merge_whole_strings_in_homogeneous_named_sections() {
+        let flags = |case: &str| {
+            let mut m = forge_ir::Module::new();
+            for name in ["left", "right"] {
+                let id = m.declare_data(name, Linkage::Hidden, DataKind::ReadOnly);
+                let d = &mut m.decls.datas[id.index()];
+                d.section = Some(".labels".into());
+                d.mergeable_string = true;
+                d.bytes = b"abc\0".to_vec();
+                if name == "right" {
+                    match case {
+                        "mixed" => d.mergeable_string = false,
+                        "interior" => d.bytes[1] = 0,
+                        "unterminated" => d.bytes[3] = 1,
+                        "aligned" => d.align = 4,
+                        "retained" => d.used = true,
+                        "alias" => m.decls.add_data_alias("alias", id, Linkage::Hidden),
+                        "strings" => {}
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+            let bytes = write(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap();
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let sec = obj.section_by_name(".labels").unwrap();
+            let header = sec.elf_section_header();
+            let e = object::Endianness::Little;
+            (header.sh_flags(e) & u64::from(elf::SHF_MERGE | elf::SHF_STRINGS), header.sh_entsize(e))
+        };
+        assert_eq!(flags("strings"), (u64::from(elf::SHF_MERGE | elf::SHF_STRINGS), 1));
+        for case in ["mixed", "interior", "unterminated", "aligned", "retained", "alias"] {
+            assert_eq!(flags(case), (0, 0), "{case}");
+        }
+    }
+
+    #[test]
+    fn only_statically_resolved_distances_can_stay_read_only() {
+        for arch in ["x86_64", "aarch64"] {
+            for case in ["hidden", "import", "absolute", "mixed", "local"] {
+                let mut m = forge_ir::Module::new();
+                let linkage = if case == "local" { Linkage::Local } else { Linkage::Import };
+                let target = m.declare_data("value", linkage, DataKind::ReadOnly);
+                let d = &mut m.decls.datas[target.index()];
+                if case == "local" {
+                    d.bytes.push(1);
+                } else {
+                    d.elf_hidden = case != "import";
+                }
+                let id = m.declare_data("slot", Linkage::Hidden, DataKind::ReadOnly);
+                let d = &mut m.decls.datas[id.index()];
+                d.section = Some(".records".into());
+                d.bytes = vec![0; 8];
+                d.relocs.push(forge_ir::DataReloc {
+                    offset: 0, target: IrSymbol::Data(target), addend: 0, rel32: case != "absolute",
+                });
+                if case == "mixed" {
+                    let other = m.declare_data("other", Linkage::Hidden, DataKind::Writable);
+                    let d = &mut m.decls.datas[other.index()];
+                    d.section = Some(".records".into());
+                    d.bytes.push(1);
+                }
+                let triple = Triple::parse(&format!("{arch}-unknown-linux-gnu")).unwrap();
+                let bytes = write(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap();
+                let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+                let sec = obj.section_by_name(".records").unwrap();
+                let flags = sec.elf_section_header().sh_flags(object::Endianness::Little);
+                assert_eq!(flags & u64::from(elf::SHF_WRITE) == 0, matches!(case, "hidden" | "local"), "{arch} {case}");
+                assert_eq!(sec.relocations().count(), 1);
+                if case != "local" {
+                    let sym = obj.symbols().find(|s| s.name() == Ok("value")).unwrap();
+                    let object::SymbolFlags::Elf { st_other, .. } = sym.flags() else { unreachable!() };
+                    assert_eq!(st_other == elf::STV_HIDDEN, case != "import");
+                    assert!(sym.is_undefined());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn link_section_statics_go_in_the_named_section() {
         let bytes = sectioned("my_registry", "rodata", true);
         let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
@@ -2111,6 +2599,63 @@ block0(v0: i64):
         let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
         let header = obj.section_by_name("my_consts").unwrap().elf_section_header();
         assert_eq!(header.sh_flags(e), u64::from(elf::SHF_ALLOC));
+    }
+
+    #[test]
+    fn named_tls_sections_type_ordinary_statics_as_tls() {
+        let e = object::Endianness::Little;
+        for (name, ty) in [
+            (".tbss", elf::SHT_NOBITS), (".tbss.forge", elf::SHT_NOBITS),
+            (".tdata", elf::SHT_PROGBITS), (".tdata.forge", elf::SHT_PROGBITS),
+        ] {
+            let bytes = sectioned(name, "data", false);
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let sec = obj.section_by_name(name).unwrap();
+            let header = sec.elf_section_header();
+            assert_eq!(header.sh_type(e), ty, "{name}");
+            assert_eq!(header.sh_flags(e), u64::from(elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_TLS), "{name}");
+            assert_eq!(sec.size(), 8);
+            assert_eq!(sec.data().unwrap().len(), if ty == elf::SHT_NOBITS { 0 } else { 8 });
+            let sym = obj.symbol_by_name("reg").unwrap();
+            assert_eq!(sym.kind(), SymbolKind::Tls, "{name}");
+            assert_eq!(sym.section_index(), Some(sec.index()));
+            assert_eq!(sym.size(), 8);
+        }
+        for name in [".tbss_extra", ".tdata2"] {
+            let bytes = sectioned(name, "data", false);
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            assert_eq!(obj.symbol_by_name("reg").unwrap().kind(), SymbolKind::Data);
+            assert_eq!(obj.section_by_name(name).unwrap().elf_section_header().sh_flags(e) & u64::from(elf::SHF_TLS), 0);
+        }
+    }
+
+    #[test]
+    fn named_tls_preserves_initial_data_and_aliases() {
+        let m = forge_ir::parse::parse_module(r#"
+data @slot local rodata align 8 = "12345678" used section ".tdata.forge"
+data_alias @alias weak @slot
+"#).unwrap();
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let sec = obj.section_by_name(".tdata.forge").unwrap();
+        assert_eq!(sec.data().unwrap(), b"12345678");
+        let flags = elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_TLS | elf::SHF_GNU_RETAIN;
+        assert_eq!(sec.elf_section_header().sh_flags(object::Endianness::Little), u64::from(flags));
+        let alias = obj.symbol_by_name("alias").unwrap();
+        assert_eq!(alias.section_index(), Some(sec.index()));
+        assert_eq!(alias.kind(), SymbolKind::Tls);
+    }
+
+    #[test]
+    fn named_tls_bss_rejects_initializers_and_relocations() {
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        for init in [r#""12345678""#, r#""\00\00\00\00\00\00\00\00" reloc 0 @reg"#] {
+            let src = format!("data @reg export data align 8 = {init} section \".tbss.forge\"\n");
+            let m = forge_ir::parse::parse_module(&src).unwrap();
+            let err = write(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap_err();
+            assert!(err.0.contains("TLS BSS"), "{err}");
+        }
     }
 
     #[test]
@@ -2180,6 +2725,41 @@ block0(v0: i64):
         assert_eq!(eii_sym.section_index(), impl_sym.section_index());
         assert_eq!(eii_sym.address(), impl_sym.address());
         assert_eq!(eii_sym.size(), 8);
+    }
+
+    /// Several zeroed objects share `.bss` and `.tbss`: an alias has the
+    /// offset of its target there, not that of the first object.
+    #[test]
+    fn aliases_of_zeroed_data_have_the_offset_of_their_target() {
+        for (kind, shared) in [("bss", ".bss"), ("tls", ".tbss")] {
+            let src = format!(
+                "data @pad export {kind} align 4 zero 16\n\
+                 data @t export {kind} align 4 zero 4\n\
+                 data @wide export {kind} align 16 zero 32\n\
+                 data_alias @own export @t\n\
+                 data_alias @half export @wide + 8\n"
+            );
+            let m = forge_ir::parse::parse_module(&src).unwrap();
+            for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+                let triple = Triple::parse(target).unwrap();
+                for function_sections in [false, true] {
+                    let opts = ObjectOptions { unwind_info: false, function_sections, ..Default::default() };
+                    let bytes = write(&triple, &m.decls, &[], &opts).unwrap();
+                    let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+                    let at = |name: &str| {
+                        let s = obj.symbols().find(|s| s.name() == Ok(name)).unwrap();
+                        (s.section_index().unwrap(), s.address(), s.size())
+                    };
+                    let ((sec, t, _), (wide_sec, wide, _)) = (at("t"), at("wide"));
+                    assert_eq!(at("own"), (sec, t, 4), "{target} {kind}");
+                    assert_eq!(at("half"), (wide_sec, wide + 8, 24), "{target} {kind}");
+                    if !function_sections {
+                        assert_eq!((t, wide), (16, 32), "{target} {kind}");
+                        assert_eq!(obj.section_by_index(sec).unwrap().name(), Ok(shared));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2308,10 +2888,10 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             }).collect();
             assert_eq!(relocs, [(0, "optional_fn", 0), (8, "optional_data", 0)]);
         }
-        for target in ["aarch64-apple-darwin", "aarch64-pc-windows-msvc"] {
-            let err = crate::write_object(&Triple::parse(target).unwrap(), &m.decls, &[], &ObjectOptions::default()).unwrap_err();
-            assert!(err.0.contains("weak imports require ELF"));
-        }
+        // (Mach-O: `macho::tests::swift_metadata`.)
+        let coff = Triple::parse("aarch64-pc-windows-msvc").unwrap();
+        let err = crate::write_object(&coff, &m.decls, &[], &ObjectOptions::default()).unwrap_err();
+        assert!(err.0.contains("weak imports require ELF, Mach-O or Wasm"));
     }
 
     /// x86-64: relocation types (the 32-bit fields are relative to the end
@@ -2493,6 +3073,91 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             assert_eq!(hdr.sh_addralign(e), 8, "{target}");
             assert_eq!(hdr.sh_link(e), 0, "{target}");
             assert_eq!(hdr.sh_info(e), 0, "{target}");
+        }
+    }
+
+    /// Rust and C++ functions with landing pads in one object: a "zPLR"
+    /// CIE per personality routine, each FDE under its own, and the C++
+    /// type table referring to `_ZTIi` through a `DW.ref` slot.
+    #[test]
+    fn rust_and_cxx_personalities_in_one_object() {
+        let src = "data @_ZTIi import data align 8 zero 8\nfunc @r() export {\nblock0:\n  return\n}\nfunc @c() export {\nblock0:\n  return\n}\nfunc @c2() export {\nblock0:\n  return\n}\n";
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        let d = &m.decls;
+        let ti = d.data_by_name("_ZTIi").unwrap();
+        let eh = forge_ir::EhTable {
+            personality: Personality::Cxx,
+            types: vec![ti],
+            actions: vec![forge_ir::EhAction { cleanup: true, clauses: vec![forge_ir::EhClause::Catch(0)] }],
+        };
+        let site = |action| forge_codegen::CallSite { start: 0, len: 4, pad: 4, action };
+        let (cxx_lsda, cxx_relocs) = forge_codegen::build_lsda_eh(&mut [site(2)], 8, Some(&eh));
+        assert_eq!(cxx_relocs.len(), 1);
+        let rust_lsda = forge_codegen::build_lsda(&mut [site(1)], 8);
+        for x86 in [false, true] {
+            let cf = |lsda: &[u8], lsda_relocs: &[(u32, DataId)], personality| CompiledFunction {
+                code: if x86 { vec![0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xc3] } else { code(&[0xD503_201F, 0xD65F_03C0]) },
+                align: 4,
+                unwind: if x86 { UnwindInfo::CompactUnwind(0x0100_0000) } else { UnwindInfo::CompactUnwind(0x0200_0000) },
+                lsda: lsda.to_vec(),
+                lsda_relocs: lsda_relocs.to_vec(),
+                personality,
+                ..Default::default()
+            };
+            let func = |n: &str| d.func_by_name(n).unwrap();
+            let funcs = vec![
+                (func("r"), cf(&rust_lsda, &[], Personality::Rust)),
+                (func("c"), cf(&cxx_lsda, &cxx_relocs, Personality::Cxx)),
+                (func("c2"), cf(&cxx_lsda, &cxx_relocs, Personality::Cxx)),
+            ];
+            let triple = Triple::parse(if x86 { "x86_64-unknown-linux-gnu" } else { "aarch64-unknown-linux-gnu" }).unwrap();
+            let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let target = |r: &object::Relocation| {
+                let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+                let s = obj.symbol_by_index(i).unwrap();
+                match s.section_index() {
+                    Some(sec) if s.kind() == object::SymbolKind::Section => obj.section_by_index(sec).unwrap().name().unwrap().to_string(),
+                    _ => s.name().unwrap().to_string(),
+                }
+            };
+            let (prel, abs) = if x86 { (elf::R_X86_64_PC32, elf::R_X86_64_64) } else { (elf::R_AARCH64_PREL32, elf::R_AARCH64_ABS64) };
+            // Slots: the routines and the type, each pointing to its symbol.
+            for (slot, sym) in [("rust_eh_personality", "rust_eh_personality"), ("__gxx_personality_v0", "__gxx_personality_v0"), ("_ZTIi", "_ZTIi")] {
+                let sec = obj.section_by_name(&format!(".data.DW.ref.{slot}")).unwrap_or_else(|| panic!("DW.ref.{slot}"));
+                let rs: Vec<_> = sec.relocations().map(|(o, r)| (o, r.flags(), target(&r))).collect();
+                assert_eq!(rs, vec![(0, RF::Elf { r_type: abs }, sym.to_string())]);
+            }
+            // The C++ functions share one table; its type entry goes
+            // through the slot.
+            let et = obj.section_by_name(".gcc_except_table.c").unwrap();
+            assert!(obj.section_by_name(".gcc_except_table.c2").is_none());
+            assert_eq!(et.data().unwrap(), cxx_lsda);
+            let rs: Vec<_> = et.relocations().map(|(o, r)| (o, r.flags(), target(&r))).collect();
+            assert_eq!(rs, vec![(u64::from(cxx_relocs[0].0), RF::Elf { r_type: prel }, "DW.ref._ZTIi".to_string())]);
+
+            let sec = obj.section_by_name(".eh_frame").unwrap();
+            let data = sec.data().unwrap();
+            let u32_at = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            // CIEs: "zR", then "zPLR" for Rust's routine, then for C++'s.
+            let c1 = 4 + u32_at(0) as usize;
+            let c2 = c1 + 4 + u32_at(c1) as usize;
+            assert_eq!(&data[c1 + 8..c1 + 14], b"\x01zPLR\0");
+            assert_eq!(&data[c2 + 8..c2 + 14], b"\x01zPLR\0");
+            let mut at = c2 + 4 + u32_at(c2) as usize;
+            let mut cies = Vec::new();
+            while at < data.len() {
+                cies.push(at + 4 - u32_at(at + 4) as usize);
+                at += 4 + u32_at(at) as usize;
+            }
+            assert_eq!(cies, [c1, c2, c2], "r under Rust's CIE, c and c2 under C++'s");
+            let rs: Vec<_> = sec.relocations().map(|(o, r)| (o as usize, target(&r))).collect();
+            // (Version, "zPLR", the alignments, the return register, the
+            // augmentation length and the pointer's encoding.)
+            let ptr = |cie: usize| cie + 19;
+            assert!(rs.contains(&(ptr(c1), "DW.ref.rust_eh_personality".to_string())), "{rs:?}");
+            assert!(rs.contains(&(ptr(c2), "DW.ref.__gxx_personality_v0".to_string())), "{rs:?}");
+            assert!(rs.windows(2).all(|w| w[0].0 < w[1].0), "in address order: {rs:?}");
         }
     }
 
@@ -2719,7 +3384,7 @@ decl @vtable_imp() import
 data @named_static export rodata align 8 = "\01\00\00\00\00\00\00\00"
 data @static_from_anon export rodata align 8 = "\02\00\00\00\00\00\00\00"
 data @__forge_alloc.0 local rodata align 1 = "hi\00"
-data @__forge_alloc.1 local rodata align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00" reloc 0 @vtable_fn reloc 8 @vtable_imp reloc 16 @static_from_anon reloc 24 @__forge_alloc.0
+data @__forge_alloc.1 local rodata align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00" reloc 0 @vtable_fn reloc 8 @vtable_imp reloc 16 @static_from_anon reloc 24 @__forge_alloc.0 reloc 32 @compared_fn
 data @user_fn_table export rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @table_fn
 func @caller() export {
 block0:
@@ -2738,6 +3403,10 @@ block0:
   return
 }
 func @table_fn() export {
+block0:
+  return
+}
+func @compared_fn() export addr_significant {
 block0:
   return
 }
@@ -2803,7 +3472,8 @@ block0:
                 (func("direct_local"), ret_fn(ret_bytes.clone())),
                 (func("addr_local"), ret_fn(ret_bytes.clone())),
                 (func("vtable_fn"), ret_fn(ret_bytes.clone())),
-                (func("table_fn"), ret_fn(ret_bytes)),
+                (func("table_fn"), ret_fn(ret_bytes.clone())),
+                (func("compared_fn"), ret_fn(ret_bytes)),
             ];
             let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: false, ..Default::default() }).unwrap();
             let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
@@ -2831,10 +3501,11 @@ block0:
             // Direct call targets (`direct_imp`, `direct_local`), vtable function targets
             // (`vtable_fn`, `vtable_imp`), and anonymous constants (`__forge_alloc.*`) are
             // excluded; address-taken functions, user-table function pointers, and named
-            // statics (even when referenced from anonymous promoted constants) are included.
+            // statics and address-significant functions (even when referenced from
+            // anonymous promoted constants) are included.
             assert_eq!(
                 names,
-                ["addr_imp", "addr_local", "named_static", "static_from_anon", "table_fn"],
+                ["addr_imp", "addr_local", "compared_fn", "named_static", "static_from_anon", "table_fn"],
                 "{target}"
             );
         }
@@ -3943,6 +4614,137 @@ block0:
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What C++ shares between objects, as Forge has it after lowering.
+    const CXX: &str = concat!(
+        "undefined @_ZSt21ios_base_library_initv\nundefined @ext\n",
+        "decl @ext() import\ndecl @_ZN1SC1Ev() import\n",
+        "data @_ZTV1S once_odr rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @_ZN1S1fEv\n",
+        "data @_ZZ3onevE1n once_odr bss align 4 zero 4\n",
+        "data @_ZGVZ3onevE1n once_odr bss align 8 zero 8 comdat @_ZZ3onevE1n\n",
+        "data @_ZL3own local data align 4 = \"\\01\\00\\00\\00\" comdat @_ZZ3onevE1n\n",
+        "data @_ZTH3tls once_odr_hidden tls align 4 = \"\\01\\00\\00\\00\"\n",
+        "func @_ZN1S1fEv() once_odr {\nblock0:\n  return\n}\n",
+        "func @_ZN1SC2Ev() weak_odr comdat @_ZN1SC5Ev {\nblock0:\n  return\n}\n",
+        "func @plain() export {\nblock0:\n  return\n}\n",
+        "func @replaceable() weak_hidden {\nblock0:\n  return\n}\n",
+        "func_alias @_ZN1SC1Ev weak_odr @_ZN1SC2Ev\n",
+    );
+
+    fn cxx_object(opts: &ObjectOptions) -> Vec<u8> {
+        let m = forge_ir::parse::parse_module(CXX).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let func = |n: &str| m.decls.func_by_name(n).unwrap();
+        let leaf = |relocs: Vec<Reloc>| CompiledFunction {
+            code: vec![0xE8, 0, 0, 0, 0, 0x90, 0x90, 0xC3],
+            relocs,
+            align: 16,
+            unwind: UnwindInfo::CompactUnwind(0x0102_000A),
+            num_insts: 2,
+            ..Default::default()
+        };
+        let call = |n: &str| vec![Reloc { offset: 1, kind: K::X86CallPc32, target: RelocTarget::Func(func(n)), addend: 0 }];
+        let mut with_table = leaf(Vec::new());
+        with_table.jump_tables.push(forge_codegen::JumpTable { lea: 1, targets: vec![0, 4] });
+        with_table.lsda = vec![0xff, 0xff, 1, 0];
+        let funcs = vec![
+            (func("_ZN1S1fEv"), with_table),
+            (func("_ZN1SC2Ev"), CompiledFunction { cold: true, ..leaf(Vec::new()) }),
+            (func("plain"), leaf(call("_ZN1SC1Ev"))),
+            (func("replaceable"), leaf(Vec::new())),
+        ];
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, &m.decls, &funcs, opts).unwrap();
+        let mut streamed = Vec::new();
+        write_to(&triple, &m.decls, &funcs, opts, &mut streamed).unwrap();
+        assert_eq!(bytes, streamed, "both writers make the same object");
+        bytes
+    }
+
+    /// The COMDAT groups of an object by signature, each with the names of its
+    /// sections. Checks what linkers require of them.
+    fn comdat_groups(bytes: &[u8]) -> Vec<(String, Vec<String>)> {
+        let obj = ElfFile64::<object::Endianness>::parse(bytes).unwrap();
+        let (e, table) = (obj.endian(), obj.elf_section_table());
+        let symbols = obj.elf_symbol_table();
+        let mut grouped = std::collections::BTreeSet::new();
+        let mut groups = Vec::new();
+        for section in table.iter().filter(|s| s.sh_type(e) == elf::SHT_GROUP) {
+            assert_eq!((section.sh_entsize(e), section.sh_addralign(e), section.sh_flags(e)), (4, 4, 0));
+            let words: Vec<u32> = section.data(e, bytes).unwrap().chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            assert_eq!(words[0], elf::GRP_COMDAT);
+            let signature = symbols.symbol(object::SymbolIndex(section.sh_info(e) as usize)).unwrap();
+            let name = std::str::from_utf8(object::read::elf::Sym::name(signature, e, symbols.strings()).unwrap()).unwrap();
+            let mut names = Vec::new();
+            for &index in &words[1..] {
+                assert!(grouped.insert(index), "{name}: section {index} is listed twice");
+                let member = table.section(object::SectionIndex(index as usize)).unwrap();
+                if member.sh_type(e) == elf::SHT_RELA {
+                    assert!(words[1..].contains(&member.sh_info(e)), "{name}: relocations of a section of another group");
+                }
+                names.push(std::str::from_utf8(table.section_name(e, member).unwrap()).unwrap().to_string());
+            }
+            groups.push((name.to_string(), names));
+        }
+        for (index, section) in table.iter().enumerate() {
+            assert_eq!(section.sh_flags(e) & u64::from(elf::SHF_GROUP) != 0, grouped.contains(&(index as u32)), "section {index}");
+            let of = section.sh_info(e);
+            if section.sh_type(e) == elf::SHT_RELA {
+                assert_eq!(grouped.contains(&of), grouped.contains(&(index as u32)), "the relocations {index} go with their section");
+            }
+        }
+        groups.sort();
+        groups
+    }
+
+    #[test]
+    fn cxx_definitions_are_in_comdat_groups_with_their_relocations() {
+        for function_sections in [true, false] {
+            let bytes = cxx_object(&ObjectOptions { unwind_info: true, function_sections, ..Default::default() });
+            let groups = comdat_groups(&bytes);
+            let expected: [(&str, &[&str]); 5] = [
+                ("_ZN1S1fEv", &[".text._ZN1S1fEv", ".rela.text._ZN1S1fEv", ".rodata._ZN1S1fEv", ".rela.rodata._ZN1S1fEv", ".gcc_except_table._ZN1S1fEv"]),
+                ("_ZN1SC5Ev", &[".text.unlikely._ZN1SC2Ev"]),
+                ("_ZTH3tls", &[".tdata._ZTH3tls"]),
+                ("_ZTV1S", &[".data.rel.ro._ZTV1S", ".rela.data.rel.ro._ZTV1S"]),
+                ("_ZZ3onevE1n", &[".bss._ZZ3onevE1n", ".bss._ZGVZ3onevE1n", ".data._ZL3own"]),
+            ];
+            let expected: Vec<_> = expected.iter().map(|(key, names)| (key.to_string(), names.iter().map(|n| n.to_string()).collect::<Vec<_>>())).collect();
+            assert_eq!(groups, expected, "function sections: {function_sections}");
+
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let symbol = |name: &str| obj.symbols().find(|s| s.name() == Ok(name)).unwrap_or_else(|| panic!("{name}"));
+            // The two names of the constructor are one place.
+            let [c1, c2] = ["_ZN1SC1Ev", "_ZN1SC2Ev"].map(symbol);
+            assert_eq!((c1.address(), c1.size(), c1.section_index()), (c2.address(), c2.size(), c2.section_index()));
+            assert!(c1.is_weak() && c2.is_weak() && obj.symbols().filter(|s| s.name() == Ok("_ZN1SC1Ev")).count() == 1);
+            assert!(symbol("_ZN1SC5Ev").is_local() && symbol("_ZL3own").is_local());
+            // Asked for, although nothing refers to them.
+            assert!(["_ZSt21ios_base_library_initv", "ext"].map(symbol).iter().all(|s| s.is_undefined() && s.is_global()));
+            let visibility = |name: &str| match symbol(name).flags() {
+                SymbolFlags::Elf { st_info, st_other } => (st_info >> 4, st_other & 3),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(visibility("_ZN1S1fEv"), (elf::STB_WEAK, elf::STV_DEFAULT));
+            assert_eq!(visibility("_ZTH3tls"), (elf::STB_WEAK, elf::STV_HIDDEN));
+            assert_eq!(visibility("replaceable"), (elf::STB_WEAK, elf::STV_HIDDEN));
+            assert_eq!(visibility("plain"), (elf::STB_GLOBAL, elf::STV_DEFAULT));
+            // `.eh_frame` is not of a group: it names the code by sections, so
+            // that the linker can drop the entries of the groups it drops.
+            let frame = obj.section_by_name(".eh_frame").unwrap();
+            for (_, r) in frame.relocations() {
+                let object::RelocationTarget::Symbol(s) = r.target() else { panic!() };
+                let s = obj.symbol_by_index(s).unwrap();
+                assert!(s.kind() == object::SymbolKind::Section || s.name().unwrap().starts_with("DW.ref."));
+            }
+        }
+    }
+
+    /// Rust and C have no group, and the same bytes as before there were any.
+    #[test]
+    fn objects_without_shared_definitions_have_no_group() {
+        assert!(comdat_groups(&build()).is_empty());
     }
 
     #[test]
