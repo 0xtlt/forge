@@ -70,6 +70,40 @@ fn help_prints_the_usage_to_stdout_and_exits_zero() {
 }
 
 #[test]
+fn language_help_is_local_and_lists_the_drivers_and_libraries() {
+    let home = Home::new("languages");
+    let call = |args: &[&str]| {
+        let out = forge(&home)
+            .current_dir(&home)
+            .env("FORGE_CARGO", "forge-test-no-such-cargo")
+            .env("PATH", home.as_ref())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        assert!(out.stderr.is_empty(), "{args:?}: {}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    let summary = call(&["--help"]);
+    for name in ["Rust", "C++", "Objective-C (.m", "Objective-C++ (.mm", "Zig", "Go", "Swift", "Blood", "Forge Hub", "Forge Alloc", "Forge Std"] {
+        assert!(summary.contains(name), "missing {name} in help");
+    }
+    for cmd in ["cc", "c++", "zig", "go", "swift", "swiftc", "blood", "hub", "std"] {
+        assert!(summary.lines().any(|line| line.trim_start().starts_with(&format!("forge {cmd} "))), "missing {cmd}");
+        if !cfg!(unix) && matches!(cmd, "cc" | "c++") {
+            continue;
+        }
+        let help = call(&["help", cmd]);
+        assert!(help.starts_with(&format!("usage: forge {cmd} ")), "{cmd}: {help}");
+        let flag = if matches!(cmd, "blood" | "swift" | "swiftc") { "--forge-help" } else { "--help" };
+        assert_eq!(call(&[cmd, flag]), help);
+    }
+    assert_eq!(call(&["hub"]), call(&["help", "hub"]));
+    assert_eq!(call(&["hub", "build", "--help"]), call(&["hub", "-h"]));
+    assert_eq!(call(&["hub", "--forge-manifest", "absent.toml", "build", "-h"]), call(&["hub"]));
+}
+
+#[test]
 fn a_bad_option_is_still_a_usage_error() {
     let out = Command::new(env!("CARGO_BIN_EXE_forge")).args(["gen", "--bogus"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));

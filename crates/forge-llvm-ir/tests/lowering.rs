@@ -1512,6 +1512,35 @@ fn target_features() {
     assert!(!of(DARWIN, "+neon,+aes"));
 }
 
+#[test]
+fn spin_loop_instructions_survive_optimization() {
+    use object::{Object as _, ObjectSection as _};
+    let isb = "declare void @llvm.aarch64.isb(i32)\n\
+               define void @spin(i32 %n) {\n  call void @llvm.aarch64.isb(i32 15)\n  ret void\n}\n";
+    let pause = "declare void @llvm.x86.sse2.pause()\n\
+                 define void @spin() {\n  call void @llvm.x86.sse2.pause()\n  ret void\n}\n";
+    for (header, triple, ir, instruction) in [
+        (DARWIN, "arm64-apple-macosx15.0.0", isb, &[0xdf, 0x3f, 0x03, 0xd5][..]),
+        (LINUX_ARM, "aarch64-unknown-linux-gnu", isb, &[0xdf, 0x3f, 0x03, 0xd5]),
+        (LINUX_X86, "x86_64-unknown-linux-gnu", pause, &[0xf3, 0x90]),
+    ] {
+        for opt_level in [forge::OptLevel::O0, forge::OptLevel::O3] {
+            let options = forge::CompileOptions { triple: triple.into(), opt_level, ..Default::default() };
+            let bytes = forge::compile_module(lower_for(header, ir), &options).unwrap();
+            let file = object::File::parse(&*bytes).unwrap();
+            let code = file.sections().find(|s| s.kind() == object::SectionKind::Text && s.size() > 0).unwrap().data().unwrap();
+            assert!(code.windows(instruction.len()).any(|w| w == instruction), "{triple} {opt_level:?}: {code:x?}");
+        }
+    }
+    refused(LINUX_X86, isb, ReasonKind::Intrinsic);
+    refused(LINUX_ARM, pause, ReasonKind::Intrinsic);
+    for value in ["0", "16", "%n"] {
+        refused(LINUX_ARM, &isb.replace("i32 15", &format!("i32 {value}")), ReasonKind::Intrinsic);
+    }
+    refused(LINUX_ARM, &isb.replace("i32", "i64"), ReasonKind::Intrinsic);
+    refused(LINUX_X86, &pause.replacen("pause()", "pause(i32)", 1).replace("pause()", "pause(i32 0)"), ReasonKind::Intrinsic);
+}
+
 /// Instructions of `core::arch` and `arm_neon.h` that have their own names.
 #[test]
 fn target_intrinsics() {

@@ -41,8 +41,8 @@ Blood handles packages, type checking, the standard library, runtime and link.
   --forge-no-embed-ir      omit the IR payload from optimized Forge objects
   --forge-help             this text. Use --help for Blood's own help.
 
-Build and run host executables with Blood 0.0.25 or 0.0.19 on macOS or Linux. Forge
-keeps a private build database per directory and toolchain in its store,
+Build and run host executables on macOS or Linux with Blood 0.0.26, 0.0.25
+or 0.0.19. Forge keeps a private database per directory and toolchain
 unless --slot, --read-only-store or --frozen selects a frontend store.
 By default Blood handles other commands, cross targets, instrumentation,
 native PGO, comptime, LTO, explicit databases and non-executable outputs.

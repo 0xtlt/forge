@@ -3015,14 +3015,14 @@ mod tests {
             scope: "local".into(),
             kept_cacheprog: None,
             counted: true,
-            forge: Some(ForgeState::On { version: "go1.27.4", built: Some(Duration::from_millis(41_000)), only: None }),
+            forge: Some(ForgeState::On { version: "go1.27.5", built: Some(Duration::from_millis(41_000)), only: None }),
             notes: &[],
             wall: Duration::from_millis(2000),
         };
         let text = report.render(&stats);
         assert_eq!(
             text,
-            "forge go: mode forge: Go's compiler for go1.27.4 with Forge's code generation, built in 41.00 s\n\
+            "forge go: mode forge: Go's compiler for go1.27.5 with Forge's code generation, built in 41.00 s\n\
              forge go: mode forge: Go's build cache is the Forge store /s (scope local)\n\
              forge go: cache: not used by this command\n\
              forge go: codegen: 2 compiles with Forge's code generation, 2 with Go's alone (fallback helper failed: EOF 1, stock -race 1)\n\
@@ -3031,9 +3031,9 @@ mod tests {
              forge go: tools: compile 2 (0.40 s), asm 0, link 1 (0.20 s)\n\
              forge go: 2.00 s in all, 0.60 s of tool time\n"
         );
-        let report = Report { forge: Some(ForgeState::On { version: "go1.27.4", built: None, only: Some("the 2 hot functions of cpu.pprof") }), ..report };
+        let report = Report { forge: Some(ForgeState::On { version: "go1.27.5", built: None, only: Some("the 2 hot functions of cpu.pprof") }), ..report };
         let text = report.render(&Stats::default());
-        assert!(text.starts_with("forge go: mode forge: Go's compiler for go1.27.4 with Forge's code generation\n"), "{text}");
+        assert!(text.starts_with("forge go: mode forge: Go's compiler for go1.27.5 with Forge's code generation\n"), "{text}");
         assert!(text.contains("codegen: 0 compiles with Forge's code generation, 0 with Go's alone\n"), "{text}");
         assert!(text.contains("codegen: 0 functions matched a shape, 0 verified and emitted, 0 skipped as cold, 0 rejected\n"), "{text}");
         assert!(text.contains("codegen: for the 2 hot functions of cpu.pprof only\n"), "{text}");
@@ -3075,9 +3075,9 @@ mod tests {
         // The Go version a compile is for.
         for (args, version) in [
             (&["-p", "k", "-o", "x.a"][..], None),
-            (&["-p", "k", "-goversion", "go1.27.4", "-o", "x.a"], Some("go1.27.4")),
+            (&["-p", "k", "-goversion", "go1.27.5", "-o", "x.a"], Some("go1.27.5")),
             (&["-goversion=go1.28.0", "x.go"], Some("go1.28.0")),
-            (&["--goversion", "go1.27.4", "--goversion=go1.28rc1"], Some("go1.28rc1")),
+            (&["--goversion", "go1.27.5", "--goversion=go1.28rc1"], Some("go1.28rc1")),
             (&["goversion", "go1.28.0", "-goversions=x"], None),
         ] {
             assert_eq!(goversion(&strings(args)), version, "{args:?}");

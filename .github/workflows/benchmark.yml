@@ -507,7 +507,7 @@ jobs:
           chmod +x prebuilt/baseline/bin/forge prebuilt/head/bin/forge harness/bench/bench.py
           channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' harness/rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component rustc-dev,llvm-tools,rust-src
-          rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
+          rustup toolchain install 1.101.0 --profile minimal --component rustc-dev,llvm-tools,rust-src
 
       - name: Build ephemeral sandbox image (before running untrusted code)
         run: |
@@ -555,7 +555,7 @@ jobs:
             forge-sandbox-external \
             sh -c 'exec python3 /harness/bench/bench.py \
               --only laravel,freya \
-              --stable-toolchain 1.100.1 \
+              --stable-toolchain 1.101.0 \
               --require-stage2-pgo \
               --baseline-bin-dir /prebuilt/baseline \
               --head-bin-dir /prebuilt/head \
@@ -616,7 +616,7 @@ jobs:
           chmod +x prebuilt/baseline/bin/forge prebuilt/head/bin/forge harness/bench/bench.py
           channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' harness/rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component rustc-dev,llvm-tools,rust-src
-          rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
+          rustup toolchain install 1.101.0 --profile minimal --component rustc-dev,llvm-tools,rust-src
 
       - name: Build ephemeral Poquelin sandbox image (before running untrusted code)
         run: |
@@ -660,7 +660,7 @@ jobs:
             forge-sandbox-poquelin \
             sh -c 'exec python3 /harness/bench/bench.py \
               --only poquelin \
-              --stable-toolchain 1.100.1 \
+              --stable-toolchain 1.101.0 \
               --require-stage2-pgo \
               --baseline-bin-dir /prebuilt/baseline \
               --head-bin-dir /prebuilt/head \
@@ -811,7 +811,7 @@ jobs:
           chmod +x prebuilt/baseline/bin/forge prebuilt/head/bin/forge harness/bench/bench.py
           channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' harness/rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component rustc-dev,llvm-tools,rust-src
-          rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
+          rustup toolchain install 1.101.0 --profile minimal --component rustc-dev,llvm-tools,rust-src
 
       - name: Build ephemeral rust-apps sandbox image (before running untrusted code)
         run: |
@@ -855,7 +855,7 @@ jobs:
             forge-sandbox-rust-apps \
             sh -c 'exec python3 /harness/bench/bench.py \
               --only rust-apps \
-              --stable-toolchain 1.100.1 \
+              --stable-toolchain 1.101.0 \
               --require-stage2-pgo \
               --baseline-bin-dir /prebuilt/baseline \
               --head-bin-dir /prebuilt/head \

@@ -1173,7 +1173,6 @@ const OTHERS: &[Row] = &[
     Row("_mm_sha256msg1_epu32", "xxx", "sha", Llvm("sha256msg1", "444")),
     Row("_mm_sha256msg2_epu32", "xxx", "sha", Llvm("sha256msg2", "444")),
     Row("_mm_sha256rnds2_epu32", "xxxx", "sha", Llvm("sha256rnds2", "4444")),
-    // `sse2.pause` stands for nothing in the registry of the IR.
     Row("_mm_pause", "0", "sse", Asm("f390")),
     Row("__pause", "0", "sse", Asm("f390")),
     Row("__builtin_ia32_pause", "0", "sse", Asm("f390")),

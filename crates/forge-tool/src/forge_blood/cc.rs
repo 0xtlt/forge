@@ -821,7 +821,11 @@ fn level(flags: &[String], ir: &str) -> io::Result<(u8, OptSize)> {
             "-O3" => (3, OptSize::None),
             "-Os" => (2, OptSize::Size),
             "-Oz" => (2, OptSize::MinSize),
-            "-ffp-contract=off"
+            // Blood 0.0.26 fixes the directory in debug and coverage metadata.
+            // These exact flags stay in the object key and do not change the IR.
+            "-ffile-compilation-dir=."
+            | "-fdebug-compilation-dir=."
+            | "-ffp-contract=off"
             | "-Wno-override-module"
             | "-ffunction-sections"
             | "-fdata-sections"
@@ -1414,6 +1418,21 @@ define i64 @read_both() {
             state: None,
             lock: None,
             pgo: Pgo::Off,
+        }
+    }
+
+    #[test]
+    fn reproducible_compilation_directories_stay_in_the_object_key() {
+        let flags = ["-O3".into(), "-ffile-compilation-dir=.".into(), "-fdebug-compilation-dir=.".into()];
+        assert_eq!(level(&flags, "").unwrap(), (3, OptSize::None));
+        let cfg = config();
+        let key = cfg.key(&flags, "").unwrap();
+        for index in [1, 2] {
+            let mut changed = flags.to_vec();
+            changed[index].push_str("/other");
+            assert!(level(&changed, "").is_err());
+            changed.remove(index);
+            assert_ne!(key, cfg.key(&changed, "").unwrap());
         }
     }
 

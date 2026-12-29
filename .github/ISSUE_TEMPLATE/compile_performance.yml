@@ -88,7 +88,7 @@ body:
     attributes:
       label: Forge and rustc versions
       description: Output of `forge --version` and `rustc -V` (and `forge doctor` summary if relevant).
-      placeholder: forge 0.2.2 (abc1234), rustc 1.100.1
+      placeholder: forge 0.3.0 (abc1234), rustc 1.101.0
     validations:
       required: true
 

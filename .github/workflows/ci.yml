@@ -202,13 +202,32 @@ jobs:
       - name: Install Go for the Hub cgo matrix
         uses: actions/setup-go@v6
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: false
 
       - name: Install Zig for the native Hub interoperability matrix
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.1
+
+      - name: Install Blood for the macOS integration tests
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/blood.XXXXXXXX")
+          cd "$dir"
+          asset=blood-0.0.26-macos-arm64.tar.gz
+          curl --proto '=https' -fsSLO --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.26/$asset"
+          printf '%s  %s\n' d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 "$asset" | shasum -a 256 -c -
+          tar -xzf "$asset"
+          ./blood --version
+          echo "FORGE_BLOOD_BIN=$dir/blood" >> "$GITHUB_ENV"
+
+      - name: Report language toolchains
+        run: |
+          go version
+          zig version
+          clang --version
+          if command -v swiftc >/dev/null; then swiftc --version; fi
 
       - name: cargo test (forge-tool)
         run: scripts/ci/forge.sh test --locked -p forge-tool

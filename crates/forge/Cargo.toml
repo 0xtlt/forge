@@ -1,6 +1,6 @@
 [package]
 name = "forge"
-description = "Forge: a fast compiler backend for Rust (facade crate)"
+description = "Forge compiler facade for optimization, code generation and object emission"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

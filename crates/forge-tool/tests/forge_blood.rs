@@ -1,5 +1,5 @@
 //! Always exercise the driver boundary. The end-to-end cases use an
-//! installed Blood v0.0.25 or v0.0.19 (set FORGE_BLOOD_BIN to require it).
+//! installed Blood v0.0.26, v0.0.25 or v0.0.19 (set FORGE_BLOOD_BIN to require it).
 #![cfg(unix)]
 mod blood;
 mod common;
@@ -70,6 +70,8 @@ impl Scratch {
                 cmd.env_remove(k);
             }
         }
+        #[cfg(target_os = "macos")]
+        blood::use_xcode(&mut cmd);
         cmd.current_dir(self.0.join("work"))
             .env("HOME", self.0.join("home"))
             .env("XDG_CACHE_HOME", self.0.join("home/cache"))
@@ -1046,7 +1048,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
         let out = s
             .command(FORGE)
             .env("FORGE_BLOOD_BIN", &blood)
-            .args(["blood", "--forge-explain"])
+            .args(["blood", "--forge-mode=forge", "--forge-explain"])
             .args(args)
             .output()
             .unwrap();

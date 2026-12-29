@@ -12,6 +12,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -41,7 +42,7 @@ class Stage2BenchmarkTests(unittest.TestCase):
         for suite in stage2.DISPATCH_SUITES:
             expected = [self.nightly]
             if suite in ("all", "external", "rust-apps", "poquelin"):
-                expected.append("1.100.1")
+                expected.append("1.101.0")
             self.assertEqual(stage2.toolchains(stage2.LINUX, suite, self.nightly), expected)
         self.assertEqual(stage2.toolchains(stage2.MACOS, "all", self.nightly), [self.nightly])
         with self.assertRaises(ValueError):
@@ -50,6 +51,9 @@ class Stage2BenchmarkTests(unittest.TestCase):
             stage2.toolchains(stage2.LINUX, "core", "nightly")
         wf = (bench.ROOT / ".github/workflows/benchmark.yml").read_text(encoding="utf-8")
         self.assertNotIn("--build-only-to", wf)
+        for line in wf.splitlines():
+            if "--stable-toolchain " in line or "rustup toolchain install 1." in line:
+                self.assertIn(bench.DEFAULT_STABLE_TOOLCHAIN, line)
         self.assertEqual(wf.count("--require-stage2-pgo"), wf.count("--baseline-bin-dir") + 1)
 
     def test_resolve_pins_release_without_local_tags_and_deduplicates_checkouts(self) -> None:
@@ -133,6 +137,33 @@ echo "$TOOLCHAIN" > "$OUT_DIR/librustc_codegen_forge.so"
                 script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "gate"):
                     stage2.stage(root, sha, stage2.LINUX, tcs, root / "missing-gate")
+
+    def test_release_stages_primary_and_versioned_backends(self) -> None:
+        stable = bench.DEFAULT_STABLE_TOOLCHAIN
+        plugin = bench.plugin_filename(stage2.LINUX)
+        manifest = {
+            "git_sha": stage2.RELEASE_SHA, "version": stage2.RELEASE, "channel": "stable",
+            "target": stage2.LINUX, "rustc_toolchain": stable, "rustc_toolchains": [stable, self.nightly],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            archive = out / "release.tar.gz"
+            paths = ["bin/forge", f"backend/{stable}/{plugin}", f"backend/{self.nightly}/{plugin}"]
+            for path in paths:
+                (out / path).parent.mkdir(parents=True)
+            with tarfile.open(archive, "w:gz") as tar:
+                for name, data in [
+                    ("manifest.json", json.dumps(manifest).encode()), ("bin/forge", b"cli"),
+                    (f"backend/{plugin}", b"stable"), (paths[2], b"nightly"),
+                ]:
+                    info = tarfile.TarInfo(f"./{name}")
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            with patch.dict(stage2.ARCHIVE_SHA256, {stage2.LINUX: bench.sha256_file(archive)}):
+                stage2.unpack_release(archive, stage2.LINUX, out, paths)
+                self.assertEqual([(out / p).read_bytes() for p in paths], [b"cli", b"stable", b"nightly"])
+                with self.assertRaisesRegex(ValueError, "lacks"):
+                    stage2.unpack_release(archive, stage2.LINUX, out, [f"backend/1.99.1/{plugin}"])
 
     def test_release_digest_checked_before_unpacking(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -4814,14 +4845,14 @@ class RustAppsAndBunRemovalTests(unittest.TestCase):
             tp_src = tp_doc.read_text(encoding="utf-8")
             self.assertIn("#set page(height: auto", tp_src)
 
-            # Verify main() forwards pinned refs & stable toolchain 1.100.1 for rust-apps.
+            # Verify main() forwards pinned refs & stable toolchain 1.101.0 for rust-apps.
             fake_bin = root / "forge"
             fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
             fake_bundle = {
                 "dir": root,
-                "manifest": {"ref": "v0.2.0", "label": "v0.2.0", "git_sha": "abc1234567", "toolchains": ["1.100.1"]},
+                "manifest": {"ref": "v0.2.0", "label": "v0.2.0", "git_sha": "abc1234567", "toolchains": ["1.101.0"]},
                 "forge_bin": fake_bin,
-                "plugins": {"1.100.1": root / "plugin.so"},
+                "plugins": {"1.101.0": root / "plugin.so"},
             }
             clone_calls: list[dict] = []
             cargo_calls: list[dict] = []
@@ -4878,7 +4909,7 @@ class RustAppsAndBunRemovalTests(unittest.TestCase):
                 ],
             )
             self.assertEqual([c["suite_name"] for c in cargo_calls], ["ripgrep", "typst"])
-            self.assertEqual([c["toolchain"] for c in cargo_calls], ["1.100.1", "1.100.1"])
+            self.assertEqual([c["toolchain"] for c in cargo_calls], ["1.101.0", "1.101.0"])
             self.assertEqual([c["binary_name"] for c in cargo_calls], ["rg", "typst"])
             self.assertTrue(all(c["run_binary"] for c in cargo_calls))
             self.assertIn("--format", cargo_calls[1]["run_args"])

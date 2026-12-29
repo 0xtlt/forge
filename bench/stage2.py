@@ -80,9 +80,16 @@ def unpack_release(archive: Path, target: str, out: Path, paths: list[str]) -> N
         ):
             raise ValueError("incorrect Forge release manifest")
         for path in paths:
-            if path != "bin/forge" and Path(path).parent.name not in manifest["rustc_toolchains"]:
-                raise ValueError(f"{RELEASE} lacks {path}, choose a compatible source baseline_ref")
-            member = tar.getmember(f"./{path}")
+            source = Path(path)
+            if path != "bin/forge":
+                toolchain = source.parent.name
+                if toolchain not in manifest["rustc_toolchains"]:
+                    raise ValueError(f"{RELEASE} lacks {path}, choose a compatible source baseline_ref")
+                # The primary backend sits directly under backend/ in a release.
+                # Stage it under its exact toolchain like a source-built plugin.
+                if toolchain == manifest["rustc_toolchain"]:
+                    source = source.parent.parent / source.name
+            member = tar.getmember(f"./{source}")
             if not member.isfile():
                 raise ValueError(f"expected regular release file: {path}")
             with tar.extractfile(member) as src, (out / path).open("wb") as dst:

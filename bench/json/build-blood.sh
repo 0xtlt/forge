@@ -12,14 +12,14 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/cli" "$tmp/project"
 cp "$root"/blood/*.blood "$tmp/project/"
-release=https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
+release=https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
 if [ -n "${BLOOD_ARCHIVE:-}" ]; then
     cp "$BLOOD_ARCHIVE" "$tmp/blood.tar.gz"
 else
     curl -fsSL --retry 2 -o "$tmp/blood.tar.gz" "$release"
 fi
 cd "$tmp"
-digest=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+digest=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
 printf '%s  blood.tar.gz\n' "$digest" | sha256sum --check
 tar xzf blood.tar.gz -C cli
 export PATH="$tmp/cli:$PATH"

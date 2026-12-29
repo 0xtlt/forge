@@ -1,6 +1,6 @@
 [package]
 name = "forge-tool"
-description = "Cargo front-end and command-line tools for the Forge Rust compiler backend"
+description = "Cargo wrapper, language drivers and shared build cache for the Forge compiler"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

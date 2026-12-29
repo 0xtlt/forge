@@ -27,6 +27,11 @@
 //! forge timings [--html PATH] [-- ARGS]       # where a build's time goes
 //! forge docker init | build          # Dockerfile with cached dependency layers, compiled by Forge
 //! forge docker prepare | cook        # its two steps (recipe.json, then dependencies)
+//! forge hub build | check | run | test | clean [--forge-manifest PATH]  # standalone projects
+//! forge iface diff OLD NEW           # compare Hub contracts
+//! forge cc [--forge-mode=M] <args>    # C and Objective-C (Unix)
+//! forge c++ [--forge-mode=M] <args>   # C++ and Objective-C++ (Unix)
+//! forge swift [--forge-mode=M] <args> # Swift packages
 //! forge blood [--forge-mode=M] [--forge-explain] <blood args>  # Blood builds and runs, with Forge application objects
 //! forge go [--forge-mode=M] [--forge-explain] <go args>  # the go command, Forge's store as its cache (and code)
 //! forge swiftc [--forge-mode=M] [--forge-explain] <swiftc args>  # swiftc, with Forge's store, and its code when asked
@@ -153,7 +158,7 @@ struct Args {
 }
 
 fn usage_text() -> &'static str {
-    "forge: cargo, with the Forge backend and a shared build store\n\n\
+    "forge: compiler backend and shared build cache for Rust and other languages\n\n\
          usage:\n  forge build | run | test | check | install | doc | clippy ... [cargo args]\n\
          \x20     --llvm       compile with LLVM instead of the Forge backend\n\
          \x20     --unwind     compile the units without panic=abort with Forge too (the default\n\
@@ -173,7 +178,27 @@ fn usage_text() -> &'static str {
          \x20     --power auto|eco|max  how much of the machine to use (also FORGE_POWER): auto leaves up to\n\
          \x20                  4 cores free on AC, and is eco on battery: half the P-cores, low clocks\n\
          \x20 forge <any other cargo command>   (passed to cargo unchanged)\n\
-         \x20 forge std add [module] | warm [--release] [module]   add or cache JSON, YAML and TOML libraries\n\
+         \n\
+         \x20 Language drivers (forge help COMMAND for options):\n\
+         \x20 forge cc [options] <args>          C and Objective-C (.m on macOS), Unix\n\
+         \x20 forge c++ [options] <args>         C++ and Objective-C++ (.mm on macOS), Unix (alias: cxx)\n\
+         \x20 forge zig [options] <args>         Zig projects, executables, libraries and objects\n\
+         \x20 forge go [options] <args>          Go commands with a shared build cache\n\
+         \x20 forge swift [options] <args>       SwiftPM build, test and run\n\
+         \x20 forge swiftc [options] <args>      Swift compiler jobs\n\
+         \x20 forge blood [options] <args>       Blood packages and scripts\n\
+         \x20     --forge-mode=off|cache|forge    run the native tool, cache its output or use Forge code generation\n\
+         \x20     --forge-explain                 report how the build ran and which objects were reused\n\
+         \x20     Go and Swift default to cache. The other drivers default to Forge for supported inputs.\n\
+         \n\
+         \x20 Projects and libraries:\n\
+         \x20 forge hub build|check|run|test|clean [--forge-manifest PATH]   Forge Hub projects (forge.toml)\n\
+         \x20 forge iface diff OLD NEW           compare Hub interface contracts\n\
+         \x20 forge std add [json|yaml|toml]...  add Forge Std libraries to a Rust package\n\
+         \x20 forge std warm [--release] [json|yaml|toml]...   prebuild the selected libraries\n\
+         \x20     --allocator=forge|forge-hardened   opt in to Forge Alloc for eligible Rust and Hub builds\n\
+         \n\
+         \x20 Build tools:\n\
          \x20 forge watch [-x CMD]... [-s SHELL]... [-w PATH]... [-i GLOB]... [--debounce-ms N] [--clear]\n\
          \x20             [--postpone] [--once] [--poll] [--no-vcs-ignores] [-- ARGS]   run `forge CMD` (default: check) again\n\
          \x20                  when the sources change (forge watch --help)\n\
@@ -217,28 +242,6 @@ fn usage_text() -> &'static str {
          \x20                                    builds the project's binary without PATH)\n\
          \x20 forge timings [--release] [--html PATH] [--json] [--top N] [-- cargo build args]\n\
          \x20                                    build with per-crate timings: store hits, phases, critical path\n\
-         \x20 forge cc [--forge|--clang|--auto] [--explain] -- <C compiler args>   (Unix)\n\
-         \x20                                    the C compiler as build scripts get it: cached, or Forge's\n\
-         \x20 forge blood [--forge-mode=off|cache|forge] [--forge-explain] [--forge-frontend=BLOOD]\n\
-         \x20             [--forge-no-embed-ir] <blood arguments>\n\
-         \x20                                    Blood packages and scripts with Forge application objects\n\
-         \x20                                    (forge blood --forge-help for supported builds)\n\
-         \x20 forge go [--forge-mode=off|cache|forge] [--forge-explain] <go command and arguments>\n\
-         \x20                                    the go command, with Forge's store as Go's build cache\n\
-         \x20                                    (forge: and Forge's verified vector code for simple loops, arm64)\n\
-         \x20 forge swift [--forge-mode=off|cache|forge] [--forge-explain] [--forge-frontend=SWIFT]\n\
-         \x20             [--forge-no-embed-ir] <swift command and arguments>\n\
-         \x20                                    swift build, swift test and swift run with Forge's store for the\n\
-         \x20                                    modules of a release build (forge: and Forge's code for them, on\n\
-         \x20                                    macOS); other swift commands untouched\n\
-         \x20 forge swiftc [--forge-mode=off|cache|forge] [--forge-explain] [--forge-frontend=SWIFTC]\n\
-         \x20              [--forge-no-embed-ir] <swiftc arguments>\n\
-         \x20                                    swiftc with Forge's store for the objects of optimized builds\n\
-         \x20                                    (forge: and Forge's code for them, on macOS)\n\
-         \x20 forge zig [--forge-mode=off|cache|forge] [--forge-explain] [--forge-frontend=ZIG]\n\
-         \x20           [--forge-no-embed-ir] <zig command and arguments>\n\
-         \x20                                    zig build, build-obj, build-exe and build-lib with Forge's code and\n\
-         \x20                                    store for the objects (zig links); other zig commands untouched\n\
          \x20 forge docker init [--target musl|gnu|T] [--base scratch|distroless|alpine|debian] [--bin N]\n\
          \x20                  [--port P] [--llvm] [--output PATH] [--force]\n\
          \x20                                    multi-stage Dockerfile + .dockerignore, compiled in the image\n\
@@ -258,7 +261,7 @@ fn usage_text() -> &'static str {
          \x20 FORGE_CXX=off|cache|forge (the same for C++, with FORGE_CXX_CLANG=PATH),\n\
          \x20 FORGE_FRONTEND_CLANG=PATH (for both languages),\n\
          \x20 FORGE_GO=off|cache|forge (forge go: the go command alone, or with the store as Go's build cache, the default;\n\
-         \x20 forge: cache, and Go's compiler with Forge's code for simple loops on arm64), FORGE_GO_SCOPE=NAME (the trust\n\
+         \x20 forge: cache, and Go's compiler with Forge's code on arm64 and amd64), FORGE_GO_SCOPE=NAME (the trust\n\
          \x20 scope of Go's entries),\n\
          \x20 FORGE_BLOOD=off|cache|forge (Blood alone, with the store, or Forge code, the default),\n\
          \x20 FORGE_BLOOD_BIN=PATH (the blood compiler forge blood runs),\n\
@@ -982,10 +985,10 @@ fn prefixed_toolchain_reaches_dist_and_cross() {
     assert_eq!(dist_or_cross_args(&args(&["+", "dist"])), None);
 }
 
-/// Commands with local help. Blood reserves `--help` for its own driver.
+/// Commands with local help. Blood and Swift pass `--help` to the native driver.
 const FORGE_COMMANDS: &[&str] = &[
     "store", "worktree", "du", "dist", "cross", "setup", "doctor", "self-update", "audit", "unused", "outdated", "size",
-    "bloat", "timings", "watch", "docker", "std", "blood", "go", "swift", "swiftc", "zig",
+    "bloat", "timings", "watch", "docker", "std", "hub", "blood", "go", "swift", "swiftc", "zig",
     #[cfg(unix)]
     "cc",
     #[cfg(unix)]
@@ -1069,7 +1072,7 @@ fn help_for_forge_command(argv: &[String]) -> Option<Vec<String>> {
     let rest = split_leading_toolchain(argv).map_or(argv, |(_, _, rest)| rest);
     match rest {
         [help, cmd] if help == "help" && FORGE_COMMANDS.contains(&cmd.as_str()) => {
-            let option = if cmd == "blood" { "--forge-help" } else { "--help" };
+            let option = if matches!(cmd.as_str(), "blood" | "swift" | "swiftc") { "--forge-help" } else { "--help" };
             Some(vec![cmd.clone(), option.into()])
         }
         _ => None,
@@ -1210,10 +1213,10 @@ fn main() -> ExitCode {
     if std::env::var_os("__FORGE_WRAPPER").is_some() && wrapped_invocation(&argv) {
         return child_exit_code(wrapper::run(&argv));
     }
+    let argv = help_for_forge_command(&argv).unwrap_or(argv);
     if let Some(code) = hub::dispatch(&argv) {
         return child_exit_code(code);
     }
-    let argv = help_for_forge_command(&argv).unwrap_or(argv);
     if let Some((cmd, args)) = dist_or_cross_args(&argv) {
         return child_exit_code(match cmd {
             "dist" => dist::dist_cmd(&args),

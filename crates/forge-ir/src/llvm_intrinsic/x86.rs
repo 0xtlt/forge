@@ -2,7 +2,7 @@
 //! BMI.
 
 use super::{Call, Lowering, OperandTy, Ops, TestFlag};
-use crate::x86_intrinsic::{X86_INTRINSIC_PREFIX, X86IntrinsicKind, X86Req, lookup_x86_intrinsic};
+use crate::x86_intrinsic::{X86_ASM_PREFIX, X86_INTRINSIC_PREFIX, X86IntrinsicKind, X86Req, lookup_x86_intrinsic};
 use crate::{BinaryOp, FloatCC, Type, VecShape};
 
 const X: Type = Type::V128;
@@ -13,7 +13,7 @@ const Z: Type = Type::V512;
 /// these operand and result types. `imm` reads an operand that must be a
 /// constant.
 pub fn lookup(name: &str, args: &[OperandTy], ret: &[OperandTy], imm: &mut dyn FnMut(usize) -> Option<i64>) -> Option<Lowering> {
-    if matches!(name, "avx.vzeroupper" | "avx.vzeroall" | "sse2.pause") {
+    if matches!(name, "avx.vzeroupper" | "avx.vzeroall") {
         return Some(Lowering::Nothing);
     }
     if let Some(call) = lookup_call(name, args, ret, imm) {
@@ -36,6 +36,9 @@ type Row = (&'static str, &'static [Type], &'static [Type], Imm);
 
 /// [`lookup`] for the intrinsics that are one pseudo-op.
 pub fn lookup_call(name: &str, args: &[OperandTy], ret: &[OperandTy], imm: &mut dyn FnMut(usize) -> Option<i64>) -> Option<Call> {
+    if name == "sse2.pause" {
+        return (args.is_empty() && ret.is_empty()).then(|| Call::new(format!("{X86_ASM_PREFIX}f390"), &[], &[]));
+    }
     if let Some(call) = name.strip_prefix("avx512.").and_then(|rest| avx512_call(rest, args, ret, imm)) {
         return Some(call);
     }

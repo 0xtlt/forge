@@ -1,4 +1,4 @@
-//! What `forge blood` may keep between builds, against Blood v0.0.25 or v0.0.19
+//! What `forge blood` may keep between builds, against Blood v0.0.26, v0.0.25 or v0.0.19
 //! (set FORGE_BLOOD_BIN to require it). The package avoids Blood's strings
 //! and vectors, so that the same cases run on every host Forge has a
 //! backend for.
@@ -294,6 +294,8 @@ impl Scratch {
                 cmd.env_remove(key);
             }
         }
+        #[cfg(target_os = "macos")]
+        blood::use_xcode(&mut cmd);
         cmd.current_dir(self.0.join("work"))
             .env("HOME", self.0.join("home"))
             .env("XDG_CACHE_HOME", self.0.join("home/cache"))
@@ -485,6 +487,13 @@ fn files(dir: &Path) -> Vec<PathBuf> {
         .collect();
     found.sort();
     found
+}
+
+// Blood 0.0.26 can pin the installed standard store by digest alone.
+// Damage the actual pin in either layout, never the installed pack.
+fn backing(cursor: &Path) -> PathBuf {
+    let seal = cursor.join("backing.seal");
+    if seal.is_file() { seal } else { cursor.join("backing") }
 }
 
 /// Damages a file in place, keeping its length and its modification time.
@@ -740,9 +749,13 @@ fn a_database_blood_cannot_read_is_built_again_once() {
         s.build(&args).retained();
     }
 
-    // Blood only looks at this one for an edit.
-    empty(&state.join("db/k2-cache/build/cursor/backing"));
-    s.build(&args).retained();
+    // A digest-only seal is checked when opening the store. Older
+    // releases only read the backing pack on an edit.
+    let pin = backing(&state.join("db/k2-cache/build/cursor"));
+    empty(&pin);
+    if pin.ends_with("backing") {
+        s.build(&args).retained();
+    }
     edit(9);
     let next = s.build(&["run", "--release", "--", "10", "once"]);
     assert_eq!(next.count("Building again"), 1, "{}", next.said);
@@ -775,7 +788,16 @@ fn a_failure_is_not_taken_for_damage() {
         let bad = s.build(&args);
         assert_eq!(bad.out.status, stock.out.status, "{}", bad.said);
         assert_eq!(bad.count("Building again"), again, "{}", bad.said);
-        assert_eq!(bad.said.matches(&stock.said).count(), told, "{}", bad.said);
+        // Blood 0.0.26 can skip downstream binding on a warm parse
+        // error. The source diagnostic and the number of reports must match.
+        let diagnostic = |text: &str| {
+            text.replace(
+                "(1 unbound_name reference hidden; may be downstream)",
+                "(downstream binding skipped)",
+            )
+        };
+        let report = diagnostic(&stock.said);
+        assert_eq!(diagnostic(&bad.said).matches(&report).count(), told, "{}", bad.said);
         // The next has a database that is as the last build left it.
         let bad = s.build(&["run", "--release"]);
         assert_eq!(bad.out.status, stock.out.status, "{}", bad.said);
@@ -810,7 +832,8 @@ fn a_failure_is_not_taken_for_damage() {
     s.build(&["run", "--release"]).objects();
 
     // A program that fails has started.
-    fs::remove_file(cursor.join("backing")).unwrap();
+    let pin = backing(&cursor);
+    fs::remove_file(&pin).unwrap();
     for _ in 0..2 {
         let run = s.build(&["run", "--release", "--", "10", "once"]);
         run.objects();
@@ -818,6 +841,11 @@ fn a_failure_is_not_taken_for_damage() {
         assert_eq!(run.out.stdout, b"total=20\n[once]\n");
     }
     assert_eq!(head(), before);
+    // A missing seal still lets Blood parse the bad source. An invalid
+    // seal, like a missing pack, must fail before reaching the parser.
+    if pin.ends_with("backing.seal") {
+        fs::write(&pin, b"").unwrap();
+    }
     fails(1, 1);
 
     // Written again by someone, but not damaged.
@@ -864,7 +892,7 @@ fn an_error_after_an_interrupted_build_has_one_report() {
     }
 
     // Only another database helps here, and nobody doubts that one.
-    fs::remove_file(cursor.join("backing")).unwrap();
+    fs::remove_file(backing(&cursor)).unwrap();
     s.put("weigh.blood", &WEIGH.replace("* 1", "* 30"));
     let next = s.json(&JSON, 0, 1);
     let disk = if blood::read_only(&blood()) == Some("--frozen") {
@@ -933,7 +961,7 @@ fn a_database_set_aside_counts_for_the_limit() {
     for n in 2.. {
         assert!(n < 20, "builds end too soon");
         // Only another database helps here.
-        fs::remove_file(state.join("db/k2-cache/build/cursor/backing")).unwrap();
+        fs::remove_file(backing(&state.join("db/k2-cache/build/cursor"))).unwrap();
         s.put("weigh.blood", &WEIGH.replace("* 1", &format!("* {n}")));
         if s.stop(libc::SIGKILL, || aside.exists()) {
             break;
@@ -1062,7 +1090,7 @@ fn a_state_from_a_lower_layer_serves_like_any_other() {
     s.json(&JSON, 0, 0).retained();
 
     // Only another database helps here. The program starts once.
-    fs::remove_file(cursor.join("backing")).unwrap();
+    fs::remove_file(backing(&cursor)).unwrap();
     s.put("weigh.blood", &WEIGH.replace("* 1", "* 9"));
     s.layer();
     let next = s.build(&run);

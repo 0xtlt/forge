@@ -20,7 +20,7 @@ Suites:
 
 Key modes:
   - Local fast run : bench/bench.py --fast
-  - Prebuild stage : bench/bench.py --build-only-to <dir> --ref <ref> --extra-toolchains 1.100.1
+  - Prebuild stage : bench/bench.py --build-only-to <dir> --ref <ref> --extra-toolchains 1.101.0
   - Sharded CI run : bench/bench.py --only top500 --shard 1/10 --baseline-bin-dir ... --head-bin-dir ...
   - Merge & report : bench/bench.py --merge <glob_or_dir> --markdown summary.md --json combined.json
 """
@@ -101,7 +101,7 @@ KERNELS_EXPECTED_NAMES = (
     "av_sum_u8_widen_u32",
 )
 ALL_COMPARE_COMPILERS = ("cranelift", "blaze")
-DEFAULT_STABLE_TOOLCHAIN = "1.100.1"
+DEFAULT_STABLE_TOOLCHAIN = "1.101.0"
 DEFAULT_MAX_REGRESSION_PCT = 5.0
 DEFAULT_MAX_IR_REGRESSION_PCT = 2.0
 DEFAULT_ABS_NOISE_FLOOR_MS = 2.0
@@ -1847,7 +1847,7 @@ def build_forge_artifacts(
         os.chmod(dst_plugin, 0o644)
         plugins_map[tc_primary] = str(Path("backend") / tc_primary / plugin_name)
 
-        # Build additional toolchain plugins (e.g. 1.100.1).
+        # Build additional toolchain plugins (e.g. 1.101.0).
         for tc in all_tcs[1:]:
             extra_target = target_root / f"extra-{tc}"
             extra_env = clean_base_env(
@@ -9172,7 +9172,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--head-bin-dir", default="", help="Prebuilt head Forge artifacts directory")
     ap.add_argument("--require-stage2-pgo", action="store_true", help="Verify CI builds before measuring or merging")
     ap.add_argument("--build-only-to", default="", help="Build forge CLI + plugins into directory and write manifest.json, then exit")
-    ap.add_argument("--extra-toolchains", default="", help="Comma-separated extra toolchains to build plugins for (e.g. 1.100.1)")
+    ap.add_argument("--extra-toolchains", default="", help="Comma-separated extra toolchains to build plugins for (e.g. 1.101.0)")
     ap.add_argument("--toolchain", default="", help="Primary toolchain (default: parsed from rust-toolchain.toml)")
     ap.add_argument("--stable-toolchain", default=DEFAULT_STABLE_TOOLCHAIN, help=f"Stable toolchain for laravel/laravel-rust/freya/ripgrep/typst/poquelin (default: {DEFAULT_STABLE_TOOLCHAIN})")
     ap.add_argument("--compare", default="", help="Optional comma-separated informational comparison compilers: cranelift,blaze")

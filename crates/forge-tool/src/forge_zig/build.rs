@@ -863,7 +863,9 @@ impl Unit {
         }
         let mut inputs = said.iter().rev().filter(|(tag, _)| *tag == Tag::FileSystemInputs as u32);
         let files = inputs.next().map(|(_, body)| body.to_vec()).unwrap_or_default();
-        if compiles_the_build(&self.ir) && (inputs.next().is_some() || !matches!(said.first(), Some((0, b"0.17.1")))) {
+        if compiles_the_build(&self.ir)
+            && (inputs.next().is_some() || !matches!(said.first(), Some((0, b"0.17.0" | b"0.17.1"))))
+        {
             return Err(Stop::Zig("unexpected configuration protocol".into()));
         }
         let text = fs::read_to_string(&ir).map_err(|e| Stop::Zig(format!("the LLVM IR: {e}")))?;
@@ -1065,7 +1067,7 @@ fn configuration_answer(answer: &[u8], sources: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let parts = messages(answer)?;
-    let [(0, b"0.17.1"), (13, [_]), (6, linked), (2, _), (1, _)] = parts.as_slice() else { return None };
+    let [(0, b"0.17.0" | b"0.17.1"), (13, [_]), (6, linked), (2, _), (1, _)] = parts.as_slice() else { return None };
     if linked.is_empty() {
         return None;
     }
@@ -1226,6 +1228,7 @@ mod tests {
     #[test]
     fn each_zig_has_its_way_to_build() {
         assert_eq!(Way::of("0.16.0"), Some(Way::Runner));
+        assert_eq!(Way::of("0.17.0"), Some(Way::Maker));
         assert_eq!(Way::of("0.17.1"), Some(Way::Maker));
         assert_eq!((Way::of("0.15.2"), Way::of("0.18.0")), (None, None));
 
@@ -1271,12 +1274,19 @@ mod tests {
         let message = |tag: u32, body: &[u8]| [&tag.to_le_bytes()[..], &(body.len() as u32).to_le_bytes(), body].concat();
         let linked = b"\x03forge/build.o";
         let sources = b"\x05build.zig\0\x05settings.zig\0\x01/dir/\xff";
-        let answer = [message(0, b"0.17.1"), message(13, &[0x4c]), message(6, linked), message(2, &[0; 17]), message(1, &[0; 8])].concat();
-        let updated = configuration_answer(&answer, sources).unwrap();
-        let mut expected = messages(&answer).unwrap();
+        let reply = |version: &[u8]| {
+            [message(0, version), message(13, &[0x4c]), message(6, linked), message(2, &[0; 17]), message(1, &[0; 8])].concat()
+        };
         let both = [&sources[..], &[0], &linked[..]].concat();
-        expected[2].1 = &both;
-        assert_eq!(messages(&updated).unwrap(), expected);
+        for version in [b"0.17.0", b"0.17.1"] {
+            let answer = reply(version);
+            let updated = configuration_answer(&answer, sources).unwrap();
+            let mut expected = messages(&answer).unwrap();
+            expected[2].1 = &both;
+            assert_eq!(messages(&updated).unwrap(), expected);
+        }
+        assert!(configuration_answer(&reply(b"0.18.0"), sources).is_none());
+        let answer = reply(b"0.17.1");
         for bad in [b"".as_slice(), b"\x05", b"\x03tmp.zig", b"\x05build.zig\0\x06unknown", b"\x05build.zig\0"] {
             assert!(configuration_answer(&answer, bad).is_none());
         }

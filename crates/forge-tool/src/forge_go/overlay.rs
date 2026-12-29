@@ -200,7 +200,7 @@ impl GoEnv {
     }
 }
 
-/// The minor version of a Go release: 27 for `go1.27.4` or `go1.27rc1`.
+/// The minor version of a Go release: 27 for `go1.27.5` or `go1.27rc1`.
 fn minor(version: &str) -> Option<u32> {
     let rest = version.strip_prefix("go1.")?;
     let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
@@ -692,13 +692,14 @@ mod tests {
     #[test]
     fn the_go_release_decides() {
         assert_eq!(minor("go1.27.4"), Some(27));
+        assert_eq!(minor("go1.27.5"), Some(27));
         assert_eq!(minor("go1.24rc1"), Some(24));
         assert_eq!(minor("go1.24"), Some(24));
         assert_eq!(minor("devel go1.28-abc"), None);
         assert_eq!(minor("go1.27.4 X:nocoverageredesign"), None);
         assert_eq!(minor("go2"), None);
         let root = if cfg!(windows) { "C:/go" } else { "/go" };
-        let json = r#"{"GOROOT":"/go","GOVERSION":"go1.27.4","GOOS":"darwin","GOARCH":"arm64","GOHOSTOS":"darwin","GOHOSTARCH":"arm64","GOEXPERIMENT":""}"#
+        let json = r#"{"GOROOT":"/go","GOVERSION":"go1.27.5","GOOS":"darwin","GOARCH":"arm64","GOHOSTOS":"darwin","GOHOSTARCH":"arm64","GOEXPERIMENT":""}"#
             .replace("/go", root);
         let env = GoEnv::parse(json.as_bytes()).unwrap();
         assert_eq!(env.unsupported(), None);
@@ -714,7 +715,7 @@ mod tests {
         assert_eq!(amd64.unsupported(), None);
         assert!(with(&|e| e.goos = "windows".into()).contains("GOOS=windows"));
         assert!(with(&|e| e.experiment = "fieldtrack".into()).contains("GOEXPERIMENT=fieldtrack"));
-        assert!(GoEnv::parse(br#"{"GOVERSION":"go1.27.4"}"#).is_err());
+        assert!(GoEnv::parse(br#"{"GOVERSION":"go1.27.5"}"#).is_err());
     }
 
     #[test]

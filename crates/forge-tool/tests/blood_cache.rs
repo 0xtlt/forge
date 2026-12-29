@@ -43,6 +43,8 @@ impl Package {
                 cmd.env_remove(key);
             }
         }
+        #[cfg(target_os = "macos")]
+        blood::use_xcode(&mut cmd);
         cmd.current_dir(self.0.join("work"))
             .env("HOME", &self.0)
             .env("FORGE_HOME", self.0.join("home"))

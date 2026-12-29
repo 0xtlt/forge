@@ -618,6 +618,27 @@ fn stale_guard_fails_even_without_calls() {
     }
 }
 #[test]
+fn explicit_hub_commands_use_the_same_plan_and_never_fall_through_to_cargo() {
+    let p = Project::pair("c", "c");
+    let plan = p.ok(&["build", "--plan"]).stdout;
+    assert_eq!(p.ok(&["hub", "build", "--plan"]).stdout, plan);
+    p.fail(&["hub", "build", "--manifest-path=Cargo.toml"], "cannot combine");
+    p.fail(&["hub", "install"], "unknown command");
+    p.fail(&["hub", "clean", "--plan"], "does not support --plan");
+    fs::rename(p.0.join("forge.toml"), p.0.join("project.toml")).unwrap();
+    p.fail(&["hub", "build", "--plan"], "forge.toml");
+    for args in [
+        &["hub", "build", "--plan", "--forge-manifest", "project.toml"][..],
+        &["hub", "--forge-manifest=project.toml", "build", "--plan"],
+    ] {
+        assert_eq!(p.ok(args).stdout, plan);
+    }
+    assert!(!p.0.join("target").exists());
+    let run = p.ok(&["hub", "run", "--forge-manifest", "project.toml", "--", "--help"]);
+    assert_eq!(text(&run.stdout).trim(), "21");
+}
+
+#[test]
 fn activation_plan_and_diff() {
     let p = Project::pair("c", "c");
     let explicit = p.0.join("explicit.toml");

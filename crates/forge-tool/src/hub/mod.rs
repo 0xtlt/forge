@@ -48,7 +48,41 @@ fn diff(args: &[String]) -> Result<i32> {
     Ok(i32::from(changes.iter().any(|c| c.starts_with("breaking"))))
 }
 
+const HELP: &str = "usage: forge hub build|check|run|test|clean [options] [-- program arguments]
+
+Forge Hub builds standalone projects described by forge.toml in the current
+directory. With a local [hub] table the same commands work without `hub`.
+Blood packages build as standalone executables.
+
+  --forge-manifest PATH    select another Hub manifest
+  --target NAME            select one target (alias: --bin)
+  --all-targets            select every target
+  --release                use the release profile
+  --plan                   show the graph and interface hashes without compiling
+  -j N, --jobs N           limit parallel jobs
+  --explain-misses         report build and cache decisions
+  --no-store               bypass the shared store
+  --go-mode MODE           cache or forge for Go packages
+  --no-lto                 skip link-time optimization
+  --require-inline A=B     require a direct call to be inlined in a release link
+  --allocator POLICY       system (default), forge or forge-hardened
+
+Use `forge iface diff OLD NEW` to compare interface contracts.";
+
 pub fn dispatch(args: &[String]) -> Option<i32> {
+    if let [cmd, rest @ ..] = args
+        && cmd == "hub"
+    {
+        if rest.is_empty() || matches!(rest, [flag] if matches!(flag.as_str(), "-h" | "--help" | "help")) {
+            println!("{HELP}");
+            return Some(0);
+        }
+        return dispatch_command(rest, true);
+    }
+    dispatch_command(args, false)
+}
+
+fn dispatch_command(args: &[String], hub: bool) -> Option<i32> {
     // Accept the manifest selector on either side of the command.
     if args
         .first()
@@ -64,11 +98,11 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         }
         let mut reordered = args.to_vec();
         reordered[..=at].rotate_right(1);
-        return dispatch(&reordered);
+        return dispatch_command(&reordered, hub);
     }
     let (cmd, args) = args.split_first()?;
     let result = match cmd.as_str() {
-        "iface" => diff(args),
+        "iface" if !hub => diff(args),
         "check" | "build" | "run" | "test" | "clean" => {
             let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
             let (flags, rest) = args.split_at(split);
@@ -77,12 +111,16 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                     .iter()
                     .any(|f| f == key || f.split_once('=').is_some_and(|(k, _)| k == key))
             };
-            let explicit = has("--forge-manifest");
+            let explicit = hub || has("--forge-manifest");
+            if hub && flags.iter().any(|f| matches!(f.as_str(), "--help" | "-h")) {
+                println!("{HELP}");
+                return Some(0);
+            }
             if has("--manifest-path") {
                 if !explicit {
                     return None;
                 }
-                Err("cannot combine --forge-manifest and --manifest-path".into())
+                Err("cannot combine Forge Hub and --manifest-path".into())
             } else {
                 if !explicit {
                     let text = fs::read_to_string("forge.toml").ok()?;
@@ -97,6 +135,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                 run(cmd, flags, rest.get(1..).unwrap_or_default())
             }
         }
+        _ if hub => Err(format!("unknown command {cmd:?}. See `forge hub --help`").into()),
         _ => return None,
     };
     Some(result.unwrap_or_else(|e| {
@@ -191,6 +230,9 @@ fn run(cmd: &str, flags: &[String], args: &[String]) -> Result<i32> {
         return Err("invalid [hub] package or schema".into());
     }
     if cmd == "clean" {
+        if opt.plan {
+            return Err("clean does not support --plan".into());
+        }
         return clean(&output, &path);
     }
     let targets = if all {

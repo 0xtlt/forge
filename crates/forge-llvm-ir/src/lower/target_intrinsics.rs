@@ -69,6 +69,21 @@ impl<'a> Fx<'_, '_, 'a> {
     /// if it returns nothing.
     pub(super) fn target_intrinsic(&mut self, name: &str, ret_ty: &Type<'a>, args: &[CallArg<'a>]) -> LResult<Option<LV>> {
         let unknown = || unsupported(ReasonKind::Intrinsic, name);
+        // Blood 0.0.26 uses ISB SY in its spin loops. Keep this instruction
+        // impure, including when inlining a function with no other effects.
+        if name == "llvm.aarch64.isb" {
+            if self.cx.target.arch == Arch::AArch64
+                && ret_ty.is_void()
+                && let [arg] = args
+                && arg.ty == Type::Int(32)
+                && self.immediate(arg) == Some(15)
+            {
+                let symbol = format!("{}d5033fdf__", forge_ir::a64_intrinsic::A64_ASM_PREFIX);
+                self.pseudo_call(&symbol, &[], &[]);
+                return Ok(None);
+            }
+            return unknown();
+        }
         let mut params = Vec::with_capacity(args.len());
         for a in args {
             match operand_ty(scalar_of(&a.ty)?) {
