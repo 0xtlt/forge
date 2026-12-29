@@ -2049,7 +2049,7 @@ fn gos_checks_of_instructions_refuse_what_go_must_not_run() {
     if !official_go(&s) {
         return;
     }
-    let checks = include_str!("../src/forge_go/overlay/ssa_check.go");
+    let checks = include_str!("../src/forge_go/overlay/ssa_check.go").replace("\r\n", "\n");
     fs::create_dir_all(s.path("m")).unwrap();
     fs::write(s.path("m/go.mod"), "module example.com/bytesok\n\ngo 1.24\n").unwrap();
     fs::write(s.path("m/main.go"), include_str!("go_codegen/bytesok.go")).unwrap();

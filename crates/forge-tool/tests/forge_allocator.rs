@@ -32,28 +32,11 @@ fn test_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn find_plugin() -> PathBuf {
-    if let Some(p) = std::env::var_os("FORGE_BACKEND") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return p;
-        }
-    }
-    let plugin_name = if cfg!(target_os = "macos") {
-        "librustc_codegen_forge.dylib"
-    } else {
-        "librustc_codegen_forge.so"
-    };
-    let exe_dir = Path::new(FORGE).parent().unwrap();
-    // In `cargo test`, the test binary lives in `target/<profile>/deps/`,
-    // while `FORGE` (`CARGO_BIN_EXE_forge`) lives in `target/<profile>/`.
-    for dir in [exe_dir, exe_dir.parent().unwrap_or(exe_dir)] {
-        let cand = dir.join(plugin_name);
-        if cand.is_file() {
-            return cand;
-        }
-    }
-    panic!("cannot find `{plugin_name}` next to {FORGE}");
+// The release backend is built and supplied by the end-to-end job.
+fn backend() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os("FORGE_BACKEND")?);
+    assert!(path.is_file(), "missing FORGE_BACKEND at {}", path.display());
+    Some(path)
 }
 
 fn toolchain_rustc() -> PathBuf {
@@ -152,6 +135,7 @@ fn assert_ok(out: &Output, ctx: &str) {
 
 #[test]
 fn system_forge_system_toggling_preserves_neutral_rlib_and_switches_binary() {
+    let Some(plugin) = backend() else { return };
     let dir = test_dir("toggle");
     let forge_home = dir.join("forge_home");
     let store_dir = dir.join("store");
@@ -208,7 +192,6 @@ fn main() {
     )
     .unwrap();
 
-    let plugin = find_plugin();
     let bin_path = ws.join("target/release/app");
 
     // 1. Build with --allocator=system (with FORGE_FAST_NOOP=1 active).
@@ -389,6 +372,7 @@ fn main() {
 #[cfg(target_os = "linux")]
 #[test]
 fn forge_global_allocator_links_and_runs_with_initial_exec_tls() {
+    let Some(plugin) = backend() else { return };
     let dir = test_dir("global-tls");
     let abi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../forge-allocator-abi");
     fs::create_dir(dir.join("src")).unwrap();
@@ -425,10 +409,11 @@ fn main() {
     )
     .unwrap();
     let out = Command::new(env!("CARGO"))
+        .env("RUSTC", toolchain_rustc())
         .current_dir(&dir)
         .args(["run", "--release", "--offline"])
         .env("CARGO_TARGET_DIR", dir.join("target"))
-        .env("CARGO_ENCODED_RUSTFLAGS", format!("-Zcodegen-backend={}", find_plugin().display()))
+        .env("CARGO_ENCODED_RUSTFLAGS", format!("-Zcodegen-backend={}", plugin.display()))
         .env_remove("FORGE_ALLOCATOR")
         .output()
         .unwrap();
@@ -438,12 +423,12 @@ fn main() {
 
 #[test]
 fn custom_global_allocator_direct_and_transitive_are_refused() {
+    let Some(plugin) = backend() else { return };
     let dir = test_dir("custom-global-alloc");
     let forge_home = dir.join("forge_home");
     let store_dir = dir.join("store");
     fs::create_dir_all(&forge_home).unwrap();
     fs::create_dir_all(&store_dir).unwrap();
-    let plugin = find_plugin();
 
     // Case A: Direct #[global_allocator].
     let direct = dir.join("direct");
@@ -595,12 +580,12 @@ pub fn touch() -> usize {
 
 #[test]
 fn end_to_end_runtime_stress_unwind_and_abort() {
+    let Some(plugin) = backend() else { return };
     let dir = test_dir("runtime-stress");
     let forge_home = dir.join("forge_home");
     let store_dir = dir.join("store");
     fs::create_dir_all(&forge_home).unwrap();
     fs::create_dir_all(&store_dir).unwrap();
-    let plugin = find_plugin();
 
     let proj = dir.join("stress_app");
     fs::create_dir_all(proj.join("src")).unwrap();
@@ -777,12 +762,12 @@ fn main() {
 
 #[test]
 fn static_size_class_lowering_and_kill_switches_e2e() {
+    let Some(plugin) = backend() else { return };
     let dir = test_dir("static-class");
     let forge_home = dir.join("forge_home");
     let store_dir = dir.join("store");
     fs::create_dir_all(&forge_home).unwrap();
     fs::create_dir_all(&store_dir).unwrap();
-    let plugin = find_plugin();
 
     let proj = dir.join("class_app");
     fs::create_dir_all(proj.join("src")).unwrap();
@@ -1092,12 +1077,12 @@ pub static WRONG_LAYOUT_SENTINEL: u8 = 0;
 
 #[test]
 fn mismatched_layout_archive_is_rejected_at_verification_and_link_time() {
+    let Some(plugin) = backend() else { return };
     let dir = test_dir("b1-layout-sentinel");
     let forge_home = dir.join("forge_home");
     let store_dir = dir.join("store");
     fs::create_dir_all(&forge_home).unwrap();
     fs::create_dir_all(&store_dir).unwrap();
-    let plugin = find_plugin();
 
     let bad_dir = dir.join("bad_archive");
     fs::create_dir_all(&bad_dir).unwrap();
@@ -1170,6 +1155,7 @@ fn mismatched_layout_archive_is_rejected_at_verification_and_link_time() {
 
 #[test]
 fn standalone_incremental_refuses_forge_and_auto_resolves_to_system() {
+    let Some(plugin) = backend() else { return };
     let dir = test_dir("b2-standalone-incr-auto");
     let forge_home = dir.join("forge_home");
     let store_dir = dir.join("store");
@@ -1177,7 +1163,6 @@ fn standalone_incremental_refuses_forge_and_auto_resolves_to_system() {
     fs::create_dir_all(&forge_home).unwrap();
     fs::create_dir_all(&store_dir).unwrap();
     fs::create_dir_all(&incr_dir).unwrap();
-    let plugin = find_plugin();
 
     let src = dir.join("prog.rs");
     fs::write(
@@ -1266,6 +1251,7 @@ fn standalone_incremental_refuses_forge_and_auto_resolves_to_system() {
 
 #[test]
 fn user_cargo_config_and_rustflags_do_not_poison_cached_archive() {
+    let Some(plugin) = backend() else { return };
     let dir = test_dir("b3-cache-isolation");
     let forge_home_clean = dir.join("forge_home_clean");
     let forge_home_poison = dir.join("forge_home_poison");
@@ -1274,7 +1260,6 @@ fn user_cargo_config_and_rustflags_do_not_poison_cached_archive() {
     for d in [&forge_home_clean, &forge_home_poison, &store_clean, &store_poison] {
         fs::create_dir_all(d).unwrap();
     }
-    let plugin = find_plugin();
 
     let make_proj = |name: &str| {
         let proj = dir.join(name);
@@ -1341,6 +1326,7 @@ fn user_cargo_config_and_rustflags_do_not_poison_cached_archive() {
 
 #[test]
 fn dev_dylib_with_allocator_forge_skips_dylib_and_uses_static_std() {
+    let Some(plugin) = backend() else { return };
     let dir = test_dir("b4-dev-dylib-alloc");
     let forge_home = dir.join("forge_home");
     let store_dir = dir.join("store");
@@ -1377,7 +1363,6 @@ fn dev_dylib_with_allocator_forge_skips_dylib_and_uses_static_std() {
     )
     .unwrap();
 
-    let plugin = find_plugin();
     let linked_libs = |bin: &Path| -> String {
         let out = if cfg!(target_os = "macos") {
             Command::new("otool").arg("-L").arg(bin).output().unwrap()
@@ -1448,12 +1433,12 @@ fn dev_dylib_with_allocator_forge_skips_dylib_and_uses_static_std() {
 
 #[test]
 fn fast_noop_seal_invalidates_when_override_archive_replaced_in_place() {
+    let Some(plugin) = backend() else { return };
     let dir = test_dir("fast-noop-override-replace");
     let forge_home = dir.join("forge_home");
     let store_dir = dir.join("store");
     fs::create_dir_all(&forge_home).unwrap();
     fs::create_dir_all(&store_dir).unwrap();
-    let plugin = find_plugin();
 
     let proj = dir.join("seal_app");
     fs::create_dir_all(proj.join("src")).unwrap();
@@ -1589,6 +1574,7 @@ fn fast_noop_seal_invalidates_when_override_archive_replaced_in_place() {
 
 #[test]
 fn forge_hardened_profile_e2e_sentinel_cache_isolation_and_runtime_checks() {
+    let Some(plugin) = backend() else { return };
     let dir = test_dir("hardened-e2e");
     let forge_home = dir.join("forge_home");
     let store_dir = dir.join("store");
@@ -1598,7 +1584,6 @@ fn forge_hardened_profile_e2e_sentinel_cache_isolation_and_runtime_checks() {
     fs::create_dir_all(&store_dir).unwrap();
     fs::create_dir_all(&trace_fast).unwrap();
     fs::create_dir_all(&trace_hardened).unwrap();
-    let plugin = find_plugin();
 
     let ws = dir.join("ws");
     fs::create_dir_all(ws.join("neutral_lib/src")).unwrap();

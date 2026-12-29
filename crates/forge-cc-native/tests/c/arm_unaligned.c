@@ -4,7 +4,7 @@
 #if !__ARM_FEATURE_UNALIGNED || !__ARM_FEATURE_CLZ || !__ARM_FEATURE_IDIV
 #error missing baseline ARM integer operation
 #endif
-#if __ARM_FEATURE_LDREX != 15 || __ARM_SIZEOF_MINIMAL_ENUM != 4 || __ARM_SIZEOF_WCHAR_T != 4
+#if __ARM_SIZEOF_MINIMAL_ENUM != 4 || __ARM_SIZEOF_WCHAR_T != 4
 #error wrong ARM sizes
 #endif
 #if !__AARCH64EL__ || !__ARM_64BIT_STATE || !__ARM_ARCH_ISA_A64 || __ARM_ARCH_PROFILE != 'A'

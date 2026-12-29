@@ -1236,10 +1236,11 @@ impl<'a> Writer<'a> {
 mod tests {
     use super::super::codegen::answer;
     use super::super::profile::Selection;
+    use std::sync::LazyLock;
 
     /// Requests go1.27.4's compiler made for functions of
     /// `tests/go_codegen/lanes.go`.
-    const REQUESTS: &str = include_str!("requests.txt");
+    static REQUESTS: LazyLock<String> = LazyLock::new(|| include_str!("requests.txt").replace("\r\n", "\n"));
 
     /// The request for `name` on `arch`: `arm64`, or `amd64` and its level. It
     /// is for a kernel only, so that the answer says why there is none.

@@ -2624,7 +2624,8 @@ target triple = "aarch64-unknown-linux-gnu"
         let temp = PrivateDir::new("swift-resources").unwrap();
         let cwd = temp.path().canonicalize().unwrap();
         fs::write(cwd.join("main.swift"), "import Runtime").unwrap();
-        let p = plan("-target x86_64-unknown-linux-gnu -resource-dir sysroot/lib/swift -c -O main.swift").unwrap();
+        let mut p = plan("-target x86_64-unknown-linux-gnu -resource-dir sysroot/lib/swift -c -O main.swift").unwrap();
+        p.host.clear();
         let input = || files_of(&p, &cwd);
         let empty = input().unwrap();
         let resources = cwd.join("sysroot/lib/swift");
@@ -2749,7 +2750,8 @@ target triple = "aarch64-unknown-linux-gnu"
     fn native_cxx_inputs_include_search_order_changes_and_reject_unknown_files() {
         let temp = PrivateDir::new("swift-cxx-test").unwrap();
         let cwd = temp.path().canonicalize().unwrap();
-        let p = plan("-I first -cxx-interoperability-mode=default -Isecond -O main.swift").unwrap();
+        let mut p = plan("-I first -cxx-interoperability-mode=default -Isecond -O main.swift").unwrap();
+        p.host.clear();
         assert_eq!(p.includes, ["first", "second"]);
         assert!(p.no_store.is_none() && p.no_forge.is_some());
         fs::write(cwd.join("main.swift"), "import Number").unwrap();

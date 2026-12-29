@@ -1695,7 +1695,7 @@ fn real_pgo_counters_match_and_change_the_cache_key() {
     // become an unprofiled cache entry when functions no longer match.
     s.put(
         "math.blood",
-        &MATH.replace("    total\n", "    if n > 10 { 0 } else { total }\n"),
+        &MATH.replace("\r\n", "\n").replace("    total\n", "    if n > 10 { 0 } else { total }\n"),
     );
     let stale = use_profile();
     assert!(

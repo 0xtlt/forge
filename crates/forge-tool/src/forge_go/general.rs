@@ -2497,12 +2497,13 @@ mod tests {
     use super::super::codegen::{Request, answer};
     use super::super::profile::Selection;
     use super::{Cut, begin};
+    use std::sync::LazyLock;
 
     /// What Go's compiler asks about functions of `go_codegen/whole.go`, for
     /// each architecture.
-    const REQUESTS: &str = include_str!("wholes.txt");
+    static REQUESTS: LazyLock<String> = LazyLock::new(|| include_str!("wholes.txt").replace("\r\n", "\n"));
     /// The same for functions of `go_codegen/calls.go`.
-    const CALLS: &str = include_str!("calls.txt");
+    static CALLS: LazyLock<String> = LazyLock::new(|| include_str!("calls.txt").replace("\r\n", "\n"));
 
     fn request(name: &str, arch: &str) -> &'static str {
         let is = |r: &&str| ["w", "c"].iter().any(|package| r.contains(&format!("\nfunc {package}.{name}\n"))) && r.contains(&format!("\ngoarch {arch} "));

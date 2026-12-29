@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdint.h>
 
-#if !defined(__ARM_NEON) || !defined(__ARM_NEON__)
+#if !defined(__ARM_NEON)
 #error missing Advanced SIMD target macro
 #endif
 

@@ -148,7 +148,9 @@ static int ignored(void) {
 /* Other spellings of the arguments. */
 struct Widest { char byte; } __attribute__((aligned(__BIGGEST_ALIGNMENT__)));
 struct Default { char byte; } __attribute__((aligned()));
-__attribute__((visibility(("hidden")))) int spelled = sizeof(struct Widest) * 100 + sizeof(struct Default);
+/* GCC's maximum depends on the enabled vector extensions. */
+_Static_assert(sizeof(struct Widest) == __BIGGEST_ALIGNMENT__, "explicit alignment");
+__attribute__((visibility(("hidden")))) int spelled = sizeof(struct Default);
 
 int main(void) {
     unions();

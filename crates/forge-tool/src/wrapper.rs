@@ -1316,6 +1316,7 @@ impl<'a> Invocation<'a> {
     /// as the first edit that restores it.
     fn share_lto_generics(&self, has_bin_name: bool, cargo_incr_dir: Option<&Path>) -> bool {
         if self.effective_target() != "x86_64-unknown-linux-gnu"
+            || !self.can_defer_native_code()
             || self.panic_abort
             || self.is_test
             || cargo_incr_dir.is_some()
@@ -1439,7 +1440,12 @@ impl<'a> Invocation<'a> {
 
     /// [`Invocation::deferred_side`], given `FORGE_LTO` and `FORGE_LAZY_LIBS`.
     fn deferred_side_with(&self, lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
-        (self.target.is_some() || self.panic_abort || self.per_unit_dirs()) && defers_native_code(lto, lazy_libs)
+        self.can_defer_native_code() && defers_native_code(lto, lazy_libs)
+    }
+
+    /// Whether Cargo separates this unit from host links or lets us detect them.
+    fn can_defer_native_code(&self) -> bool {
+        self.target.is_some() || self.panic_abort || self.per_unit_dirs()
     }
 
     /// Cargo's layout with one output directory per unit
@@ -12094,10 +12100,10 @@ fn run_unit(
     }
     let has_bin_name = std::env::var_os("CARGO_BIN_NAME").is_some();
     // Include both flags in K1, before the untracked diagnostic flags.
-    // Only the nightly Forge target side runs this pipeline. A deferred
-    // dependency carries shared bodies in its whole-program module.
+    // Eager and deferred libraries feed the same whole-program optimizer.
+    // FORGE_LAZY_LIBS must not change the MIR or its shared instantiations.
     if uses_forge && !sysroot && !clippy && ctx.rustc_nightly && !rustc_bootstrap_disabled()
-        && inv.target_code(ctx) && inv.share_lto_generics(has_bin_name, cargo_incr_dir) && inv.deferred_side()
+        && inv.target_code(ctx) && inv.share_lto_generics(has_bin_name, cargo_incr_dir)
         && !inv.is_eager_crate() && std::env::var("FORGE_LTO").as_deref() == Ok("auto")
         && std::env::var_os("FORGE_OPT").is_none()
     {

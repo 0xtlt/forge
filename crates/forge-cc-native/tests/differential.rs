@@ -822,6 +822,12 @@ fn system_headers() {
 #[test]
 fn numbers_and_types_of_a_later_gcc() {
     compare(&source("gnu.c"), "gnu", &[&[]]);
+    // glibc dispatches signbit with sizeof on targets advertising GCC 4.2.
+    let dir = Temp::new("signbit-dispatch");
+    let code = "int f(double x) { return sizeof(x) == sizeof(double) ? __builtin_signbit(x) : __builtin_signbitl(x); }";
+    for level in LEVELS {
+        cross_object(&dir, code, "aarch64-unknown-linux-gnu", level);
+    }
 }
 #[test]
 fn independent_and_dependent_columns() {
@@ -3565,9 +3571,12 @@ int main(void) {
         fs::write(&path, format!("{common}{code}")).unwrap();
         path
     });
+    // AArch64 GCC ignores transparent_union on T4 (32 bytes). Clang
+    // accepts both implicit member conversions and passes it indirectly.
+    let cc = if cfg!(target_arch = "aarch64") { clang() } else { CC };
     let exe = dir.0.join("test");
     for level in LEVELS {
-        let outputs = [(CC, CC), (NATIVE, CC), (CC, NATIVE), (NATIVE, NATIVE)].map(|ccs| {
+        let outputs = [(cc, cc), (NATIVE, cc), (cc, NATIVE), (NATIVE, NATIVE)].map(|ccs| {
             let objects = [dir.0.join("callee.o"), dir.0.join("caller.o")];
             compile(ccs.0, level, &[&sources[0]], &objects[0]);
             compile(ccs.1, level, &[&sources[1]], &objects[1]);
@@ -5300,7 +5309,13 @@ fn an_object_can_have_more_sections_than_its_header_counts() {
     for i in 0..33_000 {
         unit += &format!("int f{i}(void){{return e+{i};}}\n");
     }
-    let bytes = object_with(&dir, &unit, "x86_64-unknown-linux-gnu", &["-O1"]);
+    // Linux also links and runs this ELF object with the host toolchain.
+    let target = if cfg!(target_arch = "aarch64") {
+        "aarch64-unknown-linux-gnu"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    let bytes = object_with(&dir, &unit, target, &["-O1"]);
     assert_eq!(bytes[60..62], [0, 0], "e_shnum");
     let file = object::File::parse(&*bytes).unwrap();
     assert!(file.sections().count() > 65_279);
@@ -6946,14 +6961,20 @@ fn generic_atomic_accesses_preserve_object_representations() {
 fn arm_unaligned_and_integer_features_follow_the_selected_target() {
     compare(&source("arm_unaligned.c"), "arm-unaligned", &[&[]]);
     let dir = Temp::new("arm-integer-features");
-    let text = fs::read_to_string(source("arm_unaligned.c")).unwrap();
+    // These additional predefines are part of Forge's ARM target, but
+    // AArch64 GCC does not provide them for the runtime comparisons.
+    let text = concat!(
+        "#if defined(__aarch64__) && (__ARM_FEATURE_LDREX != 15 || !__ARM_NEON__)\n",
+        "#error missing ARM target macros\n#endif\n",
+        include_str!("c/arm_unaligned.c")
+    );
     for target in [
         "aarch64-apple-darwin",
         "aarch64-unknown-linux-gnu",
         "x86_64-unknown-linux-gnu",
     ] {
         for level in LEVELS {
-            let code = cross_object(&dir, &text, target, level);
+            let code = cross_object(&dir, text, target, level);
             assert!(!code.is_empty());
         }
     }

@@ -1069,6 +1069,12 @@ impl<'a> Lower<'a, '_> {
                 self.unreachable(promise);
                 Value::INVALID
             }
+            // Like a call to a long double function in <math.h>, the
+            // signbitl arm of the type dispatch may be unreachable.
+            Op::SignBit(e) if self.dead && self.ty(e).layout_only() => {
+                self.unreachable(false);
+                self.b.iconst(Type::I32, 0)
+            }
             Op::SignBit(e) => {
                 let v = self.eval(e)?;
                 let t = if self.ty(e) == FLOAT {

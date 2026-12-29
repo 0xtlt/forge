@@ -715,7 +715,7 @@ mod tests {
     /// Every name of the source table is a registered pseudo-op.
     #[test]
     fn rows_are_registered() {
-        let source = include_str!("x86.rs");
+        let source = include_str!("x86.rs").replace("\r\n", "\n");
         let body = |from: &str| {
             let at = source.find(from).expect("the function is here");
             &source[at..at + source[at..].find("\n}\n").expect("its end is here")]
