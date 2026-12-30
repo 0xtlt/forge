@@ -104,3 +104,53 @@ block0(a: v128, b: v128):
         assert!(count(&negative, and) >= 1, "{negative:08x?}");
     }
 }
+
+#[test]
+fn store_integer_reduction_from_simd_register() {
+    for (shape, op, str) in [
+        ("i16x8", "iadd", 0x7d00_0000),
+        ("i32x4", "iadd", 0xbd00_0000),
+        ("i64x2", "iadd", 0xfd00_0000),
+        ("i16x8", "smin", 0x7d00_0000),
+        ("i16x8", "umin", 0x7d00_0000),
+        ("i32x4", "smax", 0xbd00_0000),
+        ("i32x4", "umax", 0xbd00_0000),
+    ] {
+        let src = format!(
+            "func @f(v128, i64) export {{
+block0(x: v128, q: i64):
+  v = vreduce_{op}.{shape} x
+  store v, q
+  return
+}}"
+        );
+        let stores = |s: &str| count(&compile(s), |w| w & 0xffc0_0000 == str);
+        assert_eq!(stores(&src), 1, "{src}");
+        for other in [
+            src.replace("store v", "store volatile v"),
+            src.replace("  return", "  store v, q+16\n  return"),
+            src.replace("  store v", "  store q, q+16\n  store v"),
+        ] {
+            assert_eq!(stores(&other), 0, "{other}");
+        }
+    }
+}
+
+#[test]
+fn reduction_store_keeps_scalar_fallbacks() {
+    let src = "func @f(v128, i64, i64) export {
+  sig0 = (i64) -> i64
+block0(x: v128, q: i64, fp: i64):
+  v = vreduce_iadd.i16x8 x
+  p = call_indirect sig0, fp(q)
+  store v, p
+  return
+}";
+    // Do not keep the vector live across a call.
+    assert_eq!(count(&compile(src), |w| w & 0xffc0_0000 == 0x7d00_0000), 0);
+    let plain = src.replace("  p = call_indirect sig0, fp(q)\n  store v, p", "  store v, q");
+    let max = compile(&plain.replace("iadd.i16x8", "smax.i64x2"));
+    assert_eq!(count(&max, |w| w & 0xffc0_0000 == 0xf900_0000), 1);
+    let byte = compile(&plain.replace("iadd.i16x8", "umax.i8x16"));
+    assert_eq!(count(&byte, |w| w & 0xffc0_0000 == 0x3900_0000), 1);
+}
