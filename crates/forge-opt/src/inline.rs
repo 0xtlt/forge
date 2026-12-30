@@ -1030,6 +1030,33 @@ fn body_has_feature_blocked_calls(
     })
 }
 
+/// A generic helper can only inline its SIMD calls after it moves into
+/// a caller with the required features. A wider caller may still lack
+/// features needed by a different nested call.
+fn unlocks_simd_leaves(
+    helper_decl: &FuncDecl,
+    helper: &Done<'_>,
+    caller: &Function,
+    decls: &ModuleDecls,
+    callees: &Callees<'_, '_>,
+) -> bool {
+    let mut unlocked = false;
+    for g in direct_callees(helper.body) {
+        let d = decls.func(g);
+        if d.cold || d.noreturn || crate::util::is_backend_intrinsic(d) {
+            continue;
+        }
+        let Some(leaf) = callees.get(g) else { return false };
+        if !leaf.is_simd_feature_leaf(d) || !inline_body_eligible(d, leaf.body)
+            || !target_features_compatible(decls.func(callees.caller), caller, d, leaf.body, decls)
+        {
+            return false;
+        }
+        unlocked |= !target_features_compatible(helper_decl, helper.body, d, leaf.body, decls);
+    }
+    unlocked
+}
+
 /// A wide, read-only predicate executes one match arm, not their sum.
 /// Keep the ordinary size cost for growth limits; this is only a decision
 /// cost for acyclic leaf predicates with a bounded total footprint.
@@ -6035,6 +6062,7 @@ fn inline_into(
         let mut shared_copy = false;
         let mut footprint_charge = 0usize;
         let mut picked_feature_caller_leaf = false;
+        let mut picked_simd_copy = false;
         for (pos, &i) in f.block_insts(b).iter().enumerate() {
             if let Some((callee, args)) = inline_target(f, i, decls) {
                 if judged(callee) && !pgo_hot && !block_freopen {
@@ -6091,6 +6119,26 @@ fn inline_into(
                         && (dn.has_loop || dn.cost > SIZE_THRESHOLD));
                 let resolved_callback = resolves_callback(f, f.list(args), &dn.specializes);
                 let mut choice = if only && !waiting.contains(&i) { None } else { should_inline(fid, callee, decls, info, dn, level, caller_size, orig_size, cold && !pad, lvl_depth, nconst, has_stack_arg, &consts, ponly, false, pgo_site, resolved_callback, pair == Some(callee)) };
+                // A constant index can prune a shared helper to a few SIMD
+                // wrappers. Reopening them removes the ABI slots and calls
+                // that triggered the shared-body and repeat limits.
+                let mut simd_copy = false;
+                if dn.has_feature_blocked_calls && decls.x86_64 && level == OptLevel::O3
+                    && caller_size == 0 && info.threshold.is_none() && decls.func(fid).explicit_target_features
+                    && !only && !cold && !pad && !pgo_site.is_cold() && !d.cold && !d.noreturn
+                    && !consts.is_empty() && !dn.has_loop && !dn.has_indirect_call
+                    && dn.cost <= PRUNED_MAX * FEATURE_LEAF_MAX
+                    && unlocks_simd_leaves(d, dn, f, decls, callees)
+                {
+                    let cost = match choice {
+                        Some((cost, false)) => cost,
+                        _ => pruned_cost(dn.body, &consts, decls, &dn.unrolled),
+                    };
+                    if cost < dn.cost && cost <= FEATURE_LEAF_MAX {
+                        choice = Some((cost, false));
+                        simd_copy = true;
+                    }
+                }
                 // Whether `choice` takes a SIMD feature leaf: judged by what
                 // this site keeps of the body (see `Done::is_simd_feature_leaf_at`).
                 let feature_leaf_site = |choice: Option<(usize, bool)>| choice.is_some_and(|(cost, partial)| dn.is_simd_feature_leaf_site(d, cost, partial));
@@ -6700,13 +6748,14 @@ fn inline_into(
                     }
                 }
                 let feature_leaf = feature_leaf_site(choice);
-                if let Some((cost, _)) = choice {
+                if let Some((cost, partial)) = choice {
                     let rep_cost = if (lvl_depth == 0 && !info.loop_called.contains(fid.index())) || (decls.ptr_32 && dn.has_loop) {
                         REPEAT_NOLOOP_COST
                     } else {
                         REPEAT_COST
                     };
-                    let counted = cost > rep_cost && !dropped && !feature_leaf && decls.func(callee).inline != InlineHint::Always;
+                    let counted = cost > rep_cost && !dropped && !feature_leaf
+                        && (!simd_copy || partial) && d.inline != InlineHint::Always;
                     let hinted_o3_loop = level == OptLevel::O3
                         && caller_size == 0
                         && !decls.ptr_32
@@ -6815,6 +6864,7 @@ fn inline_into(
                         } else {
                             None
                         };
+                        picked_simd_copy = simd_copy && selected.is_none();
                         // A split keeps the full copy's charge: it occupies
                         // the admission it was judged under.
                         footprint_charge = match charged {
@@ -6845,6 +6895,7 @@ fn inline_into(
             REPEAT_COST
         };
         if cost > rep_cost
+            && !picked_simd_copy
             && !dropped
             && !dn.is_simd_feature_leaf_site(decls.func(callee), cost, actual_partial)
             && decls.func(callee).inline != InlineHint::Always
@@ -15233,6 +15284,65 @@ block2:
         assert!(size <= MAX_CALLER_SIZE, "{size} instructions, {left} calls left");
         // A body above `REPEAT_NOLOOP_COST` goes in `REPEAT_MAX` times.
         assert_eq!(left, SITES - REPEAT_MAX as usize, "{size} instructions");
+    }
+
+    #[test]
+    fn constant_indices_unlock_shared_simd_helpers_only_in_compatible_callers() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        // The SIMD calls exceed both the shared-frame and repeat budgets
+        // even after a constant selects a single arm.
+        let adds = "  call @add(p, p, p)\n".repeat(8);
+        let mut src = format!(r#"
+func @add(i64, i64, i64) local inlinehint target_features "avx2" {{
+block0(out: i64, a: i64, b: i64):
+  x = load.v256 notrap a
+  y = load.v256 notrap b
+  sum = viadd.i64x4 x, y
+  store notrap sum, out
+  return
+}}
+func @step(i64, i64) local {{
+  ss0 = slot 32 align 32
+block0(p: i64, index: i64):
+  tmp = stack_addr ss0
+  one = iconst.i64 1
+  odd = band index, one
+  brif odd, block1, block2
+block1:
+  offset = iconst.i64 64
+  q = iadd p, offset
+{adds}  call @add(tmp, p, q)
+  call @add(q, tmp, p)
+  return
+block2:
+  n = iconst.i64 32
+  next = iadd p, n
+{adds}  call @add(tmp, next, p)
+  call @add(p, tmp, p)
+  return
+}}
+"#);
+        for (name, features, index) in [("wide", "avx2", "zero"), ("narrow", "avx", "zero"), ("dynamic", "avx2", "i")] {
+            writeln!(src, r#"
+func @{name}(i64, i64) export target_features "{features}" explicit_target_features {{
+block0(p: i64, i: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  call @step(p, {index})
+  call @step(p, one)
+  call @step(p, {index})
+  return
+}}"#).unwrap();
+        }
+        let mut m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        crate::optimize_module_hooked_for_target(&mut m, OptLevel::O3, None, "x86_64-unknown-linux-gnu", InlinePolicy::Default);
+        verify_module(&m).unwrap();
+        assert!(!calls(&m, "wide", "step") && !calls(&m, "wide", "add"), "{m}");
+        assert!(calls(&m, "narrow", "step"), "{m}");
+        assert!(calls(&m, "dynamic", "step"), "{m}");
     }
 
     #[test]
