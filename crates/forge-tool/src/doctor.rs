@@ -154,6 +154,33 @@ fn forge_cc() -> Vec<Check> {
     [("forge cc", Lang::C), ("forge c++", Lang::Cxx)].map(check).into()
 }
 
+/// The Android NDK `forge cross android-arm64` links with, when one is
+/// installed. Not having one is not a fault — only Android builds need it —
+/// so the check always passes and says what was found.
+fn android_ndk() -> Check {
+    const WHAT: &str = "android NDK";
+    match crate::android_ndk::AndroidNdk::discover() {
+        Ok(ndk) => {
+            let flags = crate::android_ndk::page_align_rustflags().join(" ");
+            Check::new(
+                Level::Pass,
+                WHAT,
+                format!(
+                    "API {} clang {}\n           ar {}   strip {}\n           a cdylib for {}-KiB-page devices links with `{}` (rustflags `{flags}`)",
+                    ndk.api,
+                    ndk.clang.display(),
+                    ndk.ar.display(),
+                    ndk.strip.display(),
+                    crate::android_ndk::MAX_PAGE_SIZE / 1024,
+                    crate::android_ndk::PAGE_ALIGN_LINK_ARG,
+                ),
+            )
+        }
+        Err(why) => Check::new(Level::Pass, WHAT, format!("none ({why}); only android-arm64 builds need it"))
+            .fix("install the NDK side by side with the SDK, or set ANDROID_HOME"),
+    }
+}
+
 fn first_line(version: &str) -> &str {
     version.lines().next().unwrap_or("?")
 }
@@ -651,6 +678,7 @@ pub fn run_with_toolchain(explicit: Option<&str>, args: &[String]) -> i32 {
     }
     checks.extend(ccache());
     checks.extend(forge_cc());
+    checks.push(android_ndk());
     let cwd = std::env::current_dir().unwrap_or_default();
     let resolved = Store::resolve_root(&cwd);
     let target = front::project_target_dir(&cwd);

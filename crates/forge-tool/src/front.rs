@@ -8423,6 +8423,26 @@ fn run_cargo_traced(
     if let Some(ref warn) = turbo_warning {
         emit_note(&mut replay_notes, parsed.quiet, &format!("warning: {warn}"));
     }
+    // Android: when the build targets aarch64-linux-android and the user
+    // named no linker, discover the NDK and hand Cargo its clang wrapper
+    // (API 29+, the TLSDESC floor Forge's thread-locals need) plus the C
+    // compiler and archiver for crates with C sources. An explicit
+    // environment always wins; without an NDK the link fails exactly as it
+    // would have, with cargo's own error. Only the explicit `--target`
+    // flags and CARGO_BUILD_TARGET are consulted: reading cargo's config
+    // files here would tax every build.
+    let android_target = parsed.targets.iter().any(|t| crate::android_ndk::is_android_target(t))
+        || std::env::var_os("CARGO_BUILD_TARGET").is_some_and(|t| crate::android_ndk::is_android_target(&t.to_string_lossy()));
+    if android_target {
+        match crate::android_ndk::inject_cargo_env(&mut cmd) {
+            Ok(api) => emit_note(&mut replay_notes, parsed.quiet, &format!("Android NDK: linking with the API {api} clang wrapper")),
+            Err(why) => emit_note(
+                &mut replay_notes,
+                parsed.quiet,
+                &format!("{why}; set CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER to choose a linker manually"),
+            ),
+        }
+    }
     // `FORGE_TURBO`: enable per-CGU O1+ function opt/codegen cache unless `FORGE_CGU_CACHE` is
     // explicitly set by the user.
     let (_, cgu_cache_source) = resolve_cgu_cache_setting(std::env::var_os(FORGE_CGU_CACHE_ENV).as_deref(), turbo_on);

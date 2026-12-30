@@ -63,6 +63,7 @@ macro_rules! bundled_str {
 }
 
 mod allocator;
+mod android_ndk;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod arm64_link;
 mod audit;

@@ -15010,6 +15010,41 @@ mod tests {
     }
 
     #[test]
+    fn android_ndk_cmd_linker_and_page_align_flags_stay_on_forge() {
+        // Cross-compiling for Android from Windows uses the NDK's `.cmd`
+        // clang wrapper as the linker and `-Wl,-z,max-page-size=16384` for
+        // Android 15+ 16 KiB-page devices. Neither may push the unit to LLVM,
+        // and the flag must reach the linker unchanged.
+        let f = Fixture::new("android-ndk");
+        let cross = Ctx { cross: true, ..f.ctx.clone() };
+        let strict = Ctx { cross: true, no_llvm_fallback: true, ..f.ctx.clone() };
+        let ndk = r"C:\android-sdk\ndk\27.0.12077973\toolchains\llvm\prebuilt\windows-x86_64\bin";
+        let cmd = format!(
+            "{} --target aarch64-linux-android -Clinker={ndk}/aarch64-linux-android29-clang.cmd \
+             -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--gc-sections \
+             -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--as-needed",
+            f.cmdline()
+        );
+        let inv = parse_invocation(&cmd).expect("a compilation");
+        // The unit is still Forge's: an explicit linker and extra link args
+        // are respected, not refused — also under --no-llvm-fallback.
+        assert!(inv.uses_forge(&cross), "the NDK .cmd linker must not trigger an LLVM fallback");
+        assert!(inv.has_explicit_linker());
+        assert_eq!(inv.refused(&strict), None, "no refusal under --no-llvm-fallback");
+        // The 16 KiB page-alignment flag survives linker-args parsing intact.
+        let args: Vec<&str> = linker_args(inv.hashed.iter().copied()).collect();
+        assert!(args.contains(&"-Wl,-z,max-page-size=16384"), "{args:?}");
+        assert!(args.contains(&"-Wl,--gc-sections"), "{args:?}");
+        assert!(args.contains(&"-Wl,--icf=safe"), "{args:?}");
+        assert!(args.contains(&"-Wl,--as-needed"), "{args:?}");
+        // A JNI cdylib link is covered too, with or without the .cmd wrapper.
+        let cdylib = cmd.replace("--crate-type lib", "--crate-type cdylib");
+        assert!(parse_invocation(&cdylib).unwrap().uses_forge(&cross));
+        let bare = cdylib.replace("-clang.cmd", "-clang");
+        assert!(parse_invocation(&bare).unwrap().uses_forge(&cross));
+    }
+
+    #[test]
     fn wasm_default_panic_abort_uses_forge_and_explicit_unwind_gates() {
         let f = Fixture::new("wasm-unwind");
         let ctx = Ctx { cross: true, unwind: true, ..f.ctx.clone() };

@@ -117,7 +117,7 @@ impl Aarch64Isa {
         let crc = crc_override.unwrap_or(apple_silicon);
         let dotprod = dotprod_override.unwrap_or(apple_silicon);
         let fp16 = fp16_override.unwrap_or(apple_silicon);
-        let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !triple.text.contains("android");
+        let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !is_android(&triple);
         Aarch64Isa {
             triple,
             env: regs::reg_env(x18),
@@ -157,6 +157,15 @@ impl Aarch64Isa {
     pub fn with_ra_options(mut self, options: RaOptions) -> Self {
         self.ra_options = options;
         self
+    }
+
+    /// Whether the platform leaves x18 to the program: Linux, but not
+    /// Android, where Bionic reserves it as the shadow-call-stack pointer
+    /// (Darwin and Windows reserve it too). Cached in [`Self::cache_features`]
+    /// so a store entry compiled for Android never collides with one for
+    /// plain Linux.
+    pub fn x18_allocatable(&self) -> bool {
+        self.x18
     }
 }
 
@@ -305,6 +314,27 @@ impl TargetIsa for Aarch64Isa {
 pub fn isa(triple: Triple) -> Box<dyn TargetIsa> {
     Box::new(Aarch64Isa::new(triple))
 }
+
+/// Whether `triple` targets Android (`aarch64-linux-android`). Bionic
+/// reserves x18 as the shadow-call-stack pointer, so the backend must never
+/// allocate it there, and Bionic's dynamic linker resolves the TLSDESC
+/// thread-locals this backend emits only on API 29+ ([`ANDROID_MIN_API`]).
+pub fn is_android(triple: &Triple) -> bool {
+    triple.os == forge_codegen::OperatingSystem::Linux && triple.text.contains("android")
+}
+
+/// Oldest Android API level Forge's AArch64 output runs on: the backend
+/// emits ELF TLSDESC (`R_AARCH64_TLSDESC`) thread-locals, which Bionic's
+/// dynamic linker resolves only on API 29 (Android 10) and later. Link with
+/// the NDK's `aarch64-linux-android29-clang` wrapper (or a newer API level).
+pub const ANDROID_MIN_API: u32 = 29;
+
+/// ELF `LOAD` segment alignment that Android 15+ devices with 16 KiB pages
+/// require for direct APK mmap of a native library. It is a linker flag, not
+/// a codegen setting: pass `-C link-arg=-Wl,-z,max-page-size=16384` when
+/// linking a `cdylib` for `aarch64-linux-android` (the NDK clang wrapper
+/// forwards `-Wl,` arguments to LLD).
+pub const ANDROID_MAX_PAGE_SIZE: u32 = 16384;
 
 /// `FORGE_NO_TAIL_CALLS=1` keeps calls in tail position as `bl` + `ret`.
 pub(crate) fn no_tail_calls() -> bool {
@@ -872,5 +902,85 @@ mod target_feature_tests {
             let other = Aarch64Isa::new_with_overrides(linux(), lse, crc, dotprod, fp16).cache_features();
             assert_ne!(base, other, "override ({lse:?}, {crc:?}, {dotprod:?}, {fp16:?}) must not collide with unset");
         }
+    }
+}
+
+#[cfg(test)]
+mod android_target_tests {
+    use super::*;
+    use forge_codegen::RelocKind;
+
+    fn isa_for(triple: &str) -> Aarch64Isa {
+        Aarch64Isa::new(Triple::parse(triple).unwrap())
+    }
+
+    #[test]
+    fn android_reserves_x18_like_darwin_and_windows() {
+        // Bionic uses x18 as the shadow-call-stack pointer: the allocator
+        // must never hand it out on Android.
+        assert!(!isa_for("aarch64-linux-android").x18_allocatable());
+        assert!(!is_android(&Triple::parse("aarch64-unknown-linux-gnu").unwrap()));
+        assert!(is_android(&Triple::parse("aarch64-linux-android").unwrap()));
+        // Plain Linux leaves x18 to the program.
+        assert!(isa_for("aarch64-unknown-linux-gnu").x18_allocatable());
+        assert!(isa_for("aarch64-unknown-linux-musl").x18_allocatable());
+        // Darwin and Windows reserve it too.
+        assert!(!isa_for("aarch64-apple-darwin").x18_allocatable());
+        assert!(!isa_for("aarch64-pc-windows-msvc").x18_allocatable());
+        // The cache key encodes the same decision (bit 2), so a store entry
+        // compiled for Android never collides with one for plain Linux.
+        for t in ["aarch64-linux-android", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let isa = isa_for(t);
+            assert_eq!((isa.cache_features().unwrap() >> 2) & 1 == 1, isa.x18_allocatable(), "{t}");
+        }
+        assert_ne!(
+            isa_for("aarch64-linux-android").cache_features(),
+            isa_for("aarch64-unknown-linux-gnu").cache_features()
+        );
+    }
+
+    /// The IR of one function reading a thread-local, as `crates/forge/tests/targets.rs` uses.
+    const TLS_IR: &str = "data @tl local tls align 8 = \"\\07\\00\\00\\00\\00\\00\\00\\00\"\n\
+         func @f() -> i64 export {\nblock0:\n  p = tls_addr @tl\n  v = load.i64 p\n  return v\n}\n";
+
+    fn tls_reloc_kinds(triple: &str) -> Vec<RelocKind> {
+        let m = forge_ir::parse::parse_module(TLS_IR).unwrap();
+        let isa = isa(Triple::parse(triple).unwrap());
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let cf = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap();
+        cf.relocs.iter().map(|r| r.kind).collect()
+    }
+
+    #[test]
+    fn android_emits_tlsdesc_thread_locals() {
+        // Bionic resolves TLSDESC on API 29+ (ANDROID_MIN_API): Android must
+        // get the same four-relocation descriptor call as Linux ELF, never
+        // Darwin's TLV sequence.
+        let desc = [
+            RelocKind::Arm64TlsDescPage21,
+            RelocKind::Arm64TlsDescLd64Lo12,
+            RelocKind::Arm64TlsDescAddLo12,
+            RelocKind::Arm64TlsDescCall,
+        ];
+        for t in ["aarch64-linux-android", "aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"] {
+            let kinds = tls_reloc_kinds(t);
+            for want in desc {
+                assert!(kinds.contains(&want), "{t} misses {want:?} in {kinds:?}");
+            }
+            assert!(!kinds.contains(&RelocKind::Arm64TlvPage21), "{t} must not use Darwin TLV: {kinds:?}");
+        }
+        let darwin = tls_reloc_kinds("aarch64-apple-darwin");
+        assert!(darwin.contains(&RelocKind::Arm64TlvPage21), "{darwin:?}");
+        assert!(!darwin.contains(&RelocKind::Arm64TlsDescCall), "{darwin:?}");
+    }
+
+    #[test]
+    fn android_constants_match_the_ndk_contract() {
+        // Keep in sync with forge-tool's android_ndk module: API 29 is the
+        // TLSDESC floor, 16384 the page alignment Android 15+ 16 KiB-page
+        // devices need.
+        assert_eq!(ANDROID_MIN_API, 29);
+        assert_eq!(ANDROID_MAX_PAGE_SIZE, 16384);
+        assert!(ANDROID_MAX_PAGE_SIZE.is_power_of_two());
     }
 }
