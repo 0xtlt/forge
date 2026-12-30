@@ -138,6 +138,15 @@ impl Project {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&dir).unwrap();
+        // Only the Go overlay is shared across homes. Forge keys and
+        // locks compiler installations, including concurrent cold starts.
+        #[cfg(unix)]
+        if let Some(root) = std::env::var_os("CI_NATIVE_CACHE") {
+            let overlays = PathBuf::from(root).join("forge-home/go-overlays");
+            fs::create_dir_all(&overlays).unwrap();
+            fs::create_dir(dir.join("home")).unwrap();
+            std::os::unix::fs::symlink(overlays, dir.join("home/go-overlays")).unwrap();
+        }
         Self(dir)
     }
     fn put(&self, file: &str, s: &str) {
@@ -155,6 +164,15 @@ impl Project {
             .env("FORGE_HOME", self.0.join("home"))
             .env_remove("FORGE_ALLOCATOR")
             .env_remove("__FORGE_WRAPPER");
+        // Compiler caches are content-addressed. Keep the project's
+        // Forge store, generated sources and local Zig cache private.
+        if let Some(root) = std::env::var_os("CI_NATIVE_CACHE").map(PathBuf::from) {
+            c.env("GOCACHE", root.join("gocache"))
+                .env("GOMAXPROCS", "2")
+                .env("ZIG_GLOBAL_CACHE_DIR", root.join("zig-global"));
+            #[cfg(target_os = "macos")]
+            c.env("CLANG_MODULE_CACHE_PATH", root.join("clang-modules"));
+        }
         #[cfg(unix)]
         if self.0.join("rustc").exists() {
             c.env(

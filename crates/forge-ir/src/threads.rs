@@ -34,13 +34,251 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// How often a pool that could use more threads asks for one.
+/// Fallback polling interval when no event-driven token notification is available
+/// (for example Windows named-semaphore jobservers).
 const POLL: Duration = Duration::from_millis(3);
+
+/// Event notification channel shared by a [`Budget`], its permits, jobserver
+/// helpers, and active [`RunSync`] scopes so waiting growers wake immediately
+/// when a permit or token becomes available or when a run finishes.
+struct Avail {
+    generation: AtomicU64,
+    waiters: AtomicUsize,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl Avail {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            generation: AtomicU64::new(0),
+            waiters: AtomicUsize::new(0),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        })
+    }
+
+    #[inline]
+    fn current(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Signals waiting growers that a permit or jobserver token may now be
+    /// available (or that the budget surrendered/closed).
+    #[inline]
+    fn notify(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) != 0 {
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv.notify_all();
+        }
+    }
+
+    /// Wakes waiting growers after a [`RunSync::finished`] flag transitions to true.
+    #[inline]
+    fn wake_finished(&self) {
+        if self.waiters.load(Ordering::SeqCst) != 0 {
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv.notify_all();
+        }
+    }
+
+    /// Blocks until `generation` advances past `seen_gen`, `sync.finished`
+    /// becomes true, or the optional `timeout` elapses.
+    fn wait(&self, seen_gen: u64, sync: &RunSync, timeout: Option<Duration>) {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.generation.load(Ordering::SeqCst) == seen_gen && !sync.finished.load(Ordering::SeqCst) {
+            if let Some(dur) = timeout {
+                let (ng, res) = self.cv.wait_timeout(g, dur).unwrap_or_else(|e| e.into_inner());
+                g = ng;
+                if res.timed_out() {
+                    break;
+                }
+            } else {
+                g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        drop(g);
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Event-driven watcher for a Unix FIFO jobserver.
+///
+/// The watcher never reads token bytes from the FIFO itself (preserving token
+/// ownership and immediate surrender); it only waits in `poll(2)` when a grower
+/// explicitly arms it after observing an empty FIFO, disarms on `POLLIN`, and
+/// wakes waiting growers through [`Avail`].
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+struct FifoWatcher {
+    shared: Arc<FifoWatcherShared>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+struct FifoWatcherShared {
+    fifo: Arc<File>,
+    wake_read: std::os::fd::OwnedFd,
+    wake_write: std::os::fd::OwnedFd,
+    armed: AtomicBool,
+    closing: AtomicBool,
+    avail: Arc<Avail>,
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+impl FifoWatcherShared {
+    fn poke(&self) {
+        use std::os::fd::AsRawFd;
+        let byte = 1u8;
+        // SAFETY: writing one byte from a live local variable to an owned
+        // non-blocking pipe descriptor.
+        let _ = unsafe { libc::write(self.wake_write.as_raw_fd(), (&raw const byte).cast(), 1) };
+    }
+
+    fn run(&self) {
+        use std::os::fd::AsRawFd;
+        let fifo_fd = self.fifo.as_raw_fd();
+        let wake_fd = self.wake_read.as_raw_fd();
+        let mut drain = [0u8; 64];
+        loop {
+            if self.closing.load(Ordering::Acquire) {
+                return;
+            }
+            loop {
+                // SAFETY: reading into a live stack buffer from an owned
+                // non-blocking pipe descriptor.
+                let n = unsafe { libc::read(wake_fd, drain.as_mut_ptr().cast(), drain.len()) };
+                if n <= 0 {
+                    break;
+                }
+            }
+            if self.closing.load(Ordering::Acquire) {
+                return;
+            }
+            let watch_fifo = self.armed.load(Ordering::SeqCst);
+            let mut fds = [
+                libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: fifo_fd, events: libc::POLLIN, revents: 0 },
+            ];
+            let nfds = if watch_fifo { 2 } else { 1 };
+            // SAFETY: `fds` contains `nfds` valid `pollfd` entries.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, -1) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            if watch_fifo && fds[1].revents != 0 {
+                self.armed.store(false, Ordering::SeqCst);
+                self.avail.notify();
+                if fds[1].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+impl FifoWatcher {
+    fn new(fifo: Arc<File>, avail: Arc<Avail>) -> Option<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a valid 2-element array; on success both descriptors
+        // are immediately wrapped in `OwnedFd`.
+        let (wake_read, wake_write) = unsafe {
+            if libc::pipe(fds.as_mut_ptr()) != 0 {
+                return None;
+            }
+            (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+        };
+        for fd in [&wake_read, &wake_write] {
+            // SAFETY: setting CLOEXEC and NONBLOCK on descriptors owned by this struct.
+            unsafe {
+                if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) != 0 {
+                    return None;
+                }
+                let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+                if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) != 0 {
+                    return None;
+                }
+            }
+        }
+        Some(Self {
+            shared: Arc::new(FifoWatcherShared {
+                fifo,
+                wake_read,
+                wake_write,
+                armed: AtomicBool::new(false),
+                closing: AtomicBool::new(false),
+                avail,
+            }),
+            handle: Mutex::new(None),
+        })
+    }
+
+    fn arm(&self) -> bool {
+        if self.shared.closing.load(Ordering::Acquire) {
+            return false;
+        }
+        {
+            let mut slot = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                if self.shared.closing.load(Ordering::Acquire) {
+                    return false;
+                }
+                let shared = self.shared.clone();
+                match std::thread::Builder::new().name("forge-fifo-watch".into()).spawn(move || shared.run()) {
+                    Ok(h) => *slot = Some(h),
+                    Err(_) => return false,
+                }
+            }
+        }
+        if !self.shared.armed.swap(true, Ordering::SeqCst) {
+            self.shared.poke();
+        }
+        true
+    }
+
+    fn close(&self) {
+        self.shared.closing.store(true, Ordering::Release);
+        self.shared.poke();
+        let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+impl Drop for FifoWatcher {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+enum FifoWatcher {}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+impl FifoWatcher {
+    fn new(_: Arc<File>, _: Arc<Avail>) -> Option<Self> {
+        None
+    }
+    fn arm(&self) -> bool {
+        match *self {}
+    }
+    fn close(&self) {
+        match *self {}
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Config {
@@ -143,6 +381,7 @@ struct PipeShared {
     room: usize,
     state: Mutex<PipeState>,
     changed: Condvar,
+    avail: Arc<Avail>,
 }
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
@@ -166,7 +405,7 @@ struct PipeState {
 /// How often a pool that ends interrupts the helper's read again, in case
 /// the signal came just before the read.
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-const INTERRUPT_EVERY: Duration = Duration::from_millis(1);
+const INTERRUPT_EVERY: Duration = Duration::from_micros(200);
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 enum Got {
@@ -378,8 +617,12 @@ impl PipeShared {
             drop(state);
             let got = self.read();
             state = self.lock();
+            let mut notify_avail = false;
             match got {
-                Got::Token(token) if self.wants(&state) => state.ready.push(token),
+                Got::Token(token) if self.wants(&state) => {
+                    state.ready.push(token);
+                    notify_avail = true;
+                }
                 Got::Token(token) => {
                     // Still busy: the pool that waits for the helper waits
                     // for this too.
@@ -388,10 +631,16 @@ impl PipeShared {
                     state = self.lock();
                 }
                 Got::Interrupted => {}
-                Got::Closed => state.closed = true,
+                Got::Closed => {
+                    state.closed = true;
+                    notify_avail = true;
+                }
             }
             state.busy = false;
             self.changed.notify_all();
+            if notify_avail {
+                self.avail.notify();
+            }
             if state.closed {
                 // No token will come: the pools go on with what they have.
                 return;
@@ -430,7 +679,7 @@ impl Pipe {
     /// Only the two ends of one pipe this process has, which it duplicates:
     /// what they are cannot change under it. `room` is the most tokens it
     /// takes at once.
-    fn open((read, write): (i32, i32), room: usize) -> Option<Pipe> {
+    fn open((read, write): (i32, i32), room: usize, avail: Arc<Avail>) -> Option<Pipe> {
         use std::os::fd::{FromRawFd, OwnedFd};
         if !interrupts() {
             return None;
@@ -465,6 +714,7 @@ impl Pipe {
                 room,
                 state: Mutex::new(PipeState::default()),
                 changed: Condvar::new(),
+                avail,
             }),
         })
     }
@@ -493,6 +743,7 @@ impl Pipe {
         let mut state = shared.lock();
         state.closing = true;
         shared.changed.notify_all();
+        shared.avail.notify();
         let mut state = shared.settle(state);
         let helper = state.helper.take();
         // A helper still in a read nothing can interrupt is left to end on
@@ -566,7 +817,7 @@ enum Pipe {}
 
 #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
 impl Pipe {
-    fn open(_: (i32, i32), _: usize) -> Option<Pipe> {
+    fn open(_: (i32, i32), _: usize, _: Arc<Avail>) -> Option<Pipe> {
         None
     }
     fn take(&self) -> Option<u8> {
@@ -677,11 +928,14 @@ impl Semaphore {
 
 struct Budget {
     /// Persistent workers are dropped first so every worker exits before
-    /// `fifo` / `pipe` / `semaphore` are closed (matters for non-`'static` test budgets).
+    /// `fifo_watcher` / `fifo` / `pipe` / `semaphore` are closed (matters for
+    /// non-`'static` test budgets).
     pool: WorkerPool,
+    fifo_watcher: Option<FifoWatcher>,
     cap: usize,
     /// Threads the pools added to the ones that called them.
     extra: Arc<AtomicUsize>,
+    avail: Arc<Avail>,
     fifo: Option<Arc<File>>,
     pipe: Option<Arc<Pipe>>,
     semaphore: Option<Arc<Semaphore>>,
@@ -695,6 +949,7 @@ type Held = Arc<Mutex<Option<Vec<u8>>>>;
 /// The right to run one more thread.
 struct Permit {
     extra: Arc<AtomicUsize>,
+    avail: Arc<Avail>,
     held: Held,
     fifo: Option<Arc<File>>,
     pipe: Option<Arc<Pipe>>,
@@ -712,6 +967,7 @@ impl Drop for Permit {
             give_back(&self.fifo, &self.pipe, &self.semaphore, token);
         }
         self.extra.fetch_sub(1, Ordering::Release);
+        self.avail.notify();
     }
 }
 
@@ -732,29 +988,26 @@ struct RunSync {
     panic: Mutex<Option<Box<dyn Any + Send>>>,
     done_lock: Mutex<()>,
     done_cv: Condvar,
-    /// Notifies a waiting grower thread as soon as the calling thread or any
-    /// worker finishes.
-    grow_lock: Mutex<bool>,
-    grow_cv: Condvar,
+    /// Shared budget availability notifier woken as soon as the calling thread
+    /// or any worker finishes.
+    avail: Arc<Avail>,
 }
 
 impl RunSync {
-    fn new() -> Arc<Self> {
+    fn new(avail: Arc<Avail>) -> Arc<Self> {
         Arc::new(Self {
             active: AtomicUsize::new(0),
             finished: AtomicBool::new(false),
             panic: Mutex::new(None),
             done_lock: Mutex::new(()),
             done_cv: Condvar::new(),
-            grow_lock: Mutex::new(false),
-            grow_cv: Condvar::new(),
+            avail,
         })
     }
 
     fn mark_finished(&self) {
-        if !self.finished.swap(true, Ordering::Release) {
-            *self.grow_lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            self.grow_cv.notify_all();
+        if !self.finished.swap(true, Ordering::SeqCst) {
+            self.avail.wake_finished();
         }
     }
 
@@ -925,16 +1178,33 @@ fn worker_loop(inner: Arc<PoolInner>) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PermitStatus {
+    Acquired,
+    AtCap,
+    FifoEmpty,
+    ExternalEmpty,
+    Surrendered,
+}
+
 impl Budget {
     fn new(config: Config) -> Budget {
+        let avail = Avail::new();
         let fifo = config.fifo.as_deref().and_then(open_fifo).map(Arc::new);
-        let pipe = if fifo.is_none() { config.pipe.and_then(|fds| Pipe::open(fds, config.cap.saturating_sub(1))).map(Arc::new) } else { None };
+        let fifo_watcher = fifo.as_ref().and_then(|f| FifoWatcher::new(f.clone(), avail.clone()));
+        let pipe = if fifo.is_none() {
+            config.pipe.and_then(|fds| Pipe::open(fds, config.cap.saturating_sub(1), avail.clone())).map(Arc::new)
+        } else {
+            None
+        };
         let semaphore = if fifo.is_none() && pipe.is_none() { config.semaphore.as_deref().and_then(Semaphore::open).map(Arc::new) } else { None };
         let cap = if fifo.is_some() || pipe.is_some() || semaphore.is_some() { config.cap } else { config.without_fifo };
         Budget {
             pool: WorkerPool::new(cap.saturating_sub(1)),
+            fifo_watcher,
             cap,
             extra: Arc::new(AtomicUsize::new(0)),
+            avail,
             fifo,
             pipe,
             semaphore,
@@ -947,14 +1217,19 @@ impl Budget {
         for token in tokens.unwrap_or_default() {
             give_back(&self.fifo, &self.pipe, &self.semaphore, token);
         }
+        if let Some(watcher) = &self.fifo_watcher {
+            watcher.close();
+        }
         if let Some(pipe) = &self.pipe {
             pipe.close();
         }
+        self.avail.notify();
     }
 
     fn make_permit(&self, token: Option<u8>) -> Permit {
         Permit {
             extra: self.extra.clone(),
+            avail: self.avail.clone(),
             fifo: self.fifo.clone(),
             pipe: self.pipe.clone(),
             semaphore: self.semaphore.clone(),
@@ -989,23 +1264,23 @@ impl Budget {
     }
 
     /// Acquire up to `want` permits without blocking (single syscall for FIFO).
-    fn try_permits(&self, want: usize, out: &mut Vec<Permit>) {
+    fn try_permits(&self, want: usize, out: &mut Vec<Permit>) -> PermitStatus {
         if want == 0 {
-            return;
+            return PermitStatus::AtCap;
         }
         let available = |n| self.cap.saturating_sub(1).saturating_sub(n);
         let Ok(previous) = self.extra.try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
             let take = want.min(available(n));
             (take != 0).then_some(n + take)
         }) else {
-            return;
+            return PermitStatus::AtCap;
         };
         let reserved = want.min(available(previous));
         let first = out.len();
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let Some(held) = held.as_mut() else {
             self.extra.fetch_sub(reserved, Ordering::Release);
-            return;
+            return PermitStatus::Surrendered;
         };
         if let Some(fifo) = &self.fifo {
             let mut buf = [0u8; 64];
@@ -1031,6 +1306,8 @@ impl Budget {
             if got < reserved {
                 self.extra.fetch_sub(reserved - got, Ordering::Release);
             }
+            held.extend(out[first..].iter().filter_map(|permit| permit.token));
+            if got > 0 { PermitStatus::Acquired } else { PermitStatus::FifoEmpty }
         } else if let Some(pipe) = &self.pipe {
             let mut got = 0usize;
             for _ in 0..reserved {
@@ -1045,6 +1322,8 @@ impl Budget {
             if got < reserved {
                 self.extra.fetch_sub(reserved - got, Ordering::Release);
             }
+            held.extend(out[first..].iter().filter_map(|permit| permit.token));
+            if got > 0 { PermitStatus::Acquired } else { PermitStatus::ExternalEmpty }
         } else if let Some(semaphore) = &self.semaphore {
             let mut got = 0usize;
             for _ in 0..reserved {
@@ -1058,12 +1337,15 @@ impl Budget {
             if got < reserved {
                 self.extra.fetch_sub(reserved - got, Ordering::Release);
             }
+            held.extend(out[first..].iter().filter_map(|permit| permit.token));
+            if got > 0 { PermitStatus::Acquired } else { PermitStatus::ExternalEmpty }
         } else {
             for _ in 0..reserved {
                 out.push(self.make_permit(None));
             }
+            held.extend(out[first..].iter().filter_map(|permit| permit.token));
+            PermitStatus::Acquired
         }
-        held.extend(out[first..].iter().filter_map(|permit| permit.token));
     }
 
     /// `f` on a thread of its own, which has its permit until it ends.
@@ -1106,7 +1388,7 @@ impl Budget {
             worker();
             return 1;
         }
-        let sync = RunSync::new();
+        let sync = RunSync::new(self.avail.clone());
         let started = AtomicUsize::new(1);
         let task_ref: &(dyn Fn() + Sync) = &worker;
         // Erase lifetime for dispatch into the persistent worker pool.
@@ -1155,21 +1437,41 @@ impl Budget {
                 s.spawn(move || {
                     let _want = want;
                     let mut more = Vec::new();
-                    let mut over = sync_ref.grow_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while !*over && started_ref.load(Ordering::Relaxed) < max {
-                        over = sync_ref.grow_cv.wait_timeout(over, POLL).unwrap_or_else(|e| e.into_inner()).0;
-                        if *over {
+                    while !sync_ref.finished.load(Ordering::Acquire) {
+                        let cur = started_ref.load(Ordering::Relaxed);
+                        if cur >= max {
                             break;
                         }
-                        let cur = started_ref.load(Ordering::Relaxed);
-                        if cur < max {
-                            self.try_permits(max - cur, &mut more);
+                        let seen_gen = self.avail.current();
+                        let status = self.try_permits(max - cur, &mut more);
+                        if !more.is_empty() {
                             for permit in more.drain(..) {
                                 started_ref.fetch_add(1, Ordering::Relaxed);
                                 sync_ref.active.fetch_add(1, Ordering::AcqRel);
                                 self.pool.dispatch(Job { task: task_ptr, permit, sync: sync_ref.clone() });
                             }
+                            continue;
                         }
+                        let timeout = match status {
+                            PermitStatus::Surrendered => break,
+                            PermitStatus::Acquired => continue,
+                            PermitStatus::AtCap => None,
+                            PermitStatus::FifoEmpty => {
+                                if self.fifo_watcher.as_ref().is_some_and(FifoWatcher::arm) {
+                                    None
+                                } else {
+                                    Some(POLL)
+                                }
+                            }
+                            PermitStatus::ExternalEmpty => {
+                                if self.semaphore.is_some() {
+                                    Some(POLL)
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        self.avail.wait(seen_gen, sync_ref, timeout);
                     }
                 });
                 let _mark = MarkFinished(&sync);
@@ -1501,7 +1803,7 @@ mod tests {
         static PANICKING_TASK: &(dyn Fn() + Sync) = &|| std::panic::panic_any(PanicsOnDrop);
         static FOLLOWUP_TASK: &(dyn Fn() + Sync) = &|| {};
         let budget = Budget::new(Config { cap: 3, without_fifo: 3, fifo: None, pipe: None, semaphore: None });
-        let sync = RunSync::new();
+        let sync = RunSync::new(budget.avail.clone());
         *sync.panic.lock().unwrap() = Some(Box::new("first worker panic"));
         sync.active.store(2, Ordering::Relaxed);
         let inner = budget.pool.inner.clone();
@@ -1770,7 +2072,7 @@ mod tests {
         let (one, other) = (Jobserver::new(b""), Jobserver::new(b""));
         let (read, write) = one.fds();
         let file = File::open(std::env::current_exe().unwrap()).unwrap();
-        let open = |fds| Pipe::open(fds, 3).is_some();
+        let open = |fds| Pipe::open(fds, 3, Avail::new()).is_some();
         assert!(open((read, write)));
         assert!(!open((read, other.write.as_raw_fd())), "two pipes");
         assert!(!open((write, read)), "the wrong way round");
@@ -1778,7 +2080,7 @@ mod tests {
         // SAFETY: `fcntl` on descriptors the test owns only reports.
         let flags = |fd| unsafe { (libc::fcntl(fd, libc::F_GETFL), libc::fcntl(fd, libc::F_GETFD)) };
         let before = (flags(read), flags(write));
-        let pipe = Pipe::open((read, write), 3).unwrap();
+        let pipe = Pipe::open((read, write), 3, Avail::new()).unwrap();
         // The pipe has descriptors of its own, which do not outlive an exec.
         let own = (pipe.shared.read.as_raw_fd(), pipe.shared.write.as_raw_fd());
         assert!(own.0 != read && own.1 != write);
@@ -2406,5 +2708,122 @@ mod tests {
         assert_eq!(peak.into_inner(), 3);
         assert_eq!(budget.extra.load(Ordering::SeqCst), 0);
         jobserver.assert_count(2);
+    }
+
+    #[test]
+    fn event_driven_wakeup_acquires_released_permit_without_polling() {
+        // Without a jobserver, releasing a permit must wake a waiting pool's
+        // grower via condvar rather than sleeping for the polling interval.
+        let budget = Budget::new(Config { cap: 2, without_fifo: 2, fifo: None, pipe: None, semaphore: None });
+        let permit = budget.try_permit().unwrap();
+        let started_pool = std::sync::Barrier::new(2);
+        let worker_joined = Arc::new(AtomicBool::new(false));
+        let main_id = std::thread::current().id();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<std::time::Instant>();
+        let used = std::thread::scope(|s| {
+            let worker_joined_ref = &worker_joined;
+            let budget_ref = &budget;
+            let bar = &started_pool;
+            s.spawn(move || {
+                bar.wait();
+                std::thread::sleep(Duration::from_millis(1));
+                let released_at = std::time::Instant::now();
+                drop(permit);
+                let _ = done_tx.send(released_at);
+                // Ensure the test cannot hang even under extreme scheduler delay.
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !worker_joined_ref.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+            });
+            budget_ref.run(2, || {
+                if std::thread::current().id() == main_id {
+                    bar.wait();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while !worker_joined_ref.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                } else {
+                    worker_joined_ref.store(true, Ordering::Release);
+                }
+            })
+        });
+        let released_at = done_rx.recv().unwrap();
+        assert_eq!(used, 2);
+        assert!(worker_joined.load(Ordering::Acquire));
+        assert!(released_at.elapsed() < Duration::from_secs(1));
+        assert_eq!(budget.extra.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn pipe_and_fifo_wake_grower_immediately_on_late_token() {
+        // Pipe jobserver: token written after the pool starts wakes the grower
+        // via condvar instead of waiting for a fixed polling sleep.
+        let jobserver = Jobserver::new(b"");
+        let budget = Budget::new(pipe_config(jobserver.fds(), &[]));
+        let worker_joined = AtomicBool::new(false);
+        let main_id = std::thread::current().id();
+        let bar = std::sync::Barrier::new(2);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let used = std::thread::scope(|s| {
+            s.spawn(|| {
+                bar.wait();
+                std::thread::sleep(Duration::from_millis(1));
+                let sent = std::time::Instant::now();
+                write_fd(&jobserver.write, b"t");
+                tx.send(sent).unwrap();
+            });
+            budget.run(4, || {
+                if std::thread::current().id() == main_id {
+                    bar.wait();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while !worker_joined.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                } else {
+                    worker_joined.store(true, Ordering::Release);
+                }
+            })
+        });
+        let _ = rx.recv().unwrap();
+        assert_eq!(used, 2);
+        assert!(worker_joined.load(Ordering::Acquire));
+        assert_eq!(tokens_left(&budget, &jobserver), b"t");
+
+        // FIFO jobserver: token written to an empty FIFO wakes the FifoWatcher
+        // via poll(2) and dispatches a worker without polling sleeps.
+        let path = std::env::temp_dir().join(format!("forge-ir-fifo-wake-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let server = open_fifo(&path).unwrap();
+        let budget = Budget::new(Config { cap: 4, without_fifo: 1, fifo: Some(path.clone()), pipe: None, semaphore: None });
+        let worker_joined = AtomicBool::new(false);
+        let bar = std::sync::Barrier::new(2);
+        let used = std::thread::scope(|s| {
+            s.spawn(|| {
+                bar.wait();
+                std::thread::sleep(Duration::from_millis(1));
+                (&server).write_all(b"k").unwrap();
+            });
+            budget.run(4, || {
+                if std::thread::current().id() == main_id {
+                    bar.wait();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while !worker_joined.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                } else {
+                    worker_joined.store(true, Ordering::Release);
+                }
+            })
+        });
+        assert_eq!(used, 2);
+        assert!(worker_joined.load(Ordering::Acquire));
+        let mut back = [0u8; 4];
+        assert_eq!((&server).read(&mut back).unwrap(), 1);
+        assert_eq!(back[0], b'k');
+        drop(budget);
+        std::fs::remove_file(path).unwrap();
     }
 }

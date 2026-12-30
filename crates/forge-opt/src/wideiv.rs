@@ -36,7 +36,7 @@ use forge_ir::*;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
-use crate::util::{self, iconst_of, incoming_edges, make_const, make1};
+use crate::util::{self, iconst_of, make_const, make1};
 
 /// Most counters widened per function.
 const MAX_COUNTERS: usize = 64;
@@ -159,7 +159,7 @@ fn plan(f: &Function, param: Value) -> Option<Counter> {
     let mut entries: SmallVec<[(Inst, u32); 4]> = SmallVec::new();
     let mut backs: SmallVec<[(Inst, u32, Value); 4]> = SmallVec::new();
     let mut step = None;
-    for &(t, e) in &incoming_edges(f)[header.index()] {
+    for &(t, e) in &a.incoming(f)[header.index()] {
         // (Values go in front of the branch. The result of an `invoke` is not there yet.)
         if !matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. }) {
             return None;

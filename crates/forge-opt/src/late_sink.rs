@@ -23,7 +23,7 @@
 //! `FORGE_LATE_SINK=1` turns it on for whole-program bodies,
 //! `FORGE_LATE_SINK=all` for every module.
 
-use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+use forge_ir::analysis::DomTree;
 use forge_ir::{Block, Function, Inst, InstData, Type};
 
 use crate::PassCtx;
@@ -135,9 +135,8 @@ pub(crate) fn sink(f: &mut Function) -> bool {
     if f.layout.len() < 3 {
         return false;
     }
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
-    let li = LoopInfo::compute(f, &cfg, &dt);
+    let ana = crate::util::analyses_loops(f);
+    let (dt, li) = (ana.dt(), ana.li());
     let mut unwind_dest = vec![false; f.blocks.len()];
     for &b in &f.layout {
         if let Some(t) = f.terminator(b)
@@ -161,7 +160,7 @@ pub(crate) fn sink(f: &mut Function) -> bool {
                     }
                     below[v] = match below[v] {
                         None => Some(b),
-                        Some(c) => nca(&dt, c, b),
+                        Some(c) => nca(dt, c, b),
                     };
                     unknown[v] = below[v].is_none();
                 });

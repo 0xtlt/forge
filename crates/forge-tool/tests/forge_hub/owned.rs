@@ -38,52 +38,15 @@ pub(super) fn source(lang: &str, entry: bool) -> (&'static str, &'static str) {
 fn pair(client: &str, provider: &str) -> Project {
     super::project(client, provider, API, source)
 }
-fn directions(client: &str) {
-    for provider in ["c", "rust", "zig", "cpp", "swift", "objc", "objcpp"] {
-        if provider == client
-            || (!cfg!(target_os = "macos")
-                && matches!(provider, "swift" | "objc" | "objcpp" | "zig")
-                && (provider != "zig" || !has_zig()))
-        {
-            continue;
-        }
-        eprintln!("owned {client} -> {provider}");
-        pair(client, provider).ok(&["run", "--no-store"]);
+
+fn direction(client: &str, provider: &str) {
+    if !cfg!(target_os = "macos") && (client == "zig" || provider == "zig") && !has_zig() {
+        return;
     }
+    pair(client, provider).ok(&["run"]);
 }
-#[test]
-fn from_c() {
-    directions("c")
-}
-#[test]
-fn from_rust() {
-    directions("rust")
-}
-#[test]
-fn from_zig() {
-    if cfg!(target_os = "macos") || has_zig() {
-        directions("zig")
-    }
-}
-#[test]
-fn from_cpp() {
-    directions("cpp")
-}
-#[test]
-#[cfg(target_os = "macos")]
-fn from_swift() {
-    directions("swift")
-}
-#[test]
-#[cfg(target_os = "macos")]
-fn from_objc() {
-    directions("objc")
-}
-#[test]
-#[cfg(target_os = "macos")]
-fn from_objcpp() {
-    directions("objcpp")
-}
+
+native_matrix!();
 
 #[test]
 fn allocator_profiles() {

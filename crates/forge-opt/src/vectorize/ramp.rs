@@ -453,11 +453,12 @@ pub(super) fn run(f: &mut Function, wide: bool) -> bool {
     if cands.is_empty() {
         return false;
     }
-    let mut cfg = Cfg::compute(f);
+    let mut ana = analyses(f);
     for chain in cands {
-        if let Some(r) = match_ramp(f, &cfg, &chain) {
+        if let Some(r) = match_ramp(f, &ana.cfg, &chain) {
             transform(f, r, wide);
-            cfg = Cfg::compute(f);
+            pipe_fast_mark_cfg_dirty();
+            ana = analyses(f);
             changed = true;
         }
     }

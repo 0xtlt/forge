@@ -381,9 +381,10 @@ pub(super) fn run(f: &mut Function, cx: &PassCtx) -> bool {
         ) {
             continue;
         }
-        let cfg = cfg.get_or_insert_with(|| Cfg::compute(f));
-        if let Some(p) = plan(f, cfg, h) {
+        let ana = cfg.get_or_insert_with(|| crate::util::analyses(f));
+        if let Some(p) = plan(f, &ana.cfg, h) {
             emit(f, p, cx.decls.aarch64);
+            crate::util::pipe_fast_mark_cfg_dirty();
             return true;
         }
     }

@@ -180,6 +180,41 @@ fn pair(client: &str, provider: &str) -> Project {
     project(client, provider, API, source)
 }
 
+// A separate libtest case for each ordered pair. Keep the value and
+// ownership matrices in sync and give nextest independent units of work.
+macro_rules! directions {
+    ($module:ident, $client:literal, $($provider:ident),+) => {
+        mod $module {
+            $(
+                #[test]
+                fn $provider() {
+                    super::direction($client, stringify!($provider));
+                }
+            )+
+        }
+    };
+}
+
+macro_rules! native_matrix {
+    () => {
+        directions!(from_c, "c", cpp, rust, zig);
+        directions!(from_cpp, "cpp", c, rust, zig);
+        directions!(from_rust, "rust", c, cpp, zig);
+        directions!(from_zig, "zig", c, cpp, rust);
+        #[cfg(target_os = "macos")]
+        mod darwin {
+            use super::direction;
+            directions!(from_c, "c", swift, objc, objcpp);
+            directions!(from_cpp, "cpp", swift, objc, objcpp);
+            directions!(from_rust, "rust", swift, objc, objcpp);
+            directions!(from_zig, "zig", swift, objc, objcpp);
+            directions!(from_swift, "swift", c, cpp, rust, zig, objc, objcpp);
+            directions!(from_objc, "objc", c, cpp, rust, zig, swift, objcpp);
+            directions!(from_objcpp, "objcpp", c, cpp, rust, zig, swift, objc);
+        }
+    };
+}
+
 #[path = "go.rs"]
 mod go;
 
@@ -231,51 +266,14 @@ entry='app'
     );
     p
 }
-fn directions(client: &str) {
-    for provider in ["swift", "cpp", "objc", "objcpp", "c", "rust", "zig"] {
-        if provider == client
-            || (!cfg!(target_os = "macos") && matches!(provider, "swift" | "objc" | "objcpp"))
-            || (provider == "zig" && !has_zig())
-        {
-            continue;
-        }
-        eprintln!("Hub {client} -> {provider}");
-        pair(client, provider).ok(&["run", "--no-store"]);
+fn direction(client: &str, provider: &str) {
+    if (client == "zig" || provider == "zig") && !has_zig() {
+        return;
     }
+    pair(client, provider).ok(&["run"]);
 }
-#[cfg(target_os = "macos")]
-#[test]
-fn from_swift() {
-    directions("swift")
-}
-#[test]
-fn from_cpp() {
-    directions("cpp")
-}
-#[cfg(target_os = "macos")]
-#[test]
-fn from_objc() {
-    directions("objc")
-}
-#[cfg(target_os = "macos")]
-#[test]
-fn from_objcpp() {
-    directions("objcpp")
-}
-#[test]
-fn from_c() {
-    directions("c")
-}
-#[test]
-fn from_rust() {
-    directions("rust")
-}
-#[test]
-fn from_zig() {
-    if has_zig() {
-        directions("zig")
-    }
-}
+
+native_matrix!();
 
 fn reference() -> Project {
     let p = Project::new();

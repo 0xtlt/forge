@@ -69,7 +69,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if sites.is_empty() && eq_sites.is_empty() {
         return false;
     }
-    let cfg = Cfg::compute(f);
+    let ana = crate::util::analyses(f);
+    let cfg = &ana.cfg;
     // The inline short compare costs ~35 instructions per site: O3 only,
     // not on wasm32 (where it grows a module by kilobytes and runs more
     // instructions than `memcmp`). For giant functions with > 16 sites (such as
@@ -77,8 +78,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // compact to avoid ~10 KB of duplicate inline ladders while still expanding
     // hot loop sites (e.g. `drift_sort`/`ipnsort` slice comparators).
     let loop_blocks: Option<Vec<bool>> = if allow_short && (sites.len() > 16 || !eq_sites.is_empty()) {
-        let dt = DomTree::compute(f, &cfg);
-        let li = LoopInfo::compute(f, &cfg, &dt);
+        let loops = crate::util::analyses_loops(f);
+        let (dt, li) = (loops.dt(), loops.li());
         // The equality ladder (~20 instructions a site) has no evidence that
         // the length is short. It goes only into loops, at most `EQ_SITES_MAX`
         // times in a function, all loops counted (past that, none), and of
@@ -90,7 +91,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             eq_sites.clear();
         }
         if !eq_sites.is_empty() {
-            let s = SearchLoops { f, cfg: &cfg, dt: &dt, li: &li, iblock: crate::util::inst_blocks(f) };
+            let s = SearchLoops { f, cfg, dt, li, iblock: crate::util::inst_blocks(f) };
             eq_sites.retain(|&(b, _, args)| s.fixed_side(b, args));
             let compares: Vec<Inst> = eq_sites.iter().chain(&sites).map(|s| s.1).collect();
             eq_sites.retain(|&(b, ..)| s.only_calls(b, &compares));
@@ -116,7 +117,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                 if p != b && Some(b) != f.entry_block() && f.terminator(p).is_some_and(|t|
                     matches!(*f.inst(t), InstData::Brif { cond, then_dest, else_dest }
                         if f.resolve(cond) == f.resolve(len) && then_dest.block == b && else_dest.block != b)));
-            let branch = result_branch(f, b, i, &uses, &cfg);
+            let branch = result_branch(f, b, i, &uses, cfg);
             Paths { nonempty, branch }
         })
         .collect();

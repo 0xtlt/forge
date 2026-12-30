@@ -1056,7 +1056,9 @@ pub(crate) fn options() -> &'static Options {
                     "ro_args" | "dce" | "dse" | "fsched" | "reassoc" | "bit_rotate"
                         | "memcpyopt" | "heapfwd" | "modiv" | "wide_iv" | "poly_iv" | "scale_iv"
                         | "slp" | "slp_pairs" | "carry_lanes" | "hoist" | "sink" | "tagphi"
-                        | "sroa" | "instcombine" | "cse" | "load_combine" | "licm"
+                        | "sroa" | "instcombine" | "cse" | "load_combine" | "licm" | "countdown"
+                        | "muldiv" | "carry_store" | "field_cursor" | "late_sink" | "return_const_sink"
+                        | "select_flags" | "packed_flags" | "stack_copy" | "guarded_args" | "addr_sink"
                 ),
                 cfg_read_first: matches!(
                     name,
@@ -1064,6 +1066,9 @@ pub(crate) fn options() -> &'static Options {
                         | "loop_loads" | "carry_store" | "bump" | "hoist" | "sink" | "heap2stack" | "heapfwd"
                         | "memcpyopt" | "slp" | "carry_lanes" | "tagsplit" | "peel" | "rewalk" | "layout"
                         | "eqprop"
+                        | "byte_pred" | "loop_unswitch" | "loop_guard" | "promote" | "range_version"
+                        | "one_entry" | "call_switch" | "repeated_fold" | "flag_pairs" | "low_exit"
+                        | "loop_fill" | "slice_cmp" | "length_thread" | "slice_search" | "loop_vectorize"
                 ),
                 compact_preserving: matches!(name, "layout" | "ro_args"),
                 stage_d_kind: match name {
@@ -1125,16 +1130,9 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
     }
     let idx = pass_index(name);
     let step = opts.steps[idx];
-    // A nested `run_pass` inside a non-`cfg_preserving` outer pass (such as
-    // `ifconv`, `peel`, or `unswitch`) may run after the outer pass already
-    // mutated `func`'s CFG; drop any pre-mutation cached CFG so a no-op
-    // sub-pass cannot promote a stale `cached = true` into `fast = true`.
-    util::pipe_fast_mark_cfg_dirty();
-    util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
+    let saved = util::pipe_fast_before_standalone_pass(func, step.cfg_preserving, step.cfg_read_first);
     let changed = run_pass_at(idx, func, cx, opts, Some(PASSES[idx].run), cx.decls.unwind, cx.decls.unwind, false);
-    util::pipe_fast_after_pass(func, PASSES[idx].name, changed, step.cfg_preserving, step.is_compact);
-    // And the outer pass may change it again before it asks for the analyses.
-    util::pipe_fast_mark_cfg_dirty();
+    util::pipe_fast_after_standalone_pass(func, PASSES[idx].name, changed, step.cfg_preserving, step.is_compact, saved);
     changed
 }
 
@@ -1810,7 +1808,7 @@ fn run_pipeline(
         let force_invoke = cx.decls.unwind && check_incoming_invoke_tails;
         let may_have_invoke = cx.decls.unwind && cached_flags.is_none_or(|fl| fl.has(FuncFlags::INVOKE));
         check_incoming_invoke_tails = false;
-        util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
+        util::pipe_fast_before_pass(func, step.cfg_preserving, step.cfg_read_first);
         // Only a pipeline that actually ran loop_vectorize may retry it.
         // This also respects size pipelines, disabled passes and target features.
         loop_vectorize_ran |= step.is_loop_vectorize && run_body;

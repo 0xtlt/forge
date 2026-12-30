@@ -300,6 +300,30 @@ fn line_sequence_with_min_inst(
     line_end(line, &seq, size, min_inst_len);
 }
 
+/// Computes the line-number machine state left after `line_rows` finishes for
+/// a function starting at `base` inside an open sequence.
+fn seq_after_rows(mut seq: Seq, files: u32, base: u64, head: u64, rows: &[(u32, u64)]) -> Seq {
+    let mut written = 0u32;
+    let body = u32::from(has_head(files, head));
+    for (k, (off, loc)) in std::iter::once((0, head)).chain(rows.iter().copied()).enumerate() {
+        let (f, l, c) = forge_ir::unpack_loc(loc);
+        if l == 0 || f >= files {
+            continue;
+        }
+        let prologue_end = k != 0 && written == body;
+        if written != 0 && !prologue_end && f + 1 == seq.file && l == seq.ln && c == seq.col {
+            continue;
+        }
+        seq.file = f + 1;
+        seq.col = c;
+        seq.ln = l;
+        written += 1;
+        let pc = (base + u64::from(off)).saturating_sub(seq.at);
+        seq.at += pc;
+    }
+    seq
+}
+
 /// The sequences of `fns`, and where each `DW_LNE_set_address` takes the
 /// address of `(symbol, addend)`. `shared`: the functions are at offsets
 /// of shared text sections, and those that follow each other in the same
@@ -314,18 +338,189 @@ fn line_program(
     shared: bool,
     min_inst_len: u64,
 ) {
-    let mut order: Vec<usize> = (0..fns.len()).collect();
-    if shared {
-        order.sort_by_key(|&k| (fns[k].sym, fns[k].addend));
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const CHUNK: usize = 64;
+
+    if !shared {
+        let threads = crate::parallel_limit(fns.len(), crate::PAR_THRESHOLD);
+        if threads > 1 {
+            type LineChunk = (Vec<u8>, Vec<(u64, SymbolId, i64)>);
+            let num_chunks = fns.len().div_ceil(CHUNK);
+            let slots: Vec<Mutex<LineChunk>> =
+                (0..num_chunks).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect();
+            let next = AtomicUsize::new(0);
+            forge_ir::threads::run(threads.min(num_chunks), || {
+                loop {
+                    let ci = next.fetch_add(1, Ordering::Relaxed);
+                    if ci >= num_chunks {
+                        break;
+                    }
+                    let start = ci * CHUNK;
+                    let end = (start + CHUNK).min(fns.len());
+                    let slice = &fns[start..end];
+                    let cap: usize = slice.iter().map(|r| 24 + r.rows.len() * 4).sum();
+                    let mut buf = Vec::with_capacity(cap);
+                    let mut local_relocs = Vec::with_capacity(slice.len());
+                    for r in slice {
+                        let head = forge_ir::pack_loc(r.func.file, r.func.line, 0);
+                        buf.extend_from_slice(&[0, 9, 2]); // DW_LNE_set_address
+                        local_relocs.push((buf.len() as u64, r.sym, r.addend));
+                        buf.extend_from_slice(&[0; 8]);
+                        let mut seq = Seq::new();
+                        line_rows(&mut buf, &mut seq, files, 0, head, r.rows.iter().copied(), min_inst_len);
+                        line_end(&mut buf, &seq, r.size, min_inst_len);
+                    }
+                    *slots[ci].lock().unwrap() = (buf, local_relocs);
+                }
+            });
+            let chunks: Vec<_> = slots.into_iter().map(|s| s.into_inner().unwrap()).collect();
+            let extra_bytes: usize = chunks.iter().map(|(b, _)| b.len()).sum();
+            let extra_relocs: usize = chunks.iter().map(|(_, r)| r.len()).sum();
+            line.reserve(extra_bytes);
+            relocs.reserve(extra_relocs);
+            for (buf, local_relocs) in chunks {
+                let base = line.len() as u64;
+                line.extend_from_slice(&buf);
+                relocs.extend(local_relocs.into_iter().map(|(at, sym, addend)| (base + at, sym, addend)));
+            }
+            return;
+        }
+        for r in fns {
+            let head = forge_ir::pack_loc(r.func.file, r.func.line, 0);
+            line.extend_from_slice(&[0, 9, 2]); // DW_LNE_set_address
+            relocs.push((line.len() as u64, r.sym, r.addend));
+            line.extend_from_slice(&[0; 8]);
+            let mut seq = Seq::new();
+            line_rows(line, &mut seq, files, 0, head, r.rows.iter().copied(), min_inst_len);
+            line_end(line, &seq, r.size, min_inst_len);
+        }
+        return;
     }
+
+    let mut order: Vec<usize> = (0..fns.len()).collect();
+    order.sort_by_key(|&k| (fns[k].sym, fns[k].addend));
+
+    let threads = crate::parallel_limit(fns.len(), crate::PAR_THRESHOLD);
+    if threads > 1 {
+        // Partition sorted functions into independent contiguous sequences.
+        struct SeqRun {
+            sym: SymbolId,
+            start: i64,
+            end: i64,
+            range_start: usize,
+            range_end: usize,
+            rows_within_size: bool,
+        }
+        let mut runs: Vec<SeqRun> = Vec::new();
+        for (pos, &k) in order.iter().enumerate() {
+            let r = &fns[k];
+            let head = forge_ir::pack_loc(r.func.file, r.func.line, 0);
+            let within = r.rows.iter().all(|&(off, loc)| {
+                let (f, l, _) = forge_ir::unpack_loc(loc);
+                l == 0 || f >= files || u64::from(off) <= r.size
+            });
+            let joins = has_head(files, head)
+                && runs.last().is_some_and(|run| run.sym == r.sym && r.addend >= run.end);
+            if joins {
+                let run = runs.last_mut().unwrap();
+                run.end = r.addend + r.size as i64;
+                run.range_end = pos + 1;
+                run.rows_within_size &= within;
+            } else {
+                runs.push(SeqRun {
+                    sym: r.sym,
+                    start: r.addend,
+                    end: r.addend + r.size as i64,
+                    range_start: pos,
+                    range_end: pos + 1,
+                    rows_within_size: within,
+                });
+            }
+        }
+        for run in runs {
+            let slice = &order[run.range_start..run.range_end];
+            if slice.len() >= crate::PAR_THRESHOLD && run.rows_within_size {
+                let num_chunks = slice.len().div_ceil(CHUNK);
+                // Because every joining function after index 0 has a valid head
+                // row and all valid rows lie within each function's size, the
+                // ending `Seq` of the boundary function before each chunk is
+                // completely independent of prior chunks.
+                let mut entry_seqs = Vec::with_capacity(num_chunks);
+                entry_seqs.push(Seq::new());
+                for ci in 1..num_chunks {
+                    let prev_r = &fns[slice[ci * CHUNK - 1]];
+                    let prev_head = forge_ir::pack_loc(prev_r.func.file, prev_r.func.line, 0);
+                    let prev_base = (prev_r.addend - run.start) as u64;
+                    entry_seqs.push(seq_after_rows(Seq::new(), files, prev_base, prev_head, prev_r.rows));
+                }
+                let entry_seqs_ref = &entry_seqs;
+                let slots: Vec<Mutex<Vec<u8>>> = (0..num_chunks).map(|_| Mutex::new(Vec::new())).collect();
+                let next = AtomicUsize::new(0);
+                let run_start = run.start;
+                let run_end = run.end;
+                forge_ir::threads::run(threads.min(num_chunks), || {
+                    loop {
+                        let ci = next.fetch_add(1, Ordering::Relaxed);
+                        if ci >= num_chunks {
+                            break;
+                        }
+                        let c_start = ci * CHUNK;
+                        let c_end = (c_start + CHUNK).min(slice.len());
+                        let sub = &slice[c_start..c_end];
+                        let cap: usize = sub.iter().map(|&k| 16 + fns[k].rows.len() * 4).sum();
+                        let mut buf = Vec::with_capacity(cap + 16);
+                        if ci == 0 {
+                            buf.extend_from_slice(&[0, 9, 2]); // DW_LNE_set_address
+                            buf.extend_from_slice(&[0; 8]);
+                        }
+                        let mut seq = Seq {
+                            file: entry_seqs_ref[ci].file,
+                            ln: entry_seqs_ref[ci].ln,
+                            col: entry_seqs_ref[ci].col,
+                            at: entry_seqs_ref[ci].at,
+                        };
+                        for &k in sub {
+                            let r = &fns[k];
+                            let head = forge_ir::pack_loc(r.func.file, r.func.line, 0);
+                            line_rows(&mut buf, &mut seq, files, (r.addend - run_start) as u64, head, r.rows.iter().copied(), min_inst_len);
+                        }
+                        if ci + 1 == num_chunks {
+                            line_end(&mut buf, &seq, (run_end - run_start) as u64, min_inst_len);
+                        }
+                        *slots[ci].lock().unwrap() = buf;
+                    }
+                });
+                let run_base = line.len() as u64;
+                relocs.push((run_base + 3, run.sym, run.start));
+                let chunks: Vec<Vec<u8>> = slots.into_iter().map(|s| s.into_inner().unwrap()).collect();
+                line.reserve(chunks.iter().map(Vec::len).sum());
+                for buf in chunks {
+                    line.extend_from_slice(&buf);
+                }
+            } else {
+                line.extend_from_slice(&[0, 9, 2]); // DW_LNE_set_address
+                relocs.push((line.len() as u64, run.sym, run.start));
+                line.extend_from_slice(&[0; 8]);
+                let mut seq = Seq::new();
+                for &k in slice {
+                    let r = &fns[k];
+                    let head = forge_ir::pack_loc(r.func.file, r.func.line, 0);
+                    line_rows(line, &mut seq, files, (r.addend - run.start) as u64, head, r.rows.iter().copied(), min_inst_len);
+                }
+                line_end(line, &seq, (run.end - run.start) as u64, min_inst_len);
+            }
+        }
+        return;
+    }
+
     // The open sequence: its symbol and start, its state, and where its
     // last function ends.
     let mut open: Option<(SymbolId, i64, Seq, i64)> = None;
     for k in order {
         let r = &fns[k];
         let head = forge_ir::pack_loc(r.func.file, r.func.line, 0);
-        let joins = shared
-            && has_head(files, head)
+        let joins = has_head(files, head)
             && open.as_ref().is_some_and(|&(sym, _, _, end)| sym == r.sym && r.addend >= end);
         if !joins {
             if let Some((_, start, seq, end)) = open.take() {
@@ -342,6 +537,72 @@ fn line_program(
     }
     if let Some((_, start, seq, end)) = open {
         line_end(line, &seq, (end - start) as u64, min_inst_len);
+    }
+}
+
+/// Flat CSR index of [`DebugVar`]s grouped by [`FuncId`], avoiding one `Vec`
+/// heap allocation per function.
+pub(crate) struct VarIndex<'a> {
+    start: Vec<u32>,
+    data: Vec<&'a DebugVar>,
+    overflow: FxHashMap<FuncId, Vec<&'a DebugVar>>,
+}
+
+impl<'a> VarIndex<'a> {
+    pub(crate) fn build(vars: &'a [DebugVar], hint_funcs: usize) -> Self {
+        if vars.is_empty() {
+            return Self { start: Vec::new(), data: Vec::new(), overflow: FxHashMap::default() };
+        }
+        let dense_cap = (hint_funcs + vars.len() + 64).saturating_mul(4);
+        let mut max_dense = 0usize;
+        let mut dense_total = 0usize;
+        for v in vars {
+            let idx = v.func.index();
+            if idx < dense_cap {
+                if idx + 1 > max_dense {
+                    max_dense = idx + 1;
+                }
+                dense_total += 1;
+            }
+        }
+        let mut start = vec![0u32; max_dense + 2];
+        let mut overflow: FxHashMap<FuncId, Vec<&'a DebugVar>> = FxHashMap::default();
+        for v in vars {
+            let idx = v.func.index();
+            if idx < max_dense {
+                start[idx + 2] += 1;
+            } else {
+                overflow.entry(v.func).or_default().push(v);
+            }
+        }
+        for i in 1..start.len() {
+            start[i] += start[i - 1];
+        }
+        let mut data = Vec::with_capacity(dense_total);
+        if dense_total > 0 {
+            let dummy = &vars[0];
+            data.resize(dense_total, dummy);
+            for v in vars {
+                let idx = v.func.index();
+                if idx < max_dense {
+                    let at = &mut start[idx + 1];
+                    data[*at as usize] = v;
+                    *at += 1;
+                }
+            }
+        }
+        start.pop();
+        Self { start, data, overflow }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, func: FuncId) -> &[&'a DebugVar] {
+        let idx = func.index();
+        if idx + 1 < self.start.len() {
+            &self.data[self.start[idx] as usize..self.start[idx + 1] as usize]
+        } else {
+            self.overflow.get(&func).map_or(&[], Vec::as_slice)
+        }
     }
 }
 
@@ -576,15 +837,13 @@ pub(crate) fn emit<'a>(
     }
 
     // ---- .debug_info + .debug_str
-    // Group debug variables by function once in O(V) and deduplicate type DIEs
-    // with a hash map so emission stays strictly O(F + V).
-    let mut vars_by_func: FxHashMap<FuncId, Vec<&DebugVar>> = FxHashMap::default();
+    // Group debug variables by function once in O(V) into a flat CSR index
+    // and deduplicate type DIEs with a hash map so emission stays strictly O(F + V).
+    let vars_by_func = if has_vars { VarIndex::build(&dbg.vars, fns.len()) } else { VarIndex::build(&[], 0) };
     let mut type_keys: Vec<(&'a str, u32, DebugTypeKind)> = Vec::new();
     let mut type_index: FxHashMap<(&'a str, u32, DebugTypeKind), usize> = FxHashMap::default();
     if has_vars {
-        vars_by_func.reserve(fns.len().min(dbg.vars.len()));
         for v in &dbg.vars {
-            vars_by_func.entry(v.func).or_default().push(v);
             let key = (v.type_name.as_str(), v.type_size, v.type_kind);
             type_index.entry(key).or_insert_with(|| {
                 let idx = type_keys.len();
@@ -669,9 +928,8 @@ pub(crate) fn emit<'a>(
     let mut expr: Vec<u8> = Vec::with_capacity(16);
     for r in fns {
         resolved.clear();
-        if has_vars
-            && let Some(vars) = vars_by_func.get(&r.func.func)
-        {
+        if has_vars {
+            let vars = vars_by_func.get(r.func.func);
             for &v in vars {
                 if let Some(slot) = v.slot
                     && let Some(base_off) = lookup_slot(r.slots, slot)

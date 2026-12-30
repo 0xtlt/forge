@@ -849,7 +849,7 @@ block5:
             let _fast = pipe_fast_enter(f, true);
             assert_eq!(crate::run_pass("byte_pred", f, &cx), folds);
             // As before a pass that reads the graph first (`licm`).
-            pipe_fast_before_pass(true, true);
+            pipe_fast_before_pass(f, true, true);
             let (cached, fresh) = (analyses(f), Cfg::compute(f));
             for &b in &f.layout {
                 assert_eq!(cached.cfg.succs(b), fresh.succs(b), "{b}");

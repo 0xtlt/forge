@@ -2393,7 +2393,7 @@ block4:
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _guard = crate::util::pipe_fast_enter(f_bad, false);
         let _ = crate::util::analyses_dom(f_bad);
-        crate::util::pipe_fast_before_pass(true, false);
+        crate::util::pipe_fast_before_pass(f_bad, true, false);
         let b1 = f_bad.layout[1];
         let term = f_bad.terminator(b1).unwrap();
         let b4 = f_bad.layout[4];
@@ -2412,7 +2412,7 @@ block4:
     {
         let _guard = crate::util::pipe_fast_enter(f_nested, false);
         let _ = crate::util::analyses_dom(f_nested);
-        crate::util::pipe_fast_before_pass(false, false);
+        crate::util::pipe_fast_before_pass(f_nested, false, false);
         // Simulate outer non-`cfg_preserving` CFG edit followed by a no-op nested `run_pass`.
         let b1 = f_nested.layout[1];
         let term = f_nested.terminator(b1).unwrap();

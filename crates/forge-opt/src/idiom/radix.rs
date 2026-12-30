@@ -4,7 +4,6 @@
 //! byte and address. The full pair needs just one loop-carried multiply.
 
 use crate::PassCtx;
-use forge_ir::analysis::Cfg;
 use forge_ir::builder::{FunctionBuilder, SsaState};
 use forge_ir::*;
 
@@ -271,15 +270,17 @@ pub(super) fn run(f: &mut Function, cx: &PassCtx) -> bool {
         let Some(p) = plan(f, f.layout[i]) else {
             continue;
         };
-        let cfg = Cfg::compute(f);
-        if cfg.preds(p.exit) != [p.header]
-            || cfg.preds(p.body) != [p.header]
-            || cfg.preds(p.header).len() != 2
+        let ana = crate::util::analyses(f);
+        if ana.cfg.preds(p.exit) != [p.header]
+            || ana.cfg.preds(p.body) != [p.header]
+            || ana.cfg.preds(p.header).len() != 2
         {
             continue;
         }
+        drop(ana);
         f.resolve_all_aliases();
         group(f, p);
+        crate::util::pipe_fast_mark_cfg_dirty();
         changed += 1;
         if changed == 8 {
             break;

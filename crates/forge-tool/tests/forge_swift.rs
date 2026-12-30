@@ -59,6 +59,12 @@ impl Scratch {
                 cmd.env_remove(&name);
             }
         }
+        // Share SDK modules only. Driver inputs, outputs and the Forge
+        // cache still belong to this scratch directory.
+        #[cfg(target_os = "macos")]
+        if let Some(root) = std::env::var_os("CI_NATIVE_CACHE") {
+            cmd.env("CLANG_MODULE_CACHE_PATH", PathBuf::from(root).join("clang-modules"));
+        }
         cmd.current_dir(self.path("work"))
             .env("FORGE_HOME", self.path("forge-home"))
             .env("FORGE_STORE", self.path("store"))

@@ -381,8 +381,9 @@ fn push_join_copies(f: &mut Function) -> bool {
         return false;
     }
     let mut changed = false;
+    let ana = crate::util::analyses(f);
+    let cfg = &ana.cfg;
     for _ in 0..4 {
-        let cfg = forge_ir::analysis::Cfg::compute(f);
         let mut step = false;
         let layout: Vec<Block> = f.layout.clone();
         for j in layout {

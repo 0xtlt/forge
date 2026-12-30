@@ -68,6 +68,8 @@ pub use crate::moves::Loc;
 use crate::moves::sequentialize_with_fanout;
 use crate::reg::*;
 
+mod fast_local;
+
 /// The register file description the allocator works with.
 #[derive(Clone, Debug)]
 pub struct RegEnv {
@@ -3320,6 +3322,7 @@ pub struct RegAllocator {
     fast: bool,
     /// Skip `hoist_partial_reloads` (for `pgo_gen` and never-entered cold functions).
     no_hoist: bool,
+    fast_local: fast_local::FastLocalScratch,
     stat_n: u64,
     stat_active: u64,
     stat_inactive: u64,
@@ -3349,6 +3352,27 @@ impl RegAllocator {
         out.num_spill_slots = 0;
         out.used = PRegSet::EMPTY;
         self.before_float_recolor.clear();
+        // Keep spill-slot coloring at -O0 only for large spill counts so huge
+        // functions do not blow their stack frames.
+        const FAST_SPILL_COLOR_THRESHOLD: u32 = 32;
+        if self.fast && !edit_stats_enabled() {
+            match self.fast_local.try_run(f, env, self.vector_scratch, out) {
+                fast_local::FastLocalOutcome::Allocated => {
+                    self.copy_edges.clear();
+                    self.edge_pairs.clear();
+                    self.edge_range.clear();
+                    self.copy_insts.clear();
+                    self.copy_adj_start.clear();
+                    self.copy_adj.clear();
+                    if !f.preserve_spills && out.num_spill_slots > FAST_SPILL_COLOR_THRESHOLD {
+                        color_spill_slots(f, env, &[], out);
+                    }
+                    debug_assert!(out.edits.is_sorted_by_key(|e| e.gap), "edits out of gap order");
+                    return Ok(());
+                }
+                fast_local::FastLocalOutcome::Fallback => {}
+            }
+        }
         let stats = stats_enabled();
         let now = || if stats { Some(std::time::Instant::now()) } else { None };
         let t0 = now();
@@ -3384,9 +3408,6 @@ impl RegAllocator {
                 sink_spill_stores_with(f, env, &self.block_weight, !self.callee_pairs.is_empty(), out);
             }
         }
-        // Keep spill-slot coloring at -O0 only for large spill counts so huge
-        // functions do not blow their stack frames.
-        const FAST_SPILL_COLOR_THRESHOLD: u32 = 32;
         if !f.preserve_spills && out.num_spill_slots > if self.fast { FAST_SPILL_COLOR_THRESHOLD } else { 0 } {
             color_spill_slots(f, env, &self.block_weight, out);
             if self.reforward && !self.fast && forward_enabled() && self.has_spills {

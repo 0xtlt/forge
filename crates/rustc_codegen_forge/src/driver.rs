@@ -176,7 +176,7 @@ impl BatchLowerState {
 
 static BATCH_LOWER: std::sync::Mutex<BatchLowerState> = std::sync::Mutex::new(BatchLowerState::new());
 
-fn frontend_threads(tcx: TyCtxt<'_>) -> usize {
+pub(crate) fn frontend_threads(tcx: TyCtxt<'_>) -> usize {
     #[cfg(forge_rustc_1_102)]
     {
         use rustc_session::config::JobsMode;
@@ -258,17 +258,75 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
         return;
     }
     if crate::env_flag("FORGE_NO_LOWER_AHEAD")
-        || tcx.sess.opts.optimize == OptLevel::No
-        || !crate_wide_opt(tcx.sess.opts.incremental.is_some())
         || tcx.dep_graph.is_fully_enabled()
         || tcx.sess.opts.unstable_opts.no_codegen
         || !tcx.sess.opts.output_types.should_codegen()
     {
         return;
     }
+    let want_opt_ahead = tcx.sess.opts.optimize != OptLevel::No
+        && crate_wide_opt(tcx.sess.opts.incremental.is_some());
+    let is_write_lto = matches!(lto_role(tcx), crate::lto::Role::Write(_));
+    if !want_opt_ahead && !is_write_lto {
+        return;
+    }
     let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
+    // Collapsed `Role::Write` library (`-C linker-plugin-lto` or `Lto::No`):
+    // rustc sees 1 CGU, so lower the preserved original CGU slices in parallel
+    // and merge the lowered Forge IR modules in memory.
+    if cgus.len() == 1
+        && let Some(collapsed) = crate::take_collapsed_partition(cgus[0].name())
+        && collapsed.cgus.len() > 1
+    {
+        let merged_name = cgus[0].name();
+        let mut by_key: FxHashMap<crate::MonoItemKey, MonoItem<'_>> =
+            FxHashMap::with_capacity_and_hasher(cgus[0].items().len(), Default::default());
+        for &item in cgus[0].items().keys() {
+            by_key.insert(crate::mono_item_key(tcx, item), item);
+        }
+        let mut slices = Vec::with_capacity(collapsed.cgus.len());
+        let mut total_size = 0usize;
+        let mut complete = true;
+        for cgu in collapsed.cgus {
+            total_size = total_size.saturating_add(cgu.size_estimate);
+            let mut items = Vec::with_capacity(cgu.items.len());
+            for (key, data) in cgu.items {
+                let Some(&item) = by_key.get(&key) else {
+                    complete = false;
+                    break;
+                };
+                items.push((item, data));
+            }
+            if !complete {
+                break;
+            }
+            slices.push((cgu.name, cgu.is_primary, cgu.size_estimate, items));
+        }
+        if complete {
+            let t0 = Instant::now();
+            // Largest first: the pool's threads take them in this order.
+            slices.sort_by_key(|s| std::cmp::Reverse(s.2));
+            let count = slices.len();
+            let lowered: Vec<(String, IntoDynSyncSend<ForgeModule>)> = par_map(slices, |(name, is_primary, _, items)| {
+                let m = codegen_mono_items(tcx, name, is_primary, false, items);
+                (name.as_str().to_owned(), IntoDynSyncSend(m))
+            });
+            if forge_ir::time::enabled() {
+                forge_ir::time::print(format_args!("lowered {count} CGUs ahead in {:?}", t0.elapsed()));
+            }
+            let modules: Vec<(String, ForgeModule)> = lowered.into_iter().map(|(n, m)| (n, m.0)).collect();
+            let (_, mut merged) = link_cgus(tcx.dcx(), tcx.output_filenames(()), modules);
+            if crate::memory::start(total_size) {
+                merged.packed = Some(merged.module.pack_bodies());
+            }
+            let mut map = FxHashMap::with_capacity_and_hasher(1, Default::default());
+            map.insert(merged_name, merged);
+            *LOWERED.lock().unwrap() = Some(map);
+        }
+        return;
+    }
     // rustc lowers that many in parallel itself.
-    if cgus.len() <= threads {
+    if !want_opt_ahead || cgus.len() <= threads {
         return;
     }
     let t0 = Instant::now();
@@ -469,14 +527,6 @@ fn merge_functions_enabled(tcx: TyCtxt<'_>) -> bool {
     merge != rustc_target::spec::MergeFunctions::Disabled
 }
 
-/// Proc-macros and their support crates (those linking the sysroot `proc_macro`
-/// crate, such as `proc-macro2`, `quote`, `syn`) execute inside `rustc` during
-/// downstream compilation, so keep full `-O0` backend codegen for them.
-fn is_proc_macro_crate(tcx: TyCtxt<'_>) -> bool {
-    tcx.crate_types().contains(&crate::CrateType::ProcMacro)
-        || tcx.crates(()).iter().any(|&c| tcx.crate_name(c).as_str() == "proc_macro")
-}
-
 /// Does the build run this crate, rather than make it: a proc-macro, which
 /// rustc loads, or a build script? Native PGO leaves those alone: they are
 /// not the program being profiled, and counters there would write `.fprof`
@@ -501,8 +551,12 @@ fn pgo_mode(tcx: TyCtxt<'_>) -> crate::backend::PgoMode {
     crate::pgo_mode().unwrap_or_default()
 }
 
-fn fast_o0_for(opt: crate::backend::OptLevel, is_proc_macro: bool) -> bool {
-    matches!(opt, crate::backend::OptLevel::O0) && !is_proc_macro
+/// Fast `-O0` codegen applies to all `-O0` crates (including proc-macros and
+/// their support crates): ABI lowering, unwind tables, frame layout, and
+/// large-frame spill-slot coloring are preserved, and `FORGE_NO_FAST_O0=1`
+/// remains available to disable it.
+fn fast_o0_for(opt: crate::backend::OptLevel) -> bool {
+    matches!(opt, crate::backend::OptLevel::O0)
 }
 
 fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
@@ -533,7 +587,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         fold_identical: merge_functions_enabled(tcx),
         share_bodies: false,
         pgo: pgo_mode(tcx),
-        fast_o0: fast_o0_for(opt, is_proc_macro_crate(tcx)),
+        fast_o0: fast_o0_for(opt) && !crate::env_flag("FORGE_NO_FAST_O0"),
         // Post-link optimizers need relocations for both the dispatch and
         // the table. Otherwise keep compact function-local tables.
         relocatable_jump_tables: tcx.sess.opts.cg.link_args.iter().any(|arg| {
@@ -893,6 +947,23 @@ pub(crate) fn linkage_for(linkage: RLinkage, visibility: Visibility, is_compiler
 fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     let cgu = tcx.codegen_unit(cgu_name);
     let mono_items = cgu.items_in_deterministic_order(tcx);
+    // Under incremental compilation, avoid reading `collect_and_partition_mono_items`
+    // inside a CGU dep-graph task: rustc marks that query `eval_always` with a
+    // crate-wide partition hash, so reading it here would invalidate every CGU
+    // whenever any item is added or removed. Whole-program LTO is already off
+    // for incremental builds.
+    let whole_crate = tcx.sess.opts.incremental.is_none()
+        && tcx.collect_and_partition_mono_items(()).codegen_units.len() == 1;
+    codegen_mono_items(tcx, cgu_name, cgu.is_primary(), whole_crate, mono_items)
+}
+
+fn codegen_mono_items<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cgu_name: Symbol,
+    is_primary: bool,
+    whole_crate: bool,
+    mono_items: Vec<(MonoItem<'tcx>, rustc_middle::mono::MonoItemData)>,
+) -> ForgeModule {
     let mut mcx = ModuleCx::new(tcx);
     mcx.reserve_mono_items(mono_items.len());
     if let Some(dbg) = mcx.module.decls.debug.as_mut() {
@@ -1016,7 +1087,7 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     for (alias_id, aliasee_id) in fn_aliases {
         crate::shims::codegen_fn_alias(&mut mcx, alias_id, aliasee_id);
     }
-    crate::shims::maybe_create_entry_wrapper(&mut mcx, cgu.is_primary());
+    crate::shims::maybe_create_entry_wrapper(&mut mcx, is_primary);
     mcx.finalize_constants();
     // What the assembly names is referenced from another object.
     for name in &mcx.asm_syms {
@@ -1041,13 +1112,6 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
         dbg.funcs.sort_by_key(|f| f.func);
         dbg.vars.sort_by_key(|v| v.func);
     }
-    // Under incremental compilation, avoid reading `collect_and_partition_mono_items`
-    // inside a CGU dep-graph task: rustc marks that query `eval_always` with a
-    // crate-wide partition hash, so reading it here would invalidate every CGU
-    // whenever any item is added or removed. Whole-program LTO is already off
-    // for incremental builds.
-    let whole_crate = tcx.sess.opts.incremental.is_none()
-        && tcx.collect_and_partition_mono_items(()).codegen_units.len() == 1;
     let mut m = ForgeModule::new(mcx.module, opts);
     m.has_global_asm = has_global_asm;
     m.asm = std::mem::take(&mut mcx.asm);
@@ -1098,7 +1162,7 @@ fn debuginfo_tag(level: rustc_session::config::DebugInfo) -> u8 {
     }
 }
 
-/// Opt-in per-CGU O1+ function opt/codegen cache mode (`FORGE_CGU_CACHE`).
+/// Opt-in per-CGU function opt/codegen cache mode (`FORGE_CGU_CACHE`).
 /// `verify` also checks the whole-program step's function cache.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum CguCacheMode {
@@ -1145,11 +1209,12 @@ fn hash_cgu_field(h: &mut blake3::Hasher, data: &[u8]) {
 
 /// Collision-free BLAKE3 scope key for a per-CGU function cache file.
 /// Covers compiler/plugin identity, target triple, crate identity, CGU name,
-/// and every compilation option that can change per-CGU O1+ output.
+/// and every compilation option (including `-O0` and `fast_o0`) that can
+/// change per-CGU output.
 fn cgu_body_cache_key(cache_id: &[u8], module: &ForgeModule, name: &str) -> String {
     use crate::backend::{FramePointers, InlinePolicy, PgoMode, TlsModel};
     let mut h = blake3::Hasher::new();
-    hash_cgu_field(&mut h, b"forge-cgu-body-cache-v2");
+    hash_cgu_field(&mut h, b"forge-cgu-body-cache-v3");
     hash_cgu_field(&mut h, cache_id);
     hash_cgu_field(&mut h, module.opts.triple.as_bytes());
     hash_cgu_field(&mut h, module.target_cpu.as_bytes());
@@ -1212,6 +1277,7 @@ fn cgu_body_cache_key(cache_id: &[u8], module: &ForgeModule, name: &str) -> Stri
             u8::from(o.share_bodies),
             u8::from(o.verify),
             u8::from(o.unwind_info),
+            u8::from(o.fast_o0),
         ],
     );
     match &o.system_alloc {
@@ -1560,6 +1626,12 @@ pub(crate) fn note_deferred_deps(tcx: TyCtxt<'_>) {
     }
 }
 
+/// Number of concurrent workers used by [`deferred_objects`], scaled with the
+/// process thread budget while never exceeding the number of pending modules.
+fn deferred_concurrency(todo_len: usize, thread_limit: usize) -> usize {
+    todo_len.min(thread_limit.max(1))
+}
+
 /// The objects of the dependencies whose rlibs carry no native code and
 /// that the whole-program step did not link: compiled from their modules
 /// (or taken from an earlier link's), to be linked as this crate's own.
@@ -1601,9 +1673,10 @@ pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames)
             }
         }
     };
-    // All of them, and the threads of the modules they compile, are within
-    // what this rustc was given.
-    crate::backend::ir::threads::run(4.min(todo.len()), || {
+    // Scale with available worker threads (bounded by Forge's jobserver/thread
+    // budget) while keeping inner per-function pools within the same budget.
+    let workers = deferred_concurrency(todo.len(), crate::backend::ir::threads::limit());
+    crate::backend::ir::threads::run(workers, || {
         loop {
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if i >= todo.len() || failed.lock().unwrap().is_some() {
@@ -2298,7 +2371,9 @@ fn link_cgus(
     // module in the whole-program mode.
     parts.sort_by(|a, b| a.0.cmp(&b.0));
     lto_private.sort();
+    lto_private.dedup();
     asm_syms.sort();
+    asm_syms.dedup();
     let asm: Vec<(String, String)> = parts.iter_mut().flat_map(|p| std::mem::take(&mut p.2)).collect();
     let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
     let mut module = crate::backend::ir::try_merge_modules(parts).unwrap_or_else(|err| dcx.fatal(err));
@@ -2460,6 +2535,8 @@ fn cgu_body_cache_key_distinguishes_every_option() {
         ("triple", |m| m.opts.triple = "x86_64-unknown-linux-gnu".into()),
         ("stable_crate_id", |m| m.stable_crate_id ^= 1),
         ("opt_level", |m| m.opts.opt_level = OptLevel::O2),
+        ("opt_level_o0", |m| m.opts.opt_level = OptLevel::O0),
+        ("fast_o0", |m| m.opts.fast_o0 = true),
         ("inline_policy", |m| m.opts.inline_policy = InlinePolicy::Size),
         ("whole_program_speed", |m| m.opts.inline_policy = InlinePolicy::WholeProgramSpeed),
         ("whole_crate", |m| m.whole_crate = true),
@@ -3368,14 +3445,23 @@ fn interleave_largest_smallest_matches_rustc_cgu_order() {
 }
 
 #[test]
-fn fast_o0_only_enabled_at_o0_for_non_proc_macro_crates() {
+fn fast_o0_only_enabled_at_o0() {
     use crate::backend::OptLevel;
-    assert!(fast_o0_for(OptLevel::O0, false));
-    assert!(!fast_o0_for(OptLevel::O0, true));
+    assert!(fast_o0_for(OptLevel::O0));
     for opt in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
-        assert!(!fast_o0_for(opt, false), "fast_o0 must be false at {opt:?}");
-        assert!(!fast_o0_for(opt, true), "fast_o0 must be false at {opt:?}");
+        assert!(!fast_o0_for(opt), "fast_o0 must be false at {opt:?}");
     }
+}
+
+#[test]
+fn deferred_concurrency_scales_with_thread_limit() {
+    assert_eq!(deferred_concurrency(0, 8), 0);
+    assert_eq!(deferred_concurrency(12, 0), 1);
+    assert_eq!(deferred_concurrency(12, 1), 1);
+    assert_eq!(deferred_concurrency(12, 4), 4);
+    assert_eq!(deferred_concurrency(12, 8), 8);
+    assert_eq!(deferred_concurrency(12, 16), 12);
+    assert_eq!(deferred_concurrency(3, 16), 3);
 }
 
 /// Parallel batched `-O0` CGU lowering runs for both non-incremental and
@@ -3553,6 +3639,285 @@ fn debug_parallel_batched_lowering_non_incremental_and_incremental() {
             "incremental step {step} produced stale output"
         );
     }
+}
+
+#[cfg(test)]
+fn find_plugin_for_tests() -> Option<PathBuf> {
+    let lib_name = if cfg!(target_os = "windows") {
+        "rustc_codegen_forge.dll"
+    } else if cfg!(target_os = "macos") {
+        "librustc_codegen_forge.dylib"
+    } else {
+        "librustc_codegen_forge.so"
+    };
+    std::env::var_os("FORGE_BACKEND")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            exe.ancestors().take(6).map(|d| d.join(lib_name)).find(|p| p.is_file())
+        })
+        .or_else(|| {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target-plugin/release")
+                .join(lib_name);
+            p.is_file().then_some(p)
+        })
+        .filter(|p| p.is_file())
+}
+
+/// Collapsed `Role::Write` libraries (`-C linker-plugin-lto` and `Lto::No`
+/// with `FORGE_LTO=1`) preserve multi-CGU parallel MIR -> Forge IR lowering
+/// via `lower_ahead` and merge the lowered modules in memory cleanly across
+/// `-O2`, `-O0`, fat LTO, thin LTO, exports, and shared inline generics.
+#[test]
+fn parallel_lowering_merges_collapsed_linker_plugin_lto_and_lto_no_crates() {
+    use std::process::Command;
+
+    let Some(plugin) = find_plugin_for_tests() else {
+        eprintln!("skipped: plugin not built yet");
+        return;
+    };
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(std::env::temp_dir().join(format!("forge-par-collapsed-lto-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+
+    // Multi-module library with private helpers, shared inline generics,
+    // statics, `#[no_mangle]`, and `#[export_name]`.
+    let mut lib_src = String::from(
+        "static BASE: u64 = 17;\n\
+         #[inline]\n\
+         fn mix<const K: u64>(x: u64) -> u64 { x.wrapping_mul(K).wrapping_add(BASE) }\n\
+         #[unsafe(no_mangle)]\n\
+         pub extern \"C\" fn par_lto_no_mangle(x: u64) -> u64 { mix::<5>(x) }\n\
+         #[unsafe(export_name = \"par_lto_custom_export\")]\n\
+         pub extern \"C\" fn exported_helper(x: u64) -> u64 { mix::<7>(x) }\n",
+    );
+    for i in 0..12u64 {
+        lib_src.push_str(&format!(
+            "mod m{i} {{\n\
+             static LOCAL_BIAS: u64 = {bias};\n\
+             #[inline(never)]\n\
+             fn priv_step(x: u64) -> u64 {{ super::mix::<{k}>(x).wrapping_add(LOCAL_BIAS) }}\n\
+             #[inline(never)]\n\
+             pub fn eval(x: u64) -> u64 {{ priv_step(x ^ {i}) }}\n\
+             }}\n",
+            bias = i * 3 + 1,
+            k = i * 2 + 3,
+        ));
+    }
+    lib_src.push_str("pub fn total(seed: u64) -> u64 {\n    let mut acc = 0u64;\n");
+    for i in 0..12u64 {
+        lib_src.push_str(&format!("    acc = acc.wrapping_add(m{i}::eval(seed.wrapping_add({i})));\n"));
+    }
+    lib_src.push_str("    acc\n}\n");
+    let lib_rs = dir.0.join("par_lib.rs");
+    std::fs::write(&lib_rs, &lib_src).unwrap();
+
+    let bin_src = "\
+        unsafe extern \"C\" {\n\
+            fn par_lto_no_mangle(x: u64) -> u64;\n\
+            fn par_lto_custom_export(x: u64) -> u64;\n\
+        }\n\
+        fn main() {\n\
+            let t = par_lib::total(std::hint::black_box(42));\n\
+            let a = unsafe { par_lto_no_mangle(std::hint::black_box(11)) };\n\
+            let b = unsafe { par_lto_custom_export(std::hint::black_box(13)) };\n\
+            println!(\"{t}:{a}:{b}\");\n\
+        }\n";
+    let bin_rs = dir.0.join("app.rs");
+    std::fs::write(&bin_rs, bin_src).unwrap();
+
+    let expected = {
+        let mix = |k: u64, x: u64| x.wrapping_mul(k).wrapping_add(17);
+        let mut acc = 0u64;
+        for i in 0..12u64 {
+            let x = 42u64.wrapping_add(i);
+            acc = acc.wrapping_add(mix(i * 2 + 3, x ^ i).wrapping_add(i * 3 + 1));
+        }
+        format!("{acc}:{}:{}", mix(5, 11), mix(7, 13))
+    };
+
+    let modes: &[(&str, &[&str], Option<&str>, bool)] = &[
+        ("o2-linker-plugin-lto", &["-Copt-level=2", "-Clinker-plugin-lto"], None, true),
+        ("o0-linker-plugin-lto", &["-Copt-level=0", "-Clinker-plugin-lto"], None, true),
+        ("o2-lto-off-forge-lto", &["-Copt-level=2", "-Clto=off"], Some("1"), true),
+        ("o2-no-lower-ahead", &["-Copt-level=2", "-Clinker-plugin-lto"], None, false),
+    ];
+
+    for &(tag, extra_args, forge_lto, allow_ahead) in modes {
+        let sub = dir.0.join(tag);
+        std::fs::create_dir_all(&sub).unwrap();
+        let rlib = sub.join("libpar_lib.rlib");
+        let mut cmd = Command::new(&rustc);
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args([
+                "-Zthreads=2",
+                "--edition=2024",
+                "--crate-type=rlib",
+                "--crate-name=par_lib",
+                "-Ccodegen-units=8",
+            ])
+            .args(extra_args)
+            .arg(&lib_rs)
+            .arg("-o")
+            .arg(&rlib)
+            .env("FORGE_TIME", "1");
+        if let Some(v) = forge_lto {
+            cmd.env("FORGE_LTO", v);
+        } else {
+            cmd.env_remove("FORGE_LTO");
+        }
+        if allow_ahead {
+            cmd.env_remove("FORGE_NO_LOWER_AHEAD");
+        } else {
+            cmd.env("FORGE_NO_LOWER_AHEAD", "1");
+        }
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{tag} rlib compile failed:\n{stderr}");
+        let sidecar = rlib.with_extension("forge-lto");
+        assert!(sidecar.is_file(), "{tag} expected LTO sidecar at {}", sidecar.display());
+        if allow_ahead {
+            assert!(
+                stderr.contains("CGUs ahead in "),
+                "{tag} expected parallel lower_ahead on collapsed CGUs:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("CGUs into one module in "),
+                "{tag} expected in-memory CGU merge:\n{stderr}"
+            );
+        } else {
+            assert!(
+                !stderr.contains("CGUs ahead in "),
+                "{tag} FORGE_NO_LOWER_AHEAD=1 must disable parallel lowering:\n{stderr}"
+            );
+        }
+
+        // Link and execute downstream binaries under both `-Clto=fat` and `-Clto=thin`.
+        for lto_flag in ["-Clto=fat", "-Clto=thin"] {
+            let exe = sub.join(format!("app_{}", lto_flag.trim_start_matches("-Clto=")));
+            let mut bcmd = Command::new(&rustc);
+            bcmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .args(["--edition=2024", "--crate-name=app", "-Copt-level=2", lto_flag])
+                .arg("--extern")
+                .arg(format!("par_lib={}", rlib.display()))
+                .arg(&bin_rs)
+                .arg("-o")
+                .arg(&exe);
+            let bout = bcmd.output().unwrap();
+            let berr = String::from_utf8_lossy(&bout.stderr);
+            assert!(bout.status.success(), "{tag} {lto_flag} link failed:\n{berr}");
+            let run = Command::new(&exe).output().unwrap();
+            assert!(run.status.success(), "{tag} {lto_flag} run failed");
+            assert_eq!(
+                String::from_utf8_lossy(&run.stdout).trim(),
+                expected,
+                "{tag} {lto_flag} output mismatch"
+            );
+        }
+    }
+}
+
+/// Proc-macro crates compile and execute soundly inside `rustc` under `-O0`
+/// fast codegen (including unwinding with `catch_unwind` and large stack frames).
+#[test]
+fn proc_macro_compiles_and_expands_under_fast_o0() {
+    use std::process::Command;
+
+    let Some(plugin) = find_plugin_for_tests() else {
+        eprintln!("skipped: plugin not built yet");
+        return;
+    };
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(std::env::temp_dir().join(format!("forge-fast-o0-procmacro-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+
+    let macro_src = "\
+        extern crate proc_macro;\n\
+        use proc_macro::TokenStream;\n\
+        #[inline(never)]\n\
+        fn recursive_sum(n: u64) -> u64 {\n\
+            let mut buf = [0u64; 64];\n\
+            for i in 0..64 { buf[i] = n.wrapping_add(i as u64); }\n\
+            let cur = buf[(n as usize) & 63];\n\
+            if n == 0 { cur } else { cur.wrapping_add(recursive_sum(n - 1)) }\n\
+        }\n\
+        #[proc_macro]\n\
+        pub fn compute_answer(_input: TokenStream) -> TokenStream {\n\
+            let recovered = std::panic::catch_unwind(|| -> u64 {\n\
+                panic!(\"expected unwind inside fast-O0 proc-macro\");\n\
+            });\n\
+            assert!(recovered.is_err());\n\
+            let val = recursive_sum(12);\n\
+            format!(\"{val}u64\").parse().unwrap()\n\
+        }\n";
+    let macro_rs = dir.0.join("fast_mac.rs");
+    std::fs::write(&macro_rs, macro_src).unwrap();
+
+    let mac_lib_name = if cfg!(target_os = "windows") {
+        "fast_mac.dll"
+    } else if cfg!(target_os = "macos") {
+        "libfast_mac.dylib"
+    } else {
+        "libfast_mac.so"
+    };
+    let mac_out = dir.0.join(mac_lib_name);
+    let mac_compile = Command::new(&rustc)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args([
+            "--edition=2024",
+            "--crate-type=proc-macro",
+            "--crate-name=fast_mac",
+            "-Copt-level=0",
+        ])
+        .arg(&macro_rs)
+        .arg("-o")
+        .arg(&mac_out)
+        .env_remove("FORGE_NO_FAST_O0")
+        .output()
+        .unwrap();
+    let mac_stderr = String::from_utf8_lossy(&mac_compile.stderr);
+    assert!(mac_compile.status.success(), "proc-macro compile failed:\n{mac_stderr}");
+
+    let app_rs = dir.0.join("app.rs");
+    std::fs::write(&app_rs, "fn main() { println!(\"{}\", fast_mac::compute_answer!()); }\n").unwrap();
+    let app_exe = dir.0.join("app");
+    let app_compile = Command::new(&rustc)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-name=app", "-Copt-level=0"])
+        .arg("--extern")
+        .arg(format!("fast_mac={}", mac_out.display()))
+        .arg(&app_rs)
+        .arg("-o")
+        .arg(&app_exe)
+        .output()
+        .unwrap();
+    let app_stderr = String::from_utf8_lossy(&app_compile.stderr);
+    assert!(app_compile.status.success(), "consumer compile failed:\n{app_stderr}");
+
+    let mut expected = 0u64;
+    for n in 0..=12u64 {
+        expected = expected.wrapping_add(n.wrapping_add(n & 63));
+    }
+    let run = Command::new(&app_exe).output().unwrap();
+    assert!(run.status.success(), "consumer execution failed");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected.to_string());
 }
 
 #[test]
@@ -4372,7 +4737,6 @@ fn emit_module(
             && !is_whole_program
             && kind == ModuleKind::Regular
             && !module.dump_ir
-            && !matches!(module.opts.opt_level, crate::backend::OptLevel::O0)
             && matches!(module.opts.pgo, crate::backend::PgoMode::Off))
             .then(|| cgu_body_cache_path(&module, &name))
             .flatten();

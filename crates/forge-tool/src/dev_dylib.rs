@@ -7,8 +7,10 @@
 //!    `<out_dir>/.forge-ids/<rlib>.forge-graph`.
 //! 2. On eligible dev `bin` / `--test` link units, computes the transitive
 //!    third-party closure `T` (excluding workspace crates, `[patch]` / local
-//!    path dependencies, and anything depending on them) and checks the
-//!    link-section registry deny-list.
+//!    path dependencies, link-section registry deny-list crates, and anything
+//!    transitively depending on them). Remaining eligible third-party crates
+//!    stay in `T`; if exclusion leaves `T` empty because of deny-listed
+//!    crates, falls back to a static link with a concise diagnostic.
 //! 3. Compiles and caches a single `libforge_devdeps-<hash>.{so,dylib}`
 //!    containing `T` (`-C prefer-dynamic`) under `deps/` and
 //!    `$FORGE_HOME/cache/dev-dylib/`, guarded by a file lock so parallel test
@@ -50,6 +52,11 @@ pub(crate) const INTERNAL_NO_RELOCATE_ENV: &str = "__FORGE_NO_RELOCATE";
 
 /// Crates whose link-section or init-section registration semantics can break
 /// or silently lose entries across a dynamic library boundary.
+///
+/// These crates and any crate transitively depending on them are excluded from
+/// closure `T` (`State::NotInT`) so they stay statically linked into the final
+/// binary, while unrelated eligible third-party crates remain in
+/// `libforge_devdeps`.
 pub(crate) const DENY_LIST: &[&str] = &[
     "linkme",
     "inventory",
@@ -96,6 +103,27 @@ fn is_sysroot_crate_name(name: &str) -> bool {
 
 fn extern_crate_name(spec: &str) -> &str {
     spec.rsplit(':').next().unwrap_or(spec)
+}
+
+fn deny_listed_canonical_name(name: &str) -> Option<&'static str> {
+    let normalized = name.replace('-', "_");
+    DENY_LIST.iter().copied().find(|&entry| entry == normalized)
+}
+
+/// Extracts the crate name from a compiled dylib filename like
+/// `libctor-0123456789abcdef.so` or `libctor.dylib`.
+fn dylib_crate_name(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    let without_lib = stem.strip_prefix("lib").unwrap_or(stem);
+    Some(without_lib.split_once('-').map_or(without_lib, |(name, _)| name))
+}
+
+/// Returns the canonical `DENY_LIST` entry if a proc-macro dylib extern matches
+/// either by `--extern` crate name or by compiled artifact stem (for renamed
+/// Cargo dependencies).
+fn matched_deny_listed_proc_macro(spec: &str, path: &Path) -> Option<&'static str> {
+    deny_listed_canonical_name(extern_crate_name(spec))
+        .or_else(|| dylib_crate_name(path).and_then(deny_listed_canonical_name))
 }
 
 fn extern_has_force_modifier(spec: &str) -> bool {
@@ -611,11 +639,24 @@ pub(crate) struct ThirdPartyMember {
 pub(crate) enum ClosureResult {
     Empty,
     NonProcMacroDylibExtern,
-    DenyListed(String),
+    /// Selective exclusion of `DENY_LIST` crates and their transitive
+    /// reverse-dependents left no eligible third-party crates for `T`.
+    /// Carries the sorted, deduplicated deny-listed crate names.
+    DenyListed(Vec<String>),
     Ready {
         members: Vec<ThirdPartyMember>,
         native_dirs: Vec<(String, String)>,
     },
+}
+
+fn format_deny_list_skip(crate_name: &str, denied: &[String]) -> (String, String) {
+    let joined = denied.join(", ");
+    let detail_joined = denied.join(",");
+    let verb = if denied.len() == 1 { "uses" } else { "use" };
+    let note = format!(
+        "forge: dev-dylib skipped for `{crate_name}`: `{joined}` {verb} link-section registration (no eligible third-party crates remain); using static link"
+    );
+    (note, format!("deny-listed:{detail_joined}"))
 }
 
 fn resolve_extern_rlib(path: &Path) -> Option<PathBuf> {
@@ -631,7 +672,8 @@ fn resolve_extern_rlib(path: &Path) -> Option<PathBuf> {
 
 /// Walks the recorded `.forge-graph` edges from `inv.externs` to compute the
 /// maximal third-party closure `T` whose entire transitive dependency closure
-/// is third-party (+ sysroot) and checks the deny-list.
+/// is eligible third-party (+ sysroot), selectively excluding `DENY_LIST`
+/// crates and their transitive reverse-dependents.
 pub(crate) fn compute_closure(inv: &Invocation<'_>) -> ClosureResult {
     let direct: Vec<(String, PathBuf)> = inv
         .externs
@@ -657,6 +699,7 @@ pub(crate) fn compute_closure_with(
         crate_name: String,
         is_third_party: bool,
         has_ineligible_dep: bool,
+        is_deny_listed: bool,
         edges: Vec<PathBuf>,
         native_dirs: Vec<(String, String)>,
     }
@@ -664,6 +707,7 @@ pub(crate) fn compute_closure_with(
     let mut nodes: HashMap<PathBuf, LoadedNode> = HashMap::new();
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
     let mut queued: HashSet<PathBuf> = HashSet::new();
+    let mut excluded_denylisted: BTreeSet<&'static str> = BTreeSet::new();
 
     for (_, path) in direct_externs {
         if is_dylib_path(path) {
@@ -688,20 +732,34 @@ pub(crate) fn compute_closure_with(
                     crate_name: String::new(),
                     is_third_party: false,
                     has_ineligible_dep: true,
+                    is_deny_listed: false,
                     edges: Vec::new(),
                     native_dirs: Vec::new(),
                 },
             );
             continue;
         };
+        let deny_match = deny_listed_canonical_name(&rec.crate_name);
+        if rec.is_third_party
+            && let Some(name) = deny_match
+        {
+            excluded_denylisted.insert(name);
+        }
         let mut has_ineligible_dep = rec.has_unknown_bare_extern;
         let mut edges = Vec::new();
-        for (_, dep_path) in &rec.externs {
+        for (dep_spec, dep_path) in &rec.externs {
             if is_dylib_path(dep_path) {
                 // Proc-macros run at compile time and are not linked into the
                 // dylib; non-proc-macro Rust dylibs are excluded conservatively.
+                // Deny-listed proc-macros (e.g. `ctor`/`dtor`) emit init-section
+                // entries into their caller's rlib, so exclude the caller too.
                 if !is_proc_macro_dylib(dep_path) {
                     has_ineligible_dep = true;
+                } else if let Some(denied) = matched_deny_listed_proc_macro(dep_spec, dep_path) {
+                    has_ineligible_dep = true;
+                    if rec.is_third_party {
+                        excluded_denylisted.insert(denied);
+                    }
                 }
                 continue;
             }
@@ -725,14 +783,19 @@ pub(crate) fn compute_closure_with(
                 crate_name: rec.crate_name,
                 is_third_party: rec.is_third_party,
                 has_ineligible_dep,
+                is_deny_listed: deny_match.is_some(),
                 edges,
                 native_dirs: rec.native_dirs,
             },
         );
     }
 
-    // Memoized DFS: a node is in T iff it is third-party, has no ineligible
-    // dependencies, and every transitive rlib dependency is also in T.
+    // Memoized DFS: a node is in T iff it is third-party, not deny-listed,
+    // has no ineligible dependencies, and every transitive rlib dependency is
+    // also in T. Deny-listed crates and all of their transitive
+    // reverse-dependents therefore become `NotInT` and stay statically linked
+    // in the final binary, while remaining eligible third-party crates stay
+    // in `T`.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
         Visiting,
@@ -748,7 +811,7 @@ pub(crate) fn compute_closure_with(
             memo.insert(key.to_path_buf(), State::NotInT);
             return false;
         };
-        if !node.is_third_party || node.has_ineligible_dep {
+        if !node.is_third_party || node.has_ineligible_dep || node.is_deny_listed {
             memo.insert(key.to_path_buf(), State::NotInT);
             return false;
         }
@@ -785,17 +848,15 @@ pub(crate) fn compute_closure_with(
     }
 
     if members.is_empty() {
+        if !excluded_denylisted.is_empty() {
+            return ClosureResult::DenyListed(
+                excluded_denylisted.into_iter().map(str::to_string).collect(),
+            );
+        }
         return ClosureResult::Empty;
     }
 
     members.sort_by(|a, b| a.crate_name.cmp(&b.crate_name).then_with(|| a.rlib_path.cmp(&b.rlib_path)));
-
-    for member in &members {
-        let normalized = member.crate_name.replace('-', "_");
-        if DENY_LIST.contains(&normalized.as_str()) {
-            return ClosureResult::DenyListed(member.crate_name.clone());
-        }
-    }
 
     let mut seen_dirs: HashSet<(String, String)> = HashSet::new();
     let mut native_dirs: Vec<(String, String)> = Vec::new();
@@ -1466,14 +1527,8 @@ pub(crate) fn prepare_link(
     let (members, native_dirs) = match compute_closure(inv) {
         ClosureResult::Empty | ClosureResult::NonProcMacroDylibExtern => return PrepareOutcome::Inactive,
         ClosureResult::DenyListed(bad) => {
-            let note = format!(
-                "forge: dev-dylib skipped for `{}`: `{bad}` uses link-section registration; using static link",
-                inv.crate_name
-            );
-            return PrepareOutcome::SkippedWithNote {
-                note,
-                detail: format!("deny-listed:{bad}"),
-            };
+            let (note, detail) = format_deny_list_skip(inv.crate_name, &bad);
+            return PrepareOutcome::SkippedWithNote { note, detail };
         }
         ClosureResult::Ready { members, native_dirs } => (members, native_dirs),
     };
@@ -1947,7 +2002,8 @@ mod tests {
         assert!(src.contains("extern crate forge_dep_2 as _;"));
         assert!(src.contains("extern crate forge_dep_3 as _;"));
 
-        // Deny-list check: adding `linkme` / `inventory` / `ctor` anywhere in T triggers DenyListed.
+        // Deny-list check: when every third-party crate is deny-listed (leaving T empty),
+        // closure reports DenyListed so the binary falls back to static linking with a note.
         for denied in ["linkme", "inventory", "ctor", "dtor", "typetag", "distributed_slice"] {
             let mut g2 = graphs.clone();
             g2.insert(p("libbad-7.rlib"), rec(denied, true, &[]));
@@ -1958,8 +2014,318 @@ mod tests {
                 |path| g2.get(path).cloned(),
                 |_| false,
             );
-            assert_eq!(r2, ClosureResult::DenyListed(denied.to_string()));
+            assert_eq!(r2, ClosureResult::DenyListed(vec![denied.to_string()]));
         }
+    }
+
+    #[test]
+    fn selective_denylist_excludes_upward_and_preserves_unrelated_deps() {
+        let p = |name: &str| PathBuf::from(format!("/fake/deps/{name}"));
+        let rec_with_native = |crate_name: &str, tp: bool, externs: &[(&str, &str)], native: &[(&str, &str)]| {
+            CrateGraphRecord {
+                crate_name: crate_name.into(),
+                is_third_party: tp,
+                externs: externs.iter().map(|(s, f)| ((*s).into(), p(f))).collect(),
+                has_unknown_bare_extern: false,
+                native_dirs: native.iter().map(|(k, d)| ((*k).into(), (*d).into())).collect(),
+                native_libs: Vec::new(),
+            }
+        };
+
+        for (crate_name, canonical) in [
+            ("linkme", "linkme"),
+            ("inventory", "inventory"),
+            ("ctor", "ctor"),
+            ("dtor", "dtor"),
+            ("typetag", "typetag"),
+            ("distributed_slice", "distributed_slice"),
+            ("distributed-slice", "distributed_slice"),
+        ] {
+            // Graph:
+            //   ws_lib (ws) -> tp_top -> tp_mid -> <denied>, plus unrelated dep_b -> dep_a
+            // Expected T: {dep_a, dep_b}
+            // Excluded: <denied>, tp_mid, tp_top, ws_lib (and their native_dirs!)
+            let mut g: HashMap<PathBuf, CrateGraphRecord> = HashMap::new();
+            g.insert(p("libdep_a-1.rlib"), rec_with_native("dep_a", true, &[], &[("native", "/eligible/a")]));
+            g.insert(
+                p("libdep_b-2.rlib"),
+                rec_with_native("dep_b", true, &[("dep_a", "libdep_a-1.rmeta")], &[]),
+            );
+            g.insert(
+                p("libdenied-3.rlib"),
+                rec_with_native(crate_name, true, &[], &[("native", "/excluded/denied")]),
+            );
+            g.insert(
+                p("libtp_mid-4.rlib"),
+                rec_with_native("tp_mid", true, &[("denied", "libdenied-3.rmeta")], &[("native", "/excluded/mid")]),
+            );
+            g.insert(
+                p("libtp_top-5.rlib"),
+                rec_with_native("tp_top", true, &[("tp_mid", "libtp_mid-4.rmeta")], &[]),
+            );
+            g.insert(
+                p("libws_lib-6.rlib"),
+                rec_with_native(
+                    "ws_lib",
+                    false,
+                    &[("tp_top", "libtp_top-5.rmeta"), ("dep_b", "libdep_b-2.rmeta")],
+                    &[],
+                ),
+            );
+
+            let res = compute_closure_with(
+                &[("ws_lib".into(), p("libws_lib-6.rlib"))],
+                |path| g.contains_key(path),
+                |path| g.get(path).cloned(),
+                |_| false,
+            );
+            let ClosureResult::Ready { members, native_dirs } = res else {
+                panic!("expected Ready for {crate_name} ({canonical}), got {res:?}");
+            };
+            let member_names: Vec<&str> = members.iter().map(|m| m.crate_name.as_str()).collect();
+            assert_eq!(member_names, vec!["dep_a", "dep_b"], "for deny-listed {crate_name}");
+            assert_eq!(native_dirs, vec![("native".into(), "/eligible/a".into())]);
+
+            // Direct binary externs (no workspace lib wrapper) also exclude only the deny-listed branch.
+            let res_direct = compute_closure_with(
+                &[("tp_top".into(), p("libtp_top-5.rlib")), ("dep_b".into(), p("libdep_b-2.rlib"))],
+                |path| g.contains_key(path),
+                |path| g.get(path).cloned(),
+                |_| false,
+            );
+            let ClosureResult::Ready { members: direct_members, .. } = res_direct else {
+                panic!("expected direct Ready for {crate_name}, got {res_direct:?}");
+            };
+            let direct_names: Vec<&str> = direct_members.iter().map(|m| m.crate_name.as_str()).collect();
+            assert_eq!(direct_names, vec!["dep_a", "dep_b"]);
+        }
+    }
+
+    #[test]
+    fn selective_denylist_empty_closure_falls_back_with_clear_reason() {
+        let p = |name: &str| PathBuf::from(format!("/fake/deps/{name}"));
+        let rec = |crate_name: &str, tp: bool, externs: &[(&str, &str)]| CrateGraphRecord {
+            crate_name: crate_name.into(),
+            is_third_party: tp,
+            externs: externs.iter().map(|(s, f)| ((*s).into(), p(f))).collect(),
+            has_unknown_bare_extern: false,
+            native_dirs: Vec::new(),
+            native_libs: Vec::new(),
+        };
+
+        // Every third-party crate transitively depends on `linkme` -> T becomes empty -> DenyListed.
+        let mut g: HashMap<PathBuf, CrateGraphRecord> = HashMap::new();
+        g.insert(p("liblinkme-1.rlib"), rec("linkme", true, &[]));
+        g.insert(p("libtp_mid-2.rlib"), rec("tp_mid", true, &[("linkme", "liblinkme-1.rmeta")]));
+        g.insert(p("libtp_top-3.rlib"), rec("tp_top", true, &[("tp_mid", "libtp_mid-2.rmeta")]));
+        g.insert(p("libws-4.rlib"), rec("ws", false, &[("tp_top", "libtp_top-3.rmeta")]));
+        assert_eq!(
+            compute_closure_with(
+                &[("ws".into(), p("libws-4.rlib"))],
+                |path| g.contains_key(path),
+                |path| g.get(path).cloned(),
+                |_| false,
+            ),
+            ClosureResult::DenyListed(vec!["linkme".into()])
+        );
+
+        // Multiple deny-listed crates leaving T empty are reported sorted and deduplicated.
+        let mut g_multi: HashMap<PathBuf, CrateGraphRecord> = HashMap::new();
+        g_multi.insert(p("libinventory-1.rlib"), rec("inventory", true, &[]));
+        g_multi.insert(p("libtypetag-2.rlib"), rec("typetag", true, &[("inventory", "libinventory-1.rmeta")]));
+        g_multi.insert(p("liblinkme-3.rlib"), rec("linkme", true, &[]));
+        g_multi.insert(
+            p("libws-4.rlib"),
+            rec("ws", false, &[("typetag", "libtypetag-2.rmeta"), ("linkme", "liblinkme-3.rmeta")]),
+        );
+        assert_eq!(
+            compute_closure_with(
+                &[("ws".into(), p("libws-4.rlib"))],
+                |path| g_multi.contains_key(path),
+                |path| g_multi.get(path).cloned(),
+                |_| false,
+            ),
+            ClosureResult::DenyListed(vec!["inventory".into(), "linkme".into(), "typetag".into()])
+        );
+
+        // A workspace crate that merely shares a deny-list name with no third-party deps
+        // produces Empty rather than DenyListed.
+        let mut g_ws_only: HashMap<PathBuf, CrateGraphRecord> = HashMap::new();
+        g_ws_only.insert(p("libctor-1.rlib"), rec("ctor", false, &[]));
+        assert_eq!(
+            compute_closure_with(
+                &[("ctor".into(), p("libctor-1.rlib"))],
+                |path| g_ws_only.contains_key(path),
+                |path| g_ws_only.get(path).cloned(),
+                |_| false,
+            ),
+            ClosureResult::Empty
+        );
+
+        // Diagnostic formatting: singular vs plural.
+        let (note1, detail1) = format_deny_list_skip("my_bin", &["linkme".into()]);
+        assert!(note1.contains("dev-dylib skipped for `my_bin`"));
+        assert!(note1.contains("`linkme` uses link-section registration"));
+        assert_eq!(detail1, "deny-listed:linkme");
+
+        let (note2, detail2) = format_deny_list_skip("my_bin", &["inventory".into(), "linkme".into()]);
+        assert!(note2.contains("`inventory, linkme` use link-section registration"));
+        assert_eq!(detail2, "deny-listed:inventory,linkme");
+    }
+
+    #[test]
+    fn selective_denylist_diamond_shared_deps_proc_macros_and_hash_soundness() {
+        let p = |name: &str| PathBuf::from(format!("/fake/deps/{name}"));
+        let rec = |crate_name: &str, tp: bool, externs: &[(&str, &str)]| CrateGraphRecord {
+            crate_name: crate_name.into(),
+            is_third_party: tp,
+            externs: externs.iter().map(|(s, f)| ((*s).into(), p(f))).collect(),
+            has_unknown_bare_extern: false,
+            native_dirs: Vec::new(),
+            native_libs: Vec::new(),
+        };
+
+        // Diamond + mixed + multi-version + proc-macro graph:
+        // - `dep_shared` (3p): depended on by BOTH `typetag` (deny-listed) AND `dep_json` (eligible)
+        // - `inventory` (3p, deny-listed)
+        // - `typetag` (3p, deny-listed) -> `inventory`, `dep_shared`
+        // - `tp_mixed` (3p) -> `typetag`, `dep_json` (must be excluded because of `typetag`!)
+        // - `dep_json` (3p) -> `dep_shared` (must stay in T!)
+        // - `foo_v1` (3p) -> `typetag` (excluded), `foo_v2` (3p) -> `dep_shared` (stays in T!)
+        // - `tp_uses_ctor_pm` (3p) -> proc-macro `libctor-9.so` (excluded, even when renamed!), `dep_shared`
+        // - `tp_above_ctor_pm` (3p) -> `tp_uses_ctor_pm` (transitively excluded!)
+        let mut g: HashMap<PathBuf, CrateGraphRecord> = HashMap::new();
+        g.insert(p("libdep_shared-1.rlib"), rec("dep_shared", true, &[]));
+        g.insert(p("libinventory-2.rlib"), rec("inventory", true, &[]));
+        g.insert(
+            p("libtypetag-3.rlib"),
+            rec("typetag", true, &[("inventory", "libinventory-2.rmeta"), ("dep_shared", "libdep_shared-1.rmeta")]),
+        );
+        g.insert(p("libdep_json-4.rlib"), rec("dep_json", true, &[("dep_shared", "libdep_shared-1.rmeta")]));
+        g.insert(
+            p("libtp_mixed-5.rlib"),
+            rec("tp_mixed", true, &[("typetag", "libtypetag-3.rmeta"), ("dep_json", "libdep_json-4.rmeta")]),
+        );
+        g.insert(p("libfoo-100.rlib"), rec("foo", true, &[("typetag", "libtypetag-3.rmeta")]));
+        g.insert(p("libfoo-200.rlib"), rec("foo", true, &[("dep_shared", "libdep_shared-1.rmeta")]));
+        g.insert(
+            p("libtp_uses_ctor_pm-6.rlib"),
+            rec("tp_uses_ctor_pm", true, &[("my_ctor", "libctor-9.so"), ("dep_shared", "libdep_shared-1.rmeta")]),
+        );
+        g.insert(
+            p("libtp_above_ctor_pm-7.rlib"),
+            rec("tp_above_ctor_pm", true, &[("tp_uses_ctor_pm", "libtp_uses_ctor_pm-6.rmeta")]),
+        );
+        g.insert(
+            p("libws-8.rlib"),
+            rec(
+                "ws",
+                false,
+                &[
+                    ("tp_mixed", "libtp_mixed-5.rmeta"),
+                    ("foo1", "libfoo-100.rmeta"),
+                    ("foo2", "libfoo-200.rmeta"),
+                    ("tp_above_ctor_pm", "libtp_above_ctor_pm-7.rmeta"),
+                ],
+            ),
+        );
+
+        let is_pm = |path: &Path| path.file_name().and_then(OsStr::to_str) == Some("libctor-9.so");
+
+        // Also include direct `ctor` proc-macro on the binary itself: since the binary is
+        // statically linked anyway, direct proc-macro `ctor` must not disqualify `T`.
+        let res = compute_closure_with(
+            &[("ctor".into(), p("libctor-9.so")), ("ws".into(), p("libws-8.rlib"))],
+            |path| g.contains_key(path),
+            |path| g.get(path).cloned(),
+            is_pm,
+        );
+        let ClosureResult::Ready { members, native_dirs } = res else {
+            panic!("expected Ready, got {res:?}");
+        };
+        let got: Vec<(&str, &Path)> = members.iter().map(|m| (m.crate_name.as_str(), m.rlib_path.as_path())).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("dep_json", p("libdep_json-4.rlib").as_path()),
+                ("dep_shared", p("libdep_shared-1.rlib").as_path()),
+                ("foo", p("libfoo-200.rlib").as_path()),
+            ]
+        );
+
+        // Edge case: a deny-listed crate depending on a normal third-party crate with no other
+        // branches still keeps the underlying normal crate in T.
+        let res_under = compute_closure_with(
+            &[("typetag".into(), p("libtypetag-3.rlib"))],
+            |path| g.contains_key(path),
+            |path| g.get(path).cloned(),
+            is_pm,
+        );
+        let ClosureResult::Ready { members: under_members, .. } = res_under else {
+            panic!("expected dep_shared to stay in T beneath typetag, got {res_under:?}");
+        };
+        assert_eq!(under_members.iter().map(|m| m.crate_name.as_str()).collect::<Vec<_>>(), vec!["dep_shared"]);
+
+        // Edge case: a third-party crate depending ONLY on a deny-listed proc-macro (no other
+        // eligible crates) falls back with `DenyListed(["ctor"])`.
+        let mut g_pm_only: HashMap<PathBuf, CrateGraphRecord> = HashMap::new();
+        g_pm_only.insert(p("libtp_ctor_only-1.rlib"), rec("tp_ctor_only", true, &[("my_ctor", "libctor-9.so")]));
+        assert_eq!(
+            compute_closure_with(
+                &[("tp_ctor_only".into(), p("libtp_ctor_only-1.rlib"))],
+                |path| g_pm_only.contains_key(path),
+                |path| g_pm_only.get(path).cloned(),
+                is_pm,
+            ),
+            ClosureResult::DenyListed(vec!["ctor".into()])
+        );
+
+        // Cache soundness: `compute_t_hash` for the selectively-pruned closure matches an
+        // identical clean closure (enabling dylib reuse) and changes when `T` shrinks further.
+        let res_clean = compute_closure_with(
+            &[("dep_json".into(), p("libdep_json-4.rlib")), ("foo2".into(), p("libfoo-200.rlib"))],
+            |path| g.contains_key(path),
+            |path| g.get(path).cloned(),
+            is_pm,
+        );
+        let ClosureResult::Ready { members: clean_members, native_dirs: clean_native } = res_clean else {
+            panic!("expected clean Ready, got {res_clean:?}");
+        };
+        let deps_out = proj_out_dir("deps");
+        let args = base_bin_args(&deps_out);
+        let inv = parse_inv(&args);
+        let hash_pruned = compute_t_hash(
+            "rustc 1.0",
+            "llvm",
+            "x86_64-unknown-linux-gnu",
+            "0",
+            &inv,
+            &[],
+            &members,
+            &native_dirs,
+        );
+        let hash_clean = compute_t_hash(
+            "rustc 1.0",
+            "llvm",
+            "x86_64-unknown-linux-gnu",
+            "0",
+            &inv,
+            &[],
+            &clean_members,
+            &clean_native,
+        );
+        let hash_smaller = compute_t_hash(
+            "rustc 1.0",
+            "llvm",
+            "x86_64-unknown-linux-gnu",
+            "0",
+            &inv,
+            &[],
+            &under_members,
+            &[],
+        );
+        assert_eq!(hash_pruned, hash_clean, "excluded deny-list crates must not perturb dylib hash");
+        assert_ne!(hash_pruned, hash_smaller, "different remaining T must produce a distinct dylib hash");
     }
 
     #[test]

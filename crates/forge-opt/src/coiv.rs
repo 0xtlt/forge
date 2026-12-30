@@ -30,7 +30,7 @@ use forge_ir::*;
 use smallvec::SmallVec;
 
 use crate::unroll::strip_nonnull;
-use crate::util::{self, incoming_edges, remove_block_params};
+use crate::util::{self, remove_block_params};
 use crate::PassCtx;
 
 /// `v` as `base + offset` through adds and subtractions of constants.
@@ -198,7 +198,7 @@ fn collapse_tagged_exit_switch(f: &mut Function) -> bool {
     for _ in 0..16 {
         let Some(entry) = f.entry_block() else { break };
         let ana = util::analyses_dom(f);
-        let inc = incoming_edges(f);
+        let inc = util::incoming_edges(f);
         let iblock = util::inst_blocks(f);
         let layout: Vec<Block> = f.layout.clone();
         let mut round_changed = false;
@@ -861,24 +861,29 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 
 fn merge_params(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = collapse_tagged_exit_switch(f);
+    if !f.layout.iter().any(|&b| (2..=32).contains(&f.block_params(b).len())) {
+        return changed;
+    }
     let mut bi = 0;
-    let mut inc = incoming_edges(f);
+    let mut ana = util::analyses_incoming(f);
     while bi < f.layout.len() {
         let b = f.layout[bi];
         let params: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(b));
-        let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&inc[b.index()]);
+        let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&ana.incoming(f)[b.index()]);
         let n = params.len();
         if !(2..=32).contains(&n) || edges.is_empty() || edges.len() > 16 {
             bi += 1;
             continue;
         }
         if edges.len() == 2 && cx.decls.x86_64 && !f.ptr_32 && fold_enumerate(f, b, &edges).is_some() {
-            inc = incoming_edges(f);
+            util::pipe_fast_mark_cfg_dirty();
+            ana = util::analyses_incoming(f);
             changed = true;
             continue;
         }
         if edges.len() == 2 && fold_take_countdown(f, cx, b, &edges).is_some() {
-            inc = incoming_edges(f);
+            util::pipe_fast_mark_cfg_dirty();
+            ana = util::analyses_incoming(f);
             changed = true;
             continue;
         }
@@ -990,7 +995,6 @@ fn merge_params(f: &mut Function, cx: &PassCtx) -> bool {
         remove_block_params(f, b, &keep, &edges);
         f.replace_uses(params[j], new);
         util::resolve_aliases(f);
-        inc = incoming_edges(f);
         changed = true;
         // The same block again: another pair may remain.
     }
@@ -1137,7 +1141,7 @@ pub fn run_urem(f: &mut Function, cx: &PassCtx) -> bool {
     if found.is_empty() {
         return false;
     }
-    let inc = incoming_edges(f);
+    let inc = a.incoming(f);
     let mut changed = false;
     'cand: for (h, k, len, rems) in found {
         let iv = f.block_params(h)[k];

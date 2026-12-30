@@ -425,7 +425,6 @@ block5:
                 attrs: None,
             };
             let f = m.bodies[id.index()].as_mut().unwrap();
-            f.ptr_32 = true;
             crate::run_pass("loop_vectorize", f, &cx);
             assert!(!f.layout_insts().any(|(_, i)| matches!(
                 f.inst(i),

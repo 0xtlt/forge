@@ -447,7 +447,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let (dt, li) = (ana.dt(), ana.li());
     let iblock = inst_blocks(f);
     let uses = f.use_counts();
-    let edge_list = incoming_edges(f);
+    let edge_list = ana.incoming(f);
     let mut plans: Vec<Plan> = Vec::new();
     let mut in_loop = BitSet::new(f.blocks.len());
     for (li_idx, l) in li.loops.iter().enumerate() {
@@ -593,9 +593,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         }
         let provable = match (kind, start_is_zero) {
             (LoopKind::Unsigned, true) | (LoopKind::Equality, _) => true,
-            (LoopKind::Unsigned, false) => proves_ule(f, dt, &iblock, &edge_list, p, ty, start, end, 0),
-            (LoopKind::Signed, true) => proves_nonneg_signed(f, dt, &iblock, &edge_list, p, ty, end, 0),
-            (LoopKind::Signed, false) => proves_sle(f, dt, &iblock, &edge_list, p, ty, start, end),
+            (LoopKind::Unsigned, false) => proves_ule(f, dt, &iblock, edge_list, p, ty, start, end, 0),
+            (LoopKind::Signed, true) => proves_nonneg_signed(f, dt, &iblock, edge_list, p, ty, end, 0),
+            (LoopKind::Signed, false) => proves_sle(f, dt, &iblock, edge_list, p, ty, start, end),
         };
         if !provable {
             continue;

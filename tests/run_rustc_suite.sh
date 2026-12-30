@@ -14,7 +14,8 @@
 #   tests/run_rustc_suite.sh [OPTIONS]
 #
 # Options:
-#   --suite <core|alloc|std|ui|all>   Suite(s) to run (default: all)
+#   --suite <core|alloc|std|stdlib|ui|all>   Suite(s) to run (default: all)
+#                                     stdlib shares a sysroot across three parallel suites
 #   --plugin <path>                   Path to librustc_codegen_forge.{so,dylib}
 #   --ui-mode <default|static|both>   compiletest linking mode for tests/ui (default: default)
 #   --ui-filter <pattern>             Optional substring filter for tests/ui
@@ -24,6 +25,7 @@
 #   --workdir <dir>                   Working directory (default: temp dir, removed on exit)
 #   --keep-workdir                    Preserve the working directory on exit
 #   --summary-md <path>               Write a Markdown pass-rate summary to <path>
+#   --summary-json <path>             Write a report for merging independent runs
 #   --allow-ui-failures               Exit 0 when only tests/ui fails (core/alloc/std still gate)
 #   -h, --help                        Show this help
 set -eu
@@ -31,7 +33,7 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 usage() {
-    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 SUITE="all"
@@ -44,6 +46,7 @@ TEST_TIMEOUT=30
 WORKDIR=""
 KEEP_WORKDIR=0
 SUMMARY_MD=""
+SUMMARY_JSON=""
 ALLOW_UI_FAILURES=0
 
 while [ $# -gt 0 ]; do
@@ -88,6 +91,10 @@ while [ $# -gt 0 ]; do
             SUMMARY_MD="${2:?missing value for --summary-md}"
             shift 2
             ;;
+        --summary-json)
+            SUMMARY_JSON="${2:?missing value for --summary-json}"
+            shift 2
+            ;;
         --allow-ui-failures)
             ALLOW_UI_FAILURES=1
             shift
@@ -105,9 +112,9 @@ while [ $# -gt 0 ]; do
 done
 
 case "$SUITE" in
-    core|alloc|std|ui|all) ;;
+    core|alloc|std|stdlib|ui|all) ;;
     *)
-        printf 'error: --suite must be one of core, alloc, std, ui, all (got %s)\n' "$SUITE" >&2
+        printf 'error: --suite must be one of core, alloc, std, stdlib, ui, all (got %s)\n' "$SUITE" >&2
         exit 2
         ;;
 esac
@@ -589,6 +596,19 @@ case "$SUITE" in
     core) run_core ;;
     alloc) run_alloc ;;
     std) run_std ;;
+    stdlib)
+        # Each Cargo invocation has its own target directory and log.
+        # Finish constructing the read-only sysroot before forking.
+        ensure_forge_sysroot
+        (run_core; exit "$STDLIB_FAILED") & core_pid=$!
+        (run_alloc; exit "$STDLIB_FAILED") & alloc_pid=$!
+        # POSIX shells ignore SIGINT for background commands. libstd's
+        # process-group tests rely on children inheriting its default action.
+        run_std
+        for pid in "$core_pid" "$alloc_pid"; do
+            wait "$pid" || STDLIB_FAILED=1
+        done
+        ;;
     ui) run_ui ;;
     all)
         run_core
@@ -598,23 +618,27 @@ case "$SUITE" in
         ;;
 esac
 
-python3 - "$LOGS_DIR" "$RUST_DIR" "$TOOLCHAIN" "$RUSTC_COMMIT" "$TARGET" "$SUMMARY_MD" <<'PY'
+python3 - "$LOGS_DIR" "$RUST_DIR" "$TOOLCHAIN" "$RUSTC_COMMIT" "$TARGET" "$SUMMARY_MD" "$SUMMARY_JSON" <<'PY'
 import json
 import os
 import re
 import sys
 from collections import Counter, defaultdict
 
-logs_dir, rust_dir, toolchain, commit, target, summary_md = sys.argv[1:7]
+logs_dir, rust_dir, toolchain, commit, target, summary_md, summary_json = sys.argv[1:]
+counts = {}
+failures = defaultdict(list)
 
-lines = []
-lines.append("# Official rustc & stdlib test suite results")
-lines.append("")
-lines.append(f"- Toolchain: `{toolchain}` (`{commit[:9]}`)")
-lines.append(f"- Target: `{target}`")
-lines.append("")
-lines.append("| Suite | Passed | Failed | Ignored | Executed | Pass rate |")
-lines.append("|---|---:|---:|---:|---:|---:|")
+header = []
+header.append("# Official rustc & stdlib test suite results")
+header.append("")
+header.append(f"- Toolchain: `{toolchain}` (`{commit[:9]}`)")
+header.append(f"- Target: `{target}`")
+header.append("")
+header.append("| Suite | Passed | Failed | Ignored | Executed | Pass rate |")
+header.append("|---|---:|---:|---:|---:|---:|")
+
+rows = []
 
 def parse_cargo_log(path):
     txt = open(path, "r", encoding="utf-8", errors="replace").read()
@@ -624,6 +648,8 @@ def parse_cargo_log(path):
         failed += int(m.group(2))
         ignored += int(m.group(3))
         harnesses += 1
+    for name in re.findall(r"^test (.+?) \.\.\. FAILED$", txt, re.M):
+        failures[os.path.basename(path).split(".")[0]].append(name)
     return passed, failed, ignored, harnesses
 
 for label, fname in (("`libcore` (`coretests`)", "core.log"),
@@ -635,7 +661,8 @@ for label, fname in (("`libcore` (`coretests`)", "core.log"),
     ok, fail, ign, _ = parse_cargo_log(p)
     ex = ok + fail
     rate = f"{100.0 * ok / ex:.2f}%" if ex else "n/a"
-    lines.append(f"| {label} | {ok} | {fail} | {ign} | {ex} | {rate} |")
+    counts[fname.split(".")[0]] = ex
+    rows.append(f"| {label} | {ok} | {fail} | {ign} | {ex} | {rate} |")
 
 def classify_mode(name):
     if not rust_dir:
@@ -698,11 +725,14 @@ for variant in ("default", "static"):
     ok = fail = ign = 0
     cg_ok = cg_fail = cg_ign = 0
     buckets = Counter()
+    finished = None
     for raw in open(p, "r", encoding="utf-8", errors="replace"):
         raw = raw.strip()
         if not raw.startswith("{"):
             continue
         ev = json.loads(raw)
+        if ev.get("type") == "suite" and ev.get("event") in ("ok", "failed"):
+            finished = (ev["passed"], ev["failed"], ev["ignored"])
         if ev.get("type") != "test":
             continue
         e = ev.get("event")
@@ -722,27 +752,39 @@ for variant in ("default", "static"):
             fail += 1
             if is_cg:
                 cg_fail += 1
+            failures[f"ui-{variant}"].append(ev["name"])
             buckets[classify_failure(ev["name"], ev.get("stdout", ""))] += 1
     ex = ok + fail
     rate = f"{100.0 * ok / ex:.2f}%" if ex else "n/a"
-    lines.append(f"| `tests/ui` ({variant}) | {ok} | {fail} | {ign} | {ex} | {rate} |")
+    # A truncated compiletest stream is an infrastructure failure, even
+    # when individual UI failures are advisory.
+    if finished == (ok, fail, ign):
+        counts[f"ui-{variant}"] = ex
+    rows.append(f"| `tests/ui` ({variant}) | {ok} | {fail} | {ign} | {ex} | {rate} |")
     cg_ex = cg_ok + cg_fail
     if cg_ex:
         cg_rate = f"{100.0 * cg_ok / cg_ex:.2f}%"
-        lines.append(f"| `tests/ui` ({variant}, codegen+exec) | {cg_ok} | {cg_fail} | {cg_ign} | {cg_ex} | {cg_rate} |")
+        rows.append(f"| `tests/ui` ({variant}, codegen+exec) | {cg_ok} | {cg_fail} | {cg_ign} | {cg_ex} | {cg_rate} |")
     if buckets:
         ui_details.append((variant, buckets))
 
+details = []
 if ui_details:
-    lines.append("")
+    details.append("")
     for variant, buckets in ui_details:
-        lines.append(f"## Top `tests/ui` ({variant}) failure categories")
-        lines.append("")
+        details.append(f"## Top `tests/ui` ({variant}) failure categories")
+        details.append("")
         for reason, cnt in buckets.most_common(12):
-            lines.append(f"- **{cnt}**: {reason}")
-        lines.append("")
+            details.append(f"- **{cnt}**: {reason}")
+        details.append("")
 
-report = "\n".join(lines) + "\n"
+if summary_json:
+    os.makedirs(os.path.dirname(summary_json) or ".", exist_ok=True)
+    with open(summary_json, "w", encoding="utf-8") as f:
+        json.dump(dict(header=header, rows=rows, details=details,
+                       counts=counts, failures=failures), f)
+
+report = "\n".join(header + rows + details) + "\n"
 print("\n" + report)
 if summary_md:
     parent = os.path.dirname(summary_md)

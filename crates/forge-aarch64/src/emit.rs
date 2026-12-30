@@ -198,6 +198,11 @@ pub struct EmitCtx {
     emit_pads: Vec<bool>,
     emit_tg: Vec<u32>,
     emit_prev_targets: Vec<u32>,
+    /// Reusable per-function buffers for `layout_frame`.
+    frame_vector_slots: forge_ir::BitSet,
+    frame_slot_size: Vec<u32>,
+    frame_slot_align: Vec<u32>,
+    frame_group_off: Vec<u64>,
 }
 
 struct Frame {
@@ -213,7 +218,7 @@ struct Frame {
     /// record and the caller's stack make room for the longest.
     stack_in: u32,
     tail_home: u32,
-    tail_args: Vec<(u32, u32)>,
+    tail_args: smallvec::SmallVec<[(u32, u32); 2]>,
     /// The frame has an asynchronous context, in `x22` at entry. Then it is an
     /// extended frame: bit 60 of the saved x29 says that the 8 bytes below the
     /// record are that context (Swift's backtraces follow it to the callers).
@@ -221,7 +226,7 @@ struct Frame {
     context: Option<ContextFlag>,
     needs_frame: bool,
     /// Callee-saved pairs in canonical order (first at fp-16).
-    pairs: Vec<(PReg, PReg)>,
+    pairs: smallvec::SmallVec<[(PReg, PReg); 12]>,
     cs_size: u32,
     /// Bytes below the callee-saved area.
     locals: u64,
@@ -4710,7 +4715,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
         used.remove(crate::regs::SWIFT_SELF);
     }
     let callee_pairs = if lc.swift_tail { SWIFT_TAIL_PAIRS } else { CALLEE_PAIRS };
-    let mut pairs: Vec<_> = callee_pairs.iter().copied().filter(|&(a, b)| used.contains(a) || used.contains(b)).collect();
+    let mut pairs: smallvec::SmallVec<[(PReg, PReg); 12]> = callee_pairs.iter().copied().filter(|&(a, b)| used.contains(a) || used.contains(b)).collect();
     let tail_home = lc.tail_args.iter().map(|&(_, n)| n.saturating_sub(lc.stack_in)).max().unwrap_or(0);
     // The prologue makes the room with the offset of one `stp`.
     if tail_home > 256 {
@@ -4738,14 +4743,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     ec.slot_off.clear();
     let slots_at = off;
     // A pair of Q registers needs an offset that is a multiple of 16.
-    let mut vector_slots = forge_ir::BitSet::new(f.slots.len());
+    ec.frame_vector_slots.reset(f.slots.len());
     if !f.slots.is_empty() {
         for mi in &lc.insts {
             if let MInst::LoadPair { op: LoadOp::Q128, mem: AMode::Slot { slot, off }, .. }
             | MInst::StorePair { op: StoreOp::Q128, mem: AMode::Slot { slot, off }, .. } = *mi
                 && off % 16 == 0
             {
-                vector_slots.insert(slot as usize);
+                ec.frame_vector_slots.insert(slot as usize);
             }
         }
     }
@@ -4767,45 +4772,74 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
             }
         }
     }
-    let align_of = |i: usize| f.slots[i].align.max(store_align[i]).max(if vector_slots.contains(i) { 16 } else { 1 });
     // The stack-protector canary goes above all the other slots (placed
     // last, below).
     let canary = lc.canary_slot.map(|c| c as usize);
-    let slot_size: Vec<u32> = f.slots.iter().map(|s| s.size).collect();
-    let slot_align: Vec<u32> = (0..f.slots.len()).map(align_of).collect();
+    ec.frame_slot_size.clear();
+    ec.frame_slot_size.extend(f.slots.iter().map(|s| s.size));
+    ec.frame_slot_align.clear();
+    ec.frame_slot_align.extend((0..f.slots.len()).map(|i| {
+        f.slots[i].align.max(store_align[i]).max(if ec.frame_vector_slots.contains(i) { 16 } else { 1 })
+    }));
+    ec.scratch_u32 = store_align;
     // Skip CFG stack-slot lifetime coloring at -O0 when all local slots fit
     // comfortably in 4 KiB; keep coloring for larger frames to avoid blowing
     // stack limits on functions with big temporary arrays/structs.
     const FAST_SLOT_COLOR_BYTES: u64 = 4096;
-    let total_slot_bytes: u64 = if fast { slot_size.iter().map(|&s| u64::from(s)).sum() } else { u64::MAX };
+    let total_slot_bytes: u64 = if fast { ec.frame_slot_size.iter().map(|&s| u64::from(s)).sum() } else { u64::MAX };
     // The slots of a Go function may hold pointers Go's stack maps know the
     // place of: each has its own.
-    let coloring = if fast && total_slot_bytes <= FAST_SLOT_COLOR_BYTES || f.sig.call_conv == forge_ir::CallConv::Go {
-        forge_codegen::stack_slots::SlotColoring::identity(&slot_size, &slot_align)
+    let identity_slots = (fast && total_slot_bytes <= FAST_SLOT_COLOR_BYTES) || f.sig.call_conv == forge_ir::CallConv::Go;
+    let coloring = if identity_slots {
+        ec.slot_off.resize(f.slots.len(), 0);
+        for i in 0..f.slots.len() {
+            if Some(i) == canary {
+                continue;
+            }
+            let a = ec.frame_slot_align[i].max(1);
+            max_align = max_align.max(a);
+            let at = off.next_multiple_of(a as u64);
+            let end = at + ec.frame_slot_size[i] as u64;
+            if end > frame_max {
+                return too_big();
+            }
+            ec.slot_off[i] = at;
+            off = end;
+        }
+        None
     } else {
-        forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &slot_size, &slot_align)
+        let coloring = forge_codegen::stack_slots::color_stack_slots(
+            f,
+            decls,
+            lc.canary_slot,
+            &ec.frame_slot_size,
+            &ec.frame_slot_align,
+        );
+        let ng = coloring.groups.len();
+        let canary_group = canary.map(|c| coloring.group_of[c] as usize);
+        ec.frame_group_off.clear();
+        ec.frame_group_off.resize(ng, 0);
+        for (g, &(sz, a)) in coloring.groups.iter().enumerate() {
+            if Some(g) == canary_group {
+                continue;
+            }
+            let a = a.max(1);
+            max_align = max_align.max(a);
+            let at = off.next_multiple_of(a as u64);
+            let end = at + sz as u64;
+            if end > frame_max {
+                return too_big();
+            }
+            ec.frame_group_off[g] = at;
+            off = end;
+        }
+        ec.slot_off.reserve(f.slots.len());
+        for i in 0..f.slots.len() {
+            ec.slot_off.push(ec.frame_group_off[coloring.group_of[i] as usize]);
+        }
+        Some(coloring)
     };
-    let ng = coloring.groups.len();
-    let canary_group = canary.map(|c| coloring.group_of[c] as usize);
-    let mut group_off = vec![0u64; ng];
-    for (g, &(sz, a)) in coloring.groups.iter().enumerate() {
-        if Some(g) == canary_group {
-            continue;
-        }
-        let a = a.max(1);
-        max_align = max_align.max(a);
-        let at = off.next_multiple_of(a as u64);
-        let end = at + sz as u64;
-        if end > frame_max {
-            return too_big();
-        }
-        group_off[g] = at;
-        off = end;
-    }
-    ec.slot_off.reserve(f.slots.len());
-    for i in 0..f.slots.len() {
-        ec.slot_off.push(group_off[coloring.group_of[i] as usize]);
-    }
+    let ng = coloring.as_ref().map_or(f.slots.len(), |c| c.groups.len());
     // The prologue reserves FP/LR, the varargs home, the callee-saved
     // pairs, the locals and, when realigning, up to `realign - 1` more
     // bytes: all of it must fit `frame_max`.
@@ -4819,6 +4853,10 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
         return too_big();
     }
     if (!fast || !fits(off)) && off > PAIR_REACH as u64 && ng > 1 {
+        let coloring = coloring.unwrap_or_else(|| {
+            forge_codegen::stack_slots::SlotColoring::identity(&ec.frame_slot_size, &ec.frame_slot_align)
+        });
+        let canary_group = canary.map(|c| coloring.group_of[c] as usize);
         // `ldp`/`stp` reach 504 bytes above sp (a pair further away is two
         // accesses): the slot groups with most pair accesses per byte go lowest.
         let weight = &mut ec.scratch_u32;
@@ -4922,7 +4960,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     } else {
         STACK_PROBE_PAGE
     };
-    Ok(Frame { ms: lc.ms_frame, probe_page, varargs_home: if lc.varargs_home { 64 } else { 0 }, stack_in: lc.stack_in, tail_home, tail_args: lc.tail_args.to_vec(), context, needs_frame, pairs, cs_size, locals, realign, spill_base })
+    Ok(Frame { ms: lc.ms_frame, probe_page, varargs_home: if lc.varargs_home { 64 } else { 0 }, stack_in: lc.stack_in, tail_home, tail_args: lc.tail_args.clone(), context, needs_frame, pairs, cs_size, locals, realign, spill_base })
 }
 
 fn context_flag(lc: &LowerCtx, decls: &forge_ir::ModuleDecls) -> R<ContextFlag> {
@@ -10129,7 +10167,7 @@ mod post_alloc_tests {
 
     /// A frame without x29 (so nothing is addressed from it).
     fn no_frame() -> Frame {
-        Frame { ms: false, probe_page: STACK_PROBE_PAGE, varargs_home: 0, stack_in: 0, tail_home: 0, tail_args: Vec::new(), context: None, needs_frame: false, pairs: Vec::new(), cs_size: 0, locals: 0, realign: 0, spill_base: 0 }
+        Frame { ms: false, probe_page: STACK_PROBE_PAGE, varargs_home: 0, stack_in: 0, tail_home: 0, tail_args: smallvec::SmallVec::new(), context: None, needs_frame: false, pairs: smallvec::SmallVec::new(), cs_size: 0, locals: 0, realign: 0, spill_base: 0 }
     }
 
     /// `emit_body` of a function with no frame and no forwarding: the code
@@ -11920,10 +11958,10 @@ mod peephole_pairing_tests {
             varargs_home: 0,
             stack_in: 0,
             tail_home: 0,
-            tail_args: Vec::new(),
+            tail_args: smallvec::SmallVec::new(),
             context: None,
             needs_frame: true,
-            pairs: Vec::new(),
+            pairs: smallvec::SmallVec::new(),
             cs_size: 0,
             locals: 128,
             realign: 0,

@@ -34,6 +34,7 @@ done
 cat > "$OUT/run-one.sh" <<'SH'
 #!/bin/sh
 set -eu
+trap 'exit 1' EXIT
 opt=$1
 backend=$2
 set --
@@ -41,15 +42,23 @@ set --
 "$RUSTC_BIN" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" "$@" \
     "$ROOT/tests/rust/neon_structured.rs" -o "$OUT/$backend-$opt"
 "$OUT/$backend-$opt" > "$OUT/$backend-$opt.txt"
+touch "$OUT/$backend-$opt.ok"
+trap - EXIT
 SH
 chmod +x "$OUT/run-one.sh"
 
 export ROOT TOOLCHAIN PLUGIN OUT TARGET RUSTC_BIN
-xargs -n 2 -P "$JOBS" "$OUT/run-one.sh" < "$OUT/tasks"
+failed=0
+xargs -n 2 -P "$JOBS" "$OUT/run-one.sh" < "$OUT/tasks" || failed=1
 
 for opt in $OPTS; do
-    cmp "$OUT/llvm-$opt.txt" "$OUT/forge-$opt.txt"
-    echo "NEON structured memory $TARGET O$opt: LLVM and Forge match"
+    if [ -f "$OUT/llvm-$opt.ok" ] && [ -f "$OUT/forge-$opt.ok" ] &&
+       cmp "$OUT/llvm-$opt.txt" "$OUT/forge-$opt.txt"; then
+        echo "NEON structured memory $TARGET O$opt: LLVM and Forge match"
+    else
+        echo "FAIL  NEON structured memory $TARGET O$opt" >&2
+        failed=1
+    fi
 done
 
 # stdarch builds most of these from wide shuffles; Forge lowers every one
@@ -66,9 +75,10 @@ if { [ "$TARGET" = aarch64-apple-darwin ] || [ "$(uname -m)" = aarch64 ]; } && c
         | awk '/^[0-9a-f]+ <.*>:$/ { keep = index($0, "neon_structured") > 0 } keep' > "$OUT/forge-asm.s"
     for op in ld2 ld3 ld4 st2 st3 st4; do
         if ! grep -Eq "[[:space:]]${op}[.[:space:]]" "$OUT/forge-asm.s"; then
-            echo "expected $op in Forge's neon_structured code" >&2
-            exit 1
+            echo "FAIL  expected $op in Forge's neon_structured code" >&2
+            failed=1
         fi
     done
-    echo "NEON structured memory disassembly check: OK"
+    if [ "$failed" = 0 ]; then echo "NEON structured memory disassembly check: OK"; fi
 fi
+exit "$failed"

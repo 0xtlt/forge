@@ -7,8 +7,11 @@
 //! 2. `TypeId` equality across the dylib/exe boundary.
 //! 3. `thread_local!` state in a third-party dependency.
 //! 4. Unwinding a panic thrown in a dependency callback and caught in the exe.
-//! 5. Deny-listed crate (`linkme`) automatic fallback to a static link with a
-//!    diagnostic note.
+//! 5. Selective deny-list upward exclusion: deny-listed crates (`linkme`, etc.)
+//!    and their transitive reverse-dependents stay statically linked while
+//!    remaining eligible third-party deps (including shared diamond deps) stay
+//!    in `libforge_devdeps`; when exclusion leaves `T` empty, falls back to a
+//!    static link with a diagnostic note.
 //! 6. Editing a workspace library and rebuilding multiple binaries and test
 //!    harnesses reuses the cached `libforge_devdeps-*.{so,dylib}` without
 //!    rebuilding it, while keeping `[patch]`/local path deps outside the dylib.
@@ -641,4 +644,413 @@ linkme = {{ path = {:?} }}
     let run = Command::new(&bin).output().expect("run uses_linkme");
     assert!(run.status.success());
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "len=42");
+}
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn dev_dylib_selective_denylist_excludes_upward_and_keeps_eligible_deps() {
+    let backend = find_matching_backend();
+    if backend.is_none() && !rustc_is_nightly() {
+        eprintln!(
+            "skipping e2e selective denylist test: neither matching Forge backend nor nightly rustc available"
+        );
+        return;
+    }
+
+    let root = Guard(temp_dir("selective-denylist"));
+    let dir = &root.0;
+    let forge_home = dir.join("forge-home");
+    let cargo_home = dir.join("cargo-home");
+    let reg = cargo_home.join("registry/src/test-registry");
+    let ws = dir.join("ws");
+
+    // Shared normal third-party crate at the bottom of a diamond beneath both
+    // `linkme` (excluded) and `dep_eligible` (in T).
+    let dep_shared = reg.join("dep_shared-0.1.0");
+    write_crate(
+        &dep_shared,
+        r#"[package]
+name = "dep_shared"
+version = "0.1.0"
+edition = "2021"
+"#,
+        r#"use std::any::TypeId;
+use std::sync::OnceLock;
+
+pub static SINGLETON: OnceLock<u64> = OnceLock::new();
+
+pub struct SharedMarker;
+
+#[no_mangle]
+pub extern "C" fn forge_e2e_sym_dep_shared() -> u32 {
+    11
+}
+
+pub fn singleton_ptr() -> usize {
+    let _ = SINGLETON.get_or_init(|| 9001);
+    (&SINGLETON as *const OnceLock<u64>) as usize
+}
+
+pub fn shared_type_id() -> TypeId {
+    TypeId::of::<SharedMarker>()
+}
+"#,
+    );
+
+    // Eligible third-party crate depending on `dep_shared` (must stay in T).
+    let dep_eligible = reg.join("dep_eligible-0.1.0");
+    write_crate(
+        &dep_eligible,
+        &format!(
+            r#"[package]
+name = "dep_eligible"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dep_shared = {{ path = {:?} }}
+"#,
+            dep_shared
+        ),
+        r#"use std::any::TypeId;
+
+#[no_mangle]
+pub extern "C" fn forge_e2e_sym_dep_eligible() -> u32 {
+    22 + dep_shared::forge_e2e_sym_dep_shared()
+}
+
+pub fn shared_ptr_via_eligible() -> usize {
+    dep_shared::singleton_ptr()
+}
+
+pub fn shared_tid_via_eligible() -> TypeId {
+    dep_shared::shared_type_id()
+}
+"#,
+    );
+
+    // Deny-listed crate `linkme` depending on `dep_shared` (must be excluded -> static).
+    let linkme_dir = reg.join("linkme-0.3.0");
+    write_crate(
+        &linkme_dir,
+        &format!(
+            r#"[package]
+name = "linkme"
+version = "0.3.0"
+edition = "2021"
+
+[dependencies]
+dep_shared = {{ path = {:?} }}
+"#,
+            dep_shared
+        ),
+        r#"#[no_mangle]
+pub extern "C" fn forge_e2e_sym_linkme() -> u32 {
+    33 + dep_shared::forge_e2e_sym_dep_shared()
+}
+
+pub fn shared_ptr_via_linkme() -> usize {
+    dep_shared::singleton_ptr()
+}
+
+pub fn tag() -> &'static str {
+    "linkme-static"
+}
+"#,
+    );
+
+    // Third-party crate depending on BOTH `linkme` and `dep_eligible`: must be
+    // transitively excluded upward (`NotInT`) while calling into `dep_eligible`
+    // and `dep_shared` inside `libforge_devdeps`.
+    let reg_helper = reg.join("reg_helper-0.1.0");
+    write_crate(
+        &reg_helper,
+        &format!(
+            r#"[package]
+name = "reg_helper"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+linkme = {{ path = {:?} }}
+dep_eligible = {{ path = {:?} }}
+"#,
+            linkme_dir, dep_eligible
+        ),
+        r#"use std::any::TypeId;
+
+#[no_mangle]
+pub extern "C" fn forge_e2e_sym_reg_helper() -> u32 {
+    44 + linkme::forge_e2e_sym_linkme() + dep_eligible::forge_e2e_sym_dep_eligible()
+}
+
+pub fn report() -> (usize, usize, TypeId, &'static str) {
+    (
+        linkme::shared_ptr_via_linkme(),
+        dep_eligible::shared_ptr_via_eligible(),
+        dep_eligible::shared_tid_via_eligible(),
+        linkme::tag(),
+    )
+}
+"#,
+    );
+
+    // Separate leaf deny-list chain (`inventory_leaf` <- `only_denied_helper`)
+    // with zero eligible third-party deps, to confirm transitive empty-T fallback.
+    let inv_leaf = reg.join("inventory-0.3.0");
+    write_crate(
+        &inv_leaf,
+        r#"[package]
+name = "inventory"
+version = "0.3.0"
+edition = "2021"
+"#,
+        r#"pub fn count() -> usize {
+    7
+}
+"#,
+    );
+    let only_denied_helper = reg.join("only_denied_helper-0.1.0");
+    write_crate(
+        &only_denied_helper,
+        &format!(
+            r#"[package]
+name = "only_denied_helper"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+inventory = {{ path = {:?} }}
+"#,
+            inv_leaf
+        ),
+        r#"pub fn total() -> usize {
+    inventory::count() + 1
+}
+"#,
+    );
+
+    fs::create_dir_all(ws.join("selective_app/src")).unwrap();
+    fs::create_dir_all(ws.join("clean_app/src")).unwrap();
+    fs::create_dir_all(ws.join("denied_only_app/src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        r#"[workspace]
+members = ["selective_app", "clean_app", "denied_only_app"]
+resolver = "2"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("selective_app/Cargo.toml"),
+        format!(
+            r#"[package]
+name = "selective_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+reg_helper = {{ path = {:?} }}
+linkme = {{ path = {:?} }}
+dep_eligible = {{ path = {:?} }}
+dep_shared = {{ path = {:?} }}
+"#,
+            reg_helper, linkme_dir, dep_eligible, dep_shared
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("selective_app/src/main.rs"),
+        r#"use std::any::TypeId;
+
+fn main() {
+    let direct_ptr = (&dep_shared::SINGLETON as *const std::sync::OnceLock<u64>) as usize;
+    let p_shared = dep_shared::singleton_ptr();
+    let p_eligible = dep_eligible::shared_ptr_via_eligible();
+    let (p_linkme, p_helper_eligible, tid_helper, tag) = reg_helper::report();
+
+    assert_eq!(direct_ptr, p_shared, "direct vs dep_shared singleton mismatch");
+    assert_eq!(direct_ptr, p_eligible, "direct vs dep_eligible singleton mismatch");
+    assert_eq!(direct_ptr, p_linkme, "direct vs linkme singleton mismatch (duplicate dep_shared!)");
+    assert_eq!(direct_ptr, p_helper_eligible, "direct vs reg_helper singleton mismatch");
+
+    let expected_tid = TypeId::of::<dep_shared::SharedMarker>();
+    assert_eq!(dep_eligible::shared_tid_via_eligible(), expected_tid);
+    assert_eq!(tid_helper, expected_tid);
+
+    let sum = reg_helper::forge_e2e_sym_reg_helper()
+        + linkme::forge_e2e_sym_linkme()
+        + dep_eligible::forge_e2e_sym_dep_eligible()
+        + dep_shared::forge_e2e_sym_dep_shared();
+    println!("selective sum={sum} val={} tag={tag}", *dep_shared::SINGLETON.get().unwrap());
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("clean_app/Cargo.toml"),
+        format!(
+            r#"[package]
+name = "clean_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dep_eligible = {{ path = {:?} }}
+dep_shared = {{ path = {:?} }}
+"#,
+            dep_eligible, dep_shared
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("clean_app/src/main.rs"),
+        r#"fn main() {
+    let p1 = dep_shared::singleton_ptr();
+    let p2 = dep_eligible::shared_ptr_via_eligible();
+    assert_eq!(p1, p2);
+    let sum = dep_eligible::forge_e2e_sym_dep_eligible() + dep_shared::forge_e2e_sym_dep_shared();
+    println!("clean sum={sum} val={}", *dep_shared::SINGLETON.get().unwrap());
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("denied_only_app/Cargo.toml"),
+        format!(
+            r#"[package]
+name = "denied_only_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+only_denied_helper = {{ path = {:?} }}
+"#,
+            only_denied_helper
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("denied_only_app/src/main.rs"),
+        r#"fn main() {
+    println!("denied_only={}", only_denied_helper::total());
+}
+"#,
+    )
+    .unwrap();
+
+    // Baseline static build & output.
+    run_forge(
+        &ws,
+        &forge_home,
+        &cargo_home,
+        backend.as_deref(),
+        None,
+        &["build", "-p", "selective_app", "-p", "clean_app"],
+    );
+    let selective_bin = ws.join("target/debug/selective_app");
+    let clean_bin = ws.join("target/debug/clean_app");
+    let static_selective_out = Command::new(&selective_bin).output().expect("run static selective_app");
+    assert!(static_selective_out.status.success());
+    let static_selective_stdout = String::from_utf8_lossy(&static_selective_out.stdout).into_owned();
+    assert_eq!(static_selective_stdout.trim(), "selective sum=209 val=9001 tag=linkme-static");
+
+    // Enable FORGE_DEV_DYLIB=1: selective_app and clean_app must both link ONE shared
+    // libforge_devdeps containing {dep_shared, dep_eligible} and excluding {linkme, reg_helper}.
+    let out = run_forge(
+        &ws,
+        &forge_home,
+        &cargo_home,
+        backend.as_deref(),
+        Some("1"),
+        &["build", "-p", "selective_app", "-p", "clean_app"],
+    );
+    let deps_dir = ws.join("target/debug/deps");
+    let dylibs = find_dev_dylibs(&deps_dir);
+    assert_eq!(
+        dylibs.len(),
+        1,
+        "expected selective_app and clean_app to share 1 cached dev dylib, found {dylibs:?}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dylib_path = &dylibs[0];
+    let dylib_name = dylib_path.file_name().unwrap().to_string_lossy().into_owned();
+
+    for bin in [&selective_bin, &clean_bin] {
+        let libs = binary_linked_libraries(bin);
+        assert!(
+            libs.contains(&dylib_name),
+            "expected {} to dynamically link {dylib_name}, got:\n{libs}",
+            bin.display()
+        );
+    }
+
+    // Verify exact dylib membership: eligible crates present, deny-listed + reverse-dep absent.
+    let dylib_bytes = fs::read(dylib_path).expect("read libforge_devdeps");
+    assert!(
+        bytes_contain(&dylib_bytes, b"forge_e2e_sym_dep_shared"),
+        "expected dep_shared inside {dylib_name}"
+    );
+    assert!(
+        bytes_contain(&dylib_bytes, b"forge_e2e_sym_dep_eligible"),
+        "expected dep_eligible inside {dylib_name}"
+    );
+    assert!(
+        !bytes_contain(&dylib_bytes, b"forge_e2e_sym_linkme"),
+        "deny-listed crate `linkme` must NOT be inside {dylib_name}"
+    );
+    assert!(
+        !bytes_contain(&dylib_bytes, b"forge_e2e_sym_reg_helper"),
+        "reverse-dependent `reg_helper` must NOT be inside {dylib_name}"
+    );
+
+    // Run both dynamically-linked binaries and verify exact runtime semantics (singleton & TypeId).
+    let dylib_selective_out = Command::new(&selective_bin).output().expect("run dylib selective_app");
+    assert!(
+        dylib_selective_out.status.success(),
+        "dylib selective_app failed: {}",
+        String::from_utf8_lossy(&dylib_selective_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&dylib_selective_out.stdout),
+        static_selective_stdout
+    );
+
+    let dylib_clean_out = Command::new(&clean_bin).output().expect("run dylib clean_app");
+    assert!(
+        dylib_clean_out.status.success(),
+        "dylib clean_app failed: {}",
+        String::from_utf8_lossy(&dylib_clean_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&dylib_clean_out.stdout).trim(), "clean sum=44 val=9001");
+
+    // Transitive empty-T fallback: `denied_only_app` -> `only_denied_helper` -> `inventory`
+    // leaves no eligible crates in T, so it must fall back cleanly to static with a note.
+    let denied_out = run_forge(
+        &ws,
+        &forge_home,
+        &cargo_home,
+        backend.as_deref(),
+        Some("1"),
+        &["build", "-p", "denied_only_app"],
+    );
+    let denied_stderr = String::from_utf8_lossy(&denied_out.stderr);
+    assert!(
+        denied_stderr.contains("dev-dylib skipped") && denied_stderr.contains("inventory"),
+        "expected skip note naming `inventory` on stderr, got:\n{denied_stderr}"
+    );
+    let denied_bin = ws.join("target/debug/denied_only_app");
+    assert!(
+        !binary_linked_libraries(&denied_bin).contains("libforge_devdeps-"),
+        "empty-T fallback binary must link statically"
+    );
+    let denied_run = Command::new(&denied_bin).output().expect("run denied_only_app");
+    assert!(denied_run.status.success());
+    assert_eq!(String::from_utf8_lossy(&denied_run.stdout).trim(), "denied_only=8");
 }

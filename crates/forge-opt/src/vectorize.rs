@@ -159,7 +159,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let is_select = |i: Inst| matches!(f.inst(i), InstData::Select { .. });
     if cx.level == crate::OptLevel::O3
         && f.layout_insts().any(|(_, i)| is_select(i))
-        && chain_loops(f, &Cfg::compute(f)).into_iter().chain(self_loops(f))
+        && chain_loops(f, &analyses(f).cfg).into_iter().chain(self_loops(f))
             .any(|chain| chain.iter().any(|&x| f.block_insts(x).iter().any(|&i| is_select(i))))
     {
         changed |= crate::run_pass("instcombine", f, cx);
@@ -190,9 +190,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 
 /// Whether [`run`] vectorizes the loop with header `h`.
 pub(crate) fn takes(f: &Function, cx: &PassCtx, h: Block) -> bool {
-    let cfg = Cfg::compute(f);
+    let ana = analyses(f);
+    let cfg = &ana.cfg;
     let target = target_of(f, cx);
-    chain_loops(f, &cfg).into_iter().chain(self_loops(f)).any(|chain| chain[0] == h && plan(f, &cfg, &chain, target).is_some())
+    chain_loops(f, cfg).into_iter().chain(self_loops(f)).any(|chain| chain[0] == h && plan(f, cfg, &chain, target).is_some())
 }
 
 /// A promoted, bottom-tested reduction has a dedicated writeback block
@@ -448,12 +449,13 @@ pub fn loop_vectorize(f: &mut Function) -> bool {
 /// Vectorizes what it can; returns whether it did, and whether one of the
 /// loops it vectorized has a constant trip count ([`constant_trips`]).
 fn vectorize_loops(f: &mut Function, target: Target, skip_headers: &[Block]) -> (bool, bool) {
-    let mut cfg = Cfg::compute(f);
-    let mut changed = target.conditional_stores && conditional::run(f, &cfg, target.x86_64);
+    let mut ana = analyses(f);
+    let mut changed = target.conditional_stores && conditional::run(f, &ana.cfg, target.x86_64);
     if changed {
-        cfg = Cfg::compute(f);
+        pipe_fast_mark_cfg_dirty();
+        ana = analyses(f);
     }
-    let mut cands = chain_loops(f, &cfg);
+    let mut cands = chain_loops(f, &ana.cfg);
     cands.extend(self_loops(f));
     let mut counted = false;
     for chain in cands {
@@ -464,9 +466,9 @@ fn vectorize_loops(f: &mut Function, target: Target, skip_headers: &[Block]) -> 
         }
         // In the narrower lanes that the elements have, where it can be
         // (wasm32 computes in those of the source).
-        let wide = plan(f, &cfg, &chain, target);
+        let wide = plan(f, &ana.cfg, &chain, target);
         let narrowed = if f.ptr_32 || wide.as_ref().is_some_and(|plan| plan.w < 32) { None } else { crate::narrow_lanes::narrowed(f, &chain, target.x86_64) };
-        let narrowed = narrowed.and_then(|g| plan(&g, &cfg, &chain, target).filter(|plan| plan.w < 32).map(|plan| (g, plan)));
+        let narrowed = narrowed.and_then(|g| plan(&g, &ana.cfg, &chain, target).filter(|plan| plan.w < 32).map(|plan| (g, plan)));
         let plan = match narrowed {
             Some((g, plan)) => {
                 *f = g;
@@ -476,11 +478,13 @@ fn vectorize_loops(f: &mut Function, target: Target, skip_headers: &[Block]) -> 
         };
         if let Some(mut plan) = plan {
             counted |= transform_plan(f, &mut plan, target);
+            pipe_fast_mark_cfg_dirty();
             changed = true;
-            cfg = Cfg::compute(f);
-        } else if target.avx2 && target.wide_uf && slice_reduce::try_vectorize(f, &cfg, &chain) {
+            ana = analyses(f);
+        } else if target.avx2 && target.wide_uf && slice_reduce::try_vectorize(f, &ana.cfg, &chain) {
+            pipe_fast_mark_cfg_dirty();
             changed = true;
-            cfg = Cfg::compute(f);
+            ana = analyses(f);
         }
     }
     (changed, counted)

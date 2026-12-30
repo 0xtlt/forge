@@ -103,30 +103,66 @@ fn run(p: &Project, cache: &Project, args: &[&str]) -> Output {
         .env("GOENV", "off")
         .env("GOPROXY", "off")
         .env("GODEBUG", "cgocheck=1")
-        .env("GOMAXPROCS", "4")
+        .env("GOMAXPROCS", "2")
         .output()
         .unwrap();
     assert!(o.status.success(), "{args:?}: {}", text(&o.stderr));
     o
 }
 
-#[test]
-fn directions() {
-    if !enabled() {
+fn direction(client: &str, provider: &str, owners: bool) {
+    if !enabled() || (client == "zig" || provider == "zig") && !has_zig() {
         return;
     }
-    let cache = Project::new();
-    for lang in ["c", "zig", "rust", "cpp", "swift", "objc", "objcpp"] {
-        if (!cfg!(target_os = "macos") && matches!(lang, "swift" | "objc" | "objcpp")) || lang == "zig" && !has_zig() {
-            continue;
-        }
-        for (client, provider) in [("go", lang), (lang, "go")] {
-            eprintln!("{client} -> {provider}");
-            run(&project(client, provider, API, source), &cache, &["run"]);
-            run(&project(client, provider, owned::API, ownership), &cache, &["run"]);
-        }
-    }
+    let p = if owners {
+        project(client, provider, owned::API, ownership)
+    } else {
+        project(client, provider, API, source)
+    };
+    let out = p.command()
+        .arg("run")
+        .env("GOENV", "off")
+        .env("GOPROXY", "off")
+        .env("GODEBUG", "cgocheck=1")
+        .env("GOMAXPROCS", "2")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{client} -> {provider}: {}", text(&out.stderr));
 }
+
+macro_rules! go_pair {
+    ($lang:ident) => {
+        mod $lang {
+            #[test]
+            fn from_go() {
+                super::direction("go", stringify!($lang), false);
+            }
+            #[test]
+            fn to_go() {
+                super::direction(stringify!($lang), "go", false);
+            }
+            #[test]
+            fn owned_from_go() {
+                super::direction("go", stringify!($lang), true);
+            }
+            #[test]
+            fn owned_to_go() {
+                super::direction(stringify!($lang), "go", true);
+            }
+        }
+    };
+}
+
+go_pair!(c);
+go_pair!(cpp);
+go_pair!(rust);
+go_pair!(zig);
+#[cfg(target_os = "macos")]
+go_pair!(swift);
+#[cfg(target_os = "macos")]
+go_pair!(objc);
+#[cfg(target_os = "macos")]
+go_pair!(objcpp);
 
 pub(super) fn put_go(p: &Project, name: &str, src: &str) {
     fs::create_dir_all(p.0.join(name)).unwrap();

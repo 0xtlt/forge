@@ -46,7 +46,6 @@
 //! `FORGE_NO_SPECIALIZE=1` turns the pass off, `FORGE_PRINT_SPECIALIZE=1`
 //! prints what it decides.
 
-use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -119,9 +118,8 @@ impl Places {
 }
 
 fn loop_depths(f: &Function) -> Vec<u32> {
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
-    let li = LoopInfo::compute(f, &cfg, &dt);
+    let ana = crate::util::analyses_loops(f);
+    let li = ana.li();
     li.block_loop.iter().map(|l| l.map_or(0, |l| li.loops[l as usize].depth)).collect()
 }
 

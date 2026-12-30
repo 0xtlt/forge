@@ -32,12 +32,31 @@ fn main() {
             cmd.env_remove(&name);
         }
     }
+    // Nextest exports the parent build script's OUT_DIR. Nested Cargo
+    // projects must only see their own build outputs in Forge's inputs.
+    if env::var_os("NEXTEST").is_some() {
+        cmd.env_remove("OUT_DIR");
+    }
+    // Runtime selection must not affect the release's compilation keys.
+    for name in [
+        "BLOOD_BIN", "TOOLCHAIN", "BACKEND", "STABLE_TOOLCHAIN",
+        "STABLE_BACKEND", "TEST_TRIPLE", "TEST_CC", "TEST_CXX",
+    ] {
+        if let Some(value) = env::var_os(format!("CI_FORGE_{name}")) {
+            cmd.env(format!("FORGE_{name}"), value);
+        }
+    }
     // This runner itself, and the PATH scripts/ci/forge.sh was started with.
     if let Some(runner) = env::var_os("CI_FORGE_RUNNER_VAR") {
         cmd.env_remove(runner);
     }
     if let Some(path) = env::var_os("CI_FORGE_PATH") {
         cmd.env("PATH", path);
+    }
+    if let Some(cargo) = env::var_os("CARGO")
+        && std::path::Path::new(&cargo).file_stem() == Some("nextest-cargo".as_ref())
+    {
+        cmd.env_remove("CARGO");
     }
     let error = run(&mut cmd);
     eprintln!("clean-env: cannot run {}: {error}", program.to_string_lossy());
