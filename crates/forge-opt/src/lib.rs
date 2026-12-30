@@ -1060,7 +1060,7 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
     // sub-pass cannot promote a stale `cached = true` into `fast = true`.
     util::pipe_fast_mark_cfg_dirty();
     util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
-    let changed = run_pass_at(idx, func, cx, opts, Some(PASSES[idx].run), cx.decls.unwind, cx.decls.unwind);
+    let changed = run_pass_at(idx, func, cx, opts, Some(PASSES[idx].run), cx.decls.unwind, cx.decls.unwind, false);
     util::pipe_fast_after_pass(func, PASSES[idx].name, changed, step.cfg_preserving, step.is_compact);
     // And the outer pass may change it again before it asks for the analyses.
     util::pipe_fast_mark_cfg_dirty();
@@ -1125,7 +1125,9 @@ pub(crate) fn pipeline_indices_sized(level: OptLevel, size_level: u8) -> (&'stat
     (early, late)
 }
 
-/// [`run_pass`] of `PASSES[idx]`, known to be enabled.
+/// [`run_pass`] of `PASSES[idx]`, known to be enabled. `owned`: `func` is
+/// known to own its pool entries, and release builds need not look again.
+#[allow(clippy::too_many_arguments)]
 fn run_pass_at(
     idx: usize,
     func: &mut Function,
@@ -1134,10 +1136,13 @@ fn run_pass_at(
     run: Option<PassFn>,
     force_invoke_check: bool,
     may_have_invoke: bool,
+    owned: bool,
 ) -> bool {
     let name = PASSES[idx].name;
     if run.is_some() {
-        own_pass_input(func, name, cx.decls);
+        if !owned || pool_checks_strict() {
+            own_pass_input(func, name, cx.decls);
+        }
         LAST_PHASE.with(|c| c.set(name));
     }
     let t0 = opts.time.then(Instant::now);
@@ -1431,6 +1436,10 @@ fn run_pipeline(
         PIPELINE_INSTS.fetch_add(func.num_live_insts() as u64, Ordering::Relaxed);
     }
     own_pass_input(func, "a pipeline", cx.decls);
+    // `func` owns its pool entries (`own_pass_input` found or left it so,
+    // and nothing that could share one ran since), so the next pass's input
+    // needs no walk (`wave33_pool_check_reuse.lean`: `pipeline_skip_exact`).
+    let mut owned = true;
     let mut epoch = 0u32;
     let mut non_dce_epoch = 0u32;
     let mut cse_clean_non_dce = u32::MAX;
@@ -1618,6 +1627,7 @@ fn run_pipeline(
         }
         alias::share(step.shares_alias);
         let made = (func.values.len(), func.insts.len());
+        let pools = (func.pool.len(), func.switches.len());
         let dce_cfg_sig = if adaptive && step.is_dce && cfg_clean_epoch == cfg_epoch {
             let mut params = 0usize;
             let mut single = 0usize;
@@ -1637,8 +1647,19 @@ fn run_pipeline(
         // This also respects size pipelines, disabled passes and target features.
         loop_vectorize_ran |= step.is_loop_vectorize && run_body;
         let run = if step.is_promote && loop_vectorize_ran { promote::run_after_vectorize } else { PASSES[idx].run };
-        let pass_changed = run_pass_at(idx, func, cx, opts, run_body.then_some(run), force_invoke, may_have_invoke);
+        let pass_changed = run_pass_at(idx, func, cx, opts, run_body.then_some(run), force_invoke, may_have_invoke, owned);
         util::pipe_fast_after_pass(func, PASSES[idx].name, pass_changed, step.cfg_preserving, step.is_compact);
+        // (Without a body, only an invoke's tail may have moved to a block of
+        // its own, its edge's list with it: `owned` stays what it was.)
+        if run_body {
+            // The pass was handed an owned body. `compact` writes every list
+            // and table to fresh slots (`compact_owned`); `dce` drops
+            // instructions and writes the lists it shortens to fresh slots
+            // (`shrink_owned`).
+            owned = step.is_compact
+                || step.is_dce
+                || (!pass_changed && made == (func.values.len(), func.insts.len()) && pools == (func.pool.len(), func.switches.len()));
+        }
         if pass_changed {
             if step.is_compact {
                 // Compacting only renumbers live arenas and drops dead entries;
@@ -1804,7 +1825,9 @@ fn run_pipeline(
         }
     }
     // What the last pass left (release builds check pass inputs only).
-    own_pool_entries(func, "pipeline output", cx.decls);
+    if !owned || pool_checks_strict() {
+        own_pool_entries(func, "pipeline output", cx.decls);
+    }
     out_clean
 }
 
