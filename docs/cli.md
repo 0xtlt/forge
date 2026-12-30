@@ -270,6 +270,8 @@ Use the **binary ID** (for example `demo::network`) to exclude a whole integrati
 
 The key covers the executable, linked local libraries, `CARGO_BIN_EXE_*` programs, executables in the same profile directory, test arguments, working directory and effective environment. It also covers package files, including runtime fixtures, excluding the package's `target/` and `.git/` directories. Forge runs uncached if the walk exceeds 4,096 entries or 64 MiB, encounters a symlink or special file, or cannot read the inputs. The separate limit for helper executables is 128 files totaling at most 512 MiB. A change detected during execution prevents saving the result.
 
+Forge includes `PWD` in the key because tests can see the caller's directory even when they run in the package root. The key excludes the three cache settings above, `CARGO_MAKEFLAGS`, `MAKEFLAGS`, `MFLAGS`, `OLDPWD`, `SHLVL` and `_`. Disable caching for tests that depend on any of these values.
+
 **Only cache deterministic tests.** Forge cannot track the network, clock, random sources, external files outside the package, arbitrary files under `target/`, or libraries opened at runtime by name. For system libraries resolved to files, Forge records path, size and modification time. Virtual Windows API sets and macOS libraries available only in the system shared cache have no individual file identity. Use `FORGE_EXPERIMENTAL_TEST_CACHE=0` or `FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE` for tests that depend on those inputs or must perform a side effect every run.
 
 ## `forge test --fast`

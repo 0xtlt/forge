@@ -71,7 +71,7 @@ const MAX_HELPERS: usize = 128;
 const MAX_HELPER_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Version baked into cache keys so incompatible key schema changes never collide.
-const CACHE_KEY_VERSION: u32 = 2;
+const CACHE_KEY_VERSION: u32 = 3;
 
 /// Magic header and version for `.verdict` files.
 const VERDICT_MAGIC: &[u8; 8] = b"FGTV0001";
@@ -380,6 +380,7 @@ fn memoized<T: Clone>(memo: &Memo<T>, path: &Path, load: impl FnOnce() -> Result
 pub struct DepHashMemo {
     files: Memo<ParsedBinary>,
     packages: Memo<Arc<PackageInputs>>,
+    elf_dirs: OnceLock<Vec<PathBuf>>,
 }
 
 impl DepHashMemo {
@@ -389,6 +390,16 @@ impl DepHashMemo {
 
     fn package(&self, root: &Path) -> Result<Arc<PackageInputs>, String> {
         memoized(&self.packages, root, || package_inputs(root).map(Arc::new).map_err(|e| e.to_string()))
+    }
+
+    fn elf_library_dirs(&self) -> &[PathBuf] {
+        self.elf_dirs.get_or_init(|| {
+            let mut dirs = Vec::new();
+            #[cfg(target_os = "linux")]
+            dirs.extend(crate::native_cache::ld_so_conf_dirs());
+            dirs.extend(ELF_DEFAULT_DIRS.iter().map(PathBuf::from));
+            dirs
+        })
     }
 
     fn load_and_parse(&self, path: &Path, inputs: &mut Inputs) -> Result<ParsedBinary, String> {
@@ -670,25 +681,33 @@ fn is_elf_system_dir(dir: &Path) -> bool {
     false
 }
 
-fn elf_system_library(name: &str) -> Option<PathBuf> {
+// Fallbacks after the loader's configured directories, in search order.
+const ELF_DEFAULT_DIRS: &[&str] = &[
+    "/usr/local/lib",
+    "/usr/local/lib64",
+    "/usr/local/lib/x86_64-linux-gnu",
+    "/usr/local/lib/aarch64-linux-gnu",
+    "/usr/local/lib/x86_64-linux-musl",
+    "/usr/local/lib/aarch64-linux-musl",
+    "/lib",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib64",
+    "/lib/x86_64-linux-gnu",
+    "/usr/lib/x86_64-linux-gnu",
+    "/lib/aarch64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/lib/x86_64-linux-musl",
+    "/usr/lib/x86_64-linux-musl",
+    "/lib/aarch64-linux-musl",
+    "/usr/lib/aarch64-linux-musl",
+];
+
+fn elf_library<'a>(name: &str, dirs: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
     if name.contains(['/', '\\']) || matches!(name, "" | "." | "..") {
         return None;
     }
-    const SYSTEM_DIRS: &[&str] = &[
-        "/lib",
-        "/lib64",
-        "/usr/lib",
-        "/usr/lib64",
-        "/lib/x86_64-linux-gnu",
-        "/usr/lib/x86_64-linux-gnu",
-        "/lib/aarch64-linux-gnu",
-        "/usr/lib/aarch64-linux-gnu",
-        "/lib/x86_64-linux-musl",
-        "/usr/lib/x86_64-linux-musl",
-        "/lib/aarch64-linux-musl",
-        "/usr/lib/aarch64-linux-musl",
-    ];
-    SYSTEM_DIRS.iter().map(|dir| Path::new(dir).join(name)).find(|path| path.is_file())
+    dirs.map(|dir| dir.join(name)).find(|path| path.is_file())
 }
 
 fn is_macho_system_path(path: &str) -> bool {
@@ -796,38 +815,28 @@ fn fingerprint_binary(
                 };
 
                 for lib in needed {
-                    let found: Option<(PathBuf, bool)> = if lib.contains('/') {
+                    let path = if lib.contains('/') {
                         let p = PathBuf::from(&lib);
                         let p = if p.is_absolute() { p } else { cwd.join(p) };
-                        let sys = p.parent().is_some_and(is_elf_system_dir);
-                        if p.is_file() {
-                            Some((p, sys))
-                        } else {
+                        if !p.is_file() {
                             return Err(format!("missing linked shared library `{lib}`"));
                         }
+                        p
                     } else {
-                        let mut hit = None;
-                        for dir in &search_dirs {
-                            let candidate = dir.join(&lib);
-                            if candidate.is_file() {
-                                hit = Some((candidate, is_elf_system_dir(dir)));
-                                break;
-                            }
-                        }
-                        hit
+                        elf_library(&lib, search_dirs.iter().chain(memo.elf_library_dirs()))
+                            .ok_or_else(|| format!("unresolved dynamic library `{lib}`"))?
                     };
-
-                    let (path, system) = found.or_else(|| elf_system_library(&lib).map(|p| (p, true)))
-                        .ok_or_else(|| format!("unresolved dynamic library `{lib}`"))?;
+                    let system = path.parent().is_some_and(is_elf_system_dir);
                     dependency(&lib, path, system, &next_inherited)?;
                 }
             }
             ParsedDeps::MachO { dylibs, rpaths } => {
-                let mut active_rpaths = inherited_rpaths;
+                let mut active_rpaths = Vec::with_capacity(rpaths.len() + inherited_rpaths.len());
                 for raw in rpaths {
                     let expanded = expand_macho_path(&raw, current_dir, &exe_dir)?;
                     active_rpaths.push(expanded);
                 }
+                active_rpaths.extend(inherited_rpaths);
                 for (lib, weak) in dylibs {
                     let basename = Path::new(&lib).file_name().and_then(OsStr::to_str);
                     // `DYLD_LIBRARY_PATH` overrides even system paths by basename.
@@ -955,13 +964,8 @@ where
     }).collect()
 }
 
-/// Strictly vetted environment variables excluded from the verdict cache key.
-///
-/// Conservative by design: only Forge's own test-cache control variables,
-/// jobserver pipe descriptors, and shell parent-cwd metadata (the test's real
-/// working directory is hashed explicitly) are excluded. Every variable that
-/// could alter test behavior (`CARGO_*`, `RUST_*`, user vars, `NO_COLOR`,
-/// `PATH`, `LD_LIBRARY_PATH`, etc.) is preserved verbatim.
+/// Skip cache controls, jobserver flags and volatile shell metadata.
+/// Keep `PWD` because the caller's directory can differ from the test's working directory.
 pub fn is_excluded_volatile_env(key: &OsStr) -> bool {
     let Some(name) = key.to_str() else {
         return false;
@@ -977,7 +981,6 @@ pub fn is_excluded_volatile_env(key: &OsStr) -> bool {
             | "SHLVL"
             | "_"
             | "OLDPWD"
-            | "PWD"
     )
 }
 
@@ -2091,7 +2094,7 @@ mod tests {
         else {
             panic!("expected eligible binary");
         };
-        // Volatile env differences (`PWD`, `FORGE_EXPERIMENTAL_TEST_CACHE`, `CARGO_MAKEFLAGS`) do not invalidate key.
+        // Changes to shell metadata, cache controls and jobserver flags are ignored.
         let BinaryCacheState::Eligible(p1_volatile) = prepare_binary_with_env(
             &make_bin(base_env.clone()),
             "x86_64-unknown-linux-gnu",
@@ -2100,7 +2103,7 @@ mod tests {
             &memo,
             &[],
             vec![
-                ("PWD".into(), "/elsewhere".into()),
+                ("OLDPWD".into(), "/elsewhere".into()),
                 ("FORGE_EXPERIMENTAL_TEST_CACHE".into(), "1".into()),
                 ("CARGO_MAKEFLAGS".into(), "--jobserver-fds=9,10".into()),
             ],
@@ -2281,6 +2284,53 @@ mod tests {
         assert_ne!(initial, digest(&path));
         write(&path, b"one", base + Duration::from_secs(5));
         assert_ne!(initial, digest(&path));
+    }
+
+    #[test]
+    fn elf_defaults_prefer_local_libraries_including_multiarch_dirs() {
+        let root = PrivateDir::new("verdict-elf-order").unwrap();
+        let dirs: Vec<_> = ELF_DEFAULT_DIRS.iter().map(|dir| root.path().join(dir.trim_start_matches('/'))).collect();
+        let name = "libdemo.so";
+        let install = |dir: &str| {
+            let path = root.path().join(dir).join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"library").unwrap();
+            path
+        };
+        let system = install("lib");
+        install("usr/lib");
+        for dir in ["usr/local/lib", "usr/local/lib64", "usr/local/lib/x86_64-linux-gnu", "usr/local/lib/aarch64-linux-gnu"] {
+            let local = install(dir);
+            assert_eq!(elf_library(name, dirs.iter()).unwrap(), local);
+            fs::remove_file(local).unwrap();
+        }
+        assert_eq!(elf_library(name, dirs.iter()).unwrap(), system);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macho_prefers_current_rpaths_and_falls_back_to_inherited_paths() {
+        use crate::native_cache::build_synthetic_macho64 as macho;
+
+        let dir = PrivateDir::new("verdict-macho-order").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let exe = root.join("app");
+        let child = root.join("child");
+        fs::create_dir(&child).unwrap();
+        fs::write(&exe, macho(&["@loader_path/child/parent.dylib"], &["@executable_path"])).unwrap();
+        fs::write(
+            child.join("parent.dylib"),
+            macho(&["@rpath/shared.dylib", "@rpath/inherited.dylib"], &["@loader_path"]),
+        ).unwrap();
+        for path in [child.join("shared.dylib"), root.join("shared.dylib"), root.join("inherited.dylib")] {
+            fs::write(path, macho(&[], &[])).unwrap();
+        }
+
+        let mut inputs = Inputs::new();
+        fingerprint_binary(&exe, &BTreeMap::new(), &root, &DepHashMemo::new(), &mut inputs).unwrap();
+        assert!(inputs.contains_key(&child.join("shared.dylib")));
+        assert!(!inputs.contains_key(&root.join("shared.dylib")));
+        assert!(inputs.contains_key(&root.join("inherited.dylib")));
     }
 
     #[cfg(target_os = "linux")]

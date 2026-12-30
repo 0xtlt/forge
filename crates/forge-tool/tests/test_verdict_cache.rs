@@ -882,6 +882,31 @@ fn unseeded_shuffle_from_cargo_configuration_bypasses_the_cache() {
 }
 
 #[test]
+fn changing_the_callers_pwd_invalidates_a_passing_verdict() {
+    let proj = Project::new("caller-pwd", "");
+    proj.write("src/lib.rs", r#"
+#[test]
+fn reads_pwd() {
+    let pwd = std::env::var_os("PWD").unwrap();
+    assert_eq!(std::fs::canonicalize(pwd).unwrap(), std::fs::canonicalize(".").unwrap());
+}
+"#);
+    let root = proj.root.to_str().unwrap();
+    let src = proj.root.join("src");
+    for (args, hit, failure) in [(&["--lib"][..], "Cached demo", 101), (&["--fast", "--lib"], "CACHED [", 100)] {
+        let cold = proj.cached_test(args, &[("PWD", root)]);
+        assert_eq!(cold.code, Some(0), "{}", cold.stderr);
+        let warm = proj.cached_test(args, &[("PWD", root)]);
+        assert!(warm.stderr.contains(hit), "{}", warm.stderr);
+
+        // The test still runs in the package root. Only the inherited PWD changes.
+        let changed = proj.cached_test(args, &[("PWD", src.to_str().unwrap())]);
+        assert_eq!(changed.code, Some(failure), "{}\n{}", changed.stdout, changed.stderr);
+        assert!(!changed.stderr.contains(hit), "{}", changed.stderr);
+    }
+}
+
+#[test]
 fn package_fixture_edits_invalidate_plain_and_fast_verdicts() {
     let proj = Project::new("fixture", "");
     proj.write("fixtures/value.txt", "good");
@@ -929,6 +954,37 @@ fn changes_input() {
         assert_eq!(run.code, Some(0), "{}", run.stderr);
         assert!(proj.verdict_files().is_empty(), "{}", run.stderr);
     }
+}
+
+#[test]
+fn workspace_doctests_skip_libraries_with_doctests_disabled() {
+    let proj = Project::new("workspace-mixed-doc", "");
+    proj.write("Cargo.toml", "[workspace]\nmembers = ['a', 'b']\nresolver = '2'\n");
+    proj.write("a/Cargo.toml", "[package]\nname = 'a'\nversion = '0.1.0'\nedition = '2021'\n[features]\ncheck = []\n");
+    proj.write("a/src/lib.rs", r#"
+/// ```
+/// let dir = std::env::var_os("COUNTER_DIR").unwrap();
+/// std::fs::write(std::path::Path::new(&dir).join("doctest.count"), "1").unwrap();
+/// ```
+pub fn a() {}
+"#);
+    proj.write("b/Cargo.toml", "[package]\nname = 'b'\nversion = '0.1.0'\nedition = '2021'\n[lib]\ndoctest = false\n[features]\nextra = []\n");
+    proj.write("b/src/lib.rs", "/// ```\n/// panic!(\"disabled doctest\");\n/// ```\npub fn b() {}\n");
+
+    let check = |args: &[&str]| {
+        let run = proj.cached_test(args, &[]);
+        assert_eq!(run.code, Some(0), "{args:?}\n{}\n{}", run.stdout, run.stderr);
+        assert_eq!(proj.count("doctest"), 1, "{}", run.stderr);
+        assert!(!run.stderr.contains("Doc-tests b"), "{}", run.stderr);
+        fs::remove_file(proj.counter_dir.join("doctest.count")).unwrap();
+        run
+    };
+    check(&["--workspace"]);
+    let warm = check(&["-pa", "--package=b"]);
+    assert!(warm.stderr.contains("Cached b"), "{}", warm.stderr);
+    check(&["--all", "--features", "a/check"]);
+    // Only the member omitted from the doctest run defines this feature.
+    check(&["--workspace", "--features=b/extra"]);
 }
 
 #[test]

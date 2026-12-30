@@ -1873,6 +1873,8 @@ fn plain_help(args: &[String]) -> bool {
 struct PlainOptions {
     /// Args forwarded to `forge <cargo_build> --no-run --message-format=json-render-diagnostics`.
     cargo_build: Vec<String>,
+    /// The same options without package selectors, which differ for `--doc`.
+    cargo_doc: Vec<String>,
     toolchain: Option<String>,
     testname: Option<String>,
     harness: Vec<String>,
@@ -1882,6 +1884,7 @@ struct PlainOptions {
     workspace: bool,
     packages: Vec<String>,
     excludes: Vec<String>,
+    features: Vec<String>,
 }
 
 /// Known boolean flags accepted by `forge test` / `cargo test` before `--`.
@@ -1908,6 +1911,7 @@ const PLAIN_OPTIONAL_VALUE_FLAGS: &[&str] = &["-p", "--package", "--bin", "--exa
 fn parse_plain(args: &[String]) -> Option<PlainOptions> {
     let expanded = expand_short_options(args);
     let mut cargo_build = Vec::new();
+    let mut cargo_doc = Vec::new();
     let mut toolchain = None;
     let mut testname: Option<String> = None;
     let mut harness = Vec::new();
@@ -1917,24 +1921,26 @@ fn parse_plain(args: &[String]) -> Option<PlainOptions> {
     let mut workspace = false;
     let mut packages = Vec::new();
     let mut excludes = Vec::new();
+    let mut features = Vec::new();
     let mut subcommand = false;
 
     let mut i = 0;
     while i < expanded.len() {
+        let start = i;
         let arg = expanded[i].as_str();
         i += 1;
         if arg == "--" {
             harness.extend(expanded[i..].iter().cloned());
             break;
         }
-        let first = i == 1;
-        if first && arg.len() > 1 && arg.starts_with('+') {
-            toolchain = Some(arg[1..].to_string());
-            cargo_build.push(arg.to_string());
-            continue;
-        }
         let (flag, attached) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f, Some(v)),
+            // Read attached short values (such as `-papp` or `-F=check`) without
+            // changing the original spelling forwarded to Cargo.
+            _ if arg.len() > 2 && arg.get(..2).is_some_and(|f| PLAIN_VALUE_FLAGS.contains(&f)) => {
+                let (flag, value) = arg.split_at(2);
+                (flag, Some(value.strip_prefix('=').unwrap_or(value)))
+            }
             _ => (arg, None),
         };
         // Fail closed to `front::cargo` on flags that are not standard test runs.
@@ -1950,27 +1956,23 @@ fn parse_plain(args: &[String]) -> Option<PlainOptions> {
         ) {
             has_target_selector = true;
         }
-        if !arg.starts_with('-') {
+        if start == 0 && arg.len() > 1 && arg.starts_with('+') {
+            toolchain = Some(arg[1..].to_string());
+        } else if !arg.starts_with('-') {
             if !subcommand {
                 subcommand = true;
-                cargo_build.push(arg.to_string());
             } else if testname.is_none() {
                 testname = Some(arg.to_string());
+                continue;
             } else {
                 // Multiple positional filters before `--`: let Cargo diagnose.
                 return None;
             }
-            continue;
-        }
-        if attached.is_none() && PLAIN_BOOL_FLAGS.contains(&flag) {
+        } else if attached.is_none() && PLAIN_BOOL_FLAGS.contains(&flag) {
             quiet |= matches!(flag, "-q" | "--quiet");
             no_fail_fast |= flag == "--no-fail-fast";
             workspace |= matches!(flag, "--workspace" | "--all");
-            cargo_build.push(arg.to_string());
-            continue;
-        }
-        if PLAIN_VALUE_FLAGS.contains(&flag) {
-            cargo_build.push(arg.to_string());
+        } else if PLAIN_VALUE_FLAGS.contains(&flag) {
             let value = if let Some(value) = attached {
                 value
             } else {
@@ -1980,30 +1982,23 @@ fn parse_plain(args: &[String]) -> Option<PlainOptions> {
                 {
                     return None;
                 }
-                cargo_build.push(next.clone());
                 i += 1;
                 next.as_str()
             };
             match flag {
                 "-p" | "--package" => packages.push(value.to_string()),
                 "--exclude" => excludes.push(value.to_string()),
+                "-F" | "--features" => features.extend(value.split([',', ' ']).filter(|s| !s.is_empty()).map(str::to_string)),
                 _ => {}
             }
-            continue;
+        } else {
+            // Let Cargo handle unrecognized flags before `--`.
+            return None;
         }
-        // Attached short value flags (`-j4`, `-papp`, `-Ffeat`, `-Z...`, `-C...`, `-m...`).
-        if !arg.starts_with("--")
-            && arg.len() > 2
-            && matches!(arg.as_bytes()[1], b'j' | b'p' | b'F' | b'Z' | b'C' | b'm')
-        {
-            if let Some(value) = arg.strip_prefix("-p") {
-                packages.push(value.trim_start_matches('=').to_string());
-            }
-            cargo_build.push(arg.to_string());
-            continue;
+        cargo_build.extend_from_slice(&expanded[start..i]);
+        if !matches!(flag, "--workspace" | "--all" | "-p" | "--package" | "--exclude") {
+            cargo_doc.extend_from_slice(&expanded[start..i]);
         }
-        // Unrecognized flag before `--`: fail closed to `front::cargo`.
-        return None;
     }
 
     if harness.iter().any(|a| matches!(a.as_str(), "--list" | "-h" | "--help")) {
@@ -2012,6 +2007,7 @@ fn parse_plain(args: &[String]) -> Option<PlainOptions> {
 
     Some(PlainOptions {
         cargo_build,
+        cargo_doc,
         toolchain,
         testname,
         harness,
@@ -2021,32 +2017,54 @@ fn parse_plain(args: &[String]) -> Option<PlainOptions> {
         workspace,
         packages,
         excludes,
+        features,
     })
 }
 
 /// A library with `test = false` can still have doctests. Conversely the
 /// build also reports libraries used only as dependencies. Use Cargo's
 /// selected members and defer unfamiliar package specs to Cargo.
-fn has_doctest_target(metadata: &serde_json::Value, opts: &PlainOptions) -> Option<bool> {
+fn doctest_packages(metadata: &serde_json::Value, opts: &PlainOptions) -> Option<Vec<String>> {
     let members = metadata["packages"].as_array()?;
     let defaults = metadata["workspace_default_members"].as_array()?;
-    if opts.packages.iter().chain(&opts.excludes).any(|spec| !members.iter().any(|p| p["name"] == *spec)) {
-        return None;
+    let mut name_counts = HashMap::new();
+    for package in members {
+        *name_counts.entry(package["name"].as_str()?).or_insert(0) += 1;
     }
+    let mut unmatched_specs: HashSet<_> = opts.packages.iter().chain(&opts.excludes).map(String::as_str).collect();
+    let mut unmatched_features: HashSet<_> = opts.features.iter().map(String::as_str).collect();
+    let mut narrowed = false;
+    let mut packages = Vec::new();
     for package in members {
         let name = package["name"].as_str()?;
+        let qualified = format!("{name}@{}", package["version"].as_str()?);
+        unmatched_specs.remove(name);
+        unmatched_specs.remove(qualified.as_str());
+        let matches = |spec: &String| spec == name || spec == &qualified;
         let selected = opts.workspace || if opts.packages.is_empty() {
             defaults.contains(&package["id"])
         } else {
-            opts.packages.iter().any(|p| p == name)
+            opts.packages.iter().any(matches)
         };
-        if selected && !opts.excludes.iter().any(|p| p == name)
-            && package["targets"].as_array()?.iter().any(|target| target["doctest"] == true)
-        {
-            return Some(true);
+        if !selected || opts.excludes.iter().any(matches) {
+            continue;
         }
+        if !package["targets"].as_array()?.iter().any(|target| target["doctest"] == true) {
+            narrowed = true;
+            continue;
+        }
+        unmatched_features.retain(|spec| {
+            let (owner, feature) = spec.split_once('/').unwrap_or((name, spec));
+            owner != name || package["features"].get(feature).is_none()
+        });
+        packages.push(if name_counts[name] > 1 { qualified } else { name.to_string() });
     }
-    Some(false)
+    // Narrowing the selection can make a feature of an omitted member invalid.
+    // In that case Cargo must run the original command with its full selection.
+    if !unmatched_specs.is_empty() || (narrowed && !packages.is_empty() && !unmatched_features.is_empty()) {
+        return None;
+    }
+    Some(packages)
 }
 
 /// Runs plain `forge test` (without `--fast`) with whole-binary verdict caching
@@ -2073,10 +2091,10 @@ pub fn run_plain(args: &[String]) -> i32 {
     let mut binaries = parse_artifacts(&build_stdout);
     let linked = parse_linked_paths(&build_stdout);
     let (binary_triples, metadata) = hydrate_binaries(&mut binaries, &linked, &parsed, toolchain.as_ref(), "forge test");
-    let needs_doctests = if opts.has_target_selector {
-        false
-    } else if let Some(needed) = metadata.as_ref().and_then(|m| has_doctest_target(m, &opts)) {
-        needed
+    let doc_packages = if opts.has_target_selector {
+        Vec::new()
+    } else if let Some(packages) = metadata.as_ref().and_then(|m| doctest_packages(m, &opts)) {
+        packages
     } else {
         return crate::front::cargo(args);
     };
@@ -2173,9 +2191,13 @@ pub fn run_plain(args: &[String]) -> i32 {
     if !opts.no_fail_fast && let Some(code) = failure_code {
         return code;
     }
-    if needs_doctests {
-        let mut doc_args = opts.cargo_build.clone();
+    if !doc_packages.is_empty() {
+        // Explicit `--doc` overrides `doctest = false`, even in a mixed workspace.
+        let mut doc_args = opts.cargo_doc;
         doc_args.push("--doc".into());
+        for package in doc_packages {
+            doc_args.extend(["-p".into(), package]);
+        }
         if let Some(name) = &opts.testname {
             doc_args.push(name.clone());
         }
@@ -2330,6 +2352,45 @@ mod tests {
         assert_eq!(p.testname.as_deref(), Some("my_filter"));
         assert_eq!(p.harness, ["--nocapture"]);
         assert!(p.has_target_selector);
+    }
+
+    #[test]
+    fn doctest_options_drop_only_package_selectors() {
+        let common = args(&["+nightly", "test", "--manifest-path", "ws/Cargo.toml", "--features=check", "-Fextra", "--all-features"]);
+        for selectors in [
+            &["--workspace", "--exclude", "b", "--exclude=c"][..],
+            &["--all"],
+            &["-p", "a", "-pb", "-p=c", "--package", "d", "--package=e"],
+        ] {
+            let mut build = common.clone();
+            build.extend(args(selectors));
+            let mut command = build.clone();
+            command.extend(args(&["filter", "--", "--skip", "other"]));
+            let opts = parse_plain(&command).unwrap();
+            assert_eq!(opts.cargo_build, build);
+            assert_eq!(opts.cargo_doc, common);
+            assert_eq!(opts.testname.as_deref(), Some("filter"));
+            assert_eq!(opts.features, ["check", "extra"]);
+        }
+    }
+
+    #[test]
+    fn doctest_packages_qualify_duplicate_names_and_respect_selection() {
+        let metadata = serde_json::json!({
+            "workspace_default_members": ["a1", "b", "c"],
+            "packages": [
+                {"id": "a1", "name": "a", "version": "1.0.0", "targets": [{"doctest": true}]},
+                {"id": "a2", "name": "a", "version": "2.0.0", "targets": [{"doctest": true}]},
+                {"id": "b", "name": "b", "version": "1.0.0", "targets": [{"doctest": false}]},
+                {"id": "c", "name": "c", "version": "1.0.0", "targets": [{"doctest": true}]}
+            ]
+        });
+        let select = |argv: &[&str]| doctest_packages(&metadata, &parse_plain(&args(argv)).unwrap());
+        assert_eq!(select(&["test"]).unwrap(), ["a@1.0.0", "c"]);
+        assert_eq!(select(&["test", "--all", "--exclude=c"]).unwrap(), ["a@1.0.0", "a@2.0.0"]);
+        assert_eq!(select(&["test", "-pa@2.0.0", "--package=b"]).unwrap(), ["a@2.0.0"]);
+        assert!(select(&["test", "-p", "b"]).unwrap().is_empty());
+        assert!(select(&["test", "-p", "a*"]).is_none());
     }
 
     #[test]
