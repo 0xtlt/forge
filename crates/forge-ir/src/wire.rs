@@ -1250,7 +1250,12 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
 }
 
 pub(crate) fn write_func_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &FuncDecl) {
-    w.str(&d.name);
+    write_func_decl_as(w, &d.name, d);
+}
+
+/// [`write_func_decl`] with `name` for the function's name.
+pub(crate) fn write_func_decl_as<const COUNT: bool>(w: &mut Writer<'_, COUNT>, name: &str, d: &FuncDecl) {
+    w.str(name);
     write_signature(w, &d.sig);
     // Bit 6 of the linkage byte marks explicit per-function `#[target_feature]`;
     // bit 7 marks an explicit non-zero function alignment (encoded as a trailing
@@ -1345,7 +1350,12 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
 }
 
 pub(crate) fn write_data_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &DataDecl) {
-    w.str(&d.name);
+    write_data_decl_as(w, &d.name, d);
+}
+
+/// [`write_data_decl`] with `name` for the object's name.
+pub(crate) fn write_data_decl_as<const COUNT: bool>(w: &mut Writer<'_, COUNT>, name: &str, d: &DataDecl) {
+    w.str(name);
     w.u8(enc_linkage(d.linkage));
     w.u8(enc_data_kind(d.kind));
     w.varu32(d.align);
