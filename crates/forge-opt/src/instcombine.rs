@@ -812,8 +812,9 @@ fn combine_inner(
     {
         pre_changed = true;
     }
-    if has_float_bitcast && narrow_float_loads(f) {
-        pre_changed = true;
+    if has_float_bitcast {
+        pre_changed |= crate::float_params::retype(f);
+        pre_changed |= split_float_words(f);
     }
     if has_non_entry_int_param && fold_ord_params(f) {
         pre_changed = true;
@@ -1207,26 +1208,20 @@ fn simplify_dead_param_bitfields(f: &mut Function) -> bool {
     changed
 }
 
-/// Replaces integer loads whose values are bitcast to floats (directly, or
-/// as 32-bit halves extracted from a 64-bit load) with typed float loads at
-/// the original load's exact program point. Eliminates int->FP domain
-/// crossings (`movd`/`shr`), lets x86-64 fold loads into `ucomiss`/`addss`,
-/// and exposes contiguous `load.f32` streams to SLP vectorization.
-fn narrow_float_loads(f: &mut Function) -> bool {
+/// Replaces 64-bit loads whose 32-bit halves are bitcast to floats with typed
+/// float loads at the original load's exact program point. Eliminates int->FP
+/// domain crossings (`movd`/`shr`), lets x86-64 fold loads into
+/// `ucomiss`/`addss`, and exposes contiguous `load.f32` streams to SLP
+/// vectorization. A whole word read as a float is `float_params`'s.
+fn split_float_words(f: &mut Function) -> bool {
     // Zero-allocation fast gate: skip building `users` unless at least one
-    // float `bitcast` reads a non-volatile integer load (directly or via a
-    // 32-bit half extract from `load.i64`).
+    // `bitcast.f32` reads a 32-bit half of a non-volatile `load.i64`.
     let has_cand = f.layout.iter().any(|&b| {
         f.block_insts(b).iter().any(|&i| {
-            let InstData::Unary { op: UnaryOp::Bitcast, ty, arg } = *f.inst(i) else { return false };
-            if !matches!(ty, Type::F32 | Type::F64) {
-                return false;
-            }
+            let InstData::Unary { op: UnaryOp::Bitcast, ty: Type::F32, arg } = *f.inst(i) else { return false };
             let a = f.resolve(arg);
             match f.value_inst_data(a) {
-                Some(InstData::Load { ty: lt, flags, .. })
-                    if !flags.contains(MemFlags::VOLATILE) && lt.bytes() == ty.bytes() => true,
-                Some(InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg: t_arg }) if ty == Type::F32 => {
+                Some(InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg: t_arg }) => {
                     let ta = f.resolve(*t_arg);
                     match f.value_inst_data(ta) {
                         Some(InstData::Load { ty: Type::I64, flags, .. }) if !flags.contains(MemFlags::VOLATILE) => true,
@@ -1263,7 +1258,7 @@ fn narrow_float_loads(f: &mut Function) -> bool {
         for pos in 0..n {
             let ld = f.blocks[b.index()].insts[pos];
             let InstData::Load { ty, flags, addr, offset } = *f.inst(ld) else { continue };
-            if flags.contains(MemFlags::VOLATILE) || !matches!(ty, Type::I32 | Type::I64) {
+            if flags.contains(MemFlags::VOLATILE) || ty != Type::I64 {
                 continue;
             }
             let ld_val = f.first_result(ld);
@@ -1273,45 +1268,7 @@ fn narrow_float_loads(f: &mut Function) -> bool {
             let addr = f.resolve(addr);
             let nflags = flags.without(MemFlags::BOOL);
 
-            // Case A: same-width `load.i32 -> bitcast.f32` or `load.i64 -> bitcast.f64`.
-            let fty = if ty == Type::I32 { Type::F32 } else { Type::F64 };
-            let mut bitcasts: SmallVec<[Inst; 4]> = SmallVec::new();
-            let mut has_store = false;
-            let mut other = false;
-            for &u in &users[ld_val.index()] {
-                match *f.inst(u) {
-                    InstData::Unary { op: UnaryOp::Bitcast, ty: t, .. } if t == fty => bitcasts.push(u),
-                    InstData::Store { value, addr: sa, .. } if f.resolve(value) == ld_val && f.resolve(sa) != ld_val => {
-                        has_store = true;
-                    }
-                    _ => {
-                        other = true;
-                        break;
-                    }
-                }
-            }
-            if !other && !bitcasts.is_empty() {
-                let (ni, nv) = make1(f, InstData::Load { ty: fty, flags: nflags, addr, offset }, fty);
-                f.copy_loc(ld, ni);
-                let mut batch = SmallVec::new();
-                batch.push(ni);
-                inserts.push((b, pos + 1, batch));
-                for u in bitcasts {
-                    f.replace_uses(f.first_result(u), nv);
-                    removed.insert(u.index());
-                }
-                if !has_store {
-                    removed.insert(ld.index());
-                }
-                continue;
-            }
-
-            // Case B: `load.i64` unpacked into 32-bit halves where at least one
-            // half is bitcast to `f32` (little-endian: low half at `offset`,
-            // high half at `offset + 4`).
-            if ty != Type::I64 {
-                continue;
-            }
+            // Little-endian: low half at `offset`, high half at `offset + 4`.
             let Some(hi_off) = offset.checked_add(4) else { continue };
             let mut lo_truncs: SmallVec<[Inst; 2]> = SmallVec::new();
             let mut hi_shifts: SmallVec<[Inst; 2]> = SmallVec::new();
