@@ -2591,7 +2591,13 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
             drop(snapshot);
             fetch(paths, cache_root().is_some(), EAGER_MAX)?
         }
-        _ => fetch(paths, cache_root().is_some(), 0)?,
+        // The object the hint predicted is not there: it was evicted, or
+        // this crate has other code from the same source (a function of a
+        // dependency that is inlined here changed, and no module did).
+        // Parsing only what is reached would be faster here, but the
+        // bodies that are read decide how the others are optimized: a
+        // build after an edit has to read those a clean build reads.
+        _ => fetch(paths, cache_root().is_some(), EAGER_MAX)?,
     };
     let loaded = match deps {
         Deps::Parsed(loaded) => loaded,
@@ -3288,6 +3294,73 @@ fn helper_prefetches() {
     assert!(key.is_some() && key == deps_key_of(paths));
     assert!(loaded[0].module.to_string().contains("iconst.i64 7"));
     assert!(PREFETCH.lock().unwrap().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Not a test of its own: a rustc of the next one, which prints the modules
+/// it links.
+#[test]
+fn helper_links_modules() {
+    let Some(dir) = std::env::var_os("__FORGE_TEST_LINKS").map(PathBuf::from) else { return };
+    let paths = &[dir.join("liba.forge-lto"), dir.join("libb.forge-lto")];
+    prefetch(paths, "source".into(), "program".into());
+    let predicted = deps_key(paths);
+    assert!(predicted.is_some());
+    let hinted = matches!(PREFETCH.lock().unwrap().as_ref().unwrap().1, Fetch::Done(Fetched { inputs: Inputs::ObjectHint, .. }));
+    let (loaded, key) = take_or_read(paths, &mut ["used"].into_iter()).unwrap();
+    assert_eq!(key, predicted);
+    let modules: String = loaded.iter().map(|l| l.module.to_string()).collect();
+    std::fs::write(dir.join("linked"), format!("hinted: {hinted}\n{modules}")).unwrap();
+}
+
+/// A build whose hint predicts an object that is not in the cache (only code
+/// inlined from a dependency changed, or the object was evicted) links the
+/// bodies a build without a cache links, the unreached ones too: the inliner
+/// sees them as callers, and the program came out different.
+#[test]
+fn a_hint_without_its_object_links_what_a_clean_build_links() {
+    let dir = std::env::temp_dir().join(format!("forge-hint-without-object-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // (Only a function its library names as its own can be unreached.)
+    let publish = |name: &str, private: &str, ir: &str| {
+        let mut bytes = format!("{MAGIC} 1 0 3\n{private}\n").into_bytes();
+        forge_ir::sidecar::write_body(&mut bytes, ir).unwrap();
+        std::fs::write(dir.join(name), bytes).unwrap();
+    };
+    let calls = |name: &str| format!("func @{name}() -> i64 hidden {{\nblock0:\n  v0 = call @shared()\n  return v0\n}}\n");
+    let shared = "func @shared() -> i64 hidden {\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\n";
+    publish("liba.forge-lto", "used", &format!("{shared}{}", calls("used")));
+    publish("libb.forge-lto", "unused", &format!("decl @shared() -> i64 import\n{}", calls("unused")));
+    let root = dir.join("cache");
+    let link = |threads: &str| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_none_or(|n| n.starts_with("FORGE_") || ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"].contains(&n)) {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.env("__FORGE_LTO_CACHE", &root).env("__FORGE_LTO_CACHE_ID", "id").env("FORGE_CODEGEN_THREADS", threads);
+        let out = cmd.args(["--exact", "lto::helper_links_modules"]).env("__FORGE_TEST_LINKS", &dir).output().unwrap();
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        let linked = std::fs::read_to_string(dir.join("linked")).unwrap();
+        let (hinted, modules) = linked.split_once('\n').unwrap();
+        (hinted == "hinted: true", modules.to_string())
+    };
+    let (hinted, clean) = link("2");
+    assert!(!hinted);
+    assert!(clean.contains("func @used(") && clean.contains("func @unused("), "{clean}");
+    // What the last build of this source left, without its object.
+    let key = deps_key_of(&[dir.join("liba.forge-lto"), dir.join("libb.forge-lto")]).unwrap();
+    std::fs::create_dir_all(root.join("hints")).unwrap();
+    std::fs::write(hint_path(&root, "source"), key).unwrap();
+    let (hinted, edited) = link("2");
+    assert!(hinted);
+    assert_eq!(edited, clean);
+    // Without a thread for the prefetch, the hint is read here.
+    let (_, edited) = link("1");
+    assert_eq!(edited, clean);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

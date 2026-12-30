@@ -2368,6 +2368,10 @@ against 2.45 s without the whole-program step. Up to 64 MB of modules
 (synbench and realworld have 13) they are parsed whole as before, while
 rustc works on the executable's own code: parsing only what is reached
 has to wait for that code, and cost synbench's build 40 ms of its 1.6 s.
+(Whole also when the prefetch only found the hint of an object that turned
+out not to be there: the unreached bodies count in the optimizer's
+decisions below that size, and an edited build makes the program a clean
+one makes.)
 
 carnet's cold builds, 2026-11-16: the perf bench 53.7 → 46.3 s (405 →
 354 s of CPU); the application and its server (`forge build --release
