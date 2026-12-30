@@ -10,6 +10,7 @@ import unittest
 
 import yaml
 
+from scripts.ci import rustc_tests
 from scripts.ci.summary import render
 
 
@@ -136,6 +137,87 @@ class ReleasePartsTests(unittest.TestCase):
             result = subprocess.run(["bash", "-c", self.verify], cwd=root, env=env, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual((root / "summary").read_text().count("Missing or invalid"), 4)
+
+
+class RustcSuiteTests(unittest.TestCase):
+    def test_dispatch_matrix(self):
+        for suite in ("core", "alloc", "std", "ui", "all"):
+            for mode in ("default", "static", "both"):
+                with self.subTest(suite=suite, mode=mode):
+                    jobs = rustc_tests.plan(suite, mode)
+                    want = [] if suite == "ui" else ["stdlib" if suite == "all" else suite]
+                    if suite in ("all", "ui"):
+                        want += ["ui-default", "ui-static"] if mode == "both" else ["ui-" + mode]
+                    self.assertEqual([job["name"] for job in jobs], want)
+
+    def test_ui_failures_are_advisory_but_missing_results_are_not(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            job = rustc_tests.plan("ui", "default")
+            report = dict(header=["# Results"], rows=["default row"], details=[],
+                          counts={"ui-default": 1}, failures={"ui-default": ["a<b"]})
+            (root / "ui-default.status").write_text("success 55")
+            result = root / "ui-default.json"
+            result.write_text(json.dumps(report))
+            text, failed = rustc_tests.summary(job, root, "success", "success")
+            self.assertFalse(failed)
+            self.assertIn("a&lt;b", text)
+            self.assertIn("55 s", text)
+            self.assertIn("--suite ui --ui-mode default", text)
+            result.write_text(json.dumps(dict(report, counts={})))
+            jobs = rustc_tests.plan("all", "both")
+            text, failed = rustc_tests.summary(jobs, root, "success", "success")
+            self.assertTrue(failed)
+            self.assertIn("ui-default: incomplete", text)
+            self.assertIn("ui-static: missing", text)
+            self.assertIn("stdlib: missing", text)
+            self.assertIn("default row", text)
+
+    def test_stdlib_waits_for_all_suites_after_a_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            manifest = root / "lib/rustlib/src/rust/library/std/Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text('crate-type = ["dylib", "rlib"]')
+            (root / "plugin").touch()
+            rustc = root / "rustc"
+            rustc.write_text("""#!/bin/sh
+case "$2" in
+    -vV) printf 'host: test-host\\ncommit-hash: abc\\nrelease: test\\n' ;;
+    --print) echo "$FIXTURE" ;;
+    *) exit 1 ;;
+esac
+""")
+            rustc.chmod(0o755)
+            cargo = root / "cargo"
+            cargo.write_text("""#!/bin/sh
+case " $* " in
+    *" -p sysroot "*)
+        echo build >> "$FIXTURE/builds"
+        mkdir -p "$FIXTURE/work/target-stdlib/test-host/release"
+        touch "$FIXTURE/work/target-stdlib/test-host/release/libcore.rlib" ;;
+    *" -p coretests "*)
+        echo "test core_test ... FAILED"
+        echo "test result: FAILED. 0 passed; 1 failed; 0 ignored;"
+        exit 1 ;;
+    *" -p std "*)
+        python3 -c 'import signal; assert signal.getsignal(signal.SIGINT) != signal.SIG_IGN' || exit 1
+        echo "test result: ok. 2 passed; 0 failed; 0 ignored;" ;;
+    *) echo "test result: ok. 2 passed; 0 failed; 0 ignored;" ;;
+esac
+""")
+            cargo.chmod(0o755)
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", FIXTURE=temp)
+            result = subprocess.run([HERE.parents[1] / "tests/run_rustc_suite.sh", "--suite", "stdlib",
+                                     "--plugin", "plugin", "--workdir", "work", "--allow-ui-failures",
+                                     "--summary-json", "report.json", "--summary-md", "report.md"],
+                                    env=env, cwd=root, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads((root / "report.json").read_text())
+            self.assertEqual(report["counts"], dict(core=1, alloc=2, std=2))
+            self.assertEqual(report["failures"], {"core": ["core_test"]})
+            self.assertEqual((root / "builds").read_text(), "build\n")
+            self.assertIn("liballoc", (root / "report.md").read_text())
 
 
 class RunnerTests(unittest.TestCase):
