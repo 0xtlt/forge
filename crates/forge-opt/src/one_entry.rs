@@ -68,10 +68,10 @@ fn find(f: &Function, limit: usize, visits: &mut usize) -> Option<Plan> {
     *visits = visits.checked_sub(f.blocks.len())?;
     let ana = analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
-    let back = |b: Block, s: Block| dt.rpo_index[s.index()] <= dt.rpo_index[b.index()] && !dt.dominates(s, b);
-    if !dt.rpo.iter().any(|&b| cfg.succs(b).iter().any(|&s| back(b, s))) {
+    if dt.is_reducible() {
         return None;
     }
+    let back = |b: Block, s: Block| dt.rpo_index[s.index()] <= dt.rpo_index[b.index()] && !dt.dominates(s, b);
     let ana = analyses_loops(f);
     let li = ana.li();
     // The blocks that read each value.
