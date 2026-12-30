@@ -228,54 +228,121 @@ impl SlotFacts {
 /// Folds the loads of escaping stack slots whose contents are provably
 /// known (see above); returns whether anything changed.
 fn fold_dead_grow(f: &mut Function, cx: &PassCtx) -> bool {
+    fold_dead_grow_of(f, cx, refillable)
+}
+
+type GrowSlots = SmallVec<[StackSlot; GROW_MAX_SLOTS]>;
+
+/// [`fold_dead_grow`], analyzing only the candidate slots that `wanted`
+/// keeps (tests compare with keeping all of them).
+fn fold_dead_grow_of(f: &mut Function, cx: &PassCtx, wanted: fn(&Function, &[StackSlot]) -> GrowSlots) -> bool {
     if f.slots.is_empty() || f.layout.len() > GROW_MAX_BLOCKS || f.layout.len() < 2 {
         return false;
     }
-    // Only functions that allocate: the payoff is the buffer.
-    let has_alloc = f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if is_alloc_callee(cx.decls, callee).is_some()));
-    if !has_alloc {
-        return false;
-    }
-    // Candidate slots: their address is handed to a direct call.
-    let mut cands: SmallVec<[StackSlot; GROW_MAX_SLOTS]> = SmallVec::new();
-    {
-        let mut slot_of: FxHashMap<Value, StackSlot> = Default::default();
-        for (_, i) in f.layout_insts() {
-            if let InstData::StackAddr { slot, .. } = *f.inst(i) {
-                slot_of.insert(f.first_result(i), slot);
+    // Only functions that allocate: the payoff is the buffer. Candidate
+    // slots: their address is handed to a direct call.
+    let mut has_alloc = false;
+    let mut cands = GrowSlots::new();
+    for (_, i) in f.layout_insts() {
+        let InstData::Call { callee, args } = *f.inst(i) else { continue };
+        has_alloc = has_alloc || is_alloc_callee(cx.decls, callee).is_some();
+        if cands.len() == GROW_MAX_SLOTS {
+            if has_alloc {
+                break;
             }
+            continue;
         }
-        if slot_of.is_empty() {
-            return false;
-        }
-        for (_, i) in f.layout_insts() {
-            if let InstData::Call { args, .. } = *f.inst(i) {
-                for &a in f.list(args) {
-                    let mut a = f.resolve(a);
-                    for _ in 0..4 {
-                        match f.value_inst_data(a) {
-                            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) if f.iconst_value(y).is_some() => a = f.resolve(x),
-                            _ => break,
-                        }
-                    }
-                    if let Some(&s) = slot_of.get(&a)
-                        && !cands.contains(&s)
-                        && cands.len() < GROW_MAX_SLOTS
-                    {
-                        cands.push(s);
-                    }
+        for &a in f.list(args) {
+            let mut a = f.resolve(a);
+            for _ in 0..4 {
+                match f.value_inst_data(a) {
+                    Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) if f.iconst_value(y).is_some() => a = f.resolve(x),
+                    _ => break,
                 }
             }
+            if let Some(&InstData::StackAddr { slot, .. }) = f.value_inst_data(a)
+                && !cands.contains(&slot)
+                && cands.len() < GROW_MAX_SLOTS
+            {
+                cands.push(slot);
+            }
         }
     }
+    if !has_alloc || cands.is_empty() {
+        return false;
+    }
+    let mut keep = wanted(f, &cands);
     let mut changed = false;
-    for ss in cands {
-        changed |= fold_slot_loads(f, cx, ss);
+    for (k, &ss) in cands.iter().enumerate() {
+        if keep.contains(&ss) && fold_slot_loads(f, cx, ss) {
+            changed = true;
+            // A load that became a constant may have been the offset of an
+            // access to a later slot.
+            keep = wanted(f, &cands[k + 1..]);
+        }
     }
     if changed {
         resolve_aliases(f);
     }
     changed
+}
+
+/// The slots of `cands` with a load that a store may answer: the same offset and
+/// type, neither volatile. [`fold_slot_loads`] knows a field only from such a
+/// store, and replaces only loads of a known field, so on any other slot it
+/// would analyze the whole function to change nothing
+/// (`wave33_grow_fold_filter.lean`: `no_pair_no_known`).
+fn refillable(f: &Function, cands: &[StackSlot]) -> GrowSlots {
+    if cands.is_empty() {
+        return GrowSlots::new();
+    }
+    // The slot and offset `v` is at, through constant additions only, as
+    // `slot_offsets` finds them (it follows fewer of them, never more).
+    let place = |v: Value| -> Option<(StackSlot, i64)> {
+        let mut v = f.resolve(v);
+        let mut at = 0i64;
+        // Unreachable code may hold a cycle.
+        for _ in 0..1000 {
+            match *f.value_inst_data(v)? {
+                InstData::StackAddr { slot, offset } => return Some((slot, at.wrapping_add(offset as i64))),
+                InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                    let (x, y) = (f.resolve(x), f.resolve(y));
+                    let (base, k) = match (f.iconst_value(x), f.iconst_value(y)) {
+                        (_, Some(k)) => (x, k),
+                        (Some(k), None) => (y, k),
+                        (None, None) => return None,
+                    };
+                    at = at.wrapping_add(k);
+                    v = base;
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+    let mut stored: rustc_hash::FxHashSet<(StackSlot, i64, Type)> = Default::default();
+    let mut loaded: SmallVec<[(StackSlot, i64, Type); 16]> = SmallVec::new();
+    for (_, i) in f.layout_insts() {
+        let (flags, ty, addr, offset, store) = match *f.inst(i) {
+            InstData::Load { ty, flags, addr, offset } => (flags, ty, addr, offset, false),
+            InstData::Store { flags, value, addr, offset } => (flags, f.value_type(value), addr, offset, true),
+            _ => continue,
+        };
+        if flags.contains(MemFlags::VOLATILE) {
+            continue;
+        }
+        let Some((slot, at)) = place(addr) else { continue };
+        if !cands.contains(&slot) {
+            continue;
+        }
+        let field = (slot, at.wrapping_add(offset as i64), ty);
+        if store {
+            stored.insert(field);
+        } else {
+            loaded.push(field);
+        }
+    }
+    cands.iter().copied().filter(|s| loaded.iter().any(|l| l.0 == *s && stored.contains(l))).collect()
 }
 
 /// Byte offset from the start of `ss` of every value derived from its
@@ -2640,6 +2707,130 @@ block7:
             f.for_each_arg(ret, |v| loaded = matches!(f.value_inst_data(v), Some(InstData::Load { offset: 16, .. })));
             assert!(loaded, "order {order}: block1 loads v0 on its second trip, so block6 can run:\n{f}");
         }
+    }
+
+    /// `ss0`'s load is the offset of the store to `ss1`: only once it is the
+    /// constant 8 does a store answer the load of `ss1`.
+    #[test]
+    fn grow_fold_of_one_slot_makes_the_next_one_foldable() {
+        let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @grow_one(i64) import
+
+func @l(i64) -> i64 export {
+  ss0 = slot 24 align 8
+  ss1 = slot 24 align 8
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = call @__rust_alloc(v1, v1)
+  v3 = stack_addr ss0
+  v4 = stack_addr ss1
+  store v1, v3
+  v5 = load.i64 v3
+  v6 = iadd v4, v5
+  store v0, v6
+  v7 = load.i64 v4+8
+  jump block1
+block1:
+  call @grow_one(v3)
+  call @grow_one(v4)
+  return v7
+}
+"#;
+        let (m, _) = with_fn(src, "l", |f, cx| {
+            assert_eq!(refillable(f, &[StackSlot::new(0), StackSlot::new(1)])[..], [StackSlot::new(0)]);
+            assert!(fold_dead_grow(f, cx));
+        });
+        let f = body_of(&m, "l");
+        let ret = f.layout_insts().map(|(_, i)| i).find(|&i| matches!(*f.inst(i), InstData::Return { .. })).unwrap();
+        f.for_each_arg(ret, |v| assert!(f.value_inst_data(v).is_none(), "returns v0:\n{f}"));
+    }
+
+    /// Leaving out the slots without a load that a store may answer changes
+    /// nothing, on random bodies whose slot offsets may themselves be loaded.
+    #[test]
+    fn grow_fold_filter_changes_nothing_on_random_bodies() {
+        use std::fmt::Write;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut folded, mut skipped) = (0, 0);
+        for _ in 0..3000 {
+            let mut body = String::new();
+            let mut fresh = 20;
+            let blocks = 2 + next(4);
+            for b in 0..blocks {
+                if b > 0 {
+                    writeln!(body, "block{b}:").unwrap();
+                }
+                // Integers and addresses of this block, and those of `block0`.
+                let mut ints: Vec<usize> = vec![0, 1, 2, 3];
+                let mut addrs: Vec<usize> = vec![5, 6, 7];
+                for _ in 0..2 + next(7) {
+                    let (a, x, o) = (addrs[next(addrs.len())], ints[next(ints.len())], [0, 0, 8, 16][next(4)]);
+                    let vol = if next(12) == 0 { " volatile" } else { "" };
+                    match next(10) {
+                        0..=2 => writeln!(body, "  store{vol} v{x}, v{a}+{o}").unwrap(),
+                        3..=5 => {
+                            writeln!(body, "  v{fresh} = load.i64{vol} v{a}+{o}").unwrap();
+                            ints.push(fresh);
+                            fresh += 1;
+                        }
+                        6 => {
+                            writeln!(body, "  v{fresh} = load.i32 v{a}+{o}").unwrap();
+                            fresh += 1;
+                        }
+                        7 => {
+                            // (`v0` is no constant: it would end the slot's analysis.)
+                            let (l, r) = if next(2) == 0 { (a, x.max(1)) } else { (x.max(1), a) };
+                            writeln!(body, "  v{fresh} = iadd v{l}, v{r}").unwrap();
+                            addrs.push(fresh);
+                            fresh += 1;
+                        }
+                        // One slot's field is the offset of an access to another.
+                        8 => {
+                            let (k, to) = (1 + next(3), 5 + next(3));
+                            writeln!(body, "  store v{k}, v{a}+{o}\n  v{fresh} = load.i64 v{a}+{o}").unwrap();
+                            writeln!(body, "  v{} = iadd v{to}, v{fresh}\n  store v{x}, v{}", fresh + 1, fresh + 1).unwrap();
+                            ints.push(fresh);
+                            addrs.push(fresh + 1);
+                            fresh += 2;
+                        }
+                        _ => writeln!(body, "  call @grow_one(v{a})").unwrap(),
+                    }
+                }
+                if b + 1 == blocks {
+                    writeln!(body, "  return v{}", ints[next(ints.len())]).unwrap();
+                } else {
+                    let (x, y) = (ints[next(ints.len())], ints[next(ints.len())]);
+                    let (t, e) = (1 + next(blocks - 1), b + 1);
+                    writeln!(body, "  v{fresh} = icmp eq v{x}, v{y}\n  brif v{fresh}, block{t}, block{e}").unwrap();
+                    fresh += 1;
+                }
+            }
+            let src = format!(
+                "decl @__rust_alloc(i64, i64) -> i64 import\ndecl @grow_one(i64) import\n\nfunc @l(i64) -> i64 export {{\n  \
+                 ss0 = slot 64 align 8\n  ss1 = slot 64 align 8\n  ss2 = slot 64 align 8\nblock0(v0: i64):\n  \
+                 v1 = iconst.i64 8\n  v2 = iconst.i64 0\n  v3 = iconst.i64 16\n  v4 = call @__rust_alloc(v1, v1)\n  \
+                 v5 = stack_addr ss0\n  v6 = stack_addr ss1\n  v7 = stack_addr ss2\n  \
+                 call @grow_one(v{})\n{body}}}\n",
+                5 + next(3)
+            );
+            let (one, a) = with_fn(&src, "l", |f, cx| {
+                let all: Vec<StackSlot> = (0..3).map(StackSlot::new).collect();
+                skipped += 3 - refillable(f, &all).len();
+                fold_dead_grow(f, cx)
+            });
+            let (all, b) = with_fn(&src, "l", |f, cx| fold_dead_grow_of(f, cx, |_, c| c.iter().copied().collect()));
+            assert_eq!(a, b, "{src}");
+            assert_eq!(format!("{:?}", body_of(&one, "l")), format!("{:?}", body_of(&all, "l")), "{src}");
+            folded += usize::from(a);
+        }
+        assert!(folded > 300 && skipped > 300, "{folded} folded, {skipped} slots skipped");
     }
 
     #[test]
