@@ -26,8 +26,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use crate::hash::Hasher;
 use crate::store::{self, DirIdentity, FileIdentity};
 
-// Only validated on macOS so far. Elsewhere Cargo runs each time.
-#[cfg(target_os = "macos")]
+// Validated on macOS and Linux. Elsewhere Cargo runs each time.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod test_plan;
 
 /// Environment variable selecting direct no-op seal behavior:
@@ -176,9 +176,9 @@ pub(crate) struct EligibleInvocation {
 /// no-op seal fast path and JSON injection. Runs BEFORE alias expansion,
 /// toolchain lookup, plugin checks, or TOML parsing.
 pub(crate) fn check_eligible(args: &[String], timings_log: Option<&Path>) -> Option<EligibleInvocation> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let test_plan = test_plan::eligible(args);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let test_plan = false;
     let mode = if test_plan { Mode::Enforce } else { Mode::from_env() };
     if !mode.is_active() || timings_log.is_some() {
@@ -876,7 +876,7 @@ pub(crate) fn try_fast_path(inv: EligibleInvocation) -> FastPathProbe {
         }))
     };
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if inv.test_plan {
         if test_plan::replay(&inv).is_some() {
             return FastPathProbe::HitExitZero;
@@ -1302,7 +1302,7 @@ pub(crate) struct CapturedArtifact {
     pub manifest_path: PathBuf,
     pub target_kinds: Vec<String>,
     pub target_name: String,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub source: PathBuf,
     pub profile_test: bool,
     pub filenames: Vec<PathBuf>,
@@ -1415,7 +1415,7 @@ impl CargoJsonCapture {
                     manifest_path: PathBuf::from(manifest_path),
                     target_kinds,
                     target_name,
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     source: val.pointer("/target/src_path").and_then(|v| v.as_str()).map(PathBuf::from).unwrap_or_default(),
                     profile_test,
                     filenames,
@@ -4771,7 +4771,7 @@ f = { path = "crates/f" }
             manifest_path: dir.join("Cargo.toml"),
             target_kinds: vec!["dylib".into()],
             target_name: "foo".into(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             source: dir.join("src/lib.rs"),
             profile_test: false,
             filenames: vec![uplifted_dylib.clone()],

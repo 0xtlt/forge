@@ -114,6 +114,7 @@ impl Edit {
             fs::rename(dir.path(), &published).ok()?;
             retained = Some(published);
         }
+        #[cfg(target_os = "macos")]
         objects::archives(plan, target, staged.path())?;
         invalidate(target, &plan.fingerprint)?;
         staged.publish().ok()?;

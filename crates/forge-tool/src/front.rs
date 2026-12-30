@@ -8965,7 +8965,7 @@ fn run_cargo_traced(
     let inject_json = noop_state.is_some()
         && !install_bins
         && !cargo_args.iter().any(|a| a == "--message-format" || a.starts_with("--message-format="));
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if noop_state.as_ref().is_some_and(|s| s.inv.test_plan) && inject_json {
         cmd.env("__FORGE_TEST_PLAN", "1");
     } else {
@@ -9592,7 +9592,7 @@ fn run_cargo_traced(
             alloc_seal: &prepared_alloc_seal,
             replay_notes,
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if ns.inv.test_plan {
             crate::noop_seal::test_plan::finish(&seal_ctx, session);
         }

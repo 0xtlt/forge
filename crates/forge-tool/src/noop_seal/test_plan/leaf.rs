@@ -37,6 +37,7 @@ impl Leaf {
         if !command.0.iter().any(|a| a == "--test")
             || !command.0.contains(&format!("-Zcodegen-backend={}", ctx.plugin_path?.display()))
             || command.0.iter().any(|a| a.starts_with('@') || a == "--" || a == "-o")
+            || cfg!(target_os = "linux") && command.0.iter().any(|a| a.contains("split-debuginfo=unpacked"))
         {
             return None;
         }
@@ -89,12 +90,16 @@ impl Leaf {
             {
                 return None;
             }
-            // Its executable may contain the path of this checkout, or look
-            // for its own.
-            let data = read_capped(&exe, 64 << 20).ok()?;
-            movable = !env.iter().any(|name| depends_on_checkout(name))
-                && !names_checkout(&data, root, target)
-                && memchr::memmem::find(&data, b"_NSGetExecutablePath").is_none();
+            // On Linux even ordinary build scripts can contain /proc/self/exe
+            // via libstd's backtrace support. Keep them in their own checkout.
+            movable = if cfg!(target_os = "macos") {
+                let data = read_capped(&exe, 64 << 20).ok()?;
+                !env.iter().any(|name| depends_on_checkout(name))
+                    && !names_checkout(&data, root, target)
+                    && memchr::memmem::find(&data, b"_NSGetExecutablePath").is_none()
+            } else {
+                false
+            };
             script = Some((exe, output));
         }
         let seed = session::save(session, test.executable.as_ref()?.parent()?.parent()?);
@@ -133,7 +138,16 @@ impl Leaf {
             .env("PROFILE", "debug")
             .env("CARGO_CFG_TARGET_OS", std::env::consts::OS)
             .env("CARGO_CFG_TARGET_ARCH", std::env::consts::ARCH)
-            .env("CARGO_CFG_TARGET_ENV", if cfg!(target_env = "gnu") { "gnu" } else { "" });
+            .env(
+                "CARGO_CFG_TARGET_ENV",
+                if cfg!(target_env = "gnu") {
+                    "gnu"
+                } else if cfg!(target_env = "musl") {
+                    "musl"
+                } else {
+                    ""
+                },
+            );
         crate::s3::strip_child_env(&mut cmd);
         let result = cmd.output().ok()?;
         if !result.status.success()

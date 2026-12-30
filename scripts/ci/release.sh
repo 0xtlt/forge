@@ -7,6 +7,7 @@ tests=(
     incremental_config_invalidation pgo_host_code worktree_seed
     zero_config_macro_caching cache_doctor forge_allocator stable_frontend_threads
 )
+if [[ ${RUNNER_OS:-} == Linux ]]; then tests+=(linux_leaf_rebuild); fi
 args=()
 for test in "${tests[@]}"; do args+=(--test "$test"); done
 scripts/ci/forge.sh nextest archive --locked --release --archive-file release.tar.zst \

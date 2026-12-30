@@ -7,7 +7,8 @@ go='binary(=forge_go)'
 swift='binary(=forge_swift)'
 blood='binary(/^forge_blood/) | binary(=blood_cache)'
 zig='binary(=forge_zig)'
-rest="not ($hub | $go | $swift | $blood | $zig)"
+# The Linux leaf tests run in the release job, which supplies FORGE_BACKEND.
+rest="not ($hub | $go | $swift | $blood | $zig | binary(=linux_leaf_rebuild))"
 failed=0
 source_args=(--archive-file tests.tar.zst --extract-to . --extract-overwrite)
 run() {

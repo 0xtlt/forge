@@ -514,6 +514,13 @@ pub(crate) fn finish(ctx: &SealContext<'_>, session: Option<&Path>) {
         noop_trace("skip test plan: unsupported Cargo result");
         return;
     }
+    // On Linux, `FileIdentity::settled` enforces a 20 ms margin for coarse
+    // kernel filesystem timestamps. Wait briefly after Cargo writes outputs
+    // so freshly compiled target artifacts settle before snapshotting the plan
+    // (and are already settled for an immediate replay).
+    if cfg!(target_os = "linux") {
+        std::thread::sleep(Duration::from_millis(25));
+    }
     match build_seal(ctx) {
         Ok(seal) => {
             if publish(ctx, seal, test, source, dest, session).is_none() {
@@ -549,6 +556,14 @@ fn publish(
     let rel = dest.strip_prefix(&target).ok()?;
     if !relative(rel) || !rel.starts_with("debug/build") || !fs::symlink_metadata(dest).ok()?.is_file() {
         return None;
+    }
+    // The plan cannot restore unpacked debug files alongside the executable.
+    #[cfg(target_os = "linux")]
+    for entry in fs::read_dir(dest.parent()?).ok()? {
+        if entry.ok()?.path().extension() == Some(OsStr::new("dwo")) {
+            noop_trace("skip test plan: unpacked split-debuginfo .dwo files present");
+            return None;
+        }
     }
     let fingerprint = dest.parent()?.parent()?.join("fingerprint").join(expected_fp_stem(test)?);
     if !seal.entries.iter().any(|entry| entry.path == fingerprint) {
@@ -811,10 +826,32 @@ fn relocatable(data: &[u8], cwd: &Path, target: &Path, dep: &Path) -> bool {
     if names_checkout(data, cwd, target) {
         return false;
     }
+    #[cfg(target_os = "linux")]
+    if has_compressed_elf_sections(data) {
+        return false;
+    }
     let Ok(data) = read_capped(dep, MAX_SEAL_FILE_BYTES) else { return false };
     let Ok(text) = std::str::from_utf8(&data) else { return false };
     let (_, env) = crate::wrapper::parse_depinfo(text);
     !env.iter().any(|(name, _)| depends_on_checkout(name))
+}
+
+/// On Linux, compressed ELF debug sections (`SHF_COMPRESSED` / `.zdebug_*`) can
+/// conceal unremapped checkout paths from raw byte scanning. Fail closed so
+/// such executables stay checkout-local.
+#[cfg(target_os = "linux")]
+fn has_compressed_elf_sections(data: &[u8]) -> bool {
+    use object::{Object as _, ObjectSection as _, SectionFlags, elf};
+    let Ok(file) = object::File::parse(data) else {
+        return true;
+    };
+    if file.format() != object::BinaryFormat::Elf {
+        return true;
+    }
+    file.sections().any(|section| {
+        matches!(section.flags(), SectionFlags::Elf { sh_flags } if sh_flags & u64::from(elf::SHF_COMPRESSED) != 0)
+            || section.name().is_ok_and(|name| name.starts_with(".zdebug_"))
+    })
 }
 
 fn names_checkout(data: &[u8], cwd: &Path, target: &Path) -> bool {
@@ -893,6 +930,7 @@ pub(super) fn replay(inv: &EligibleInvocation) -> Option<()> {
         }?;
         invalidate(&target, &plan.fingerprint)?;
         objects::restore(&plan, &dest)?;
+        #[cfg(target_os = "macos")]
         objects::archives(&plan, &target, staged.path())?;
         let (_, _, identity) = staged.publish_with_identity().ok()?;
         let _ = objects::retire(&dest);
@@ -999,5 +1037,25 @@ mod tests {
             assert!(each(&items, threads, |&i| (i != 777).then_some(i)).is_none());
         }
         assert_eq!(each(&[] as &[usize], 4, |&i| Some(i)), Some(Vec::new()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compressed_elf_section_detection_checks_flags_names_and_invalid_bytes() {
+        use object::{Architecture, BinaryFormat, Endianness, SectionFlags, SectionKind, elf, write};
+
+        let elf_with_section = |name: &[u8], flags: u32| {
+            let mut file = write::Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+            let section = file.add_section(Vec::new(), name.to_vec(), SectionKind::Debug);
+            file.section_mut(section).flags = SectionFlags::Elf { sh_flags: u64::from(flags) };
+            file.append_section_data(section, b"debug data", 1);
+            file.write().unwrap()
+        };
+        assert!(!has_compressed_elf_sections(&elf_with_section(b".debug_info", 0)));
+        assert!(has_compressed_elf_sections(&elf_with_section(b".debug_info", elf::SHF_COMPRESSED)));
+        assert!(has_compressed_elf_sections(&elf_with_section(b".zdebug_info", 0)));
+        // Non-ELF / truncated bytes fail closed (`true`).
+        assert!(has_compressed_elf_sections(b"not-an-elf"));
+        assert!(has_compressed_elf_sections(b""));
     }
 }
