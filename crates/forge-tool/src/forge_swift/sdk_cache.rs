@@ -68,6 +68,8 @@ impl Cache {
                 )
             })
             || scratch.join("out").try_exists().ok()?
+            || scratch.join("release.yaml").try_exists().ok()?
+            || scratch.join("debug.yaml").try_exists().ok()?
         {
             return None;
         }

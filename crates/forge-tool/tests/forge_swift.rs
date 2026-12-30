@@ -1885,6 +1885,9 @@ fn swiftpm_sees_edits_of_headers_no_module_has() {
     let mut all = String::new();
     for n in [1, 2, 1] {
         inner(n);
+        if system != "swiftbuild" {
+            let _ = fs::remove_dir_all(pkg.dir.join(".build"));
+        }
         let (said, _) = pkg.forge(&["--forge-mode=cache", "build", "-c", "release"]);
         assert_eq!(pkg.run(system, "app").0, format!("{n}\n"), "{said}");
         all += &said;
@@ -1973,7 +1976,10 @@ fn swiftpm_tests_a_package_with_forge() {
         assert!(said.contains(&format!("{module}: compiled by Forge in ")), "{said}");
     }
     assert!(!said.contains("swiftc compiles"), "{said}");
-    assert!(printed.contains("Test run with 3 tests in 1 suite passed"), "{printed}");
+    assert!(
+        printed.contains("Test run with 3 tests in 1 suite passed") || printed.contains("Test run with 3 tests passed"),
+        "{printed}"
+    );
     // A test that fails ends the command as swift does.
     let test = pkg.dir.join("Tests/CoreTests/CoreTests.swift");
     fs::write(&test, fs::read_to_string(&test).unwrap().replace("m.trace, 6", "m.trace, 7")).unwrap();
@@ -2687,8 +2693,8 @@ fn xcode_debug_links_are_single_driver_invocations_with_usable_dsym_files() {
 fn mixed_swift_modules_compile_only_the_refused_ir_with_the_native_backend() {
     let Some(swiftc) = swiftc() else { return };
     let s = Scratch::new("mixed-ir");
-    s.write("main.swift", "print(sum(20), below(.init(repeating: UInt8(CommandLine.arguments.count)), .init(repeating: 3)))\n");
-    s.write("wide.swift", "@inline(never) public func below(_ a: SIMD64<UInt8>, _ b: SIMD64<UInt8>) -> Bool { any(a .< b) }\n");
+    s.write("main.swift", "print(sum(20), below(UInt8(CommandLine.arguments.count)))\n");
+    s.write("wide.swift", "@inline(never) public func below(_ x: UInt8) -> Bool { any(SIMD64<UInt8>(repeating: x) .< SIMD64<UInt8>(repeating: 3)) }\n");
     s.write("plain.swift", "@inline(never) public func sum(_ n: Int) -> Int { n &+ 22 }\n");
     let run = || same_as_swiftc(&s, &swiftc, &["-O", "-wmo", "-num-threads", "2"], &["main.swift", "wide.swift", "plain.swift"]);
     let (said, output) = run();

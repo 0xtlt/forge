@@ -342,8 +342,9 @@ impl Order {
                     if order.map.is_some() {
                         return Err(Some("several supplementary output maps".into()));
                     }
-                    order.map = Some((at, order.supplementary(&map)?));
-                    in_key = Some(map);
+                    let parsed = order.supplementary(&map)?;
+                    in_key = Some(serde_json::to_string(&parsed).map_err(|e| e.to_string())?);
+                    order.map = Some((at, parsed));
                 }
                 "-explicit-swift-module-map-file" => {
                     let map = read(value)?;
@@ -2345,6 +2346,24 @@ mod tests {
         let newer = file("newer", r#"{"/s/a.swift": {"hologram": "/o/a.h"}}"#);
         let Err(Some(why)) = read(&format!("{HEAD} a.swift {TAIL} -o a.o -supplementary-output-file-map {newer}")) else { panic!("accepted") };
         assert!(why.contains("hologram"), "{why}");
+        // Reordered YAML supplementary maps from Swift 6.0 must hash identically.
+        let yaml_a = file(
+            "yaml_a",
+            "\"/s/a.swift\":\n  object: \"/o/a.o\"\n  diagnostics: \"/o/a.dia\"\n  dependencies: \"/o/a.d\"\n\"/s/b c.swift\":\n  diagnostics: \"/o/b.dia\"\n",
+        );
+        let yaml_b = file(
+            "yaml_b",
+            "\"/s/b c.swift\":\n  diagnostics: \"/o/b.dia\"\n\"/s/a.swift\":\n  dependencies: \"/o/a.d\"\n  object: \"/o/a.o\"\n  diagnostics: \"/o/a.dia\"\n",
+        );
+        let objects_yaml = file("objects_yaml", "/o/a.o\n/o/b c.o\n");
+        let line_a = format!("-c {TAIL} -num-threads 2 -filelist {sources} -primary-filelist {sources} -output-filelist {objects_yaml} -supplementary-output-file-map {yaml_a}");
+        let line_b = format!("-c {TAIL} -num-threads 2 -filelist {sources} -primary-filelist {sources} -output-filelist {objects_yaml} -supplementary-output-file-map {yaml_b}");
+        let rsp_a = file("rsp_a", &line_a.split(' ').map(quoted).collect::<String>());
+        let rsp_b = file("rsp_b", &line_b.split(' ').map(quoted).collect::<String>());
+        let order_a = Order::read(vec!["-frontend".into(), format!("@{rsp_a}")], &settings(false)).unwrap();
+        let order_b = Order::read(vec!["-frontend".into(), format!("@{rsp_b}")], &settings(false)).unwrap();
+        assert_eq!(order_a.key, order_b.key);
+        assert_eq!(order_a.key, order.key);
     }
 
     #[test]
