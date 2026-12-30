@@ -18,19 +18,24 @@ runs:
   steps:
     - name: Trim the build store to ${{ inputs.max-size }}
       id: trim
+      if: >-
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
       shell: bash
       env:
         MAX_SIZE: ${{ inputs.max-size }}
       run: |
         set -euo pipefail
-        if [ ! -x "$CI_FORGE_HOME/bin/forge" ] || [ ! -d "$CI_FORGE_STORE" ]; then
+        exe="$CI_FORGE_HOME/bin/forge"
+        if [ "$RUNNER_OS" = Windows ]; then exe="$exe.exe"; fi
+        if [ ! -x "$exe" ] || [ ! -d "$CI_FORGE_STORE" ]; then
           echo "no build store to save"
           exit 0
         fi
         export FORGE_HOME="$CI_FORGE_HOME" FORGE_STORE="$CI_FORGE_STORE"
-        "$CI_FORGE_HOME/bin/forge" store status
-        "$CI_FORGE_HOME/bin/forge" store gc --max-size "$MAX_SIZE"
-        "$CI_FORGE_HOME/bin/forge" store status
+        "$exe" store status
+        "$exe" store gc --max-size "$MAX_SIZE"
+        "$exe" store status
         echo "save=true" >> "$GITHUB_OUTPUT"
 
     - name: Save the build store
@@ -40,4 +45,4 @@ runs:
         path: |
           ${{ runner.temp }}/ci-forge-store
           ${{ runner.temp }}/ci-forge/native-cache
-        key: forge-store-${{ inputs.version }}-${{ inputs.store }}-${{ inputs.target }}-${{ github.sha }}
+        key: forge-store-${{ inputs.version }}-${{ inputs.store }}-${{ inputs.target }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || 'main' }}-${{ github.sha }}
