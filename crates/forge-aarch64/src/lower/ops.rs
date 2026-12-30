@@ -70,22 +70,29 @@ impl<'a> Lower<'a> {
                     self.emit_access(MInst::Store { op: StoreOp::F32, rt, mem }, false);
                     return Ok(());
                 }
-                // A scalar SIMD store reads exactly the low lane's bits.
-                // Leave the existing vector-load-to-scalar-load fold alone.
+                // An exact-width scalar SIMD store can read the low result directly.
                 if !flags.contains(MemFlags::VOLATILE)
-                    && let Some(d) = self.fusable(value, inst)
-                    && let InstData::ExtractLane { shape, lane: 0, arg } = *f.inst(d)
-                    && shape.bits() == 128
-                    && !self.fusable(arg, d).is_some_and(|i| matches!(f.inst(i), InstData::Load { ty: Type::V128, .. }))
                     && let Some(op) = match ty {
                         Type::I16 => Some(StoreOp::F16),
                         Type::I32 => Some(StoreOp::F32),
                         Type::I64 => Some(StoreOp::F64),
                         _ => None,
                     }
+                    && let Some(d) = self.fusable(value, inst)
+                    && let Some(rt) = match *f.inst(d) {
+                        // Keep the vector-load-to-scalar-load fold.
+                        InstData::ExtractLane { shape, lane: 0, arg } if shape.bits() == 128
+                            && !self.fusable(arg, d).is_some_and(|i| matches!(f.inst(i), InstData::Load { ty: Type::V128, .. }))
+                            => Some(self.reg(arg)),
+                        // The store advances the color once. Do not extend a vector
+                        // live range across an intervening call, write or trap.
+                        InstData::VReduce { op, shape, arg } if shape.lane_ty() == ty
+                            && self.c.inst_color[d.index()] + 1 == self.c.inst_color[inst.index()]
+                            => self.int_reduce_reg(d, op, shape, arg),
+                        _ => None,
+                    }
                 {
                     self.fuse(d);
-                    let rt = self.reg(arg);
                     let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
                     self.emit_access(MInst::Store { op, rt, mem }, false);
                     return Ok(());
