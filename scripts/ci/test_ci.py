@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -49,6 +50,92 @@ class WorkflowTests(unittest.TestCase):
                 env = dict(os.environ, FILES=files, COUNT=count, FULL=full, GITHUB_OUTPUT="out")
                 subprocess.run(["bash", "-e", "-c", script], cwd=temp, env=env, check=True, capture_output=True)
                 self.assertIn(f"docs_only={expected}", (Path(temp) / "out").read_text().splitlines())
+
+
+class ReleasePartsTests(unittest.TestCase):
+    def setUp(self):
+        root = HERE.parents[1] / ".github/workflows"
+        workflow = yaml.safe_load((root / "_build-release.yml").read_text())
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        jobs = workflow["jobs"]
+        for job in jobs.values():
+            self.assertIs(job["strategy"]["fail-fast"], False)
+            self.assertIs(job["steps"][0]["with"]["persist-credentials"], False)
+        build, package = jobs["build"], jobs["package"]
+        matrix = build["strategy"]["matrix"]
+        self.hosts, self.parts = matrix["host"], matrix["part"]
+        self.assertEqual(self.hosts, package["strategy"]["matrix"]["host"])
+        self.assertEqual(len(self.hosts), 4)
+        self.assertEqual(len(self.parts), 4)
+        self.assertFalse(build["steps"][-1]["with"]["name"].startswith("forge-"))
+        upload = next(s for s in package["steps"] if s.get("uses") == "actions/upload-artifact@v4")
+        self.assertEqual(upload["with"]["name"], "forge-${{ matrix.host.target }}")
+        self.assertEqual(upload["with"]["path"], "dist/*.tar.gz")
+        steps = {s.get("name"): s for s in build["steps"] + package["steps"]}
+        self.stage = steps["Stage release part"]["run"]
+        self.verify = steps["Check and assemble all four parts"]["run"]
+        self.package = steps["Package"]["env"]
+
+    def stage_parts(self, root, host):
+        env = dict(os.environ, TARGET=host["target"], PLUGIN=host["plugin"], CLI=host["cli"],
+                   TAG="v0.3.0", COMMIT="a" * 40, CHANNEL="stable", GITHUB_STEP_SUMMARY="summary")
+        for part in self.parts:
+            tc = part["toolchain"]
+            folder = root / part["dir"] / "release"
+            folder.mkdir(parents=True)
+            (folder / host["plugin"]).write_bytes(b"\0" + tc.encode())
+            (folder / host["cli"]).write_bytes(b"binary\0" + tc.encode())
+            (folder / "test.fprof").write_bytes(b"must stay on the builder")
+            subprocess.run(["bash", "-c", self.stage], cwd=root, check=True,
+                           env=dict(env, COMPONENT=tc, BUILD_DIR=part["dir"]))
+            (root / "part").rename(root / "parts" / f"release-part-{host['target']}-{tc}")
+        return env
+
+    def archive(self, root, env):
+        # package.sh records the wall clock in the manifest and in tar headers.
+        # Compare the complete member list, modes and payloads at a fixed time.
+        (root / "date").write_text("#!/bin/sh\necho 2026-01-01T00:00:00Z\n")
+        (root / "date").chmod(0o755)
+        args = dict(self.package)
+        gnu_tar = "GNU tar" in subprocess.check_output(["tar", "--version"], text=True)
+        if gnu_tar:
+            args["TAR_OPTIONS"] = "--mtime=@1767225600"
+        args.update(env, GIT_SHA=env["COMMIT"], PATH=f"{root}:{env['PATH']}")
+        result = subprocess.run([HERE.parent / "release/package.sh"], cwd=root, check=True,
+                                env=args, text=True, capture_output=True)
+        archive = Path(result.stdout.strip())
+        self.assertEqual(archive.name, f"forge-{env['TAG']}-{env['TARGET']}.tar.gz")
+        if gnu_tar:
+            return archive.read_bytes()
+        with tarfile.open(archive) as tar:
+            return [(entry.name, entry.mode, tar.extractfile(entry).read()) for entry in tar]
+
+    def test_round_trip_matches_packaging_directly_on_each_host(self):
+        for host in self.hosts:
+            with self.subTest(target=host["target"]), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                builder, consumer = root / "build", root / "package"
+                (builder / "parts").mkdir(parents=True)
+                consumer.mkdir()
+                env = self.stage_parts(builder, host)
+                (builder / "parts").rename(consumer / "parts")
+                subprocess.run(["bash", "-c", self.verify], cwd=consumer, env=env, check=True)
+                self.assertEqual(self.archive(builder, env), self.archive(consumer, env))
+                self.assertEqual((consumer / "summary").read_text().count("Verified"), 4)
+
+    def test_all_invalid_or_missing_parts_are_reported(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "parts").mkdir()
+            env = self.stage_parts(root, self.hosts[0])
+            nightly, first, second, last = sorted((root / "parts").iterdir(), reverse=True)
+            (nightly / env["CLI"]).write_bytes(b"corrupt")
+            (first / "identity").write_text("different build")
+            (second / env["PLUGIN"]).unlink()
+            (last / "SHA256SUMS").unlink()
+            result = subprocess.run(["bash", "-c", self.verify], cwd=root, env=env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((root / "summary").read_text().count("Missing or invalid"), 4)
 
 
 class RunnerTests(unittest.TestCase):

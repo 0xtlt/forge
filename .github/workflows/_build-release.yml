@@ -28,37 +28,177 @@ env:
 
 jobs:
   build:
-    name: build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    name: build (${{ matrix.host.target }}, ${{ matrix.part.toolchain }})
+    runs-on: ${{ matrix.host.os }}
     timeout-minutes: 90
-    permissions:
-      contents: read
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        include:
+        host: &hosts
           - os: macos-15
             target: aarch64-apple-darwin
-            self_host: true
+            plugin: librustc_codegen_forge.dylib
+            cli: forge
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            self_host: true
+            plugin: librustc_codegen_forge.so
+            cli: forge
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            self_host: true
-          # The Stage 2 PGO scripts are not ported to Windows yet: the LLVM
-          # fallback builds this one.
+            plugin: librustc_codegen_forge.so
+            cli: forge
           - os: windows-2025
             target: x86_64-pc-windows-msvc
+            plugin: rustc_codegen_forge.dll
+            cli: forge.exe
+        part:
+          - {toolchain: nightly, dir: target-release}
+          - {toolchain: "1.101.0", dir: target-release-stable}
+          - {toolchain: "1.100.1", dir: target-release-1.100.1}
+          - {toolchain: "1.99.1", dir: target-release-1.99.1}
     defaults:
       run:
-        # package.sh and the smoke test are POSIX shell (Git Bash on Windows).
         shell: bash
+    env:
+      COMPONENT: ${{ matrix.part.toolchain }}
+      BUILD_DIR: ${{ matrix.part.dir }}
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+      - name: Install selected stable toolchain
+        if: matrix.part.toolchain != 'nightly'
+        run: rustup toolchain install "$COMPONENT" --profile minimal --component rustc-dev,llvm-tools,rust-src
+
+      - name: Build Stage 2 PGO
+        if: runner.os != 'Windows'
+        env:
+          TARGET: ${{ matrix.host.target }}
+          OUT_DIR: ${{ matrix.part.dir }}/release
+          TAG: ${{ inputs.tag }}
+          CHANNEL: ${{ inputs.channel }}
+          COMMIT: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$COMPONENT" = nightly ]; then
+            export TOOLCHAIN="$FORGE_TOOLCHAIN" BUILD_FORGE_BIN=1
+            export FORGE_BUILD_TAG="$TAG" FORGE_BUILD_CHANNEL="$CHANNEL" FORGE_BUILD_SHA="$COMMIT"
+          else
+            export TOOLCHAIN="$COMPONENT" RUSTC_BOOTSTRAP=1
+          fi
+          scripts/release/build-stage2-pgo.sh
+
+      # Windows still builds with LLVM until the Stage 2 scripts support it.
+      - name: Build forge and the nightly backend (LLVM)
+        if: runner.os == 'Windows' && matrix.part.toolchain == 'nightly'
+        env:
+          FORGE_BUILD_TAG: ${{ inputs.tag }}
+          FORGE_BUILD_CHANNEL: ${{ inputs.channel }}
+          FORGE_BUILD_SHA: ${{ inputs.ref }}
+        run: cargo build --release --locked -p forge-tool -p rustc_codegen_forge --target-dir "$BUILD_DIR"
+      - name: Build the stable backend (LLVM)
+        if: runner.os == 'Windows' && matrix.part.toolchain != 'nightly'
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo "+$COMPONENT" build --release --locked -p rustc_codegen_forge --target-dir "$BUILD_DIR"
+
+      # Only the final binaries cross jobs, never a build tree, script or profile.
+      # Keep the transfer self-contained so a dispatch can build an older ref.
+      - name: Stage release part
+        env: &part-env
+          TARGET: ${{ matrix.host.target }}
+          PLUGIN: ${{ matrix.host.plugin }}
+          CLI: ${{ matrix.host.cli }}
+          TAG: ${{ inputs.tag }}
+          CHANNEL: ${{ inputs.channel }}
+          COMMIT: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          mkdir part
+          files=("$PLUGIN")
+          if [ "$COMPONENT" = nightly ]; then files+=("$CLI"); fi
+          for file in "${files[@]}"; do
+            src="$BUILD_DIR/release/$file"
+            test -f "$src" && test -s "$src" && test ! -L "$src" || exit 1
+            cp "$src" part/
+          done
+          cd part
+          printf '%s\n' "$COMMIT" "$TAG" "$CHANNEL" "$TARGET" "$COMPONENT" > identity
+          if command -v sha256sum >/dev/null; then
+            sha256sum identity "${files[@]}" > SHA256SUMS
+          else
+            shasum -a 256 identity "${files[@]}" > SHA256SUMS
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          # Both publishers download only forge-*.
+          name: release-part-${{ matrix.host.target }}-${{ matrix.part.toolchain }}
+          path: part/
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: package (${{ matrix.host.target }})
+    needs: build
+    # Still exercise complete targets if a different host failed.
+    if: "!cancelled()"
+    runs-on: ${{ matrix.host.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        host: *hosts
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-part-${{ matrix.host.target }}-*
+          path: parts
+      - name: Check and assemble all four parts
+        env: *part-env
+        run: |
+          set -euo pipefail
+          # Recompute the manifest over fixed filenames. Never interpret
+          # downloaded paths or use downloaded instructions to assemble a release.
+          verify() (
+            cd "parts/release-part-$TARGET-$1" || return 1
+            files=("$PLUGIN")
+            if [ "$1" = nightly ]; then files+=("$CLI"); fi
+            for file in identity SHA256SUMS "${files[@]}"; do
+              [ -f "$file" ] && [ -s "$file" ] && [ ! -L "$file" ] || return 1
+            done
+            printf '%s\n' "$COMMIT" "$TAG" "$CHANNEL" "$TARGET" "$1" | cmp - identity || return 1
+            if command -v sha256sum >/dev/null; then
+              sha256sum identity "${files[@]}" | cmp - SHA256SUMS || return 1
+            else
+              shasum -a 256 identity "${files[@]}" | cmp - SHA256SUMS || return 1
+            fi
+            mkdir -p "../../$2/release" && cp "${files[@]}" "../../$2/release/"
+          )
+          failed=0
+          {
+            echo "### $TARGET"
+            echo '| Toolchain | Release part |'
+            echo '| --- | --- |'
+            for pair in nightly:target-release 1.101.0:target-release-stable \
+                        1.100.1:target-release-1.100.1 1.99.1:target-release-1.99.1; do
+              tc=${pair%%:*}
+              if verify "$tc" "${pair#*:}" >&2; then
+                echo "| $tc | Verified |"
+              else
+                echo "| $tc | Missing or invalid |"
+                echo "::error::$TARGET $tc release part missing or invalid" >&2
+                failed=1
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
       - uses: ./.github/actions/setup-toolchain
       - name: Install stable toolchain (1.101.0)
         run: rustup toolchain install 1.101.0 --profile minimal --component rustc-dev,llvm-tools,rust-src
@@ -67,73 +207,12 @@ jobs:
       - name: Install stable toolchain (1.99.1)
         run: rustup toolchain install 1.99.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
 
-      # Self-hosted Stage 2 native PGO pipeline (macOS ARM64, Linux x86-64, Linux ARM64)
-      - name: Build Stage 2 PGO forge and nightly backend
-        if: matrix.self_host
-        env:
-          TOOLCHAIN: ${{ env.FORGE_TOOLCHAIN }}
-          TARGET: ${{ matrix.target }}
-          BUILD_FORGE_BIN: "1"
-          OUT_DIR: target-release/release
-          FORGE_BUILD_TAG: ${{ inputs.tag }}
-          FORGE_BUILD_CHANNEL: ${{ inputs.channel }}
-          FORGE_BUILD_SHA: ${{ inputs.ref }}
-        run: scripts/release/build-stage2-pgo.sh
-      - name: Build Stage 2 PGO stable (1.101.0) backend
-        if: matrix.self_host
-        env:
-          TOOLCHAIN: "1.101.0"
-          TARGET: ${{ matrix.target }}
-          RUSTC_BOOTSTRAP: "1"
-          OUT_DIR: target-release-stable/release
-        run: scripts/release/build-stage2-pgo.sh
-      - name: Build Stage 2 PGO stable (1.100.1) backend
-        if: matrix.self_host
-        env:
-          TOOLCHAIN: "1.100.1"
-          TARGET: ${{ matrix.target }}
-          RUSTC_BOOTSTRAP: "1"
-          OUT_DIR: target-release-1.100.1/release
-        run: scripts/release/build-stage2-pgo.sh
-      - name: Build Stage 2 PGO stable (1.99.1) backend
-        if: matrix.self_host
-        env:
-          TOOLCHAIN: "1.99.1"
-          TARGET: ${{ matrix.target }}
-          RUSTC_BOOTSTRAP: "1"
-          OUT_DIR: target-release-1.99.1/release
-        run: scripts/release/build-stage2-pgo.sh
-
-      # Fallback standard LLVM release build for any future non-self-hosted/cross target
-      - name: Build forge and the nightly backend (LLVM)
-        if: ${{ !matrix.self_host }}
-        env:
-          FORGE_BUILD_TAG: ${{ inputs.tag }}
-          FORGE_BUILD_CHANNEL: ${{ inputs.channel }}
-          FORGE_BUILD_SHA: ${{ inputs.ref }}
-        run: cargo build --release --locked -p forge-tool -p rustc_codegen_forge --target-dir target-release
-      - name: Build the stable (1.101.0) backend (LLVM)
-        if: ${{ !matrix.self_host }}
-        env:
-          RUSTC_BOOTSTRAP: "1"
-        run: cargo +1.101.0 build --release --locked -p rustc_codegen_forge --target-dir target-release-stable
-      - name: Build the stable (1.100.1) backend (LLVM)
-        if: ${{ !matrix.self_host }}
-        env:
-          RUSTC_BOOTSTRAP: "1"
-        run: cargo +1.100.1 build --release --locked -p rustc_codegen_forge --target-dir target-release-1.100.1
-      - name: Build the stable (1.99.1) backend (LLVM)
-        if: ${{ !matrix.self_host }}
-        env:
-          RUSTC_BOOTSTRAP: "1"
-        run: cargo +1.99.1 build --release --locked -p rustc_codegen_forge --target-dir target-release-1.99.1
-
       - name: Package
         env:
           TAG: ${{ inputs.tag }}
           CHANNEL: ${{ inputs.channel }}
           GIT_SHA: ${{ inputs.ref }}
-          TARGET: ${{ matrix.target }}
+          TARGET: ${{ matrix.host.target }}
           TARGET_DIR: target-release/release
           STABLE_PLUGIN_DIR: target-release-stable/release
           STABLE_TOOLCHAIN: "1.101.0"
@@ -154,11 +233,11 @@ jobs:
           # The plugin's file name and the smoke binary's suffix.
           exe=""
           panic=unwind
-          case "${{ matrix.target }}" in
+          case "${{ matrix.host.target }}" in
             *-apple-darwin) plugin_file=librustc_codegen_forge.dylib ;;
             *-linux-*) plugin_file=librustc_codegen_forge.so ;;
             *-windows-msvc) plugin_file=rustc_codegen_forge.dll; exe=.exe; export FORGE_EXPERIMENTAL_WINDOWS=1 ;;
-            *) echo "::error::Unsupported target ${{ matrix.target }}"; exit 1 ;;
+            *) echo "::error::Unsupported target ${{ matrix.host.target }}"; exit 1 ;;
           esac
           smoke/bin/forge --forge-version
           test -f "smoke/backend/$plugin_file"
@@ -223,6 +302,9 @@ jobs:
           )
       - uses: actions/upload-artifact@v4
         with:
-          name: forge-${{ matrix.target }}
+          name: forge-${{ matrix.host.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
+      - name: Record package and smoke test result
+        if: always()
+        run: echo "Package and smoke tests (${{ matrix.host.target }}) - ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
