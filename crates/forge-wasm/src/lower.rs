@@ -13,6 +13,9 @@ use crate::cfg::{CfgPlan, ReducibleInfo, analyze_cfg};
 use crate::encode::{ValType, catch, op, sleb32, sleb32_padded5, sleb64, uleb32, uleb32_padded5};
 use crate::locals::{Ctl, CtlOp, LocalOp, LocalOpKind};
 
+/// Guaranteed alignment of the incoming shadow stack pointer.
+const STACK_ALIGN: u32 = 16;
+
 /// Label stack entry for tracking Wasm structured control-flow branch depths.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Label {
@@ -203,12 +206,16 @@ struct LowerCx<'a> {
 
     /// Shadow stack frame size (16-byte aligned; 0 if no frame needed).
     frame_size: u32,
+    /// Alignment of the frame base, at least the ABI's 16 bytes.
+    frame_align: u32,
     /// Byte offset of each `StackSlot` inside the shadow stack frame.
     slot_offsets: Vec<u32>,
     /// Byte offset of the shared call scratch area (hidden sret / varargs) inside the frame.
     call_scratch_offset: u32,
     /// Local holding the function's shadow stack frame pointer (`$fp`).
     fp_local: Option<u32>,
+    /// Incoming stack pointer, saved only when realignment loses its low bits.
+    saved_sp: Option<u32>,
 
     /// Indirect call signatures used by this function.
     indirect_sigs: Vec<Signature>,
@@ -416,9 +423,11 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         sret_local: None,
         va_local: None,
         frame_size: 0,
+        frame_align: STACK_ALIGN,
         slot_offsets: Vec::with_capacity(func.slots.len()),
         call_scratch_offset: 0,
         fp_local: None,
+        saved_sp: None,
         indirect_sigs: Vec::new(),
         uses_stack_pointer: false,
         uses_indirect_table: false,
@@ -466,8 +475,6 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     // Only a function without a frame takes the tail calls nothing
     // guarantees: laid out again with the scratch of those calls.
     if cx.frame_size > 0 && cx.drop_unguaranteed_tail_calls() {
-        cx.slot_offsets.clear();
-        cx.call_scratch_offset = 0;
         cx.layout_frame()?;
     }
     cx.assign_locals(entry);
@@ -671,36 +678,51 @@ impl<'a> LowerCx<'a> {
     // ------------------------------------------------------------------ frame & locals
 
     fn layout_frame(&mut self) -> Result<(), CodegenError> {
-        let mut off = 0u32;
-        for slot in &self.func.slots {
-            // The wasm32 ABI guarantees 16-byte stack alignment.
-            if slot.align > 16 {
-                return Err(CodegenError::Unsupported(format!("wasm32 stack slot alignment {} exceeds 16 bytes", slot.align)));
-            }
-            let align = slot.align.max(1).next_power_of_two();
-            off = checked_align_up(off, align).ok_or_else(stack_frame_too_large)?;
-            self.slot_offsets.push(off);
-            // Even a zero-sized slot may have its address taken.
-            off = off.checked_add(slot.size.max(1)).ok_or_else(stack_frame_too_large)?;
-        }
-
         // Compute maximum call scratch buffer size needed by any single call
-        // (hidden sret return buffer and/or C variadic argument buffer).
+        // and mark slots whose addresses survived promotion. Unused slot
+        // declarations must not increase the frame's size or alignment.
+        self.slot_offsets.clear();
+        self.slot_offsets.resize(self.func.slots.len(), u32::MAX);
         let mut max_call_scratch = 0u32;
         let mut max_call_align = 1u32;
         for (_, inst) in self.func.layout_insts() {
+            if let InstData::StackAddr { slot, .. } = *self.func.inst(inst) {
+                self.slot_offsets[slot.index()] = 0;
+                continue;
+            }
             let (sz, al) = self.inst_scratch_need(inst)?;
             max_call_scratch = max_call_scratch.max(sz);
             max_call_align = max_call_align.max(al);
         }
 
+        let mut off = 0u32;
+        self.frame_align = STACK_ALIGN;
+        for (slot, offset) in self.func.slots.iter().zip(&mut self.slot_offsets) {
+            if *offset == u32::MAX {
+                continue;
+            }
+            if !slot.align.is_power_of_two() || slot.align > forge_ir::verify::MAX_SLOT_ALIGN {
+                return Err(CodegenError::Invalid(format!("invalid wasm32 stack slot alignment {}", slot.align)));
+            }
+            self.frame_align = self.frame_align.max(slot.align);
+            off = checked_align_up(off, slot.align).ok_or_else(stack_frame_too_large)?;
+            *offset = off;
+            // Even a zero-sized slot may have its address taken.
+            off = off.checked_add(slot.size.max(1)).ok_or_else(stack_frame_too_large)?;
+        }
+
+        self.call_scratch_offset = 0;
         if max_call_scratch > 0 {
+            self.frame_align = self.frame_align.max(max_call_align);
             off = checked_align_up(off, max_call_align).ok_or_else(stack_frame_too_large)?;
             self.call_scratch_offset = off;
             off = off.checked_add(max_call_scratch).ok_or_else(stack_frame_too_large)?;
         }
 
-        self.frame_size = checked_align_up(off, 16).ok_or_else(stack_frame_too_large)?;
+        self.frame_size = checked_align_up(off, STACK_ALIGN).ok_or_else(stack_frame_too_large)?;
+        // Both the incoming SP and frame size are multiples of 16, so
+        // rounding SP down can consume at most frame_align - 16 more bytes.
+        self.frame_size.checked_add(self.frame_align - STACK_ALIGN).ok_or_else(stack_frame_too_large)?;
         Ok(())
     }
 
@@ -900,6 +922,9 @@ impl<'a> LowerCx<'a> {
 
         if self.frame_size > 0 {
             self.fp_local = Some(self.alloc_local(ValType::I32));
+            if self.frame_align > STACK_ALIGN {
+                self.saved_sp = Some(self.alloc_local(ValType::I32));
+            }
         }
 
         // Pre-allocate non-param SSA values grouped by ValType to minimize local runs.
@@ -3965,10 +3990,16 @@ impl<'a> LowerCx<'a> {
 
     fn emit_prologue(&mut self) {
         let fp = self.fp_local.unwrap();
-        self.uses_stack_pointer = true;
         self.emit_global_get_sp();
+        if let Some(saved) = self.saved_sp {
+            self.emit_local_tee(saved);
+        }
         self.emit_i32_const(self.frame_size as i32);
         self.emit_op(op::I32_SUB);
+        if self.saved_sp.is_some() {
+            self.emit_i32_const(-(self.frame_align as i32));
+            self.emit_op(op::I32_AND);
+        }
         self.emit_local_tee(fp);
         self.emit_global_set_sp();
     }
@@ -3991,10 +4022,13 @@ impl<'a> LowerCx<'a> {
 
     fn emit_epilogue(&mut self) {
         if self.frame_size > 0 {
-            let fp = self.fp_local.unwrap();
-            self.emit_local_get(fp);
-            self.emit_i32_const(self.frame_size as i32);
-            self.emit_op(op::I32_ADD);
+            if let Some(saved) = self.saved_sp {
+                self.emit_local_get(saved);
+            } else {
+                self.emit_local_get(self.fp_local.unwrap());
+                self.emit_i32_const(self.frame_size as i32);
+                self.emit_op(op::I32_ADD);
+            }
             self.emit_global_set_sp();
         }
     }

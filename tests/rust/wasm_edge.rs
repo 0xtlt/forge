@@ -1,7 +1,7 @@
 // Edge cases of the WebAssembly backend (tests/run_wasm.sh): 128-bit
 // arithmetic, wrapping / checked division and remainder at the type limits,
 // shifts and rotates by every amount, indirect calls through tables of
-// several signatures, 16-byte aligned stack data and relocated statics.
+// several signatures, over-aligned stack data and relocated statics.
 use std::hint::black_box as bb;
 
 #[inline(never)]
@@ -128,14 +128,24 @@ fn indirect(sel: usize, x: i32) -> (i32, i64, f64, u128, (u64, u64), u64) {
 #[derive(Clone, Copy)]
 struct Aligned([u8; 16]);
 
+#[repr(C, align(32))]
+struct Aligned32(u8);
+#[repr(C, align(64))]
+struct Aligned64(u8);
+
 #[inline(never)]
 fn aligned_stack(depth: u32, seed: u8) -> usize {
     let a = bb(Aligned([seed; 16]));
     let odd = bb([seed; 3]);
+    let b = Aligned32(seed);
+    let c = Aligned64(seed.wrapping_add(1));
     let p = &a as *const Aligned as usize;
     assert_eq!(p % 16, 0);
+    assert_eq!(bb(&raw const b as usize) % 32, 0);
+    assert_eq!(bb(&raw const c as usize) % 64, 0);
     let here = (p % 16) + a.0[depth as usize % 16] as usize + odd[1] as usize;
-    if depth == 0 { here } else { here + aligned_stack(depth - 1, seed.wrapping_add(3)) }
+    let child = if depth == 0 { 0 } else { aligned_stack(depth - 1, seed.wrapping_add(3)) };
+    here + child + bb(&b).0 as usize + bb(&c).0 as usize
 }
 
 static WORDS: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
