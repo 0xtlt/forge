@@ -131,13 +131,13 @@ jobs:
         with:
           version: 0.17.1
       - name: Install Blood for the macOS integration tests
-        if: matrix.shard == 'mac-go'
+        if: matrix.shard == 'mac-go' || matrix.shard == 'mac-hub'
         run: |
           dir=$(mktemp -d "$RUNNER_TEMP/blood.XXXXXXXX")
           cd "$dir"
-          asset=blood-0.0.26-macos-arm64.tar.gz
-          curl --proto '=https' -fsSLO --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.26/$asset"
-          printf '%s  %s\n' d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 "$asset" | shasum -a 256 -c -
+          asset=blood-0.0.28-macos-arm64.tar.gz
+          curl --proto '=https' -fsSLO --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.28/$asset"
+          printf '%s  %s\n' 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 "$asset" | shasum -a 256 -c -
           tar -xzf "$asset"
           ./blood --version
           echo "CI_FORGE_BLOOD_BIN=$dir/blood" >> "$GITHUB_ENV"

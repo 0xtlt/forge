@@ -3,6 +3,8 @@
 use super::*;
 use std::fmt::Write;
 
+mod blood;
+pub use blood::{BloodEntry, blood_bridge, blood_bridge_ffi_symbols, blood_entry_launcher};
 mod c;
 mod ownership;
 pub use ownership::{go_ownership, ownership_runtime};
@@ -25,6 +27,7 @@ pub enum Language {
     ObjCpp,
     Swift,
     Go,
+    Blood,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -97,6 +100,7 @@ impl Interface {
             Language::Cpp | Language::ObjC | Language::ObjCpp => g.clang(lang),
             Language::Swift => g.swift(),
             Language::Go => g.go(),
+            Language::Blood => g.blood(),
             Language::Rust => g.rust(),
             Language::Zig => g.zig(),
         }
@@ -214,7 +218,7 @@ pub fn guard(lang: Language, name: &str, imports: &[&Interface]) -> String {
         let symbol = &i.sentinel;
         match lang {
             Language::Cpp | Language::ObjCpp => writeln!(s, "extern \"C\" const unsigned char {symbol};"),
-            Language::Swift | Language::Go | Language::ObjC | Language::C => {
+            Language::Swift | Language::Go | Language::Blood | Language::ObjC | Language::C => {
                 writeln!(s, "extern const unsigned char {symbol};")
             }
             Language::Rust => writeln!(s, "unsafe extern \"C\" {{ static {symbol}: u8; }}"),
@@ -228,7 +232,7 @@ pub fn guard(lang: Language, name: &str, imports: &[&Interface]) -> String {
         s.push_str("extern \"C\"\n");
     }
     match lang {
-        Language::Go | Language::Swift | Language::Cpp | Language::ObjC | Language::ObjCpp | Language::C => writeln!(
+        Language::Go | Language::Blood | Language::Swift | Language::Cpp | Language::ObjC | Language::ObjCpp | Language::C => writeln!(
             s,
             "#ifdef __ELF__\n__attribute__((used,retain))\n#else\n__attribute__((used))\n#endif\nconst void *const {name}[] = {{ {refs} }};"
         ),

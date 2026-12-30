@@ -222,7 +222,13 @@ impl LinkPlan {
 
         let mut bodies = vec![];
         for path in &objects {
-            let module = path.file_stem().unwrap().to_str().unwrap().split('.').next().unwrap();
+            let raw_stem = path.file_stem().unwrap().to_str().unwrap().split('.').next().unwrap();
+            let is_blood_archive = path.to_string_lossy().ends_with(".blood.a");
+            let module = if is_blood_archive {
+                raw_stem.strip_prefix("lib").unwrap_or(raw_stem)
+            } else {
+                raw_stem
+            };
             let bytes = fs::read(path)?;
             let lang = if let Some(a) = &archive
                 && *path == a.archive_path
@@ -233,6 +239,8 @@ impl LinkPlan {
                 "allocator"
             } else if path.ends_with("group.a") {
                 "go"
+            } else if is_blood_archive {
+                "blood"
             } else if rust.archive.as_ref() == Some(path) {
                 "rust"
             } else if path.ends_with("compiler-rt.o") {
@@ -242,7 +250,7 @@ impl LinkPlan {
             } else {
                 &project.modules[module].lang
             };
-            let ir = !matches!(lang, "contract" | "rust" | "allocator" | "compiler-rt" | "go")
+            let ir = !matches!(lang, "contract" | "rust" | "allocator" | "compiler-rt" | "go" | "blood")
                 && !native.contains_key(path) && forge::read_ir_payload(&bytes).is_some();
             bodies.push(Body {
                 path: path.clone(),
@@ -257,7 +265,8 @@ impl LinkPlan {
             });
         }
         let has = |lang: &str| plan.order.iter().any(|n| project.modules[n].lang == lang);
-        if has("go") && cfg!(target_os = "linux") {
+        let standalone_blood = blood::is_standalone(project, plan);
+        if (has("go") || (has("blood") && !standalone_blood)) && cfg!(target_os = "linux") {
             libraries.extend(["-lpthread".into(), "-ldl".into(), "-lm".into()]);
         }
         if has("go") && cfg!(target_os = "macos") {
@@ -286,7 +295,7 @@ impl LinkPlan {
                 libraries.extend(["-framework".into(), framework.clone()]);
             }
         }
-        let mut cmd = if has("blood") {
+        let mut cmd = if standalone_blood {
             Command::new(env::current_exe()?)
         } else if swift {
             compiler("swiftc", "FORGE_SWIFT_BIN")

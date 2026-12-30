@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compare the unmodified Blood v0.0.26, v0.0.25 or v0.0.19 examples with the stock compiler.
+# Compare the unmodified Blood v0.0.28, v0.0.26, v0.0.25 or v0.0.19 examples with the stock compiler.
 # Usage: scripts/ci/blood.sh /path/to/forge /path/to/blood /path/to/skills/blood/examples
 set -eu
 [ "$#" -eq 3 ] || { echo "expected forge, blood, examples directory" >&2; exit 2; }
@@ -7,7 +7,7 @@ absolute() { (cd "$(dirname "$1")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "
 forge=$(absolute "$1")
 blood=$(absolute "$2")
 examples=$(cd "$3" && pwd -P)
-"$blood" --version 2>&1 | grep -E '^blood 0\.0\.(26|25|19) '
+"$blood" --version 2>&1 | grep -E '^blood 0\.0\.(28|26|25|19) '
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM

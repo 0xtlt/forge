@@ -1,4 +1,4 @@
-//! What `forge blood` may keep between builds, against Blood v0.0.26, v0.0.25 or v0.0.19
+//! What `forge blood` may keep between builds, against Blood v0.0.28, v0.0.26, v0.0.25 or v0.0.19
 //! (set FORGE_BLOOD_BIN to require it). The package avoids Blood's strings
 //! and vectors, so that the same cases run on every host Forge has a
 //! backend for.

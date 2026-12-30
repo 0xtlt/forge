@@ -57,8 +57,12 @@ class WorkflowTests(unittest.TestCase):
                                   [cmd for shard in shards for cmd in commands(shard)])
             blood = next(step for step in self.platform["test-tool"]["steps"]
                          if "CI_FORGE_BLOOD_BIN=" in step.get("run", ""))
-            worker = next(name for name, group in mac.items() if any(cmd.startswith("blood ") for cmd in group))
-            self.assertEqual(blood["if"], f"matrix.shard == '{worker}'")
+            workers = [name for name, group in mac.items()
+                       if any(cmd.startswith(("blood ", "hub ")) for cmd in group)]
+            self.assertEqual(
+                set(blood["if"].split(" || ")),
+                {f"matrix.shard == '{worker}'" for worker in workers},
+            )
 
     def test_docs_filter_requires_complete_non_code_changes(self):
         step = self.jobs["changes"]["steps"][0]["run"]
@@ -269,7 +273,7 @@ sys.exit(subprocess.call([runner, sys.executable, "-c",
                 "FORGE_TEST_CC": "clang --target=x86_64-pc-windows-msvc",
                 "FORGE_TEST_CXX": "clang++ --target=x86_64-pc-windows-msvc",
             }
-            env = dict(os.environ, **settings, CI_FORGE_HOME=temp,
+            env = dict(os.environ, **settings, CI_FORGE_HOME=temp, FORGE_BLOOD_BIN="/ambient",
                        CI_FORGE_BLOOD_BIN="/a compiler", CI_FORGE_STORE=str(root / "store"),
                        RUNNER_TEMP=temp, RUSTC_WRAPPER="wrapper", __FORGE_SESSION="test",
                        NEXTEST="1", OUT_DIR="/parent/build/output")

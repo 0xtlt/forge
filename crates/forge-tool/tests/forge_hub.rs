@@ -1351,3 +1351,6 @@ mod clang_lto;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[path = "forge_hub/parallel.rs"]
 mod parallel;
+
+#[path = "forge_hub/blood.rs"]
+mod blood;
