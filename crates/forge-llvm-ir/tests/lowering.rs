@@ -3936,3 +3936,51 @@ fn empty_immediate_inline_asm_markers() {
     refused(DARWIN, "define void @f() {\n  call void asm sideeffect \"\", \"n\"(ptr null)\n  ret void\n}\n", ReasonKind::InlineAsm);
     refused(DARWIN, "define void @f() {\n  call void asm sideeffect \"nop\", \"n\"(i32 0)\n  ret void\n}\n", ReasonKind::InlineAsm);
 }
+
+#[test]
+fn wide_zero_extended_stores_for_swift_payloads() {
+    let m = lower_for(
+        DARWIN,
+        "define void @store_256(ptr %p, i32 %x) {\n  %z = zext i32 %x to i256\n  store i256 %z, ptr %p, align 1\n  ret void\n}\n\
+         define void @store_640(ptr %p, i32 %x) {\n  %z = zext i32 %x to i640\n  store i640 %z, ptr %p, align 1\n  ret void\n}\n\
+         define void @store_zero(ptr %p) {\n  store i256 0, ptr %p, align 1\n  ret void\n}\n",
+    );
+    let mut it = Interpreter::new(&m);
+    let p = it.mem.malloc(81).unwrap();
+    it.mem.slice_mut(p, 81).unwrap().fill(0xAA);
+    it.call("store_256", &[Val::ptr(p), Val::i32(0x1234_5678)]).unwrap();
+    let mut want = [0u8; 33];
+    want[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    want[32] = 0xAA;
+    assert_eq!(it.mem.slice_mut(p, 33).unwrap(), &want);
+
+    it.mem.slice_mut(p, 81).unwrap().fill(0xBB);
+    it.call("store_640", &[Val::ptr(p), Val::i32(0xDEAD_BEEF_u32 as i32)]).unwrap();
+    let mut want640 = [0u8; 81];
+    want640[..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    want640[80] = 0xBB;
+    assert_eq!(it.mem.slice_mut(p, 81).unwrap(), &want640);
+
+    it.mem.slice_mut(p, 33).unwrap().fill(0xCC);
+    it.call("store_zero", &[Val::ptr(p)]).unwrap();
+    let mut want0 = [0u8; 33];
+    want0[32] = 0xCC;
+    assert_eq!(it.mem.slice_mut(p, 33).unwrap(), &want0);
+
+    // Unsupported uses of a wide zext or non-byte-multiple widths are still refused.
+    refused(
+        DARWIN,
+        "define void @bad_op(ptr %p, i32 %x) {\n  %z = zext i32 %x to i256\n  %s = shl i256 %z, 8\n  store i256 %s, ptr %p, align 1\n  ret void\n}\n",
+        ReasonKind::Type,
+    );
+    refused(
+        DARWIN,
+        "define void @bad_width(ptr %p, i32 %x) {\n  %z = zext i32 %x to i130\n  store i130 %z, ptr %p, align 1\n  ret void\n}\n",
+        ReasonKind::Type,
+    );
+    refused(
+        DARWIN,
+        "define void @bad_neg(ptr %p) {\n  store i256 -1, ptr %p, align 1\n  ret void\n}\n",
+        ReasonKind::Type,
+    );
+}

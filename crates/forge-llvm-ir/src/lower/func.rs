@@ -111,6 +111,9 @@ pub(crate) struct Fx<'f, 'm, 'a> {
     /// The low 64 bits of the integers of more than 128 that were loaded: all
     /// that Swift's code ever reads of them.
     low_bits: FxHashMap<LocalRef<'a>, Value>,
+    /// Zero-extended values of integers of more than 128 bits (`zext iK to iN`),
+    /// held as their low 64 or 128 bits for wide stores in Swift value witnesses.
+    wide_zext: FxHashMap<LocalRef<'a>, (Sc, Value)>,
     /// Signed integers made from another one and a constant by arithmetic that
     /// does not overflow (`nsw`), see [`Fx::sign_extended`].
     pub(super) exact: FxHashMap<Value, (forge_ir::BinaryOp, Value, i64)>,
@@ -493,6 +496,7 @@ pub(crate) fn lower_function<'m, 'a>(
         after_tail_call: false,
         heap: FxHashMap::default(),
         low_bits: FxHashMap::default(),
+        wide_zext: FxHashMap::default(),
         exact: FxHashMap::default(),
         snapshots: Vec::new(),
         snapshot_bytes: 0,
@@ -952,7 +956,9 @@ impl<'f, 'a> Fx<'f, '_, 'a> {
                     }
                     Ok(v)
                 }
-                None if self.low_bits.contains_key(l) => unsupported(ReasonKind::Type, "integer of more than 128 bits"),
+                None if self.low_bits.contains_key(l) || self.wide_zext.contains_key(l) => {
+                    unsupported(ReasonKind::Type, "integer of more than 128 bits")
+                }
                 None if matches!(self.locals.get(l), Some(Local::AsyncContext)) => {
                     unsupported(ReasonKind::Intrinsic, "llvm.swift.async.context.addr other than as the place of a store")
                 }
@@ -2472,6 +2478,58 @@ impl<'f, 'a> Fx<'f, '_, 'a> {
             {
                 let v = self.b.int_cast(self.low_bits[l], Sc::Int(*to).ty(), false);
                 LV::S(self.norm(v, *to))
+            }
+            InstKind::Cast { op: ast::CastOp::ZExt, from_ty: Type::Int(from), val, to_ty: Type::Int(to), .. }
+                if (1..=128).contains(from) && *to > 128 && *to % 8 == 0 =>
+            {
+                let v = self.val(&Type::Int(*from), val)?;
+                let (low_sc, low_bits) = if *from <= 64 { (Sc::Int(64), 64) } else { (Sc::Int(128), 128) };
+                let low = self.int_resize(v, *from, low_bits, false);
+                if let Some(d) = dest {
+                    self.wide_zext.insert(d, (low_sc, low));
+                }
+                return Ok(());
+            }
+            InstKind::Store { val_ty: Type::Int(bits), val, ptr_ty, ptr, align, volatile: false, atomic: None }
+                if *bits > 128 && *bits % 8 == 0 =>
+            {
+                let wide = match val {
+                    Operand::Local(l) => self.wide_zext.get(l).copied().map(Some),
+                    Operand::Const(Constant::ZeroInitializer) => Some(None),
+                    Operand::Const(Constant::Int(s)) if !s.starts_with('-') => s.parse::<u128>().ok().map(|n| {
+                        if n == 0 {
+                            None
+                        } else if n <= u128::from(u64::MAX) {
+                            Some((Sc::Int(64), self.int_const(FType::I64, n)))
+                        } else {
+                            Some((Sc::Int(128), self.int_const(FType::I128, n)))
+                        }
+                    }),
+                    _ => None,
+                };
+                if let Some(low) = wide {
+                    if let Operand::Local(l) = ptr
+                        && matches!(self.locals.get(l), Some(Local::Unread))
+                    {
+                        return Ok(());
+                    }
+                    let (base, off) = self.addr(ptr_ty, ptr)?;
+                    let total_bytes = i64::from(*bits / 8);
+                    let zero = self.b.iconst(FType::I8, 0);
+                    if let Some((low_sc, low_val)) = low {
+                        self.store_sc(low_sc, low_val, base, off, align.unwrap_or(1), false)?;
+                        let low_bytes = i64::from(low_sc.store_bytes());
+                        let dst = self.b.iadd_imm(base, off.wrapping_add(low_bytes));
+                        let len = self.b.iconst(FType::I64, total_bytes - low_bytes);
+                        self.b.memop(forge_ir::MemOpKind::Set, dst, zero, len);
+                    } else {
+                        let dst = self.b.iadd_imm(base, off);
+                        let len = self.b.iconst(FType::I64, total_bytes);
+                        self.b.memop(forge_ir::MemOpKind::Set, dst, zero, len);
+                    }
+                    return Ok(());
+                }
+                return self.store(&Type::Int(*bits), val, ptr_ty, ptr, *align, false);
             }
             InstKind::Load { ty, ptr_ty, ptr, align, volatile, atomic: None } => self.load(ty, ptr_ty, ptr, *align, *volatile)?,
             InstKind::Load { ty, ptr_ty, ptr, align, atomic: Some(info), .. } => self.atomic_load(ty, ptr_ty, ptr, *align, info)?,
