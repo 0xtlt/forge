@@ -189,6 +189,7 @@ impl Fixture {
                 || text.contains("RUSTC")
                 || text == "CI"
                 || text == "FORGE_AUTO_SEED"
+                || text == "FORGE_STORE"
                 || text == "FORGE_STORE_LINK_MODE"
                 || text == "FORGE_STORE_NO_CLONE"
                 || text == "FORGE_STORE_INCREMENTAL"
@@ -354,6 +355,58 @@ fn auto_seed_triggers_for_build_check_test_run_and_release_profile() {
     assert_eq!(f.script_runs("dep"), 2, "release dep build script must be reused");
     assert!(f.dir.join("two/target/debug/app").is_file(), "existing debug profile must stay intact");
     assert!(f.dir.join("two/target/release/app").is_file());
+}
+
+#[test]
+fn auto_seed_reuses_build_script_runs_with_an_explicit_target() {
+    let f = Fixture::new("explicit-target");
+    let version = f.cargo("main", &["-vV"]);
+    assert!(version.status.success());
+    let version = String::from_utf8_lossy(&version.stdout);
+    let host = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
+    let args = ["build", "--llvm", "--offline", "--target", host];
+    let main = f.forge("main", &args).output().unwrap();
+    assert!(main.status.success(), "{}", String::from_utf8_lossy(&main.stderr));
+    assert_eq!(f.script_runs("dep"), 1);
+
+    // Cargo compiles build scripts for the host and runs them for the target.
+    // Both a fresh worktree and a missing target with a warm host need the run.
+    let host_profile = f.dir.join("two/target/debug");
+    let target_profile = f.dir.join("two/target").join(host).join("debug");
+    let build = || {
+        let out = f.forge("two", &args).env("FORGE_VERBOSE", "1").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && err.contains("forge: auto-seeded "), "{err}");
+        assert!(target_profile.join("app").is_file(), "{err}");
+        assert_eq!(f.script_runs("dep"), 1, "{err}");
+    };
+    build();
+    fs::write(host_profile.join("keep"), "original").unwrap();
+    fs::remove_dir_all(&target_profile).unwrap();
+    build();
+    assert_eq!(fs::read_to_string(host_profile.join("keep")).unwrap(), "original");
+}
+
+#[test]
+fn auto_seed_locks_stay_in_forge_home_with_a_custom_store() {
+    let f = Fixture::new("custom-store");
+    let store = f.dir.join("external/cache");
+    for dir in ["main", "two"] {
+        let out = f
+            .forge(dir, &["build", "--llvm", "--offline"])
+            .env("FORGE_STORE", &store)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(f.script_runs("dep"), 1);
+    assert!(store.is_dir());
+    assert!(!f.dir.join("external/locks").exists());
+    assert!(
+        fs::read_dir(f.dir.join("forge-home/locks"))
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("worktree-seed-"))
+    );
 }
 
 #[test]

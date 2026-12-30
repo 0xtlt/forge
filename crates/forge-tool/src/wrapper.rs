@@ -2865,7 +2865,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", HOST_LINKER_ENV, "FORGE_DEV_DYLIB", "FORGE_ALLOCATOR", "FORGE_ALLOC_ARCHIVE", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
     crate::test_cache::ENABLE_ENV, crate::test_cache::EXCLUDE_ENV, crate::test_cache::MAX_BYTES_ENV,
-    "FORGE_TURBO",
+    "FORGE_TURBO", "FORGE_AUTO_SEED",
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
     "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
     "FORGE_CC", "FORGE_CC_CLANG", "FORGE_CC_LINK_PLAN", "FORGE_CC_EMBED_IR", "FORGE_CC_ALLOW", "FORGE_CC_TIMEOUT",
@@ -18592,6 +18592,7 @@ mod tests {
         assert_ne!(a.key_in(&a.cmd, &a.root), b.key_in(&b.cmd, &b.root));
         assert!(!tracks_env("FORGE_RELOCATE_WORKSPACE") && !tracks_env("__FORGE_WORKSPACE_ROOT"));
         assert!(!tracks_env("FORGE_OFFLINE"));
+        assert!(!tracks_env("FORGE_AUTO_SEED") && !keys_env("FORGE_AUTO_SEED"));
         assert!(!tracks_env("FORGE_SINGLE_FLIGHT"));
         assert!(!tracks_env("FORGE_MAX_MEMORY"));
         assert!(!tracks_env("FORGE_SCHEDULER_MEM"));

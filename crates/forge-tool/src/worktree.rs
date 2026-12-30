@@ -19,8 +19,9 @@
 //! Final binaries, documentation and live incremental directories stay
 //! behind. Small per-profile references let a divergent first build start
 //! from an immutable portable session after checking its own unit key.
-//! Files are copy-on-write clones where the filesystem has them, and keep
-//! their modification times, which Cargo compares with each other.
+//! Seeding prefers copy-on-write clones, then read-only hardlinks for
+//! immutable library outputs, then copies. All keep their modification
+//! times, which Cargo compares with each other.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -187,9 +188,12 @@ fn is_seedable_profile_dir(dir: &Path) -> bool {
         || real_dir(&dir.join(".forge-snapshots"))
 }
 
-fn acquire_auto_seed_lock(store_root: &Path, dest_canon: &Path) -> Result<store::FileLock> {
-    let lock_dir = store_root.parent().unwrap_or(store_root).join("locks");
-    store::create_private_dir_all(&lock_dir)
+// A second Cargo process could populate the destination before the first
+// finishes scanning a large target directory and publishing its profiles.
+const AUTO_SEED_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn acquire_auto_seed_lock(lock_dir: &Path, dest_canon: &Path, timeout: Duration) -> Result<store::FileLock> {
+    store::create_private_dir_all(lock_dir)
         .map_err(|e| format!("cannot create {}: {e}", lock_dir.display()))?;
     let key = crate::hash::hex_of(dest_canon.as_os_str().as_encoded_bytes());
     let lock_path = lock_dir.join(format!("worktree-seed-{}.lock", &key[..32]));
@@ -200,9 +204,12 @@ fn acquire_auto_seed_lock(store_root: &Path, dest_canon: &Path) -> Result<store:
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
-    match store::try_lock_bounded(file, Duration::from_secs(5)) {
+    match store::try_lock_bounded(file, timeout) {
         Ok(Some(guard)) => Ok(guard),
-        Ok(None) => Err("another auto-seed is in progress".into()),
+        Ok(None) => Err(format!(
+            "timed out after {timeout:?} waiting for another auto-seed of {}",
+            dest_canon.display()
+        )),
         Err(e) => Err(format!("cannot lock {}: {e}", lock_path.display())),
     }
 }
@@ -210,9 +217,8 @@ fn acquire_auto_seed_lock(store_root: &Path, dest_canon: &Path) -> Result<store:
 /// Transparently seeds absent or empty profile directories in a secondary Git
 /// worktree from the main worktree's `target/` before Cargo starts.
 ///
-/// Always fail-open and non-blocking: any detection, locking, I/O, or seeding
-/// error is ignored (and reported only under `FORGE_VERBOSE`) so the build
-/// proceeds normally.
+/// Waits only for another auto-seed of the same target, up to the timeout.
+/// Errors are reported only under `FORGE_VERBOSE` and never stop the build.
 pub(crate) fn maybe_auto_seed(
     parsed: &front::CargoArgs,
     project_dir: &Path,
@@ -244,8 +250,8 @@ pub(crate) fn maybe_auto_seed(
         &workspace_raw,
         &dest_target_raw,
         &dest_profiles,
-        store_root,
-        parsed.no_store,
+        &store::forge_home().join("locks"),
+        (!parsed.no_store).then_some(store_root),
     ) {
         Ok(Some(summary)) => {
             if auto_seed_verbose(parsed.quiet) {
@@ -266,8 +272,8 @@ fn auto_seed_profiles(
     workspace_raw: &Path,
     dest_target_raw: &Path,
     dest_profiles: &[PathBuf],
-    store_root: &Path,
-    no_store: bool,
+    lock_dir: &Path,
+    store_root: Option<&Path>,
 ) -> Result<Option<String>> {
     let workspace = workspace_raw
         .canonicalize()
@@ -303,8 +309,12 @@ fn auto_seed_profiles(
         return Ok(None);
     }
 
-    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for dest_prof in missing {
+    // With --target, Cargo compiles build scripts in the host profile but
+    // records their runs in the target profile. Keep the host in the
+    // selection even when its destination is already populated.
+    let mut source_profiles = Vec::new();
+    let mut candidates = Vec::new();
+    for dest_prof in dest_profiles {
         let Ok(rel_prof) = dest_prof.strip_prefix(dest_target_raw) else {
             continue;
         };
@@ -314,15 +324,19 @@ fn auto_seed_profiles(
             continue;
         }
         let source_prof = source_real.join(rel_prof);
-        if is_seedable_profile_dir(&source_prof) {
-            candidates.push((source_prof, dest_canon.join(rel_prof)));
+        if !is_seedable_profile_dir(&source_prof) || source_profiles.contains(&source_prof) {
+            continue;
         }
+        if missing.contains(&dest_prof) {
+            candidates.push((source_prof.clone(), dest_canon.join(rel_prof)));
+        }
+        source_profiles.push(source_prof);
     }
     if candidates.is_empty() {
         return Ok(None);
     }
 
-    let _seed_lock = acquire_auto_seed_lock(store_root, &dest_canon)?;
+    let _seed_lock = acquire_auto_seed_lock(lock_dir, &dest_canon, AUTO_SEED_LOCK_TIMEOUT)?;
     match fs::symlink_metadata(&dest_canon) {
         Ok(md) if md.is_symlink() || !md.is_dir() => return Ok(None),
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -340,7 +354,13 @@ fn auto_seed_profiles(
 
     let foreign = foreign_paths(&wt.worktree_root, &wt.main_worktree, relative, &source_target, &source_real, None);
     let cargo_home = cargo_homes();
-    let store = store::Store::new(store_root);
+    let all_units: Vec<_> = source_profiles.iter().flat_map(|profile| units(profile)).collect();
+    let mut keep_by_profile: HashMap<&Path, Vec<&Unit>> = HashMap::new();
+    for unit in select_seedable_units(&all_units, &source_real, &cargo_home, &foreign) {
+        keep_by_profile.entry(&unit.profile).or_default().push(unit);
+    }
+
+    let store = store_root.map(store::Store::new);
     let mut copy_state = CopyState::new(store::link_mode());
     let mut total_units = 0usize;
     let mut kept_units = 0usize;
@@ -349,9 +369,8 @@ fn auto_seed_profiles(
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
 
     for (idx, (source_prof, dest_prof)) in candidates.iter().enumerate() {
-        let profile_units = units(source_prof);
-        let keep = select_seedable_units(&profile_units, &source_real, &cargo_home, &foreign);
-        let may_have_snapshots = !no_store && real_dir(&source_prof.join(".forge-snapshots"));
+        let keep = keep_by_profile.remove(source_prof.as_path()).unwrap_or_default();
+        let may_have_snapshots = store.is_some() && real_dir(&source_prof.join(".forge-snapshots"));
         if keep.is_empty() && !may_have_snapshots {
             continue;
         }
@@ -375,11 +394,9 @@ fn auto_seed_profiles(
                 }
                 unit.rewrite_profile(&source_real, source_prof, &staging_prof, &foreign, &dest_canon)?;
             }
-            let snaps = if no_store {
-                0
-            } else {
-                crate::wrapper::snapshot::seed(&store, source_prof, &staging_prof)
-            };
+            let snaps = store.as_ref().map_or(0, |store| {
+                crate::wrapper::snapshot::seed(store, source_prof, &staging_prof)
+            });
             if keep.is_empty() && snaps == 0 {
                 return Ok((0, false));
             }
@@ -391,7 +408,7 @@ fn auto_seed_profiles(
 
         match stage_res {
             Ok((snaps, true)) => {
-                total_units += profile_units.len();
+                total_units += all_units.iter().filter(|unit| unit.profile == *source_prof).count();
                 kept_units += keep.len();
                 total_snapshots += snaps;
                 seeded_any = true;
@@ -1915,22 +1932,37 @@ mod tests {
     }
 
     #[test]
+    fn auto_seed_lock_timeout_identifies_the_busy_target() {
+        let root = store::test_dir("seed-lock");
+        let locks = root.join("locks");
+        let target = root.join("target");
+        let guard = acquire_auto_seed_lock(&locks, &target, Duration::ZERO).unwrap();
+        let err = acquire_auto_seed_lock(&locks, &target, Duration::from_millis(1)).unwrap_err();
+        assert!(err.contains("timed out after 1ms"), "{err}");
+        assert!(err.contains(&target.display().to_string()), "{err}");
+        drop(guard);
+        assert!(acquire_auto_seed_lock(&locks, &target, Duration::ZERO).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn auto_seed_profiles_seeds_empty_skips_populated_and_protects_shared_target() {
         let root = store::test_dir("seed-auto-unit").canonicalize().unwrap();
         let main = root.join("main");
         let wt = root.join("two");
         let store_root = root.join("forge-home/store");
+        let lock_dir = root.join("forge-home/locks");
         fs::create_dir_all(&main).unwrap();
         fs::create_dir_all(&wt).unwrap();
         let sec = SecondaryWorktree { worktree_root: wt.clone(), main_worktree: main.clone() };
+        let seed = |target: &Path, profile: &str| {
+            auto_seed_profiles(&sec, &wt, target, &[target.join(profile)], &lock_dir, Some(&store_root)).unwrap()
+        };
 
         // Missing main/target -> Ok(None), does not create wt/target.
         let dest_target = wt.join("target");
         let dest_debug = dest_target.join("debug");
-        assert_eq!(
-            auto_seed_profiles(&sec, &wt, &dest_target, std::slice::from_ref(&dest_debug), &store_root, false).unwrap(),
-            None
-        );
+        assert_eq!(seed(&dest_target, "debug"), None);
         assert!(!dest_target.exists());
 
         // Populate main/target/debug with a pinned unit whose source lives in our cargo home.
@@ -1946,27 +1978,17 @@ mod tests {
         );
 
         // Self-seed protection when dest_target == main/target.
-        let main_target = main.join("target");
-        let main_release = main_target.join("release");
-        assert_eq!(
-            auto_seed_profiles(&sec, &wt, &main_target, &[main_release], &store_root, false).unwrap(),
-            None
-        );
+        assert_eq!(seed(&main.join("target"), "release"), None);
 
         // Empty pre-existing `wt/target/debug` triggers auto-seed.
         fs::create_dir_all(&dest_debug).unwrap();
-        let seeded = auto_seed_profiles(&sec, &wt, &dest_target, std::slice::from_ref(&dest_debug), &store_root, false)
-            .unwrap()
-            .expect("expected auto-seed to run on empty profile dir");
+        let seeded = seed(&dest_target, "debug").expect("expected auto-seed to run on empty profile dir");
         assert!(seeded.contains("seeded 1 of 1 units"), "{seeded}");
         assert!(dest_debug.join(front::SEEDED_MARKER).is_file());
         assert!(dest_target.join("CACHEDIR.TAG").is_file());
 
         // Already populated `wt/target/debug` is skipped cleanly.
-        assert_eq!(
-            auto_seed_profiles(&sec, &wt, &dest_target, std::slice::from_ref(&dest_debug), &store_root, false).unwrap(),
-            None
-        );
+        assert_eq!(seed(&dest_target, "debug"), None);
 
         fs::remove_dir_all(root).unwrap();
     }
