@@ -179,7 +179,7 @@ fn preprocess(
     if let Some(plan) = plan {
         plan.observe(&out.stderr);
     }
-    native::key_inner(c, &out.stdout, env, true)
+    native::key_inner(c, &out.stdout, env, true).ok()
 }
 
 /// A Make job already holding the last available token cannot run the
