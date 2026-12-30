@@ -112,6 +112,8 @@ jobs:
       run:
         shell: bash
     env:
+      # CodeView tests inspect objects they emit, independent of the test binaries.
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
       FORGE_EXPERIMENTAL_WINDOWS: "1"
       FORGE_TEST_TRIPLE: x86_64-pc-windows-gnu
       FORGE_TEST_CC: gcc

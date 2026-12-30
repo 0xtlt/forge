@@ -34,9 +34,9 @@ case "$1" in
     rest) tool rest "$rest" ;;
     crates-1) crates 1 ;;
     crates-2) crates 2 ;;
-    mac-hub) tool hub "$hub"; tool blood "$blood" ;;
-    mac-go) tool go "$go"; tool zig "$zig"; crates 1 ;;
-    mac-swift) tool swift "$swift"; tool rest "$rest"; crates 2 ;;
+    mac-hub) tool hub "$hub"; crates 1 ;;
+    mac-go) tool go "$go"; tool blood "$blood"; crates 2 ;;
+    mac-swift) tool swift "$swift"; tool zig "$zig"; tool rest "$rest" ;;
     *) echo "Unknown shard $1" >&2; exit 2 ;;
 esac
 exit "$failed"

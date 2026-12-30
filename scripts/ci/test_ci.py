@@ -34,6 +34,32 @@ class WorkflowTests(unittest.TestCase):
             if "strategy" in job:
                 self.assertIs(job["strategy"]["fail-fast"], False)
 
+    def test_build_steps_share_the_test_profile(self):
+        key = "CARGO_PROFILE_TEST_DEBUG"
+        for job in (self.platform["build-tests"], self.jobs["windows-jobs"]):
+            self.assertEqual(job["env"][key], "line-tables-only")
+            for step in job["steps"]:
+                self.assertNotIn(key, step.get("env", {}))
+
+    def test_macos_workers_cover_each_shard_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            check = Path(temp) / "scripts/ci/check.sh"
+            check.parent.mkdir(parents=True)
+            check.write_text('#!/bin/sh\necho "$@"\n')
+            check.chmod(0o755)
+
+            def commands(worker):
+                return subprocess.check_output([HERE / "shard.sh", worker], cwd=temp, text=True).splitlines()
+
+            mac = {worker: commands(worker) for worker in ("mac-hub", "mac-go", "mac-swift")}
+            shards = ["hub", "go", "swift", "blood", "zig", "rest", "crates-1", "crates-2"]
+            self.assertCountEqual([cmd for group in mac.values() for cmd in group],
+                                  [cmd for shard in shards for cmd in commands(shard)])
+            blood = next(step for step in self.platform["test-tool"]["steps"]
+                         if "CI_FORGE_BLOOD_BIN=" in step.get("run", ""))
+            worker = next(name for name, group in mac.items() if any(cmd.startswith("blood ") for cmd in group))
+            self.assertEqual(blood["if"], f"matrix.shard == '{worker}'")
+
     def test_docs_filter_requires_complete_non_code_changes(self):
         step = self.jobs["changes"]["steps"][0]["run"]
         script = 'gh() { echo "$FILES"; }\n' + step
