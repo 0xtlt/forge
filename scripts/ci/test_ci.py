@@ -7,21 +7,152 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
-from scripts.ci import rustc_tests
+from scripts.ci import classify_changes as changes, rustc_tests
 from scripts.ci.summary import render
 
 
 HERE = Path(__file__).resolve().parent
 
 
+class ChangeTests(unittest.TestCase):
+    def scope(self, *paths):
+        return changes.classify([dict(filename=path) for path in paths], set(paths))
+
+    def test_docs_allowlist(self):
+        self.assertEqual(self.scope(
+            "README.md", "LICENSE", "LICENSE-MIT", "NOTICE-foo-2", "docs/page.md",
+            "docs/topic/a.svg", "docs/screen.png", "assets/brand/a.png", "assets/brand/icon.svg",
+            ".github/ISSUE_TEMPLATE/bug.md", ".github/PULL_REQUEST_TEMPLATE/fix.md",
+        ), "docs_only")
+        for path in ("LICENSE-fixture.rs", "docs/test.sh", "docs/diagram.svg.txt",
+                     "README.md\n", "assets/brand/script.js", ".github/other/file.md"):
+            with self.subTest(path=path):
+                self.assertEqual(self.scope("README.md", path), "full")
+
+    def test_single_crate_with_or_without_docs(self):
+        for crate, expected in [
+            ("forge-tool", "forge-tool"), ("forge-cc-native", "crates_only"),
+            ("forge-std-json", "crates_only"), ("forge-allocator", "crates_only"),
+            ("forge-x86_64", "full"), ("forge-aarch64", "full"), ("forge-wasm", "full"),
+            ("forge-std", "full"), ("forge-allocator-abi", "full"),
+        ]:
+            with self.subTest(crate=crate):
+                src = f"crates/{crate}/src/lib.rs"
+                self.assertEqual(self.scope(src), expected)
+                self.assertEqual(self.scope("README.md", src, f"crates/{crate}/tests/a.rs"), expected)
+
+    def test_unknown_mixed_and_build_inputs_require_full_coverage(self):
+        for path in (
+            "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml",
+            ".github/workflows/ci.yml", "scripts/ci/shard.sh", "tests/run_wasm.sh",
+            "crates/forge-tool/Cargo.toml", "crates/forge-tool/build.rs",
+            "crates/forge-tool/.cargo/config.toml", "crates/forge-toolbox/src/main.rs",
+            "crates/forge-tool/../forge/src/lib.rs", "crates/forge-tool/",
+            *(f"crates/{name}/src/lib.rs" for name in (
+                "forge", "forge-ir", "forge-opt", "forge-codegen", "forge-llvm-ir",
+                "forge-object", "forge-lto", "rustc_codegen_forge", "forge-iface", "new",
+            )),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.scope(path), "full")
+                self.assertEqual(self.scope("crates/forge-tool/src/main.rs", path), "full")
+        self.assertEqual(self.scope("crates/forge-allocator/src/lib.rs", "crates/forge-std-json/src/lib.rs"), "full")
+        self.assertEqual(self.scope("crates/forge-tool/tests/a.rs", "crates/forge-cc-native/src/main.rs"), "full")
+
+    def test_both_sides_of_renames(self):
+        tool = "crates/forge-tool/src/a.rs"
+        for old, new, expected in [
+            ("docs/old.md", "docs/new.md", "docs_only"),
+            (tool, "crates/forge-tool/src/b.rs", "forge-tool"),
+            ("crates/forge-ir/src/lib.rs", tool, "full"),
+            ("crates/forge-allocator/src/lib.rs", "crates/forge-std-json/src/lib.rs", "full"),
+            ("src/lib.rs", "docs/page.md", "full"), (tool, "docs/page.md", "full"),
+            ("docs/page.md", tool, "full"), ("Cargo.toml", "README.md", "full"),
+        ]:
+            with self.subTest(old=old, new=new):
+                file = dict(filename=new, previous_filename=old, status="renamed")
+                self.assertEqual(changes.classify([file], {old, new}), expected)
+        self.assertEqual(changes.classify([dict(filename=tool, status="renamed")], {tool}), "full")
+
+    def test_scoped_packages_have_no_workspace_consumers(self):
+        # Check the real graph on every PR, even ones that already run full CI.
+        leaves = changes.isolated_crates()
+        self.assertLessEqual(changes.SCOPED_CRATES, leaves)
+        self.assertTrue(leaves.isdisjoint({"forge-std", "forge-x86_64", "forge-aarch64", "forge-wasm"}))
+        with patch.object(changes, "isolated_crates", return_value=set()):
+            for crate in changes.SCOPED_CRATES:
+                self.assertEqual(self.scope(f"crates/{crate}/src/lib.rs"), "full")
+
+    def test_target_specific_aliased_and_optional_edges_block_skips(self):
+        root = HERE.parents[1]
+        packages = [
+            dict(name=name, id=name, dependencies=[], manifest_path=str(root / "crates" / name / "Cargo.toml"))
+            for name in ("forge", "forge-tool", "forge-allocator", "forge-std-json")
+        ]
+        packages[0]["dependencies"] = [
+            dict(name="forge-tool", kind="dev", rename="cli"),
+            dict(name="forge-allocator", kind=None, optional=True),
+            dict(name="forge-std-json", kind="build", target="cfg(windows)"),
+        ]
+        data = dict(workspace_root=str(root), packages=packages, workspace_members=[p["id"] for p in packages])
+        with patch("subprocess.check_output", return_value=json.dumps(data)):
+            self.assertEqual(changes.isolated_crates(), {"forge"})
+
+    def test_forced_runs_and_unusable_counts_do_not_query_the_api(self):
+        with patch("subprocess.check_output") as query:
+            for event in ("push", "merge_group", "workflow_dispatch", "other"):
+                self.assertEqual(changes.detect(event, {}), "full")
+            for count in (None, 0, -1, "1", True, 3001):
+                self.assertEqual(changes.detect("pull_request", {"pull_request": dict(changed_files=count)}), "full")
+            for label in ("full-ci", "Full-CI"):
+                pr = dict(changed_files=1, labels=[dict(name="bug"), dict(name=label)])
+                self.assertEqual(changes.detect("pull_request", {"pull_request": pr}), "full")
+            query.assert_not_called()
+
+    @patch.dict(os.environ, GITHUB_REPOSITORY="owner/repo")
+    def test_paginated_api_must_match_the_merge_tree(self):
+        names = [f"docs/{i}.md" for i in range(3000)]
+        pages = [[dict(filename=name) for name in names[i:i + 100]] for i in range(0, len(names), 100)]
+        pr = dict(number=42, changed_files=len(names), labels=[dict(name="perf")], base=dict(sha="base"))
+        with patch("subprocess.check_output", side_effect=[json.dumps(pages), "\0".join(names + [""]).encode()]) as run:
+            self.assertEqual(changes.detect("pull_request", {"pull_request": pr}), "docs_only")
+            self.assertEqual(run.call_args_list[0].args[0], [
+                "gh", "api", "--paginate", "--slurp", "repos/owner/repo/pulls/42/files?per_page=100",
+            ])
+            self.assertEqual(run.call_args_list[1].args[0], [
+                "git", "diff", "--name-only", "--no-renames", "-z", "base", "HEAD", "--",
+            ])
+        for response, count, diff in [
+            ([], 1, b""), (pages[:1], 101, b""), (pages[:1], 99, b""),
+            ([[dict(filename="README.md")]], 1, b"Cargo.lock\0"),
+            ([[dict(filename="README.md")]], 1, b"README.md\0Cargo.lock"),
+            ([{}, [dict(filename="README.md")]], 1, b"README.md\0"),
+            ([[dict(filename="README.md")] * 2], 2, b"README.md\0"),
+        ]:
+            with self.subTest(count=count), patch("subprocess.check_output", side_effect=[json.dumps(response), diff]):
+                pr["changed_files"] = count
+                self.assertEqual(changes.detect("pull_request", {"pull_request": pr}), "full")
+
+
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
         root = HERE.parents[1] / ".github/workflows"
-        self.jobs = yaml.safe_load((root / "ci.yml").read_text())["jobs"]
+        self.workflow = yaml.safe_load((root / "ci.yml").read_text())
+        self.jobs = self.workflow["jobs"]
         self.platform = yaml.safe_load((root / "_ci-platform.yml").read_text())["jobs"]
+
+    def test_label_changes_never_enter_pr_concurrency(self):
+        triggers = self.workflow[True]  # PyYAML parses the key "on" as a boolean.
+        self.assertEqual(triggers["pull_request"], {"types": ["opened", "synchronize", "reopened"]})
+        self.assertIn("workflow_dispatch", triggers)
+        self.assertIn("merge_group", triggers)
+        self.assertEqual(triggers["push"]["branches"], ["main"])
+        self.assertIn("github.event.pull_request.number", self.workflow["concurrency"]["group"])
+        self.assertIn("github.event_name == 'pull_request'", self.workflow["concurrency"]["cancel-in-progress"])
 
     def test_required_contexts_and_independent_matrices(self):
         test = self.jobs["test"]
@@ -60,23 +191,79 @@ class WorkflowTests(unittest.TestCase):
             worker = next(name for name, group in mac.items() if any(cmd.startswith("blood ") for cmd in group))
             self.assertEqual(blood["if"], f"matrix.shard == '{worker}'")
 
-    def test_docs_filter_requires_complete_non_code_changes(self):
-        step = self.jobs["changes"]["steps"][0]["run"]
-        script = 'gh() { echo "$FILES"; }\n' + step
-        cases = [
-            ("README.md", "", "1", "false", "true"),
-            ("docs/page.md", "docs/old.md", "1", "false", "true"),
-            ("docs/page.md", "src/lib.rs", "1", "false", "false"),
-            ("LICENSE-fixture.rs", "", "1", "false", "false"),
-            ("docs/page.md", "", "2", "false", "false"),
-            ("docs/page.md", "", "1", "true", "false"),
-        ]
-        for name, old, count, full, expected in cases:
-            with self.subTest(name=name, old=old, count=count, full=full), tempfile.TemporaryDirectory() as temp:
-                files = json.dumps([[dict(filename=name, previous_filename=old or None)]])
-                env = dict(os.environ, FILES=files, COUNT=count, FULL=full, GITHUB_OUTPUT="out")
-                subprocess.run(["bash", "-e", "-c", script], cwd=temp, env=env, check=True, capture_output=True)
-                self.assertIn(f"docs_only={expected}", (Path(temp) / "out").read_text().splitlines())
+    def test_filter_step_falls_back_to_full_on_errors(self):
+        job = self.jobs["changes"]
+        checkout, step = job["steps"]
+        self.assertEqual(checkout["with"]["fetch-depth"], 2)
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        self.assertTrue(checkout["continue-on-error"] and step["continue-on-error"])
+        self.assertIn("|| 'full'", job["outputs"]["scope"])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name, script in {
+                "gh": 'echo "$FILES"; exit "$GH_EXIT"',
+                "git": r'''if [ "$2" = --quiet ]; then exit "$FILTER_CHANGED"; fi
+printf '%s\0' "$FILE"; exit "$GIT_EXIT"''',
+                "cargo": "exit 1",
+            }.items():
+                tool = root / name
+                tool.write_text("#!/bin/sh\n" + script + "\n")
+                tool.chmod(0o755)
+            pr = dict(number=1, base=dict(sha="base"), labels=[], changed_files=1)
+            (root / "event").write_text(json.dumps({"pull_request": pr}))
+            for path, gh_exit, git_exit, edited, expected in [
+                ("README.md", "0", "0", "0", "docs_only"),
+                ("README.md", "0", "0", "1", None),
+                ("README.md", "1", "0", "0", "full"),
+                ("README.md", "0", "1", "0", "full"),
+                ("crates/forge-tool/src/main.rs", "0", "0", "0", "full"),
+                ("", "0", "0", "0", "full"),
+            ]:
+                with self.subTest(path=path, gh_exit=gh_exit, git_exit=git_exit, edited=edited):
+                    out = root / "output"
+                    out.write_text("")
+                    env = dict(os.environ, PATH=f"{temp}:{os.environ['PATH']}", GH_EXIT=gh_exit, GIT_EXIT=git_exit,
+                               BASE="base", FILTER_CHANGED=edited,
+                               FILE=path, FILES=json.dumps([[dict(filename=path)]]) if path else "bad json",
+                               GITHUB_EVENT_NAME="pull_request", GITHUB_EVENT_PATH=str(root / "event"),
+                               GITHUB_REPOSITORY="owner/repo", GITHUB_OUTPUT=str(out))
+                    subprocess.run(["bash", "-e", "-c", step["run"]], cwd=HERE.parents[1],
+                                   env=env, check=True, capture_output=True)
+                    self.assertEqual(out.read_text().splitlines(), [f"scope={expected}"] if expected else [])
+
+    def test_scoped_jobs_keep_the_archive_consumers_and_mac_partitions(self):
+        self.assertNotIn("if", self.platform["clippy"])
+        self.assertNotIn("if", self.platform["build-tests"])
+        self.assertIn("inputs.scope != 'crates_only'", self.platform["test-tool"]["if"])
+        crates = self.platform["test-crates"]["if"]
+        self.assertIn("inputs.scope != 'forge-tool'", crates)
+        self.assertIn("(inputs.os != 'macos-15' || inputs.scope == 'crates_only')", crates)
+        self.assertEqual(self.platform["build-release"]["if"], "inputs.scope != 'crates_only'")
+        for job in ("test-e2e", "test-stable"):
+            self.assertIn("needs.build-release.outputs.archive == 'success'", self.platform[job]["if"])
+        suites = " ".join(self.jobs["windows-jobs"]["strategy"]["matrix"]["suite"].split())
+        self.assertIn("""'forge-tool' && '["test-tool","test-e2e","clippy"]'""", suites)
+        self.assertIn("""'crates_only' && '["test-crates","clippy"]'""", suites)
+        self.assertIn("""|| '["test-crates","test-tool","test-e2e","clippy"]'""", suites)
+
+    def test_only_docs_can_skip_an_entire_platform(self):
+        for name, dependency in (("test", "unix"), ("windows", "windows-jobs")):
+            job = self.jobs[name]
+            self.assertEqual(job["if"], "always()")
+            self.assertEqual(job["needs"], ["changes", dependency])
+            self.assertEqual(self.jobs[dependency]["if"], "needs.changes.outputs.scope != 'docs_only'")
+            step = job["steps"][0]
+            self.assertIn("needs.changes.outputs.scope == 'docs_only'", step["env"]["DOCS"])
+            for change, docs, result, ok in [
+                ("success", "false", "success", True), ("success", "true", "skipped", True),
+                ("success", "false", "skipped", False), ("success", "true", "failure", False),
+                ("failure", "true", "skipped", False), ("success", "false", "cancelled", False),
+                ("success", "false", "failure", False), ("failure", "false", "success", False),
+            ]:
+                with self.subTest(job=name, change=change, docs=docs, result=result):
+                    env = dict(os.environ, CHANGES=change, DOCS=docs, RESULT=result)
+                    rc = subprocess.run(["bash", "-e", "-c", step["run"]], env=env).returncode
+                    self.assertEqual(rc == 0, ok)
 
 
 class ReleasePartsTests(unittest.TestCase):
@@ -392,6 +579,12 @@ class ReportTests(unittest.TestCase):
         if xml is not None:
             (folder / "junit.xml").write_text(xml)
         return folder
+
+    def test_intentional_skips_need_no_report(self):
+        jobs = [dict(name="test-crates", conclusion="skipped", started_at=None, completed_at=None)]
+        self.assertIn("0 reported failures, 0 unsuccessful jobs", render(self.root, jobs))
+        jobs.append(dict(name="clippy", conclusion="failure", started_at=None, completed_at=None))
+        self.assertIn("0 reported failures, 1 unsuccessful jobs", render(self.root, jobs))
 
     def test_all_failures_across_jobs(self):
         result = self.result("tests", xml="""
