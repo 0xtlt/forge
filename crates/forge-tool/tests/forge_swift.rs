@@ -1911,27 +1911,31 @@ fn swiftpm_sees_edits_of_inline_functions_in_c() {
     let plain = "return x * 2;";
     assert!(header.contains(plain));
     let system = default_build_system(&s);
-    let build = |text: &str, twice: &str, by: &str| {
+    let build = |text: &str, twice: &str, by: &str, expect_stored: bool| {
         fs::write(include.join("cstuff.h"), text).unwrap();
         if system != "swiftbuild" {
             let _ = fs::remove_dir_all(pkg.dir.join(".build"));
         }
         let (said, _) = pkg.forge(&["--forge-mode=cache", "build", "-c", "release"]);
-        assert!(said.contains(&format!("Core: {by}")) && !said.contains("not stored"), "{said}");
+        assert!(said.contains(&format!("Core: {by}")), "{said}");
+        assert_eq!(!said.contains("not stored"), expect_stored, "{said}");
         let printed = pkg.run(system, "app").0;
         assert!(printed.contains(&format!(" {twice}\n")), "{twice}: {printed}{said}");
     };
-    build(&header, "42", "compiled by swiftc");
-    build(&header.replace(plain, "return x * 3;"), "63", "compiled by swiftc");
-    build(&header, "42", "from the store");
+    build(&header, "42", "compiled by swiftc", true);
+    build(&header.replace(plain, "return x * 3;"), "63", "compiled by swiftc", true);
+    build(&header, "42", "from the store", true);
     // With a module map of the package's own, and the function in other files.
     fs::write(include.join("module.modulemap"), "module CStuff { header \"cstuff.h\" export * }\n").unwrap();
     fs::create_dir(include.join("sub")).unwrap();
     for (rel, factor) in [("sub/deep.h", 4), ("../above.h", 6)] {
         let text = header.replace(plain, "return factor(x);").replace("#include <stdint.h>\n", &format!("#include <stdint.h>\n#include \"{rel}\"\n"));
+        // Without explicit Clang modules (native SwiftPM), headers outside the
+        // target include root are conservatively kept out of the store.
+        let stored = system == "swiftbuild" || !rel.starts_with("..");
         for factor in [factor, factor + 1] {
             fs::write(include.join(rel), format!("static inline int factor(int x) {{ return x * {factor}; }}\n")).unwrap();
-            build(&text, &(21 * factor).to_string(), "compiled by swiftc");
+            build(&text, &(21 * factor).to_string(), "compiled by swiftc", stored);
         }
     }
 }

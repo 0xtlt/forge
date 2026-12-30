@@ -574,8 +574,13 @@ mod tests {
         for (name, text) in [("a.h", "one"), ("a.h", "two!"), ("sub/b.h", "")] {
             fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
             fs::write(dir.join(name), text).unwrap();
-            let now = digest();
-            assert_eq!(now, digest());
+            let mut now = digest();
+            let again = digest();
+            if now != again {
+                // A file can cross the settled-stamp boundary between two walks.
+                now = again;
+                assert_eq!(now, digest());
+            }
             assert!(!seen.contains(&now), "{name}: {text}");
             seen.push(now);
         }
