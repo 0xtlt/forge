@@ -2356,7 +2356,77 @@ fn strict_known_nonzero(f: &Function, decls: &ModuleDecls, v: Value, depth: u32)
 /// `HashMap::contains_key`, etc.) to constant `1`, allocating fresh `ValueList`s
 /// (never mutating shared pooled lists in place) and inserting constants at
 /// `f.end_insert_pos(pred)` to preserve `Invoke` adjacency.
+///
+/// Most functions have no such argument, and [`tested_param_gets_nonzero`]
+/// says so without classifying every use of every parameter.
 fn canonicalize_zero_only_params(f: &mut Function, cx: &PassCtx) -> bool {
+    tested_param_gets_nonzero(f, cx) && canonicalize_zero_only_params_in(f, cx)
+}
+
+/// Whether an edge passes a value known to be nonzero, other than the
+/// constant 1, to an integer block parameter that a condition tests against
+/// zero. [`canonicalize_zero_only_params_in`] rewrites nothing but such an
+/// argument, and changes the function in no other way, so without one it
+/// leaves the function as it is. Asking once, before its first rewrite, is
+/// enough: until then the function is the one looked at here
+/// (`wave34_zero_only_params_filter.lean`: `skip_exact`, on a model of the
+/// two; that they are what the model says is tested, not proved).
+fn tested_param_gets_nonzero(f: &Function, cx: &PassCtx) -> bool {
+    let entry = f.entry_block();
+    // The parameters tested, a superset of the ones the rewrite takes: their
+    // other uses do not count here.
+    let mut tested: SmallVec<[Value; 8]> = SmallVec::new();
+    let mut note = |v: Value| {
+        let v = f.resolve(v);
+        if let ValueDef::Param(b, _) = f.values[v.index()].def
+            && Some(b) != entry
+            && f.value_type(v).is_int()
+            && tested.last() != Some(&v)
+        {
+            tested.push(v);
+        }
+    };
+    for (_, i) in f.layout_insts() {
+        match *f.inst(i) {
+            InstData::Brif { cond, .. } | InstData::Select { cond, .. } => note(cond),
+            InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [x, y] } => {
+                if iconst_of(f, y).is_some_and(|(_, k)| k == 0) {
+                    note(x);
+                } else if iconst_of(f, x).is_some_and(|(_, k)| k == 0) {
+                    note(y);
+                }
+            }
+            _ => {}
+        }
+    }
+    if tested.is_empty() {
+        return false;
+    }
+    tested.sort_unstable_by_key(|v| v.index());
+    let mut found = false;
+    for &b in &f.layout {
+        let Some(t) = f.terminator(b) else { continue };
+        f.for_each_dest(t, |bc| {
+            if found {
+                return;
+            }
+            for (&p, &a) in f.block_params(bc.block).iter().zip(f.list(bc.args)) {
+                if tested.binary_search_by_key(&p.index(), |v| v.index()).is_ok() {
+                    let a = f.resolve(a);
+                    found |= !iconst_of(f, a).is_some_and(|(_, k)| k == 0 || k == 1) && strict_known_nonzero(f, cx.decls, a, 0);
+                }
+            }
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// [`canonicalize_zero_only_params`], whether or not there is anything to
+/// rewrite.
+fn canonicalize_zero_only_params_in(f: &mut Function, cx: &PassCtx) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     let nvals = f.values.len();
     let mut is_cand = vec![false; nvals];
@@ -4121,5 +4191,107 @@ block3(p: i64):
             assert!(!canonicalize_zero_only_params(mn.bodies[idn.index()].as_mut().unwrap(), &cxn), "{name} must not canonicalize");
         }
         verify_module(&mn).unwrap();
+    }
+
+    /// Asking [`tested_param_gets_nonzero`] first changes nothing: on random
+    /// bodies whose block parameters are tested, passed on and compared in
+    /// every way the rewrite tells apart, a no means the rewrite does nothing.
+    #[test]
+    fn zero_only_params_check_changes_nothing_on_random_bodies() {
+        use std::fmt::Write;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut skipped, mut rewritten, mut kept) = (0, 0, 0);
+        for _ in 0..4000 {
+            let blocks = 2 + next(4);
+            let params: Vec<usize> = (0..blocks).map(|b| if b == 0 { 0 } else { next(3) }).collect();
+            // One value kind for the arguments of most edges, so that some bodies have no nonzero one.
+            let plain = next(2) == 0;
+            let mut body = String::new();
+            for (b, &count) in params.iter().enumerate().skip(1) {
+                let list: Vec<String> = (0..count).map(|k| format!("p{b}x{k}: i64")).collect();
+                writeln!(body, "block{b}{}:", if list.is_empty() { String::new() } else { format!("({})", list.join(", ")) }).unwrap();
+                // What this block does with its parameters.
+                for k in 0..count {
+                    for u in 0..1 + next(2) {
+                        let (p, r) = (format!("p{b}x{k}"), format!("u{b}x{k}x{u}"));
+                        match next(12) {
+                            0 | 1 => writeln!(body, "  {r} = icmp eq {p}, zero"),
+                            2 | 3 => writeln!(body, "  {r} = icmp ne zero, {p}"),
+                            4 | 5 => writeln!(body, "  {r} = select {p}, a, five"),
+                            6 => writeln!(body, "  {r} = select a, {p}, five"),
+                            7 => writeln!(body, "  {r} = icmp eq {p}, five"),
+                            8 => writeln!(body, "  {r} = icmp eq {p}, {p}"),
+                            9 => writeln!(body, "  {r} = icmp ult {p}, zero"),
+                            _ => Ok(()),
+                        }
+                        .unwrap();
+                    }
+                }
+                body.push_str("@\n");
+            }
+            // The terminators, `block0`'s first.
+            let mut text = String::from("@\n") + &body;
+            for b in 0..blocks {
+                let edge = |next: &mut dyn FnMut(usize) -> usize| {
+                    let to = 1 + next(blocks - 1);
+                    let args: Vec<String> = (0..params[to])
+                        .map(|_| match next(if plain { 5 } else { 12 }) {
+                            0 => "zero".into(),
+                            1 => "one".into(),
+                            2 => "a".into(),
+                            3 | 4 if b > 0 && params[b] > 0 => format!("p{b}x{}", next(params[b])),
+                            3 => "off".into(),
+                            4 => "mix".into(),
+                            5 => "five".into(),
+                            6 => "slot".into(),
+                            7 => "both".into(),
+                            8 => "or".into(),
+                            _ => "nn".into(),
+                        })
+                        .collect();
+                    if args.is_empty() { format!("block{to}") } else { format!("block{to}({})", args.join(", ")) }
+                };
+                let end = match next(8) {
+                    0 if b > 0 => "  return a".into(),
+                    0 | 1 => format!("  jump {}", edge(&mut next)),
+                    2 | 3 => format!("  switch a, {} [1: {}, 7: {}]", edge(&mut next), edge(&mut next), edge(&mut next)),
+                    _ => {
+                        let c = if b > 0 && params[b] > 0 && next(2) == 0 { format!("p{b}x{}", next(params[b])) } else { "a".into() };
+                        format!("  brif {c}, {}, {}", edge(&mut next), edge(&mut next))
+                    }
+                };
+                text = text.replacen('@', &end, 1);
+            }
+            let src = format!(
+                "func @f(i64, i64) -> i64 export {{\n  ss0 = slot 16 align 8\nblock0(a: i64, b: i64):\n  zero = iconst.i64 0\n  \
+                 one = iconst.i64 1\n  five = iconst.i64 5\n  nn = nonnull.i64 b\n  slot = stack_addr ss0\n  off = stack_addr ss0 + 8\n  \
+                 both = select a, nn, five\n  mix = select a, nn, zero\n  or = bor b, five\n{text}}}\n"
+            );
+            let m = parse_module(&src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+            verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            let id = m.decls.func_by_name("f").unwrap();
+            let (mut with, mut without) = (m.clone(), m.clone());
+            let (with, without) = (with.bodies[id.index()].as_mut().unwrap(), without.bodies[id.index()].as_mut().unwrap());
+            let wanted = tested_param_gets_nonzero(with, &cx);
+            let changed = canonicalize_zero_only_params(with, &cx);
+            assert_eq!(changed, canonicalize_zero_only_params_in(without, &cx), "{src}");
+            assert_eq!(format!("{with:?}"), format!("{without:?}"), "{src}");
+            if !changed {
+                assert_eq!(format!("{with:?}"), format!("{:?}", m.bodies[id.index()].as_ref().unwrap()), "{src}");
+            }
+            match (wanted, changed) {
+                (false, _) => skipped += 1,
+                (true, true) => rewritten += 1,
+                (true, false) => kept += 1,
+            }
+        }
+        assert!(skipped > 400 && rewritten > 400 && kept > 400, "{skipped} skipped, {rewritten} rewritten, {kept} kept");
     }
 }
