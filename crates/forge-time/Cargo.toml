@@ -1,0 +1,13 @@
+[package]
+name = "forge-time"
+version.workspace = true
+edition = "2021"
+rust-version = "1.85"
+license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
+keywords = ["time", "date", "rfc3339", "timestamp"]
+categories = ["date-and-time"]
+description = "Unix timestamps, civil dates and allocation-free RFC 3339 for Forge and Cargo"
+
+[dependencies]

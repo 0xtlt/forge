@@ -67,7 +67,7 @@ pub(crate) fn wait_for_frontend() {
 /// (another allocator, or a `mallctl` the dynamic linker does not see, as on
 /// Linux) nothing happens.
 #[cfg(target_vendor = "apple")]
-fn release_free_pages() {
+pub(crate) fn release_free_pages() {
     use std::ffi::{c_char, c_int, c_void};
     use std::ptr::null_mut;
     type Mallctl = unsafe extern "C" fn(*const c_char, *mut c_void, *mut usize, *mut c_void, usize) -> c_int;
@@ -95,8 +95,20 @@ fn release_free_pages() {
     }
 }
 
-#[cfg(not(target_vendor = "apple"))]
-fn release_free_pages() {}
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn release_free_pages() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> core::ffi::c_int;
+    }
+    // SAFETY: glibc `malloc_trim(0)` releases free top-of-heap pages back to
+    // the kernel and is safe to call from any thread.
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu"))))]
+pub(crate) fn release_free_pages() {}
 
 #[test]
 fn waiting_for_the_frontend_ends() {

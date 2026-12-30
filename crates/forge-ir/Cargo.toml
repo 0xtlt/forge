@@ -4,6 +4,8 @@ description = "Forge IR: compact SSA intermediate representation with block para
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
 
 [dependencies]
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }

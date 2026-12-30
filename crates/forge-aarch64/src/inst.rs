@@ -534,6 +534,14 @@ pub enum VecOp3 {
     Tbl,
     Sqdmulh,
     Sqrdmulh,
+    /// `saddw`: the lanes of `size` in the low half of `rm`, sign-extended to
+    /// twice the width, added to those of `rn`.
+    Saddw,
+    /// `saddw2`: the same from the high half of `rm`.
+    Saddw2,
+    /// `uaddw` and `uaddw2`: the same with zero extension.
+    Uaddw,
+    Uaddw2,
 }
 
 /// NEON two-register (misc) ops on full 128-bit vectors.
@@ -556,6 +564,11 @@ pub enum VecOp2 {
     Uaddlp,
     /// `saddlp`: the same with sign extension.
     Saddlp,
+    /// `sxtl` (`sshll #0`): the lanes of `size` in the low half, sign-extended
+    /// to twice the width.
+    Sxtl,
+    /// `sxtl2`: the same from the high half.
+    Sxtl2,
     /// `xtn`: the low half of every lane (lanes of `size` out, in the low
     /// 64 bits of the result; the high 64 bits are zero).
     Xtn,
@@ -689,6 +702,8 @@ pub enum VecShiftOp {
     Shl,
     Ushr,
     Sshr,
+    /// Truncate shifted lanes into the low 64 bits, clearing the high half.
+    Shrn,
     /// Round and narrow into the low 64 bits, clearing the high half.
     /// `size` denotes the narrow lane size.
     Rshrn,
@@ -727,6 +742,13 @@ pub fn raw_reads_low64(enc: u32) -> bool {
     let three_same = enc & 0xDF20_0400 == 0x0E20_0400;
     let two_misc = enc & 0xDF3E_0C00 == 0x0E20_0800 && !matches!((enc >> 12) & 0x1F, 0b10010 | 0b10100 | 0b10110);
     three_same || two_misc
+}
+
+/// The registers the kernel reads for a system call with `n` arguments
+/// ([`MInst::Raw`] with [`crate::SVC`], whose `regs` are unused): the number
+/// in `x8`, and the arguments from `x0` on.
+fn svc_uses(n: u8) -> impl Iterator<Item = forge_codegen::PReg> {
+    (0..n).chain([8]).map(crate::regs::x)
 }
 
 /// Number of registers [`MInst::VecLdSt`] loads or stores.
@@ -769,6 +791,8 @@ pub enum MInst {
     /// ccmp / ccmn rn, #imm5, #nzcv, cond (`neg`: `ccmn`)
     CCmpImm { sz: Size, rn: Reg, imm: u8, nzcv: u8, cond: Cond, neg: bool },
     Load { op: LoadOp, rd: Reg, mem: AMode },
+    /// PRFM or PRFUM. The Rt field selects a cache policy.
+    Prefetch { hint: u8, mem: AMode },
     Store { op: StoreOp, rt: Reg, mem: AMode },
     /// ldp (ldpsw for S32): rd1 = [mem], rd2 = [mem + size]
     /// (two loads if the offset does not fit).
@@ -934,7 +958,7 @@ pub enum MInst {
     /// (a block holding the result moves) or unwinds to the landing pad
     /// `pad`. Emitted as a jump to `normal`; records the call site.
     /// `noreturn`: the call never returns (the normal edge is dead).
-    Invoke { normal: u32, pad: u32, catch: bool, noreturn: bool },
+    Invoke { normal: u32, pad: u32, action: u32, noreturn: bool },
     CondBr { kind: CondBrKind, taken: u32, not_taken: u32 },
     /// Three-way branch on unsigned compare flags: `eq` if equal, `lt` if
     /// lower (`lo`), `gt` if higher (`hi`).
@@ -958,7 +982,11 @@ impl MInst {
     /// physical registers the allocator does not manage. For moves the
     /// destination comes first.
     #[inline]
-    pub fn visit_operands(&mut self, infos: &[CallInfo], f: &mut impl FnMut(&mut Reg, OperandKind)) {
+    pub fn visit_operands(
+        &mut self,
+        infos: &[CallInfo],
+        f: &mut impl FnMut(&mut Reg, OperandKind),
+    ) {
         use OperandKind::*;
         #[inline(always)]
         fn amode_mut(m: &mut AMode, v: &mut impl FnMut(&mut Reg, OperandKind)) {
@@ -1067,6 +1095,12 @@ impl MInst {
                 v(rn, Use);
                 if let Some(rm) = rm { v(rm, Use); }
             }
+            MInst::Raw { enc: crate::SVC, n, .. } => {
+                for p in svc_uses(*n) {
+                    v(&mut Reg::preg(p), Use);
+                }
+                v(&mut Reg::preg(crate::regs::x(0)), Def)
+            }
             MInst::Raw { regs, n, ndef, tied, .. } => {
                 let (n, ndef) = (*n as usize + usize::from(*tied != 0), *ndef as usize);
                 for (i, r) in regs.iter_mut().enumerate().take(n) {
@@ -1124,6 +1158,7 @@ impl MInst {
                 v(rm, Use)
             }
             MInst::CCmpImm { rn, .. } => v(rn, Use),
+            MInst::Prefetch { mem, .. } => amode(mem, &mut v),
             MInst::Load { rd, mem, .. } => {
                 v(rd, Def);
                 amode(mem, &mut v)
@@ -1318,6 +1353,12 @@ impl MInst {
                 v(rn, Use);
                 if let Some(rm) = rm { v(rm, Use); }
             }
+            MInst::Raw { enc: crate::SVC, n, .. } => {
+                for p in svc_uses(n) {
+                    v(Reg::preg(p), Use);
+                }
+                v(Reg::preg(crate::regs::x(0)), Def)
+            }
             MInst::Raw { regs, n, ndef, tied, .. } => {
                 let (n, ndef) = (n as usize + usize::from(tied != 0), ndef as usize);
                 for (i, &r) in regs.iter().enumerate().take(n) {
@@ -1374,6 +1415,7 @@ impl MInst {
                 v(rm, Use)
             }
             MInst::CCmpImm { rn, .. } => v(rn, Use),
+            MInst::Prefetch { mem, .. } => amode_ref(mem, &mut v),
             MInst::Load { rd, mem, .. } => {
                 v(rd, Def);
                 amode_ref(mem, &mut v)
@@ -1485,6 +1527,8 @@ impl MInst {
             MInst::Call { info, .. } | MInst::CallInd { info, .. } | MInst::TlsAddr { info, .. } => {
                 Some(infos[*info as usize].clobbers)
             }
+            // SVE Z registers overlap the entire SIMD register file.
+            MInst::Raw { enc: crate::SVC, .. } => Some((0..32).fold(PRegSet::EMPTY, |s, i| s.with(crate::regs::v(i)))),
             _ => None,
         }
     }

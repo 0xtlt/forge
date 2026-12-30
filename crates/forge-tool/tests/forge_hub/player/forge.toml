@@ -1,0 +1,38 @@
+[hub]
+schema = 1
+package = "demo"
+major = 1
+default = "player"
+minimum_os = "14.0"
+cpu = "baseline"
+
+[profile.dev]
+lto = "off"
+
+[profile.release]
+lto = "auto"
+
+[modules.dsp]
+lang = "zig"
+root = "dsp/main.zig"
+exports = ["fn gain(x: u32) -> u32"]
+
+[modules.util]
+lang = "c"
+sources = ["util/bias.c"]
+exports = ["fn bias(x: u32) -> u32"]
+
+[modules.core]
+lang = "rust"
+root = "core/core.rs"
+deps = ["dsp", "util"]
+exports = ["fn score(x: u32) -> u32"]
+
+[modules.app]
+lang = "swift"
+sources = ["app/main.swift"]
+deps = ["dsp", "core"]
+
+[targets.player]
+kind = "bin"
+entry = "app"

@@ -559,9 +559,9 @@ fn dedup_types(sections: &mut [(u8, Vec<u8>)], bodies: &mut Option<Vec<Vec<u8>>>
         None => None,
     };
     let new_bodies = match bodies.as_ref() {
-        Some(bs) => {
-            let mut nb = Vec::with_capacity(bs.len());
-            for b in bs {
+        Some(bodies) => {
+            let mut nb = Vec::with_capacity(bodies.len());
+            for b in bodies {
                 nb.push(rewrite_body(b, Some(&type_map), None)?);
             }
             Some(nb)

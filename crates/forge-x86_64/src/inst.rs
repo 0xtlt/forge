@@ -786,11 +786,11 @@ pub struct CallInfo {
     /// Call returns a `v256` or `v512` value in `ymm`/`zmm`, so upper vector
     /// state is dirty immediately after the call returns.
     pub returns_ymm: bool,
-    /// A hot direct call (or tail call) of a likely-dynamic external C/FFI
+    /// A direct call (or tail call) of a likely-dynamic external C/FFI
     /// function or libc memory routine on ELF: through its GOT entry
     /// (`call [rip + f@GOTPCREL]`, 6 bytes, `R_X86_64_GOTPCRELX`) to skip the
     /// PLT stub. Locally-bound Rust/runtime symbols, compiler-builtins
-    /// libcalls, cold calls, and size-optimized builds stay 5-byte `call rel32`
+    /// libcalls, lazy cold calls and size-optimized builds stay 5-byte `call rel32`
     /// (`R_X86_64_PLT32`) to avoid 6-byte `addr32 call` bloat after linker
     /// relaxation.
     pub got: bool,
@@ -867,12 +867,16 @@ pub enum MInst {
     ImulMemImm { sz: Sz, rd: Reg, mem: AMode, imm: i32 },
     Cmp { sz: Sz, rn: Reg, rm: Reg },
     CmpImm { sz: Sz, rn: Reg, imm: i32 },
+    /// Full-width integer comparison with a RIP-relative literal.
+    CmpPool64 { rn: Reg, bits: u64 },
     /// cmp [mem], imm
     CmpMemImm { sz: Sz, mem: AMode, imm: i32 },
     /// cmp rn, [mem]
     CmpMem { sz: Sz, rn: Reg, mem: AMode },
     /// Reverse memory compare (`cmp [mem], rm` = `0x39 /r`, computes `[mem] - rm`).
     CmpMemRev { sz: Sz, mem: AMode, rm: Reg },
+    /// cmp [mem], rm
+    CmpMemReg { sz: Sz, mem: AMode, rm: Reg },
     Test { sz: Sz, rn: Reg, rm: Reg },
     /// test [mem], rn
     TestMem { sz: Sz, rn: Reg, mem: AMode },
@@ -1067,6 +1071,9 @@ pub enum MInst {
     /// `to_vec` is `vpmovm2{b,w,d,q}`, or `vpternlog{d,q}` with `{k1}{z}`
     /// and `$0xff` when the function has no AVX512BW/DQ. 512-bit.
     EvexCmpVec { cmp: &'static EvexOp, to_vec: &'static EvexOp, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// `vpcmpeq k1, rn, [rip + literal]` then `kmov{kw} rd, k1`.
+    /// `idx` identifies a 512-bit literal in `LowerCtx::consts512`.
+    EvexEqPool { op: &'static EvexOp, kw: KWidth, rd: Reg, rn: Reg, idx: u32 },
     /// An `EVEX` instruction that writes the opmask scratch `k1` (a compare
     /// `op k1, rn, rm, imm`, or `vpmov{b,w,d,q}2m k1, rn` which ignores
     /// `rm`) at vector length `ll`, then `kmov{kw} rd, k1`: the lane mask
@@ -1228,7 +1235,7 @@ pub enum MInst {
     /// (a block holding the result moves) or unwinds to the landing pad
     /// `pad`. Emitted as a jump to `normal`; records the call site.
     /// `noreturn`: the call never returns (the normal edge is dead).
-    Invoke { normal: u32, pad: u32, catch: bool, noreturn: bool },
+    Invoke { normal: u32, pad: u32, action: u32, noreturn: bool },
     CondBr { cc: Cc, taken: u32, not_taken: u32 },
     /// Three-way branch on unsigned compare flags: `eq` if equal, `lt` if
     /// below, `gt` if above.
@@ -1398,6 +1405,7 @@ impl MInst {
             | MInst::VAluPoolV { rd, rn, .. }
             | MInst::VexAluPool256 { rd, rn, .. }
             | MInst::VPsadbwZero { rd, rn, .. }
+            | MInst::EvexEqPool { rd, rn, .. }
             | MInst::VUn { rd, rn, .. }
             | MInst::VUnImm { rd, rn, .. }
             | MInst::VShiftImm { rd, rn, .. }
@@ -1465,13 +1473,14 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use)
             }
-            MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } | MInst::BtImm { rn, .. } => v(rn, Use),
+            MInst::CmpImm { rn, .. } | MInst::CmpPool64 { rn, .. } | MInst::TestImm { rn, .. } | MInst::BtImm { rn, .. } => v(rn, Use),
             MInst::AluMemImm { mem, .. } | MInst::BitMemImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
             MInst::AluMemReg { rs, mem, .. } => {
                 v(rs, Use);
                 amode(mem, &mut v);
             }
-            MInst::CmpMem { rn, mem, .. } | MInst::CmpMemRev { mem, rm: rn, .. } | MInst::TestMem { rn, mem, .. } | MInst::FCmpMem { rn, mem, .. } => {
+            MInst::CmpMem { rn, mem, .. } | MInst::CmpMemRev { mem, rm: rn, .. } | MInst::CmpMemReg { rm: rn, mem, .. }
+            | MInst::TestMem { rn, mem, .. } | MInst::FCmpMem { rn, mem, .. } => {
                 v(rn, Use);
                 amode(mem, &mut v)
             }
@@ -1808,6 +1817,7 @@ impl MInst {
                 | MInst::VpermbZeroConst { .. }
                 | MInst::EvexUnMem { .. }
                 | MInst::EvexCmpVec { .. }
+                | MInst::EvexEqPool { .. }
                 | MInst::EvexToGpr { .. }
                 | MInst::EvexK { .. }
                 | MInst::EvexMaskLoad { .. }

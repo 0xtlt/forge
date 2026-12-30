@@ -32,7 +32,6 @@
 //! process exit (header+meta, stack-snapshotted counter chunks, trailer) with
 //! zero external runtime library dependencies.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -203,7 +202,10 @@ impl PgoProfile {
 
     /// Constructs a profile directly from entries (merging duplicate `(name, cfg_hash)` keys).
     pub fn from_entries(entries: Vec<FuncProfile>) -> Self {
-        let mut p = Self::new();
+        let mut p = Self {
+            entries: FxHashMap::with_capacity_and_hasher(entries.len(), Default::default()),
+            ..Self::default()
+        };
         for e in entries {
             p.insert_or_merge(e);
         }
@@ -343,9 +345,13 @@ impl PgoProfile {
         out
     }
 
-    /// Parses and integrity-checks a `.fprof` binary blob into raw function records
-    /// without constructing an intermediate map or computing a content hash.
-    fn parse_records(bytes: &[u8]) -> Result<Vec<FuncProfile>, String> {
+    /// Validates header, metadata CRC32, and counter checksum of a `.fprof` blob,
+    /// returning `(num_funcs, total_counters, meta_crc, meta_bytes, counters_raw, meta_matched)`.
+    #[allow(clippy::type_complexity)]
+    fn validate_blob<'a>(
+        bytes: &'a [u8],
+        known_meta: Option<(usize, usize, u32, &[u8])>,
+    ) -> Result<(usize, usize, u32, &'a [u8], &'a [u8], bool), String> {
         if bytes.len() < FPROF_HEADER_SIZE + FPROF_TRAILER_SIZE {
             return Err(format!("truncated profile ({} bytes)", bytes.len()));
         }
@@ -382,44 +388,57 @@ impl PgoProfile {
         }
 
         let meta_bytes = &bytes[FPROF_HEADER_SIZE..meta_end];
-        let actual_meta_crc = crc32_ieee(meta_bytes);
-        if actual_meta_crc != meta_crc {
-            return Err(format!(
-                "metadata CRC32 mismatch: expected {meta_crc:#010x}, got {actual_meta_crc:#010x}"
-            ));
-        }
-
-        // Every record has at least its 24-byte header. Reject an impossible
-        // count before sizing the record vector from the untrusted header.
-        let max_records = meta_bytes.len() / 24;
-        if num_funcs > max_records {
-            return Err(format!(
-                "metadata table of {} bytes cannot hold {num_funcs} records (at most {max_records})",
-                meta_bytes.len()
-            ));
+        let meta_matched = known_meta.is_some_and(|(kf, kc, kcrc, km)| {
+            num_funcs == kf && total_counters == kc && meta_crc == kcrc && meta_bytes == km
+        });
+        if !meta_matched {
+            let actual_meta_crc = crc32_ieee(meta_bytes);
+            if actual_meta_crc != meta_crc {
+                return Err(format!(
+                    "metadata CRC32 mismatch: expected {meta_crc:#010x}, got {actual_meta_crc:#010x}"
+                ));
+            }
+            // Every record has at least its 24-byte header. Reject an impossible
+            // count before sizing the record vector from the untrusted header.
+            let max_records = meta_bytes.len() / 24;
+            if num_funcs > max_records {
+                return Err(format!(
+                    "metadata table of {} bytes cannot hold {num_funcs} records (at most {max_records})",
+                    meta_bytes.len()
+                ));
+            }
         }
 
         let counters_raw = &bytes[meta_end..counters_end];
-        let mut all_counters = Vec::with_capacity(total_counters);
-        for &chunk in counters_raw.as_chunks::<8>().0 {
-            all_counters.push(u64::from_le_bytes(chunk));
-        }
-
         let trailer = &bytes[counters_end..expected_len];
         let expected_counters_hash = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
         let trailer_magic = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
         if trailer_magic != FPROF_TRAILER_MAGIC {
             return Err(format!("invalid trailer magic {trailer_magic:#018x}"));
         }
-        let actual_counters_hash = fnv1a_u64_slice(&all_counters);
+        let mut actual_counters_hash = FNV1A_OFFSET_BASIS;
+        for &chunk in counters_raw.as_chunks::<8>().0 {
+            actual_counters_hash ^= u64::from_le_bytes(chunk);
+            actual_counters_hash = actual_counters_hash.wrapping_mul(FNV1A_PRIME);
+        }
         if actual_counters_hash != expected_counters_hash {
             return Err(format!(
                 "counter checksum mismatch: expected {expected_counters_hash:#018x}, got {actual_counters_hash:#018x}"
             ));
         }
+        Ok((num_funcs, total_counters, meta_crc, meta_bytes, counters_raw, meta_matched))
+    }
 
+    /// Parses metadata records from a validated metadata table and verifies
+    /// counter ranges are in bounds and non-overlapping.
+    fn parse_meta_records(
+        meta_bytes: &[u8],
+        num_funcs: usize,
+        total_counters: usize,
+    ) -> Result<Vec<FuncMetaRecord>, String> {
         let mut records = Vec::with_capacity(num_funcs);
-        let mut used: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut last_end = 0usize;
+        let mut in_order = true;
         let mut cursor = 0usize;
         for idx in 0..num_funcs {
             if cursor + 24 > meta_bytes.len() {
@@ -443,32 +462,26 @@ impl PgoProfile {
             let end = start
                 .checked_add(num_counters as usize)
                 .ok_or_else(|| format!("counter slice overflow in `{name}`"))?;
-            if end > all_counters.len() {
+            if end > total_counters {
                 return Err(format!(
                     "counter range {start}..{end} out of bounds (total {total_counters}) for `{name}`"
                 ));
             }
-            // Each function owns its counters: an overlapping range would
-            // merge one function's counts into another, and copying the whole
-            // array once per record amplifies a small file into a huge
-            // allocation. The writers emit disjoint ranges; an empty range
-            // (a function with no counters) may share an offset.
-            if start < end {
-                let lo = used.range(..start).next_back();
-                let hi = used.range(start..).next();
-                if lo.is_some_and(|(_, &e)| e > start) || hi.is_some_and(|(&s, _)| s < end) {
-                    return Err(format!(
-                        "counter range {start}..{end} for `{name}` overlaps another function"
-                    ));
+            // Fast monotonic non-overlap check; falls back to sorting only when
+            // counter offsets are out of order. Empty ranges may share an offset.
+            if start < end && in_order {
+                if start >= last_end {
+                    last_end = end;
+                } else {
+                    in_order = false;
                 }
-                used.insert(start, end);
             }
-            records.push(FuncProfile {
+            records.push(FuncMetaRecord {
                 name,
                 cfg_hash,
                 num_blocks,
                 num_counters,
-                counters: all_counters[start..end].to_vec(),
+                counter_offset,
             });
         }
         if cursor != meta_bytes.len() {
@@ -477,6 +490,52 @@ impl PgoProfile {
                 meta_bytes.len() - cursor
             ));
         }
+        if !in_order {
+            let mut intervals: Vec<(usize, usize, usize)> = records
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| {
+                    let s = r.counter_offset as usize;
+                    let e = s + r.num_counters as usize;
+                    (s < e).then_some((s, e, i))
+                })
+                .collect();
+            intervals.sort_unstable_by_key(|&(s, _, _)| s);
+            for w in intervals.windows(2) {
+                if w[0].1 > w[1].0 {
+                    let (s, e, idx) = w[1];
+                    return Err(format!(
+                        "counter range {s}..{e} for `{}` overlaps another function",
+                        records[idx].name
+                    ));
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    /// Parses and integrity-checks a `.fprof` binary blob into raw function records
+    /// without constructing an intermediate map or computing a content hash.
+    fn parse_records(bytes: &[u8]) -> Result<Vec<FuncProfile>, String> {
+        let (num_funcs, total_counters, _, meta_bytes, counters_raw, _) =
+            Self::validate_blob(bytes, None)?;
+        let meta = Self::parse_meta_records(meta_bytes, num_funcs, total_counters)?;
+        let mut all_counters = Vec::with_capacity(total_counters);
+        for &chunk in counters_raw.as_chunks::<8>().0 {
+            all_counters.push(u64::from_le_bytes(chunk));
+        }
+        let mut records = Vec::with_capacity(meta.len());
+        for r in meta {
+            let start = r.counter_offset as usize;
+            let end = start + r.num_counters as usize;
+            records.push(FuncProfile {
+                name: r.name,
+                cfg_hash: r.cfg_hash,
+                num_blocks: r.num_blocks,
+                num_counters: r.num_counters,
+                counters: all_counters[start..end].to_vec(),
+            });
+        }
         Ok(records)
     }
 
@@ -484,6 +543,7 @@ impl PgoProfile {
     pub fn read_bytes(bytes: &[u8]) -> Result<Self, String> {
         let records = Self::parse_records(bytes)?;
         let mut profile = PgoProfile {
+            entries: FxHashMap::with_capacity_and_hasher(records.len(), Default::default()),
             files_loaded: 1,
             ..Default::default()
         };
@@ -514,24 +574,125 @@ impl PgoProfile {
         files.sort();
         dedupe_profile_files(&mut files);
         let mut merged = PgoProfile::new();
+        // Fast-path state per distinct metadata table (up to 8 CGUs/binaries):
+        // subsequent files from the same instrumented CGU share exact metadata
+        // bytes, so we sum their raw counter arrays directly without re-parsing
+        // metadata or probing the hash map per function (even when a small CGU
+        // file sorts before a large CGU file).
+        const MAX_FAST_GROUPS: usize = 8;
+        struct FastGroup {
+            num_funcs: usize,
+            total_counters: usize,
+            meta_crc: u32,
+            meta_bytes: Vec<u8>,
+            records: Vec<FuncMetaRecord>,
+            counters: Vec<u64>,
+        }
+        let mut groups: Vec<FastGroup> = Vec::new();
         for file in files {
             match std::fs::read(&file) {
-                Ok(bytes) => match Self::parse_records(&bytes) {
-                    Ok(records) => {
-                        for record in records {
-                            merged.insert_or_merge(record);
+                Ok(bytes) => {
+                    let cand_idx = if bytes.len() >= FPROF_HEADER_SIZE {
+                        let nf = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+                        let tc = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+                        let mc = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+                        groups.iter().position(|g| {
+                            g.num_funcs == nf && g.total_counters == tc && g.meta_crc == mc
+                        })
+                    } else {
+                        None
+                    };
+                    let known = cand_idx.map(|i| {
+                        let g = &groups[i];
+                        (g.num_funcs, g.total_counters, g.meta_crc, g.meta_bytes.as_slice())
+                    });
+                    match Self::validate_blob(&bytes, known) {
+                        Ok((num_funcs, total_counters, meta_crc, meta_bytes, counters_raw, matched)) => {
+                            if matched {
+                                let g = &mut groups[cand_idx.unwrap()];
+                                for (dst, &chunk) in g.counters.iter_mut().zip(counters_raw.as_chunks::<8>().0) {
+                                    *dst = dst.saturating_add(u64::from_le_bytes(chunk));
+                                }
+                                merged.files_loaded += 1;
+                            } else if groups.len() < MAX_FAST_GROUPS {
+                                match Self::parse_meta_records(meta_bytes, num_funcs, total_counters) {
+                                    Ok(records) => {
+                                        let mut counters = Vec::with_capacity(total_counters);
+                                        for &chunk in counters_raw.as_chunks::<8>().0 {
+                                            counters.push(u64::from_le_bytes(chunk));
+                                        }
+                                        groups.push(FastGroup {
+                                            num_funcs,
+                                            total_counters,
+                                            meta_crc,
+                                            meta_bytes: meta_bytes.to_vec(),
+                                            records,
+                                            counters,
+                                        });
+                                        merged.files_loaded += 1;
+                                    }
+                                    Err(err) => {
+                                        eprintln!("[forge] pgo: ignoring corrupt/truncated profile `{}`: {err}", file.display());
+                                        merged.files_ignored += 1;
+                                    }
+                                }
+                            } else {
+                                match Self::parse_meta_records(meta_bytes, num_funcs, total_counters) {
+                                    Ok(meta_records) => {
+                                        let mut all_counters = Vec::with_capacity(total_counters);
+                                        for &chunk in counters_raw.as_chunks::<8>().0 {
+                                            all_counters.push(u64::from_le_bytes(chunk));
+                                        }
+                                        if merged.entries.capacity() < meta_records.len() {
+                                            merged.entries.reserve(meta_records.len() - merged.entries.len());
+                                        }
+                                        for r in meta_records {
+                                            let start = r.counter_offset as usize;
+                                            let end = start + r.num_counters as usize;
+                                            merged.insert_or_merge(FuncProfile {
+                                                name: r.name,
+                                                cfg_hash: r.cfg_hash,
+                                                num_blocks: r.num_blocks,
+                                                num_counters: r.num_counters,
+                                                counters: all_counters[start..end].to_vec(),
+                                            });
+                                        }
+                                        merged.files_loaded += 1;
+                                    }
+                                    Err(err) => {
+                                        eprintln!("[forge] pgo: ignoring corrupt/truncated profile `{}`: {err}", file.display());
+                                        merged.files_ignored += 1;
+                                    }
+                                }
+                            }
                         }
-                        merged.files_loaded += 1;
+                        Err(err) => {
+                            eprintln!("[forge] pgo: ignoring corrupt/truncated profile `{}`: {err}", file.display());
+                            merged.files_ignored += 1;
+                        }
                     }
-                    Err(err) => {
-                        eprintln!("[forge] pgo: ignoring corrupt/truncated profile `{}`: {err}", file.display());
-                        merged.files_ignored += 1;
-                    }
-                },
+                }
                 Err(err) => {
                     eprintln!("[forge] pgo: ignoring unreadable profile `{}`: {err}", file.display());
                     merged.files_ignored += 1;
                 }
+            }
+        }
+        let total_group_fns: usize = groups.iter().map(|g| g.records.len()).sum();
+        if merged.entries.capacity() < total_group_fns {
+            merged.entries.reserve(total_group_fns.saturating_sub(merged.entries.len()));
+        }
+        for g in groups {
+            for r in g.records {
+                let start = r.counter_offset as usize;
+                let end = start + r.num_counters as usize;
+                merged.insert_or_merge(FuncProfile {
+                    name: r.name,
+                    cfg_hash: r.cfg_hash,
+                    num_blocks: r.num_blocks,
+                    num_counters: r.num_counters,
+                    counters: g.counters[start..end].to_vec(),
+                });
             }
         }
         merged.finalize();
@@ -855,5 +1016,94 @@ block2:
         // Contained, with the later record first in the table.
         let contained = raw_profile(&[meta("a", 1, 1, 1), meta("b", 2, 3, 0)], &[10, 20, 30]);
         assert!(PgoProfile::read_bytes(&contained).is_err());
+    }
+
+    #[test]
+    fn multi_file_identical_metadata_fast_merge_matches_full_parse() {
+        let dir = std::env::temp_dir().join(format!("forge-fprof-fast-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mk = |c1: [u64; 3], c2: [u64; 2], c3: [u64; 1]| {
+            PgoProfile::from_entries(vec![
+                FuncProfile {
+                    name: "alpha".into(),
+                    cfg_hash: 0xaaaa,
+                    num_blocks: 4,
+                    num_counters: 3,
+                    counters: c1.to_vec(),
+                },
+                FuncProfile {
+                    name: "beta".into(),
+                    cfg_hash: 0xbbbb,
+                    num_blocks: 2,
+                    num_counters: 2,
+                    counters: c2.to_vec(),
+                },
+                FuncProfile {
+                    name: "gamma".into(),
+                    cfg_hash: 0xcccc,
+                    num_blocks: 1,
+                    num_counters: 1,
+                    counters: c3.to_vec(),
+                },
+            ])
+        };
+
+        let p1 = mk([u64::MAX - 10, 5, 0], [100, 200], [1]);
+        let p2 = mk([25, 7, 3], [50, u64::MAX - 100], [2]);
+        let p3 = mk([1, 2, 4], [1, 500], [3]);
+        // Also include one file with a different metadata layout to test mixed merging.
+        let p_other = PgoProfile::from_entries(vec![
+            FuncProfile {
+                name: "beta".into(),
+                cfg_hash: 0xbbbb,
+                num_blocks: 2,
+                num_counters: 2,
+                counters: vec![9, 1],
+            },
+            FuncProfile {
+                name: "delta".into(),
+                cfg_hash: 0xdddd,
+                num_blocks: 1,
+                num_counters: 1,
+                counters: vec![42],
+            },
+        ]);
+
+        // Place a different-metadata file FIRST alphabetically so multi-group
+        // fast-path must match the second CGU's subsequent files as well.
+        let blobs = [p_other.write_bytes(), p1.write_bytes(), p2.write_bytes(), p3.write_bytes()];
+        for (i, b) in blobs.iter().enumerate() {
+            std::fs::write(dir.join(format!("run_{i}.fprof")), b).unwrap();
+        }
+        // Corrupt counter byte on an otherwise identical-metadata file must be rejected.
+        let mut corrupt_cnt = blobs[0].clone();
+        let idx = corrupt_cnt.len() - FPROF_TRAILER_SIZE - 1;
+        corrupt_cnt[idx] ^= 0x01;
+        std::fs::write(dir.join("run_corrupt.fprof"), &corrupt_cnt).unwrap();
+
+        let fast_merged = PgoProfile::load(&dir).expect("fast merge should succeed");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Build reference via full individual parse + merge_from.
+        let mut ref_merged = PgoProfile::new();
+        for b in &blobs {
+            ref_merged.merge_from(PgoProfile::read_bytes(b).unwrap());
+        }
+        ref_merged.finalize();
+
+        assert_eq!(fast_merged.files_loaded(), 4);
+        assert_eq!(fast_merged.files_ignored(), 1);
+        assert_eq!(fast_merged.len(), ref_merged.len());
+        assert_eq!(fast_merged.content_hash(), ref_merged.content_hash());
+        for f in ref_merged.iter() {
+            assert_eq!(
+                fast_merged.get(&f.name, f.cfg_hash).unwrap().counters,
+                f.counters,
+                "counter mismatch for {}",
+                f.name
+            );
+        }
     }
 }

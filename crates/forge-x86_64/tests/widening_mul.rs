@@ -73,6 +73,27 @@ fn mul_epi32_encodes_as_pmuldq_alone() {
     assert_eq!(body(&compile("v256", "avx2", &epi32_256), 5), VPMULDQ_Y);
 }
 
+// The optimizer extends the sign of a dword without the arithmetic shift of
+// qwords that x86-64 lacks: `(uext(x) ^ 2^31) - 2^31`.
+#[test]
+fn dwords_extended_by_xor_and_subtract_multiply_as_pmuldq() {
+    // The high dword of each lane from the zeros of `z`.
+    const LOW: &str = "[0, 1, 2, 3, 16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16]";
+    for (x, y) in [("s, a0", "b0, s"), ("a0, s", "b0, s"), ("s, a0", "s, b0")] {
+        let product = |sign: &str| {
+            format!(
+                "  z = vconst 0, 0\n  s = vconst {sign}, {sign}\n  a0 = shuffle a, z, {LOW}\n  b0 = shuffle b, z, {LOW}\n  \
+                 a1 = vbxor.i64x2 {x}\n  b1 = vbxor.i64x2 {y}\n  a2 = visub.i64x2 a1, s\n  b2 = visub.i64x2 b1, s\n  r = vimul.i64x2 a2, b2"
+            )
+        };
+        assert_eq!(body(&compile("v128", "", &product("0x80000000")), 5), PMULDQ);
+        assert_eq!(body(&compile("v128", "avx", &product("0x80000000")), 5), VPMULDQ_X);
+        // Another constant extends no sign.
+        let other = compile("v128", "", &product("0x40000000"));
+        assert!(!other.windows(4).any(|w| w == [0x66, 0x0f, 0x38, 0x28]), "{other:02x?}");
+    }
+}
+
 #[test]
 fn constant_and_shifted_operands_multiply_without_scalar_code() {
     // A constant with clear high halves is read straight from its aligned

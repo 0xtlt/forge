@@ -9,7 +9,7 @@ fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf()
 }
 
-fn plugin() -> Option<PathBuf> {
+pub(crate) fn plugin() -> Option<PathBuf> {
     let lib_name = format!("librustc_codegen_forge.{}", if cfg!(target_os = "macos") { "dylib" } else { "so" });
     let found = std::env::var_os("FORGE_BACKEND")
         .map(PathBuf::from)
@@ -639,6 +639,51 @@ pub mod after {
     }
     assert!(dir.join("clashing.o").is_file());
     assert!(dir.join("libclashing.rlib").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Rust 1.101 stabilized the per-function hints. Inspect the optimized
+/// bodies: minimum size keeps a division that speed expands to a multiply.
+#[cfg(all(forge_rustc_1_101, any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[test]
+fn optimize_attributes_override_only_the_annotated_body() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("optimize-attr");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)]
+pub fn attr_plain(x: u64) -> u64 { x / 10 }
+#[unsafe(no_mangle)]
+#[optimize(size)]
+pub fn attr_small(x: u64) -> u64 { x / 11 }
+#[unsafe(no_mangle)]
+#[optimize(speed)]
+pub fn attr_fast(x: u64) -> u64 { x / 13 }
+"#).unwrap();
+    for level in ["3", "s", "z"] {
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "--crate-type=lib", "-Ccodegen-units=1", "-Cpanic=abort", "--emit=obj"])
+            .arg(format!("-Copt-level={level}"))
+            .arg("--out-dir").arg(&dir).arg(&src)
+            .env_remove("FORGE_OPT")
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_IR_ROUNDTRIP", "1")
+            .env("FORGE_PRINT_AFTER", "layout")
+            .env("FORGE_PRINT_FUNC", "attr_")
+            .output().unwrap();
+        let ir = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{level}: {ir}");
+        for (name, size, speed) in [("plain", level, false), ("small", "z", false), ("fast", "3", true)] {
+            let (_, rest) = ir.rsplit_once(&format!("func @attr_{name}(")).unwrap_or_else(|| panic!("{level}: {ir}"));
+            let body = rest.split_once("\n}").unwrap().0;
+            assert_eq!(body.contains("opt_speed"), speed, "{level} {name}: {body}");
+            assert_eq!(body.contains("opt_size s"), size == "s", "{level} {name}: {body}");
+            assert_eq!(body.contains("opt_size z"), size == "z", "{level} {name}: {body}");
+            assert_eq!(body.contains("udiv "), size == "z", "{level} {name}: {body}");
+            assert_eq!(body.contains("umulhi "), size != "z", "{level} {name}: {body}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1421,13 +1466,21 @@ pub fn tp_xyzw(x: f32, y: f32, z: f32, w: f32, n: u64) -> f32 {
             }
         }
 
-        // `tp_xyzw` must hoist the 4-lane scalar gather before the loop branch
-        // so zero `insertps` instructions appear after the loop guard `jbe`.
+        // `tp_xyzw` must gather the four scalars in front of the loop: no
+        // `insertps` between the target of the jump back and the jump.
         {
             let body = funcs.get("tp_xyzw").unwrap_or_else(|| panic!("{tag}: missing tp_xyzw"));
-            let after_guard = body.split("\tjbe\t").nth(1).or_else(|| body.split("\tje\t").nth(1)).unwrap_or_else(|| panic!("{tag} tp_xyzw: missing loop guard:\n{body}"));
+            let address = |text: &str| u64::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok();
+            let lines: Vec<(u64, &str)> = body.lines().filter_map(|l| Some((address(l.split_once(':')?.0)?, l))).collect();
+            let turns = lines.iter().filter_map(|&(at, l)| {
+                let target = l.rsplit_once("\tj").and_then(|(_, jump)| address(jump.split_whitespace().nth(1)?))?;
+                (target <= at).then_some(target..=at)
+            });
+            let turns: Vec<_> = turns.collect();
+            assert_eq!(turns.len(), 1, "{tag} tp_xyzw: expected one loop:\n{body}");
+            assert!(body.contains("insertps"), "{tag} tp_xyzw: expected a gather:\n{body}");
             assert!(
-                !after_guard.contains("insertps"),
+                !lines.iter().any(|(at, l)| turns[0].contains(at) && l.contains("insertps")),
                 "{tag} tp_xyzw: expected zero insertps inside loop body:\n{body}"
             );
         }
@@ -4971,6 +5024,7 @@ fn per_cgu_parallel_codegen_is_deterministic_across_thread_counts() {
 /// Opt-in per-CGU function opt/codegen cache (`FORGE_CGU_CACHE=1` and
 /// `FORGE_CGU_CACHE=verify`) for incremental O1+ builds:
 /// - Build 1 populates `<cache>/cgu/<key>.{early,bodies,codegen}`.
+/// - A new function reuses every other one.
 /// - Editing one function body reuses unchanged functions from the cache and
 ///   produces byte-for-byte identical `.o` output to a fresh no-cache build.
 /// - `FORGE_CGU_CACHE=verify` validates cached output against fresh compile.
@@ -4988,8 +5042,8 @@ fn per_cgu_body_cache_reuses_unchanged_functions_and_matches_fresh_bytes() {
     // each exceeds the 32-instruction cache floor even after O1 optimization.
     // Editing only the last function keeps earlier functions' source lines
     // unchanged, allowing debuginfo=2 builds to hit unchanged functions too.
-    let write_source = |last_bias: u64| {
-        let mut s = String::from("#![allow(dead_code)]\n");
+    let write_source_with = |added: &str, last_bias: u64| {
+        let mut s = format!("#![allow(dead_code)]\n{added}");
         for idx in 0..20usize {
             let bias = if idx == 19 { last_bias } else { (idx as u64).wrapping_mul(17).wrapping_add(1) };
             s.push_str(&format!(
@@ -5015,6 +5069,7 @@ pub fn work_{idx}(mut x: u64, mut y: u64, n: usize) -> u64 {{
         }
         std::fs::write(&src, s).unwrap();
     };
+    let write_source = |last_bias: u64| write_source_with("", last_bias);
 
     let parse_cache_stats = |stderr: &str| -> Option<[(usize, usize); 3]> {
         for line in stderr.lines() {
@@ -5147,6 +5202,23 @@ pub fn work_{idx}(mut x: u64, mut y: u64, n: usize) -> u64 {{
     let (verify_fresh_objs, _) = compile("o1-verify-fresh", "1", None, &incr_verify_fresh, Some("0"), None);
     assert_eq!(verify_objs, verify_fresh_objs);
 
+    //    A new function, with a static and a callee of its own, changes no
+    //    other function: it is the only one to compile.
+    write_source_with(
+        "static ADDED: [u64; 4] = [3, 5, 7, 11];\nextern \"C\" { fn added_callee(x: u64) -> u64; }\n\
+         #[inline(never)]\npub fn added(x: u64, i: usize) -> u64 { unsafe { added_callee(x) ^ ADDED[i & 3] } }\n",
+        303,
+    );
+    let (added_objs, added_stderr) = compile("o1-added", "1", None, &incr_verify, Some("verify"), None);
+    let added_stats = parse_cache_stats(&added_stderr)
+        .unwrap_or_else(|| panic!("expected cgu-cache stats after a new function:\n{added_stderr}"));
+    for (phase, ((hits, total), (_, before))) in ["early", "bodies", "codegen"].into_iter().zip(added_stats.into_iter().zip(verify_stats)) {
+        assert!(hits == before && total <= before + 1, "{phase} after a new function: {hits}/{total}, {before} before:\n{added_stderr}");
+    }
+    let (added_fresh_objs, _) = compile("o1-added-fresh", "1", None, &dir.join("incr-added-fresh"), Some("0"), None);
+    assert_eq!(added_objs, added_fresh_objs);
+    write_source(303);
+
     // 4. Unknown `FORGE_*` knob (`FORGE_OPT`) disables `cache_root()` automatically.
     let incr_forge_opt = dir.join("incr-forge-opt");
     let (_, forge_opt_stderr) = compile("forge-opt", "1", None, &incr_forge_opt, Some("1"), Some("2"));
@@ -5155,13 +5227,33 @@ pub fn work_{idx}(mut x: u64, mut y: u64, n: usize) -> u64 {{
         "FORGE_OPT must disable per-CGU cache via cache_root():\n{forge_opt_stderr}"
     );
 
-    // 5. `-O0` skips the per-CGU cache.
+    // 5. `-O0` uses its own per-CGU cache scope (0 hits against O1), hits
+    //    unchanged functions on a warm edit, and matches fresh `-O0` output.
     let incr_o0 = dir.join("incr-o0");
-    let (_, o0_stderr) = compile("o0", "0", None, &incr_o0, Some("1"), None);
+    let (o0_cold_objs, o0_cold_stderr) = compile("o0-cold", "0", None, &incr_o0, Some("1"), None);
+    let o0_cold_stats = parse_cache_stats(&o0_cold_stderr)
+        .unwrap_or_else(|| panic!("expected cgu-cache stats on cold -O0 build:\n{o0_cold_stderr}"));
+    assert_eq!(o0_cold_stats[0], (0, 0), "-O0 has no early opt cache phase:\n{o0_cold_stderr}");
+    assert_eq!(o0_cold_stats[1], (0, 0), "-O0 has no late bodies cache phase:\n{o0_cold_stderr}");
+    assert_eq!(o0_cold_stats[2].0, 0, "-O0 cold run must not hit O1 cache:\n{o0_cold_stderr}");
     assert!(
-        parse_cache_stats(&o0_stderr).is_none(),
-        "-O0 must skip per-CGU cache:\n{o0_stderr}"
+        o0_cold_stats[2].1 >= 16,
+        "-O0 cold run expected >= 16 codegen entries, got {:?}:\n{o0_cold_stderr}",
+        o0_cold_stats[2]
     );
+    write_source(404);
+    let (o0_warm_objs, o0_warm_stderr) = compile("o0-warm", "0", None, &incr_o0, Some("verify"), None);
+    let o0_warm_stats = parse_cache_stats(&o0_warm_stderr)
+        .unwrap_or_else(|| panic!("expected cgu-cache stats on warm -O0 build:\n{o0_warm_stderr}"));
+    assert!(
+        o0_warm_stats[2].0 >= 15 && o0_warm_stats[2].0 < o0_warm_stats[2].1,
+        "warm -O0 codegen expected >= 15 hits and at least 1 miss for edited fn, got {:?}:\n{o0_warm_stderr}",
+        o0_warm_stats[2]
+    );
+    let (o0_fresh_objs, _) = compile("o0-fresh", "0", None, &dir.join("incr-o0-fresh"), Some("0"), None);
+    assert_eq!(o0_warm_objs, o0_fresh_objs, "cached -O0 .o output must match fresh -O0");
+    let _ = o0_cold_objs;
+    write_source(303);
 
     // 6. Changing opt-level (`-O2`) gets its own scope key (0 hits against O1)
     //    and matches a fresh O2 compile byte-for-byte.
@@ -6586,6 +6678,106 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `FORGE_CGU_CACHE=verify` and a whole-program object:
+/// - It compiles and compares even when the store has the object.
+/// - After a mismatch the store has nothing left of it: no object, no list of
+///   dropped symbols next to it, and none of the functions it came from.
+#[test]
+fn verify_checks_a_stored_whole_program_object_and_stores_no_mismatch() {
+    use std::fmt::Write as _;
+    const MAGIC: u32 = 0x2bd1_e995;
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("verify-whole-program");
+    let store = dir.join("lto-cache");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(dir.join("dep.rs"), "#[inline(never)]\npub fn dep(x: u64) -> u64 { std::hint::black_box(x) ^ 3 }\n").unwrap();
+    // Enough functions for the cache, and one large enough to be in it.
+    let mut plug = format!(
+        "extern crate dep;\n#[unsafe(no_mangle)]\npub extern \"C\" fn large(mut x: u64, n: u64) -> u64 {{\n    let mut a = dep::dep(x);\n    for i in 0..n {{\n        \
+         x = x.wrapping_mul(a | 1) ^ {MAGIC};\n        a = a.rotate_left((x & 31) as u32).wrapping_add(x ^ i);\n        \
+         if (x ^ a) & 4 != 0 {{ a ^= x.rotate_right(7) }} else {{ a = a.wrapping_sub(i.rotate_left(11)) }}\n        a ^= a >> 17;\n    }}\n    a ^ x\n}}\n"
+    );
+    for i in 0..520 {
+        writeln!(plug, "#[unsafe(no_mangle)]\npub extern \"C\" fn small_{i}(x: u64) -> u64 {{ x.wrapping_mul({}) }}", 2 * i + 3).unwrap();
+    }
+    std::fs::write(dir.join("plug.rs"), plug).unwrap();
+
+    let build = |source: &str, kind: &str, mode: Option<&str>| {
+        let mut cmd = rustc();
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-O", "-Cprefer-dynamic", "-Ccodegen-units=1", "--crate-type", kind, "-L"])
+            .arg(&dir)
+            .arg("--out-dir")
+            .arg(&dir)
+            .arg(dir.join(source))
+            .envs([("FORGE_LTO", "1"), ("FORGE_DYLIB_LTO", "1"), ("FORGE_TIME", "1")])
+            .env("__FORGE_LTO_CACHE", &store)
+            .env("__FORGE_LTO_CACHE_ID", "test-verify-whole-program-v1");
+        if let Some(mode) = mode {
+            cmd.env("FORGE_CGU_CACHE", mode);
+        }
+        let out = cmd.output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    // The files of the whole-program step in the store, by extension.
+    let stored = || {
+        let mut files = std::collections::BTreeMap::new();
+        for sub in std::fs::read_dir(&store).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()) {
+            for file in std::fs::read_dir(sub).unwrap().map(|e| e.unwrap().path()) {
+                if let Some(ext) = file.extension().and_then(|e| e.to_str()).filter(|e| ["o", "linked-drop", "early", "bodies", "codegen"].contains(e)) {
+                    assert!(files.insert(ext.to_string(), file.clone()).is_none(), "two .{ext} files");
+                }
+            }
+        }
+        files
+    };
+    const FROM_STORE: &str = "whole program from the store";
+
+    let (ok, text) = build("dep.rs", "rlib", None);
+    assert!(ok, "{text}");
+    let (ok, text) = build("plug.rs", "dylib", None);
+    assert!(ok && text.contains(": whole program of "), "{text}");
+    assert_eq!(stored().len(), 5, "{:?}\n{text}", stored());
+    let (ok, text) = build("plug.rs", "dylib", None);
+    assert!(ok && text.contains(FROM_STORE), "{text}");
+    let (ok, text) = build("plug.rs", "dylib", Some("verify"));
+    let hits = text.lines().find_map(|l| l.split_once("whole-program cache early ")).map(|(_, counts)| counts);
+    assert!(ok && !text.contains(FROM_STORE) && hits.is_some_and(|counts| !counts.contains("0/")), "{text}");
+
+    for object_stored in [true, false] {
+        // Another constant in the saved body of `large`.
+        let files = stored();
+        assert_eq!(files.len(), 5, "{files:?}");
+        let saved = std::fs::read(&files["bodies"]).unwrap();
+        let mut payload = saved[32..].to_vec();
+        let constant = (2 * MAGIC).to_le_bytes();
+        let at: Vec<usize> = (0..payload.len() - 4).filter(|&i| payload[i..i + 4] == constant).collect();
+        assert!(!at.is_empty(), "no constant in {} bytes", payload.len());
+        at.iter().for_each(|&i| payload[i] ^= 4);
+        std::fs::write(&files["bodies"], [blake3::hash(&payload).as_bytes().as_slice(), &payload].concat()).unwrap();
+        std::fs::remove_file(&files["codegen"]).unwrap();
+        if !object_stored {
+            std::fs::remove_file(&files["o"]).unwrap();
+            std::fs::remove_file(&files["linked-drop"]).unwrap();
+        }
+        let (ok, text) = build("plug.rs", "dylib", Some("verify"));
+        assert!(!ok && text.contains("FORGE_CGU_CACHE=verify mismatch for "), "{text}");
+        assert!(stored().is_empty(), "left after a mismatch: {:?}\n{text}", stored());
+
+        // `verify` stores what it found right.
+        let (ok, text) = build("plug.rs", "dylib", Some("verify"));
+        assert!(ok, "{text}");
+        let (ok, text) = build("plug.rs", "dylib", None);
+        assert!(ok && text.contains(FROM_STORE), "{text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn x86_fractional_power_of_two_remainder_vectorizes() {
     use object::{Object, ObjectSymbol};
@@ -6972,6 +7164,687 @@ fn main() {
         String::from_utf8_lossy(&run.stderr)
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Builds `counting_alloc`, a global allocator that counts calls, and aborts
+/// on an invalid free and on a write next to a buffer.
+///
+/// A crate of its own, so `__rust_alloc`/`__rust_dealloc` stay canonical
+/// imports while the program that uses it is optimized.
+fn counting_alloc(plugin: &Path, dir: &Path, target: Option<&str>) -> PathBuf {
+    let src = dir.join("counting_alloc.rs");
+    let rlib = dir.join("libcounting_alloc.rlib");
+    std::fs::write(
+        &src,
+        r#"
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+pub static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+pub static FREES: AtomicUsize = AtomicUsize::new(0);
+
+const MARK: usize = 0x5eed_b10c_c0de_f00d_u64 as usize;
+
+const GUARD: usize = 16;
+
+fn padded(l: Layout) -> (Layout, usize) {
+    let front = l.align().max(16);
+    (Layout::from_size_align(l.size() + front + GUARD, front).unwrap(), front)
+}
+
+pub struct CheckingAlloc;
+
+unsafe impl GlobalAlloc for CheckingAlloc {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Relaxed);
+        let (full, front) = padded(l);
+        unsafe {
+            let p = System.alloc(full);
+            if p.is_null() {
+                return p;
+            }
+            p.write_bytes(0xa5, full.size());
+            p.cast::<usize>().write(l.size() ^ MARK);
+            p.add(front)
+        }
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        FREES.fetch_add(1, Relaxed);
+        let (full, front) = padded(l);
+        unsafe {
+            let base = p.sub(front);
+            if base.cast::<usize>().read() != l.size() ^ MARK {
+                eprintln!("invalid free of non-heap pointer for {} bytes", l.size());
+                std::process::abort();
+            }
+            let untouched = |at: *const u8, n: usize| (0..n).all(|k| at.add(k).read() == 0xa5);
+            if !untouched(base.add(8), front - 8) || !untouched(p.add(l.size()), GUARD) {
+                eprintln!("write outside a buffer of {} bytes", l.size());
+                std::process::abort();
+            }
+            base.cast::<usize>().write(0);
+            System.dealloc(base, full);
+        }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CheckingAlloc = CheckingAlloc;
+
+pub fn counts() -> (usize, usize) {
+    (ALLOCS.load(Relaxed), FREES.load(Relaxed))
+}
+"#,
+    )
+    .unwrap();
+    let build = rustc()
+        .args(["--edition=2021", "--crate-type=rlib", "--crate-name=counting_alloc", "-Copt-level=2", "-Cdebuginfo=0"])
+        .args(target.map(|t| format!("--target={t}")))
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .arg(&src)
+        .arg("-o")
+        .arg(&rlib)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "counting_alloc build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+    rlib
+}
+
+#[test]
+fn vec_from_elem_bounded_heap2stack_end_to_end() {
+    let Some(plugin) = plugin() else { return };
+    if cfg!(target_pointer_width = "32") {
+        return;
+    }
+    let dir = scratch("vec-from-elem-heap2stack");
+    let alloc_rlib = counting_alloc(&plugin, &dir, None);
+    let main_src = dir.join("main.rs");
+    let main_bin = dir.join("main");
+
+    std::fs::write(
+        &main_src,
+        r#"
+use std::collections::VecDeque;
+use std::hint::black_box;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+// Non-trivial Clone wrapper so `vec![Wrap(usize::MAX); n]` exercises the
+// general `Vec::from_elem` / `extend_with` -> `self.reserve(n)` path across
+// all rustc versions.
+#[derive(Copy, Eq, PartialEq)]
+pub struct Wrap(usize);
+impl Clone for Wrap {
+    #[inline]
+    fn clone(&self) -> Self {
+        Wrap(self.0)
+    }
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn fill_and_sum(n: usize, seed: usize) -> usize {
+    let mut parent = vec![usize::MAX; n];
+    if n > 0 {
+        parent[0] = seed;
+        for i in 1..n {
+            parent[i] = parent[i - 1].wrapping_add(i);
+        }
+    }
+    parent.iter().copied().fold(0usize, usize::wrapping_add)
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn fill_and_sum_custom_clone(n: usize, seed: usize) -> usize {
+    let mut parent = vec![Wrap(usize::MAX); n];
+    if n > 0 {
+        parent[0] = Wrap(seed);
+        for i in 1..n {
+            parent[i] = Wrap(parent[i - 1].0.wrapping_add(i));
+        }
+    }
+    parent.iter().fold(0usize, |s, x| s.wrapping_add(x.0))
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn traverse_graph(edges: &[&[usize]], start: usize, goal: usize) -> usize {
+    let mut parent = vec![usize::MAX; edges.len()];
+    let mut queue = VecDeque::new();
+    if start < edges.len() {
+        parent[start] = start;
+        queue.push_back(start);
+    }
+    while let Some(u) = queue.pop_front() {
+        if u == goal {
+            let mut steps = 0usize;
+            let mut cur = goal;
+            while cur != start {
+                cur = parent[cur];
+                steps += 1;
+            }
+            return steps;
+        }
+        for &v in edges[u] {
+            if parent[v] == usize::MAX {
+                parent[v] = u;
+                queue.push_back(v);
+            }
+        }
+    }
+    usize::MAX
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn vec_then_push(n: usize) -> usize {
+    let mut v = vec![usize::MAX; n];
+    v.push(1);
+    v.iter().copied().fold(0usize, usize::wrapping_add)
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn vec_custom_then_push(n: usize) -> usize {
+    let mut v = vec![Wrap(usize::MAX); n];
+    v.push(Wrap(1));
+    v.iter().fold(0usize, |s, x| s.wrapping_add(x.0))
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn oob_panic(n: usize, idx: usize) -> usize {
+    let mut v = vec![usize::MAX; n];
+    v[idx] = 42;
+    v.iter().copied().fold(0usize, usize::wrapping_add)
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn oob_panic_custom(n: usize, idx: usize) -> usize {
+    let mut v = vec![Wrap(usize::MAX); n];
+    v[idx] = Wrap(42);
+    v.iter().fold(0usize, |s, x| s.wrapping_add(x.0))
+}
+
+fn reference_sum(n: usize, seed: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let mut cur = seed;
+    let mut total = cur;
+    for i in 1..n {
+        cur = cur.wrapping_add(i);
+        total = total.wrapping_add(cur);
+    }
+    total
+}
+
+fn measure<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+    let (a0, f0) = counting_alloc::counts();
+    let r = f();
+    let (a1, f1) = counting_alloc::counts();
+    (r, a1 - a0, f1 - f0)
+}
+
+fn main() {
+    for &n in &[0usize, 1, 16, 99, 128, 129, 512] {
+        let want = reference_sum(n, 7);
+        let expect_allocs = usize::from(n > 128);
+
+        let (got, a, f) = measure(|| fill_and_sum(black_box(n), black_box(7)));
+        assert_eq!(got, want, "fill_and_sum({n})");
+        assert_eq!((a, f), (expect_allocs, expect_allocs), "fill_and_sum({n}) allocs");
+
+        let (got, a, f) = measure(|| fill_and_sum_custom_clone(black_box(n), black_box(7)));
+        assert_eq!(got, want, "fill_and_sum_custom_clone({n})");
+        assert_eq!((a, f), (expect_allocs, expect_allocs), "fill_and_sum_custom_clone({n}) allocs");
+
+        let want_push = usize::MAX.wrapping_mul(n).wrapping_add(1);
+        let (got, a, f) = measure(|| vec_then_push(black_box(n)));
+        assert_eq!(got, want_push, "vec_then_push({n})");
+        assert!(a >= 1 && a == f, "vec_then_push({n}) balanced heap allocs: {a}/{f}");
+
+        let (got, a, f) = measure(|| vec_custom_then_push(black_box(n)));
+        assert_eq!(got, want_push, "vec_custom_then_push({n})");
+        assert!(a >= 1 && a == f, "vec_custom_then_push({n}) balanced heap allocs: {a}/{f}");
+    }
+
+    // Graph traversal with VecDeque + `vec![usize::MAX; edges.len()]`:
+    // when start == edges.len() (no queue growth), `parent` is the only Vec.
+    let empty_adj: &[usize] = &[];
+    let small_graph = vec![empty_adj; 64];
+    let (got, a, f) = measure(|| traverse_graph(black_box(&small_graph), black_box(64), black_box(0)));
+    assert_eq!(got, usize::MAX);
+    assert_eq!((a, f), (0, 0), "traverse_graph small parent should use stack");
+
+    let large_graph = vec![empty_adj; 256];
+    let (got, a, f) = measure(|| traverse_graph(black_box(&large_graph), black_box(256), black_box(0)));
+    assert_eq!(got, usize::MAX);
+    assert_eq!((a, f), (1, 1), "traverse_graph large parent should use heap");
+
+    let g0: &[usize] = &[1, 2];
+    let g1: &[usize] = &[2, 3];
+    let g2: &[usize] = &[3];
+    let g3: &[usize] = &[];
+    let graph: [&[usize]; 4] = [g0, g1, g2, g3];
+    assert_eq!(traverse_graph(black_box(&graph), black_box(0), black_box(3)), 2);
+
+    // Unwind safety: out-of-bounds panic frees only heap allocations.
+    // Warm up one-time panic/stderr initialization, then drop the caught
+    // `Result` inside `measure` so panic payload allocations are balanced.
+    assert_eq!(oob_panic(black_box(32), black_box(0)), usize::MAX.wrapping_mul(31).wrapping_add(42));
+    assert_eq!(oob_panic_custom(black_box(32), black_box(0)), usize::MAX.wrapping_mul(31).wrapping_add(42));
+    let _ = catch_unwind(AssertUnwindSafe(|| oob_panic(black_box(1), black_box(1))));
+
+    let (ok32, a32, f32) = measure(|| catch_unwind(AssertUnwindSafe(|| oob_panic(black_box(32), black_box(32)))).is_err());
+    assert!(ok32, "oob_panic(32, 32) must panic");
+    assert_eq!(a32, f32, "oob_panic(32, 32) leaked or double-freed: {a32}/{f32}");
+    let (ok256, a256, f256) = measure(|| catch_unwind(AssertUnwindSafe(|| oob_panic(black_box(256), black_box(256)))).is_err());
+    assert!(ok256, "oob_panic(256, 256) must panic");
+    assert_eq!(a256, f256, "oob_panic(256, 256) leaked or double-freed: {a256}/{f256}");
+    assert_eq!(a256, a32 + 1, "expected 1 extra heap alloc on unwind for n=256 vs n=32 ({a256} vs {a32})");
+
+    let (okc32, ac32, fc32) = measure(|| catch_unwind(AssertUnwindSafe(|| oob_panic_custom(black_box(32), black_box(32)))).is_err());
+    assert!(okc32, "oob_panic_custom(32, 32) must panic");
+    assert_eq!(ac32, fc32, "oob_panic_custom(32, 32) leaked or double-freed: {ac32}/{fc32}");
+    let (okc256, ac256, fc256) = measure(|| catch_unwind(AssertUnwindSafe(|| oob_panic_custom(black_box(256), black_box(256)))).is_err());
+    assert!(okc256, "oob_panic_custom(256, 256) must panic");
+    assert_eq!(ac256, fc256, "oob_panic_custom(256, 256) leaked or double-freed: {ac256}/{fc256}");
+    assert_eq!(ac256, ac32 + 1, "expected 1 extra heap alloc on unwind for custom n=256 vs n=32 ({ac256} vs {ac32})");
+
+    // Capacity overflow still panics cleanly.
+    let r = catch_unwind(AssertUnwindSafe(|| fill_and_sum(black_box(usize::MAX), black_box(0))));
+    assert!(r.is_err(), "capacity overflow must panic");
+}
+"#,
+    )
+    .unwrap();
+
+    let build_main = rustc()
+        .args(["--edition=2021", "--crate-name=main", "-Copt-level=3", "-Cdebuginfo=0"])
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .arg("--extern")
+        .arg(format!("counting_alloc={}", alloc_rlib.display()))
+        .env("FORGE_VERIFY_EACH_PASS", "1")
+        .env("FORGE_PRINT_AFTER", "compact")
+        .arg(&main_src)
+        .arg("-o")
+        .arg(&main_bin)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&build_main.stderr);
+    assert!(build_main.status.success(), "main build failed under FORGE_VERIFY_EACH_PASS=1:\n{stderr}");
+
+    // Keep the final `compact` dump for each function (after `run_bounded_module`).
+    let mut ir_funcs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut cur: Option<String> = None;
+    for line in stderr.lines() {
+        if let Some(rest) = line.strip_prefix("func @") {
+            let name = rest.split('(').next().unwrap_or("").to_owned();
+            ir_funcs.insert(name.clone(), String::new());
+            cur = Some(name);
+        } else if line == "}" {
+            cur = None;
+        } else if let Some(ref name) = cur {
+            let entry = ir_funcs.entry(name.clone()).or_default();
+            entry.push_str(line);
+            entry.push('\n');
+        }
+    }
+    for name in ["fill_and_sum", "fill_and_sum_custom_clone", "traverse_graph", "oob_panic", "oob_panic_custom"] {
+        let body = ir_funcs.get(name).unwrap_or_else(|| panic!("missing {name} in Forge IR"));
+        assert!(!body.contains("do_reserve_and_handle"), "{name} kept dead reserve:\n{body}");
+        assert!(body.contains("slot 1024 align 16"), "{name} did not promote to bounded stack slot:\n{body}");
+    }
+    for name in ["vec_then_push", "vec_custom_then_push"] {
+        let body = ir_funcs.get(name).unwrap_or_else(|| panic!("missing {name} in Forge IR"));
+        assert!(!body.contains("slot 1024"), "{name} must stay on heap because it pushes:\n{body}");
+    }
+
+    let run = Command::new(&main_bin).env("RUST_BACKTRACE", "0").output().unwrap();
+    assert!(
+        run.status.success(),
+        "main run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How `name` fills its buffer after the pass `after` (the first or the last
+/// time it ran on it), read from the dumps of `FORGE_PRINT_AFTER=all`: the
+/// most vector stores of one repeated word to that buffer in one block of a
+/// loop. The buffer is what `__rust_alloc` returned or the bounded slot.
+fn vector_fill_stores<'a>(dumps: &'a str, name: &str, after: &str, last: bool) -> (usize, &'a str) {
+    let head = format!("func @{name}(");
+    let mut found = dumps
+        .split("; after ")
+        .filter(|d| d.split_once('\n').is_some_and(|(pass, rest)| pass.trim() == after && rest.trim_start().starts_with(&head)));
+    let body = if last { found.last() } else { found.next() };
+    let body = body.unwrap_or_else(|| panic!("{name} is not in the dumps after {after}"));
+    // Blocks by name, with their lines, and the params of all of them.
+    let mut blocks: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut params: Vec<(&str, &str, usize)> = Vec::new();
+    for line in body.lines() {
+        if line.starts_with("block") {
+            let block = line.split(['(', ':']).next().unwrap();
+            let list = line.split_once('(').and_then(|(_, l)| l.split_once(')')).map_or("", |(l, _)| l);
+            params.extend(list.split(", ").enumerate().map(|(k, p)| (p.split(':').next().unwrap(), block, k)));
+            blocks.push((block, Vec::new()));
+        } else if line == "}" {
+            break;
+        } else if let Some((_, lines)) = blocks.last_mut() {
+            lines.push(line.trim());
+        }
+    }
+    let successors = |b: &str| -> Vec<&str> {
+        let lines = blocks.iter().find(|x| x.0 == b).map_or(&[][..], |x| &x.1);
+        let end = lines.last().copied().unwrap_or_default();
+        end.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| blocks.iter().any(|x| x.0 == *w)).collect()
+    };
+    let in_loop = |b: &str| {
+        let (mut seen, mut work) = (Vec::new(), successors(b));
+        while let Some(x) = work.pop() {
+            if !seen.contains(&x) {
+                seen.push(x);
+                work.extend(successors(x));
+            }
+        }
+        seen.contains(&b)
+    };
+    let lines = || blocks.iter().flat_map(|(_, lines)| lines.iter().copied());
+    let def = |v: &str| lines().find_map(|l| l.strip_prefix(v)?.strip_prefix(" = "));
+    let repeated = |v: &str| {
+        let twice = |c: &str| c.split_once(", ").is_some_and(|(x, y)| x == y);
+        def(v).is_some_and(|d| d.starts_with("splat.i64x2 ") || d.strip_prefix("vconst ").is_some_and(twice))
+    };
+    // Follows an address through sums, `nonnull` and params to its origin.
+    let in_buffer = |addr: &'a str| {
+        let (mut seen, mut work) = (Vec::new(), vec![addr]);
+        while let Some(v) = work.pop() {
+            if seen.contains(&v) {
+                continue;
+            }
+            seen.push(v);
+            if let Some(d) = def(v) {
+                let slot = d.strip_prefix("stack_addr ").is_some_and(|s| body.contains(&format!("  {s} = slot 1024 align 16\n")));
+                if slot || d.starts_with("call @") && d.contains("__rust_alloc(") {
+                    return true;
+                }
+                let args = ["iadd ", "nonnull.i64 "].iter().find_map(|op| d.strip_prefix(op));
+                work.extend(args.into_iter().flat_map(|a| a.split(", ")));
+            } else if let Some(&(_, block, k)) = params.iter().find(|p| p.0 == v) {
+                let edge = format!("{block}(");
+                let edges = lines().flat_map(|l| l.match_indices(&edge).map(|(at, _)| &l[at + edge.len()..]));
+                work.extend(edges.filter_map(|args| args.split(')').next()?.split(", ").nth(k)));
+            }
+        }
+        false
+    };
+    let fills = |l: &&'a str| {
+        let Some((value, addr)) = l.strip_prefix("store ").and_then(|l| l.split_once(", ")) else { return false };
+        repeated(value.split(' ').next_back().unwrap()) && in_buffer(addr.split(['+', '-', ' ']).next().unwrap())
+    };
+    let stores = blocks.iter().filter(|(b, _)| in_loop(b)).map(|(_, lines)| lines.iter().filter(|l| fills(l)).count());
+    (stores.max().unwrap_or(0), body)
+}
+
+/// The loop that writes the elements of `vec![elem; n]` stores vectors, also
+/// where the buffer is a stack slot, and writes exactly those elements.
+#[test]
+fn vec_from_elem_fill_loops_are_vectorized_end_to_end() {
+    let Some(plugin) = plugin() else { return };
+    if cfg!(target_pointer_width = "32") {
+        return;
+    }
+    let source = r#"
+use std::hint::black_box;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+const PATTERN: usize = 0x0102_0304_0506_0708;
+const SIZES: [usize; 18] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 98, 99, 100, 127, 128, 129];
+
+// With a `Clone` of its own every version of std runs the general loop of
+// `Vec::from_elem`, which counts the clones and the length.
+#[derive(Copy, Debug, Eq, PartialEq)]
+pub struct Wrap(usize);
+impl Clone for Wrap {
+    #[inline]
+    fn clone(&self) -> Self {
+        Wrap(self.0)
+    }
+}
+impl From<Wrap> for usize {
+    #[inline(always)]
+    fn from(x: Wrap) -> usize {
+        x.0
+    }
+}
+
+/// Depends on the number of elements, on each of them and on its place.
+#[inline(always)]
+fn digest<T: Into<usize>>(v: impl ExactSizeIterator<Item = T>) -> usize {
+    let n = v.len();
+    v.fold(n, |s, x| s.rotate_left(7) ^ x.into())
+}
+
+fn measure<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+    let (a0, f0) = counting_alloc::counts();
+    let r = f();
+    let (a1, f1) = counting_alloc::counts();
+    (r, a1 - a0, f1 - f0)
+}
+
+macro_rules! fills {
+    ($($local:ident $keep:ident: $ty:ty = |$val:ident| $elem:expr;)*) => {
+        $(
+            #[inline(never)]
+            #[no_mangle]
+            pub fn $local(n: usize, $val: usize) -> usize {
+                digest::<$ty>(vec![$elem; n].iter().copied())
+            }
+
+            #[inline(never)]
+            #[no_mangle]
+            pub fn $keep(n: usize, $val: usize) -> Vec<$ty> {
+                vec![$elem; n]
+            }
+        )*
+
+        fn check_fills(n: usize, val: usize, slots: bool) {
+            $({
+                let $val = val;
+                let want: $ty = $elem;
+                let name = stringify!($local);
+                let (got, a, f) = measure(|| $local(black_box(n), black_box(val)));
+                assert_eq!(got, digest((0..n).map(|_| black_box(want))), "{name}({n}, {val:#x})");
+                let heap = usize::from(if slots { n > 128 } else { n > 0 });
+                assert_eq!((a, f), (heap, heap), "{name}({n}, {val:#x}) allocs");
+
+                let name = stringify!($keep);
+                let (v, a, f) = measure(|| $keep(black_box(n), black_box(val)));
+                let heap = usize::from(n > 0);
+                assert_eq!((a, f), (heap, 0), "{name}({n}, {val:#x}) allocs");
+                assert_eq!((v.len(), v.capacity()), (n, n), "{name}({n}, {val:#x})");
+                assert!(v.iter().all(|&x| black_box(x) == want), "{name}({n}, {val:#x}): {v:x?}");
+                // The guard bytes of the allocator are checked here.
+                let ((), a, f) = measure(|| drop(black_box(v)));
+                assert_eq!((a, f), (0, heap), "{name}({n}, {val:#x}) frees");
+            })*
+        }
+    };
+}
+
+fills! {
+    elem_local_zero elem_keep_zero: usize = |_val| 0;
+    elem_local_max elem_keep_max: usize = |_val| usize::MAX;
+    elem_local_pattern elem_keep_pattern: usize = |_val| PATTERN;
+    elem_local_any elem_keep_any: usize = |val| val;
+    elem_local_wrap_zero elem_keep_wrap_zero: Wrap = |_val| Wrap(0);
+    elem_local_wrap_max elem_keep_wrap_max: Wrap = |_val| Wrap(usize::MAX);
+    elem_local_wrap_pattern elem_keep_wrap_pattern: Wrap = |_val| Wrap(PATTERN);
+    elem_local_wrap_any elem_keep_wrap_any: Wrap = |val| Wrap(val);
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn elem_pick(n: usize, k: usize) -> usize {
+    vec![usize::MAX; n][k]
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn elem_pick_wrap(n: usize, k: usize) -> usize {
+    vec![Wrap(usize::MAX); n][k].0
+}
+
+// (Direct calls all along: a function whose address is taken may be entered
+// again while it runs, and gets no slot.)
+macro_rules! check_panics {
+    ($($call:expr, $want:expr;)*) => {$(
+        let (r, a, f) = measure(|| catch_unwind(AssertUnwindSafe(|| $call)).ok());
+        let want: Option<usize> = $want;
+        assert_eq!(r, want, "{}", stringify!($call));
+        assert_eq!(a, f, "{} allocs", stringify!($call));
+    )*};
+}
+
+static CLONES: AtomicUsize = AtomicUsize::new(0);
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+static FAIL_AT: AtomicUsize = AtomicUsize::new(0);
+
+pub struct Counted(usize);
+impl Clone for Counted {
+    #[inline]
+    fn clone(&self) -> Self {
+        if CLONES.fetch_add(1, Relaxed) + 1 == FAIL_AT.load(Relaxed) {
+            panic!("clone");
+        }
+        Counted(self.0)
+    }
+}
+impl Drop for Counted {
+    #[inline]
+    fn drop(&mut self) {
+        assert_eq!(self.0, PATTERN);
+        DROPS.fetch_add(1, Relaxed);
+    }
+}
+
+#[inline(never)]
+fn counted(n: usize) -> usize {
+    vec![Counted(PATTERN); n].iter().fold(0, |s, x| s ^ x.0)
+}
+
+fn main() {
+    let slots = std::env::args().nth(1).as_deref() == Some("slots");
+    // Prints failed checks only, not the panics the checks ask for.
+    std::panic::set_hook(Box::new(|info| {
+        if info.payload().downcast_ref::<String>().is_some_and(|s| s.starts_with("assertion")) {
+            eprintln!("{info}");
+        }
+    }));
+    // The first panic allocates what later ones reuse.
+    let _ = catch_unwind(|| elem_pick(black_box(1), black_box(1)));
+
+    for n in SIZES {
+        for val in [0, usize::MAX, PATTERN, black_box(0x1f2e_3d4c_5b6a_7988)] {
+            check_fills(n, val, slots);
+        }
+        for k in [0, n / 2, n.wrapping_sub(1), n, n + 1, usize::MAX] {
+            let want = (k < n).then_some(usize::MAX);
+            check_panics! {
+                elem_pick(black_box(n), black_box(k)), want;
+                elem_pick_wrap(black_box(n), black_box(k)), want;
+            }
+        }
+        // The k-th clone panics: the clones before it and the original go.
+        for k in [0, 1, 2, n / 2, n.saturating_sub(1), n] {
+            CLONES.store(0, Relaxed);
+            DROPS.store(0, Relaxed);
+            FAIL_AT.store(k, Relaxed);
+            let (r, a, f) = measure(|| catch_unwind(|| counted(black_box(n))).is_ok());
+            let fails = (1..n).contains(&k);
+            assert_eq!(r, !fails, "counted({n}), clone {k}");
+            assert_eq!(CLONES.load(Relaxed), if fails { k } else { n.saturating_sub(1) }, "counted({n}), clone {k}");
+            assert_eq!(DROPS.load(Relaxed), if fails { k } else { n.max(1) }, "counted({n}), clone {k}");
+            assert_eq!(a, f, "counted({n}), clone {k}");
+        }
+    }
+    for n in [usize::MAX, usize::MAX / 8, usize::MAX / 8 + 1, isize::MAX as usize / 8 + 1] {
+        check_panics! {
+            elem_local_max(black_box(n), black_box(1)), None;
+            elem_local_any(black_box(n), black_box(1)), None;
+            elem_local_wrap_max(black_box(n), black_box(1)), None;
+            elem_keep_max(black_box(n), black_box(1)).len(), None;
+        }
+    }
+}
+"#;
+    let build = |target: Option<&str>, level: u32, slots: bool| {
+        let what = format!("{}-O{level}-{}", target.unwrap_or("host"), if slots { "slots" } else { "heap" });
+        let dir = scratch(&format!("vec-from-elem-fill-{what}"));
+        let alloc = counting_alloc(&plugin, &dir, target);
+        let (src, bin) = (dir.join("main.rs"), dir.join("main"));
+        std::fs::write(&src, source).unwrap();
+        let mut cmd = rustc();
+        cmd.args(["--edition=2021", "--crate-name=main", "-Cdebuginfo=0"])
+            .arg(format!("-Copt-level={level}"))
+            .args(target.map(|t| format!("--target={t}")))
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("--extern")
+            .arg(format!("counting_alloc={}", alloc.display()))
+            .env("FORGE_VERIFY_EACH_PASS", "1")
+            .env("FORGE_PRINT_AFTER", "all")
+            .env("FORGE_PRINT_FUNC", "elem_")
+            .env_remove("FORGE_NO_BOUNDED_SLOTS");
+        if !slots {
+            cmd.env("FORGE_NO_BOUNDED_SLOTS", "1");
+        }
+        let output = cmd.arg(&src).arg("-o").arg(&bin).output().unwrap();
+        let dumps = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<&str> = dumps.lines().collect();
+        assert!(output.status.success(), "{what}: build failed:\n{}", lines[lines.len().saturating_sub(60)..].join("\n"));
+
+        for elem in ["max", "pattern", "any", "wrap_zero", "wrap_max", "wrap_pattern", "wrap_any"] {
+            for place in ["local", "keep"] {
+                let name = format!("elem_{place}_{elem}");
+                for (pass, last) in [("loop_vectorize", false), ("compact", true)] {
+                    // The path that allocates and fills may be a function of
+                    // its own at the end (`fastpath`).
+                    let slow = format!("{name}.slow");
+                    let split = last && dumps.contains(&format!("func @{slow}("));
+                    let (stores, body) = vector_fill_stores(&dumps, if split { &slow } else { &name }, pass, last);
+                    // Newer versions of std fill with equal bytes themselves.
+                    let bytes = elem == "max" && body.contains("  memset ");
+                    assert!(stores >= 2 || bytes, "{what}: {name} is filled word by word after {pass}:\n{body}");
+                }
+                let (_, body) = vector_fill_stores(&dumps, &name, "compact", true);
+                assert_eq!(body.contains("slot 1024 align 16"), slots && place == "local", "{what}: {name}\n{body}");
+            }
+        }
+
+        let run = Command::new(&bin).arg(if slots { "slots" } else { "heap" }).output().unwrap();
+        assert!(run.status.success(), "{what}: {:?}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+    let mut targets = vec![None];
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) && rosetta_target() {
+        targets.push(Some("x86_64-apple-darwin"));
+    }
+    std::thread::scope(|s| {
+        for &target in &targets {
+            for level in [2, 3] {
+                for slots in [true, false] {
+                    let build = &build;
+                    s.spawn(move || build(target, level, slots));
+                }
+            }
+        }
+    });
 }
 
 /// A `Handle` read only when the option is `Some`: `raw` may hold zero when
@@ -8332,6 +9205,56 @@ fn main() {
             String::from_utf8_lossy(&run.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "ok");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An arithmetic shift of an `i8` or an `i16` next to the left shift of the
+/// same bits in a `u32` is no rotation: it copies the sign.
+#[test]
+fn a_narrow_arithmetic_shift_is_no_rotation() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("narrow-sshr");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::hint::black_box as bb;
+
+#[inline(never)]
+fn sign8(x: u8) -> u8 {
+    (((x as i8 >> 3) as u8 as u32) | ((x as u32) << 5)) as u8
+}
+
+#[inline(never)]
+fn sign16(x: u16) -> u16 {
+    (((x as i16 >> 5) as u16 as u32) | ((x as u32) << 11)) as u16
+}
+
+#[inline(never)]
+fn zero8(x: u8) -> u8 {
+    (((x >> 3) as u32) | ((x as u32) << 5)) as u8
+}
+
+fn main() {
+    println!("{:02x} {:04x} {:02x}", sign8(bb(0x80)), sign16(bb(0x8000)), zero8(bb(0x80)));
+    // Against a division that rounds down, for every value.
+    for x in 0..=u16::MAX {
+        let b = x as u8;
+        assert_eq!(sign8(bb(b)), bb(i32::from(b as i8).div_euclid(8)) as u8 | bb(b).wrapping_mul(32), "{b:02x}");
+        assert_eq!(sign16(bb(x)), bb(i32::from(x as i16).div_euclid(32)) as u16 | bb(x).wrapping_mul(2048), "{x:04x}");
+        assert_eq!(zero8(bb(b)), b.rotate_right(bb(3)), "{b:02x}");
+    }
+}
+"#).unwrap();
+    for level in ["0", "1", "2", "3", "s"] {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", &format!("-Copt-level={level}"), "-o"])
+            .arg(&exe).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "f0 fc00 10", "O{level}: {}", String::from_utf8_lossy(&run.stderr));
+        assert!(run.status.success(), "O{level}: {}", String::from_utf8_lossy(&run.stderr));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

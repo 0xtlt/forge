@@ -1,4 +1,5 @@
-//! Full unrolling of small loops with a constant trip count (O3).
+//! Full unrolling of small loops with a constant trip count: at O3, and at O2
+//! with a budget that a loop of one trip or a very small body fits in.
 //!
 //! Handles loops whose only exit is the header's `brif` on
 //! `icmp cc i, N` (either operand order; with constant bounds also
@@ -24,7 +25,8 @@
 //! * a cold loop is not copied at all.
 //!
 //! `FORGE_UNROLL=k=v,...` changes the limits without a rebuild (A/B runs):
-//! `legacy` (none of the three rules above), `calls=N` (the call budget),
+//! `legacy` (none of the three rules above, nor the larger budget of
+//! [`rotates_state`]), `calls=N` (the call budget),
 //! `nest=0` (outer loops whatever their inner loops), `budget=N` (the O3
 //! budget), `log` (print the verdict on each loop of two or more trips to
 //! stderr: function, header, trips, size, `copied` or the rule that
@@ -47,13 +49,20 @@ use crate::{OptLevel, PassCtx, fold};
 /// whereas the `nest` and `cold` rules alone save ~38 KB at zero instruction
 /// cost. Override with `FORGE_UNROLL=calls=N` for A/B experiments.
 const CALL_BUDGET: usize = usize::MAX;
+const SMALL_BUDGET: usize = 48;
+/// The O3 budget of a hot loop that rotates its state ([`rotates_state`]).
+/// The 16 rounds that end a SHA-512 block cost 17 * 46.
+const ROTATION_BUDGET: usize = 1600;
+/// Moves of state from place to place a trip makes at least for a loop to
+/// count as rotating its state.
+const MIN_STATE_SHIFTS: usize = 4;
 
 /// What a full unrolling may cost.
 #[derive(Copy, Clone, Debug)]
 pub struct Limits {
     /// Trips at most.
     pub max_trips: u32,
-    /// Instructions of the copies, `(trips + 1) * size`, at most.
+    /// Base budget for the copies, measured as `(trips + 1) * size`.
     pub budget: usize,
     /// The same, for a loop with a call on its hot path.
     pub call_budget: usize,
@@ -64,6 +73,8 @@ pub struct Limits {
     pub cold: bool,
     /// Allow a proven stack cursor to drive a short array loop.
     pub stack_cursor: bool,
+    /// Copies for a trip count that is only bounded, each with its test.
+    pub guarded: bool,
 }
 
 /// `FORGE_UNROLL` (see the module documentation).
@@ -101,12 +112,13 @@ pub fn limits(level: OptLevel) -> Limits {
     let k = knobs();
     let (max_trips, budget) = match level {
         OptLevel::O3 => (16, k.budget.unwrap_or(400)),
-        _ => (8, 48),
+        _ => (8, k.budget.unwrap_or(SMALL_BUDGET)),
     };
     if k.legacy {
-        return Limits { max_trips, budget, call_budget: usize::MAX, nest: false, cold: false, stack_cursor: false };
+        return Limits { max_trips, budget, call_budget: usize::MAX, nest: false, cold: false, stack_cursor: false, guarded: true };
     }
-    Limits { max_trips, budget, call_budget: k.calls.unwrap_or(CALL_BUDGET), nest: k.nest, cold: true, stack_cursor: level == OptLevel::O3 }
+    let o3 = level == OptLevel::O3;
+    Limits { max_trips, budget, call_budget: k.calls.unwrap_or(CALL_BUDGET), nest: k.nest, cold: true, stack_cursor: o3, guarded: o3 }
 }
 
 /// Unroll rounds [`run`] replays: unrolling an outer loop gives its inner
@@ -114,7 +126,11 @@ pub fn limits(level: OptLevel) -> Limits {
 const ROUNDS: usize = 4;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let lim = limits(cx.level);
+    let mut lim = limits(cx.level);
+    if f.opt_size != OptSize::None && cx.level != OptLevel::O3 {
+        // Only a loop that runs once at most.
+        lim.max_trips = 1;
+    }
     // Unrolling an outer loop gives its inner loops constant bounds (e.g.
     // `for i in 0..5 { for j in i+1..5 {..} }` or 3-level Hadamard nests);
     // fold constants and retry.
@@ -130,7 +146,74 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         crate::run_pass("instcombine", f, cx);
         crate::run_pass("dce", f, cx);
     }
+    if changed && cx.level != OptLevel::O3 {
+        // The arrays that the copies index with constants (O3 runs the pass
+        // after this one anyway).
+        crate::run_pass("sroa", f, cx);
+    }
     changed
+}
+
+/// Whether speed is worth code in `f`: neither optimized for size nor never
+/// called according to the profile.
+pub(crate) fn wants_speed(f: &Function) -> bool {
+    f.opt_size == OptSize::None && f.pgo_entry_count != Some(0)
+}
+
+/// Whether each trip of the loop `blocks`, entered at `h`, moves at least
+/// [`MIN_STATE_SHIFTS`] pieces of its state to the place of another: a back
+/// edge that passes one header param as another (`h' = g; g' = f; ..`), or a
+/// store of what the trip loaded from another offset of the same object (the
+/// same state before `promote` puts it in registers). The hash functions'
+/// rounds do: with as many copies as the rotation has places, each value is
+/// back where it was and the moves are gone.
+pub(crate) fn rotates_state(f: &Function, h: Block, blocks: &[Block]) -> bool {
+    let mut back = None;
+    for &b in blocks {
+        let Some(t) = f.terminator(b) else { return false };
+        for e in 0..num_edges(f, t) {
+            let bc = edge(f, t, e);
+            if bc.block == h && back.replace(bc.args).is_some() {
+                return false;
+            }
+        }
+    }
+    let Some(back) = back else { return false };
+    let params = f.block_params(h);
+    let carried = f
+        .list(back)
+        .iter()
+        .enumerate()
+        .filter(|&(k, &v)| {
+            let v = f.resolve(v);
+            params.iter().position(|&p| p == v).is_some_and(|j| j != k)
+        })
+        .count();
+    if carried >= MIN_STATE_SHIFTS {
+        return true;
+    }
+    let in_loop = |v: Value| match f.value_def(v) {
+        ValueDef::Param(b, _) => blocks.contains(&b),
+        ValueDef::Result(i, _) => blocks.iter().any(|&b| f.block_insts(b).contains(&i)),
+        ValueDef::Alias(_) => true,
+    };
+    let mut moved: SmallVec<[(Value, i32); 8]> = SmallVec::new();
+    for &b in blocks {
+        for &i in f.block_insts(b) {
+            let InstData::Store { flags, value, addr, offset } = *f.inst(i) else { continue };
+            let Some(&InstData::Load { ty, flags: from_flags, addr: from, offset: from_offset }) = f.value_inst_data(value) else { continue };
+            let addr = f.resolve(addr);
+            if flags.contains(MemFlags::VOLATILE) || from_flags.contains(MemFlags::VOLATILE)
+                || f.resolve(from) != addr || from_offset == offset || ty != f.value_type(value)
+                || moved.contains(&(addr, offset))
+                || in_loop(addr) || !in_loop(f.resolve(value))
+            {
+                continue;
+            }
+            moved.push((addr, offset));
+        }
+    }
+    carried + moved.len() >= MIN_STATE_SHIFTS
 }
 
 struct Plan {
@@ -722,6 +805,21 @@ fn analyze(
             }
         }
     }
+    // (Asked last: it reads the whole loop.)
+    let budget = if lim.stack_cursor
+        && (400..ROTATION_BUDGET).contains(&budget)
+        && knobs().budget.is_none()
+        && (max_trips as usize + 1) * size > budget
+        && 3 * size <= ROTATION_BUDGET
+        && !early_exit
+        && wants_speed(f)
+        && !li.loops.iter().any(|o| o.header != h && in_loop.contains(o.header.index()))
+        && rotates_state(f, h, &l.blocks)
+    {
+        ROTATION_BUDGET
+    } else {
+        budget
+    };
     let t = f.terminator(h)?;
     let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { return None };
     let (tin, ein) = (in_loop.contains(then_dest.block.index()), in_loop.contains(else_dest.block.index()));
@@ -843,6 +941,18 @@ fn analyze(
     let mut trips = 0u32;
     let mut guarded = false;
     if let (Some(n), Some(init)) = (const_n, const_expr(f, init_v, 0)) {
+        // A byte lookup and its scaled table access become two loads
+        // after folding the induction offsets and addressing modes. Give
+        // small nested loops up to three times the usual copying budget.
+        // Keep the trip cap, explicit budgets and normal cost checks.
+        let budget = if decls.x86_64 && max_trips == 8 && budget == SMALL_BUDGET
+            && knobs().budget.is_none() && !knobs().legacy && !early_exit
+            && matches!(step, IvStep::Add(1)) && byte_lookup(f, l, size)
+        {
+            3 * budget
+        } else {
+            budget
+        };
         // Constant bounds: simulate exactly in the IV's type.
         let mut x = init;
         loop {
@@ -871,11 +981,13 @@ fn analyze(
     } else if bias != 0 {
         return None;
     } else if let (None, Some(init), Some(n), IvStep::Add(step)) = (const_n, const_expr(f, init_v, 0), nval, step)
+        && lim.guarded
         && let Some(k) = bounded_guarded_trips(f, decls, cfg, dt, li, l, &in_loop, init_args, iv, init, step, n, cc, iv_left, exit_edge, size, lim, umax_cache)
     {
         trips = k;
         guarded = k > 0;
     } else if let (None, None, Some(n), IvStep::Add(step)) = (const_n, const_expr(f, init_v, 0), nval, step)
+        && lim.guarded
         && let Some(k) = bounded_guarded_ptr_trips(f, decls, cfg, dt, li, l, &in_loop, init_args, iv, init_v, step, n, cc, iv_left, exit_edge, size, lim, umax_cache)
     {
         trips = k;
@@ -934,6 +1046,41 @@ fn analyze(
         }
     }
     finish(iv, trips, guarded, None)
+}
+
+/// Recognize a read-only inner loop indexing a word table by a byte.
+/// Inspect only a bounded body and the fixed address expression.
+fn byte_lookup(f: &Function, l: &Loop, size: usize) -> bool {
+    if l.depth < 2 || l.blocks.len() != 2 || size > 16 {
+        return false;
+    }
+    let (mut byte, mut table) = (None, None);
+    for &b in &l.blocks {
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Load { ty, addr, flags, .. } if !flags.contains(MemFlags::VOLATILE) => match ty {
+                    Type::I8 if byte.is_none() => byte = Some(f.first_result(i)),
+                    Type::I16 | Type::I32 | Type::I64 if table.is_none() => table = Some((ty, addr)),
+                    _ => return false,
+                },
+                InstData::Brif { .. } | InstData::Jump { .. } => {}
+                d if d.is_pure() => {}
+                _ => return false,
+            }
+        }
+    }
+    let (Some(byte), Some((ty, addr))) = (byte, table) else { return false };
+    let Some(&InstData::Binary { op: BinaryOp::Iadd, args }) = f.value_inst_data(f.resolve(addr)) else {
+        return false;
+    };
+    args.into_iter().any(|a| {
+        let Some(&InstData::Binary { op: BinaryOp::Ishl, args: [idx, shift] }) = f.value_inst_data(f.resolve(a)) else {
+            return false;
+        };
+        f.iconst_value(f.resolve(shift)) == Some((ty.bits() / 8).trailing_zeros() as i64)
+            && matches!(f.value_inst_data(f.resolve(idx)),
+                Some(&InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg }) if f.resolve(arg) == byte)
+    })
 }
 
 /// Tiny, two-block read-only byte classifiers. Exactly two byte loads,
@@ -1032,9 +1179,13 @@ fn affine(f: &Function, v: Value) -> (AffBase, i64) {
 }
 
 /// `v` without `nonnull` markers (pointer induction variables).
+///
+/// In code that cannot be reached two markers may be defined by each other,
+/// so the walk has a limit. Each value on the way is equal to `v`.
 pub(crate) fn strip_nonnull(f: &Function, v: Value) -> Value {
     let mut v = f.resolve(v);
-    while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
+    for _ in 0..64 {
+        let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) else { break };
         v = f.resolve(arg);
     }
     v
@@ -1485,7 +1636,68 @@ pub(crate) fn loop_values_used_outside(f: &Function, blocks: &[Block], in_loop: 
     used
 }
 
+/// At O2 the ordinary pipeline leaves counted loops intact. Only spend
+/// the extra copies on a whole byte of a recognized CRC polynomial, so
+/// instruction selection or the nibble-table pass can fold the chain.
+pub(crate) fn feedback_byte(f: &mut Function, cx: &PassCtx) -> bool {
+    if cx.level != OptLevel::O2
+        || f.opt_size != OptSize::None
+        || !(cx.decls.aarch64 || cx.decls.x86_64)
+    {
+        return false;
+    }
+    let polynomial = |i| {
+        matches!(*f.inst(i), InstData::Iconst { ty: Type::I32, imm }
+        if matches!(imm as u32, 0xedb8_8320 | 0x82f6_3b78))
+    };
+    if !f.layout_insts().any(|(_, i)| polynomial(i)) {
+        return false;
+    }
+    let lim = Limits {
+        budget: 128,
+        nest: false,
+        ..limits(cx.level)
+    };
+    let choose = |f: &Function, p: &Plan| {
+        if p.guarded || p.trips != 8 || p.blocks.len() > 2 {
+            return false;
+        }
+        p.blocks.iter().any(|&b| {
+            f.block_insts(b).iter().any(|&i| {
+                let InstData::Binary {
+                    op: BinaryOp::Bxor,
+                    args,
+                } = *f.inst(i)
+                else {
+                    return false;
+                };
+                f.value_type(f.first_result(i)) == Type::I32
+                    && forge_ir::crc::reflected_bit(f, args, |v| {
+                        f.iconst_value(v).map(|n| u64::from(n as u32))
+                    })
+                    .is_some_and(|(state, _)| f.block_params(p.header).contains(&f.resolve(state)))
+            })
+        })
+    };
+    if !unroll_matching(f, cx.decls, &lim, choose) {
+        return false;
+    }
+    crate::run_pass("cfg_simplify", f, cx);
+    crate::run_pass("instcombine", f, cx);
+    crate::run_pass("dce", f, cx);
+    true
+}
+
 pub fn unroll(f: &mut Function, decls: &ModuleDecls, lim: &Limits) -> bool {
+    unroll_matching(f, decls, lim, |_, _| true)
+}
+
+fn unroll_matching(
+    f: &mut Function,
+    decls: &ModuleDecls,
+    lim: &Limits,
+    choose: impl Fn(&Function, &Plan) -> bool,
+) -> bool {
     if !may_have_loops(f) {
         return false;
     }
@@ -1495,7 +1707,8 @@ pub fn unroll(f: &mut Function, decls: &ModuleDecls, lim: &Limits) -> bool {
     if li.loops.is_empty() {
         return removed;
     }
-    let plans = plans(f, decls, &ana.cfg, dt, li, lim, true);
+    let mut plans = plans(f, decls, &ana.cfg, dt, li, lim, true);
+    plans.retain(|p| choose(f, p));
     if plans.is_empty() {
         return removed;
     }
@@ -1895,6 +2108,90 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn nested_byte_lookups_use_only_the_bounded_read_only_budget() {
+        let table: String = (0..256u64)
+            .flat_map(|x| x.wrapping_mul(0x9e3779b97f4a7c15).to_le_bytes())
+            .map(|x| format!("\\{x:02x}"))
+            .collect();
+        let src = format!(r#"
+data @words local rodata align 8 = "{table}"
+data @bytes local rodata align 1 = "\00\01\3f\40\7f\80\fe\ff\11"
+func @scan(i32, i64, i64, i64) -> i64 local noinline {{
+  ss0 = slot 8 align 8
+block0(n: i32, seed: i64, p: i64, tab: i64):
+  tmp = stack_addr ss0
+  zero = iconst.i32 0
+  one = iconst.i32 1
+  bound = iconst.i32 8
+  scale = iconst.i64 3
+  jump block1(n, seed)
+block1(m: i32, acc: i64):
+  more = icmp sgt m, zero
+  brif more, block2(zero, acc), block5
+block2(j: i32, u: i64):
+  ok = icmp ult j, bound
+  brif ok, block3, block4
+block3:
+  pos = uext.i64 j
+  at = iadd p, pos
+  b = load.i8 at
+  index = uext.i64 b
+  off = ishl index, scale
+  addr = iadd tab, off
+  t = load.i64 addr
+  r = ushr u, t
+  next = bxor r, t
+  k = iadd j, one
+  jump block2(k, next)
+block4:
+  rest = isub m, one
+  jump block1(rest, u)
+block5:
+  return acc
+}}
+func @driver(i32, i64) -> i64 export {{
+block0(n: i32, seed: i64):
+  p = symbol_addr @bytes
+  tab = symbol_addr @words
+  v = call @scan(n, seed, p, tab)
+  return v
+}}
+"#);
+        for (input, x86, budget, copies) in [
+            (src.clone(), true, SMALL_BUDGET, 8),
+            (src.replace("iadd tab, off", "iadd off, tab"), true, SMALL_BUDGET, 8),
+            (src.clone(), false, SMALL_BUDGET, 1),
+            (src.clone(), true, SMALL_BUDGET - 1, 1),
+            (src.replace("iconst.i32 8", "iconst.i32 9"), true, SMALL_BUDGET, 1),
+            (src.replace("iconst.i64 3", "iconst.i64 2"), true, SMALL_BUDGET, 1),
+            (src.replace("load.i8 at", "load.i8 volatile at"), true, SMALL_BUDGET, 1),
+            (src.replace("load.i64 addr", "load.i64 volatile addr"), true, SMALL_BUDGET, 1),
+            (src.replace("k = iadd j", "store volatile next, tmp\n  k = iadd j"), true, SMALL_BUDGET, 1),
+        ] {
+            let mut m = parse_module(&input).unwrap();
+            m.decls.x86_64 = x86;
+            verify_module(&m).unwrap();
+            let orig = m.clone();
+            let id = m.decls.func_by_name("scan").unwrap();
+            let driver = m.decls.func_by_name("driver").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let lim = Limits { budget, ..limits(OptLevel::O2) };
+            unroll(f, &m.decls, &lim);
+            let reads = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { ty: Type::I8, .. })).count();
+            assert_eq!(reads, copies, "{f}");
+            verify_module(&m).unwrap();
+            for n in [-1, 0, 1, 3, 5] {
+                for seed in [0, u64::MAX, 1 << 63, 0x123456789abcdef0] {
+                    let args = [Val::i32(n), Val::u64(seed)];
+                    let a = run_outcome(&orig, driver, &args, 4096);
+                    let b = run_outcome(&m, driver, &args, 4096);
+                    check_refines(&a, &b).unwrap();
+                }
+            }
+        }
+    }
 
     #[test]
     fn x86_bounded_byte_classifier_unrolls_thirty_two_preserving_early_exit() {
@@ -2512,6 +2809,70 @@ block3:
         for target in [0u64, 1, 7, 12, 24, 25, 100] {
             let args = [Val::u64(target)];
             check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+    }
+
+    /// The last 16 rounds of SHA-512 with the state in registers, or in
+    /// memory as before `promote`.
+    fn rounds(memory: bool, moves: usize) -> String {
+        let mut head = String::from("  p = stack_addr ss0\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  n = iconst.i64 16\n");
+        let mut read = String::new();
+        let mut write = String::new();
+        for k in 0..8 {
+            head += &format!("  h{k} = iadd seed, zero\n  store h{k}, p+{}\n", 8 * k);
+            read += &format!("  s{k} = load.i64 p+{}\n", 8 * k);
+            let from = if k == 0 { "t9".into() } else if k <= moves { format!("s{}", k - 1) } else { format!("s{k}") };
+            write += &format!("  store {from}, p+{}\n", 8 * k);
+        }
+        let mut mix = String::from("  t0 = iadd s7, i\n");
+        for k in 1..10 {
+            mix += &format!("  r{k} = iconst.i64 {}\n  u{k} = rotl s{}, r{k}\n  v{k} = bxor u{k}, s{}\n  t{k} = iadd t{}, v{k}\n", 3 * k + 1, k % 7, (k + 3) % 8, k - 1);
+        }
+        let (params, first, back, read, write) = if memory {
+            (String::new(), String::new(), String::new(), read, write)
+        } else {
+            let list = |f: &dyn Fn(usize) -> String| (0..8).map(|k| format!(", {}", f(k))).collect::<String>();
+            let next = |k: usize| if k == 0 { "t9".into() } else if k <= moves { format!("s{}", k - 1) } else { format!("s{k}") };
+            (list(&|k| format!("s{k}: i64")), list(&|k| format!("h{k}")), list(&next), String::new(), write)
+        };
+        // Registers: the state is stored once, after the loop.
+        let (inside, after) = if memory { (write, String::new()) } else { (String::new(), write) };
+        format!(
+            "func @kernel(i64) -> i64 export {{\n  ss0 = slot 64 align 8\nblock0(seed: i64):\n{head}  jump block1(zero{first})\nblock1(i: i64{params}):\n{read}{mix}{inside}  j = iadd i, one\n  more = icmp ult j, n\n  brif more, block1(j{back}), block2\nblock2:\n{after}{}  return x7\n}}\n",
+            (0..8).map(|k| if k == 0 { "  x0 = load.i64 p\n".into() } else { format!("  y{k} = load.i64 p+{}\n  z{k} = rotl x{}, one\n  x{k} = bxor z{k}, y{k}\n", 8 * k, k - 1) }).collect::<String>()
+        )
+    }
+
+    #[test]
+    fn loops_that_rotate_their_state_get_a_larger_budget() {
+        let whole = |src: &str, level, tweak: &dyn Fn(&mut Function)| {
+            let orig = parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            m.decls.x86_64 = true;
+            let f = m.bodies[0].as_mut().unwrap();
+            tweak(f);
+            unroll(f, &m.decls, &limits(level));
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("kernel").unwrap();
+            for seed in [0, 1, u64::MAX, 0x9e37_79b9_7f4a_7c15] {
+                let before = run_outcome(&orig, id, &[Val::u64(seed)], 10_000);
+                assert!(before.result.is_ok(), "{before:?}");
+                check_refines(&before, &run_outcome(&m, id, &[Val::u64(seed)], 10_000)).unwrap();
+            }
+            !may_have_loops(m.body(id).unwrap())
+        };
+        let none: &dyn Fn(&mut Function) = &|_| ();
+        for memory in [false, true] {
+            let src = rounds(memory, 7);
+            assert!(whole(&src, OptLevel::O3, none), "{src}");
+            assert!(!whole(&src, OptLevel::O2, none));
+            assert!(!whole(&src, OptLevel::O3, &|f| f.opt_size = OptSize::Size));
+            assert!(!whole(&src, OptLevel::O3, &|f| f.opt_size = OptSize::MinSize));
+            assert!(!whole(&src, OptLevel::O3, &|f| f.pgo_entry_count = Some(0)));
+            // The same work with too few moves of the state.
+            assert!(whole(&rounds(memory, MIN_STATE_SHIFTS), OptLevel::O3, none));
+            assert!(!whole(&rounds(memory, MIN_STATE_SHIFTS - 1), OptLevel::O3, none));
         }
     }
 }

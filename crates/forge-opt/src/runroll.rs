@@ -17,6 +17,10 @@
 //! tests and branches out of four, and constant folding merges the pointer
 //! increments into load/store offsets. The original loop runs the rest.
 //!
+//! A masked recurrence `i = (i + step) & (2^k - 1)` can compute the
+//! unrolled indices independently from the first one. This works for
+//! unsigned range tests too. At O2 only those small loops are unrolled.
+//!
 //! On x86-64, positive unsigned range loops (`p < end`) with a pure x86-64
 //! backend intrinsic in the body are also unrolled. Their guard checks
 //! `p < end` as well as the aligned limit/distance, so `start >= end` and
@@ -24,12 +28,23 @@
 //! intrinsics are allowed in `!=` loops too; they lower in place without
 //! side effects or call-clobber overhead.
 //!
+//! A small scalar fold with one out-of-line call can also amortize the
+//! loop branch on x86-64. Require the results to be precisely the state
+//! carried to the next trip. Keep all calls, in order, even when the
+//! next call takes its arguments through a stack slot.
+//!
 //! A step with the sign bit set counts down (`k = -m`, reversed slice
 //! iterators): the distance left is then `p - end`, tested against `4m`.
 //! Steps whose fourfold does not fit the type are left alone, since the
 //! guard constant would wrap. So are the scalar loops that finish a
 //! vectorized one ([`crate::vectorize::is_vector_tail`]): they run fewer
 //! iterations than one vector step.
+//!
+//! A hot loop that rotates its state ([`crate::unroll::rotates_state`]: the
+//! eight words of SHA-512 each take the place of the next every round) gets
+//! eight copies instead of four, and may be larger. Eight rounds put every
+//! word back where it was, so the unrolled trip moves none of them; four
+//! would leave each four places away.
 //!
 //! An integer sum the loop carries (`s' = s + x`) would make the copies
 //! wait for each other, one addition after another. Each copy adds to its
@@ -53,6 +68,10 @@ use crate::util::*;
 
 const FACTOR: usize = 4;
 const MAX_BODY: usize = 24;
+/// Copies of the body of a loop that rotates its state, and the largest one:
+/// a round of SHA-512 is 47 instructions.
+const ROTATION_FACTOR: usize = 8;
+const MAX_ROTATION_BODY: usize = 64;
 
 /// Integer registers the allocator hands out: x86-64 has 16 but for the
 /// stack and frame pointers and the emitter's scratch (r11); AArch64 has
@@ -67,7 +86,7 @@ fn int_regs(cx: &PassCtx) -> usize {
     }
 }
 
-/// Whether `FACTOR` partial sums per reduction fit the registers with the
+/// Whether [`Plan::factor`] partial sums per reduction fit the registers with the
 /// loop's other integers: the values it carries, those it uses from before
 /// the loop (constants aside: they fold into immediates or are rebuilt),
 /// and one value in flight per copy.
@@ -87,16 +106,16 @@ fn partials_fit(f: &Function, p: &Plan, body: &[Inst], nred: usize, regs: usize)
             }
         });
     }
-    carried + outside.len() + FACTOR * (nred + 1) <= regs
+    carried + outside.len() + p.factor * (nred + 1) <= regs
 }
 
-/// Direction and guard distance of a step: (counts down, `FACTOR * |step|`),
+/// Direction and guard distance of a step: (counts down, `factor * |step|`),
 /// or `None` if that distance does not fit `ty` or its IR immediate.
-fn guard_distance(ty: Type, step: u128) -> Option<(bool, u128)> {
+fn guard_distance(ty: Type, step: u128, factor: usize) -> Option<(bool, u128)> {
     let step = mask(ty, step);
     let down = sext(ty, step) < 0;
     let mag = if down { mask(ty, step.wrapping_neg()) } else { step };
-    let dist = mag.checked_mul(FACTOR as u128)?;
+    let dist = mag.checked_mul(factor as u128)?;
     (mag != 0 && mask(ty, dist) == dist && const_data(ty, dist).is_some()).then_some((down, dist))
 }
 
@@ -129,12 +148,27 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let mut changed = false;
     let mut done: Vec<Block> = Vec::new();
+    let mut expanded_ring = false;
+    let only_rings = cx.level == crate::OptLevel::O2;
+    if only_rings
+        && !f.layout_insts().any(|(_, i)| {
+            matches!(
+                f.inst(i),
+                InstData::Binary {
+                    op: BinaryOp::Band,
+                    ..
+                }
+            )
+        })
+    {
+        return false;
+    }
     let mut ran_canon = false;
     for _ in 0..8 {
-        let Some(plan) = find(f, &done, cx.decls) else {
+        let Some(plan) = find(f, &done, cx, only_rings) else {
             // Canonical reductions (`c ? a + x : a` -> `a + (c ? x : 0)`) only
             // matter when a small candidate loop actually has a `select`.
-            if !ran_canon && has_small_loop_with_select(f) {
+            if !only_rings && !ran_canon && has_small_loop_with_select(f) {
                 ran_canon = true;
                 let c = crate::run_pass("instcombine", f, cx);
                 let d = crate::run_pass("dce", f, cx);
@@ -148,18 +182,23 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             ran_canon = true;
             crate::run_pass("instcombine", f, cx);
             crate::run_pass("dce", f, cx);
-            let Some(plan) = find(f, &done, cx.decls) else { break };
+            let Some(plan) = find(f, &done, cx, only_rings) else { break };
             done.push(plan.h);
-            apply(f, &plan, int_regs(cx));
+            expanded_ring |= apply(f, &plan, int_regs(cx));
             changed = true;
             continue;
         }
         done.push(plan.h);
-        apply(f, &plan, int_regs(cx));
+        expanded_ring |= apply(f, &plan, int_regs(cx));
         changed = true;
     }
     if changed {
         crate::run_pass("instcombine", f, cx);
+        if expanded_ring {
+            // Adjacent copies often touch the same element. Let the usual
+            // alias rules decide whether an intervening write matters.
+            crate::run_pass("cse", f, cx);
+        }
         crate::run_pass("dce", f, cx);
     }
     changed
@@ -183,6 +222,8 @@ struct Plan {
     step: u128,
     end: Value,
     exit: Exit,
+    /// Copies of the body in an unrolled trip.
+    factor: usize,
 }
 
 fn is_pure_x86_intrinsic_call(decls: &ModuleDecls, d: &InstData) -> bool {
@@ -226,7 +267,57 @@ fn multi_pointer_vector_loop(f: &Function, decls: &ModuleDecls, h: Block, b: Blo
     pointers > 1
 }
 
-fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
+// A cyclic index carried separately from the counted loop induction.
+// Only a contiguous low-bit mask commutes with the next wrapping addition.
+// Use the original index for the first access, even if it is out of range.
+struct Ring {
+    param: usize,
+    update: Inst,
+    delta: u128,
+    low: u128,
+}
+
+fn ring(f: &Function, params: &[Value], back: &[Value]) -> Option<Ring> {
+    let literal = |v, want| {
+        let &InstData::Binary { op, args: [a, b] } = f.value_inst_data(v)? else {
+            return None;
+        };
+        if op != want {
+            return None;
+        }
+        if let Some((_, k)) = iconst_of(f, b) {
+            Some((a, k))
+        } else {
+            Some((b, iconst_of(f, a)?.1))
+        }
+    };
+    params
+        .iter()
+        .zip(back)
+        .enumerate()
+        .find_map(|(param, (&p, &v))| {
+            if !matches!(f.value_type(p), Type::I32 | Type::I64) {
+                return None;
+            }
+            let (sum, low) = literal(v, BinaryOp::Band)?;
+            if low < FACTOR as u128 - 1 || !low.wrapping_add(1).is_power_of_two() {
+                return None;
+            }
+            let (base, delta) = literal(sum, BinaryOp::Iadd)?;
+            if f.resolve(base) != p || delta & low == 0 {
+                return None;
+            }
+            Some(Ring {
+                param,
+                update: f.value_inst(v)?,
+                delta,
+                low,
+            })
+        })
+}
+
+fn find(f: &Function, done: &[Block], cx: &PassCtx, only_rings: bool) -> Option<Plan> {
+    let decls = cx.decls;
     let ana = crate::util::analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     'l: for l in li.loops.iter().rev() {
@@ -235,7 +326,7 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
         }
         let h = l.header;
         if l.blocks.len() == 1 {
-            if let Some(p) = find_self_loop(f, cfg, decls, h) {
+            if !only_rings && let Some(p) = find_self_loop(f, cfg, decls, h) {
                 return Some(p);
             }
             continue;
@@ -260,23 +351,39 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
             continue;
         }
         let size = f.block_insts(h).len() + f.block_insts(b).len();
-        if size > MAX_BODY {
+        if size > MAX_ROTATION_BODY {
+            continue;
+        }
+        let cyclic = ring(f, f.block_params(h), f.list(dest.args)).is_some();
+        // (A ring's own mask may be too short for eight copies.)
+        let rotates = !only_rings && !cyclic && crate::unroll::wants_speed(f) && crate::unroll::rotates_state(f, h, &[h, b]);
+        if !rotates && (size > MAX_BODY + 8 || ((only_rings || size > MAX_BODY) && !cyclic)) {
             continue;
         }
         // Nothing volatile, no fdiv or sqrt (throughput-bound loops:
-        // unrolling them measured slower). Calls are rejected except pure
-        // x86-64 backend intrinsics, which lower in place without side effects
-        // or call-clobber overhead.
+        // unrolling them measured slower). In addition to pure x86-64
+        // intrinsics, consider one local call carrying a small fold.
         let mut has_intrinsic = false;
         let mut loads = 0usize;
         let mut stores = 0usize;
         let mut pure_scalar_ok = true;
         let mut has_heavy_op = false;
+        let mut fold = None;
         for &x in [h, b].iter() {
             for &i in f.block_insts(x) {
                 let d = f.inst(i);
                 if decls.x86_64 && is_pure_x86_intrinsic_call(decls, d) {
                     has_intrinsic = true;
+                } else if let InstData::Call { callee, .. } = *d
+                    && decls.x86_64 && cx.level == crate::OptLevel::O3
+                    && f.opt_size == OptSize::None && f.pgo_entry_count.is_none()
+                    && x == b && size <= 9 && fold.is_none()
+                    && let FuncDecl {
+                        linkage: Linkage::Local, inline: InlineHint::Never, nounwind: true,
+                        cold: false, noreturn: false, drop_glue: false, ..
+                    } = decls.func(callee)
+                {
+                    fold = Some(i);
                 } else if d.is_call()
                     || matches!(d, InstData::Load { flags, .. } | InstData::Store { flags, .. } if flags.contains(MemFlags::VOLATILE))
                     || matches!(d, InstData::Binary { op: BinaryOp::Fdiv, .. } | InstData::Unary { op: UnaryOp::Sqrt, .. })
@@ -343,15 +450,36 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
         if step == 0 || ty != f.value_type(pv) || !f.value_type(pv).is_int() {
             continue;
         }
-        let Some((down, _)) = guard_distance(ty, step) else { continue };
+        // Eight steps may wrap where four do not.
+        let factor = if rotates && guard_distance(ty, step, ROTATION_FACTOR).is_some() {
+            ROTATION_FACTOR
+        } else if size > MAX_BODY && !cyclic {
+            continue;
+        } else {
+            FACTOR
+        };
+        let Some((down, _)) = guard_distance(ty, step, factor) else { continue };
+        if let Some(call) = fold {
+            // The accumulator lives in the call's one or two integer
+            // result registers. Avoid unrelated state across calls.
+            let state = f.list(dest.args).iter().enumerate()
+                .filter_map(|(j, &v)| (j != iv).then_some(f.resolve(v)));
+            if has_intrinsic || step != 1 || cc != IntCC::Ult || !(2..=3).contains(&params.len())
+                || f.inst_results(call).any(|v| !f.value_type(v).is_int() || f.value_type(v).bits() > 64)
+                || !state.eq(f.inst_results(call))
+            {
+                continue;
+            }
+        }
         let exit = match cc {
             IntCC::Ne => Exit::NotEqual,
             IntCC::Ult if !down => {
-                // Range loops (`iv <u end`, ascending): enabled on 64-bit native
-                // targets (x86-64 and AArch64, `!decls.ptr_32`) for pure x86
-                // intrinsics, tiny zero-start compute loops, loops with a
-                // multi-accumulator integer reduction, or compact simple loops
-                // (`size <= 20`, no div/rem/atomics, `<= 2` mem ops).
+                // Range loops (`iv <u end`, ascending): enabled for cyclic ring
+                // loops, small local fold calls, or on 64-bit native targets
+                // (x86-64 and AArch64, `!decls.ptr_32`) for pure x86 intrinsics,
+                // tiny zero-start compute loops, loops with a multi-accumulator
+                // integer reduction, or compact simple loops (`size <= 20`, no
+                // div/rem/atomics, `<= 2` mem ops).
                 let tiny_zero_start = step == 1
                     && pure_scalar_ok
                     && size <= 12
@@ -382,11 +510,13 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
                         has_entry && all_zero
                     };
                 let simple_loop = !has_heavy_op && loads + stores <= 2;
-                let has_candidate_reduction = !has_intrinsic
+                let has_candidate_reduction = !cyclic
+                    && fold.is_none()
+                    && !has_intrinsic
                     && !tiny_zero_start
                     && !(size <= 20 && simple_loop)
                     && {
-                        let probe_plan = Plan { h, b, iv, step, end, exit: Exit::Less };
+                        let probe_plan = Plan { h, b, iv, step, end, exit: Exit::Less, factor };
                         let body_insts: SmallVec<[Inst; 24]> = f
                             .block_insts(h)
                             .iter()
@@ -397,8 +527,10 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
                         let back_vals: SmallVec<[Value; 8]> = f.list(dest.args).iter().copied().collect();
                         !reductions(f, &probe_plan, &body_insts, &back_vals, &[]).is_empty()
                     };
-                if decls.ptr_32
-                    || (!has_intrinsic && !tiny_zero_start && !has_candidate_reduction && !(size <= 20 && simple_loop))
+                if !(cyclic
+                    || fold.is_some()
+                    || (!decls.ptr_32
+                        && (has_intrinsic || tiny_zero_start || has_candidate_reduction || rotates || (size <= 20 && simple_loop))))
                 {
                     continue;
                 }
@@ -415,7 +547,7 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
         if multi_pointer_vector_loop(f, decls, h, b, f.list(dest.args)) {
             continue;
         }
-        return Some(Plan { h, b, iv, step, end, exit });
+        return Some(Plan { h, b, iv, step, end, exit, factor });
     }
     None
 }
@@ -473,7 +605,7 @@ fn find_self_loop(f: &Function, cfg: &forge_ir::analysis::Cfg, decls: &ModuleDec
     let &InstData::Binary { op: BinaryOp::Iadd, args: [a, c] } = f.value_inst_data(args[iv])? else { return None };
     let step = if strip(a) == pv { iconst_of(f, c) } else if strip(c) == pv { iconst_of(f, a) } else { None };
     let (ty, step) = step?;
-    if step == 0 || ty != f.value_type(pv) || guard_distance(ty, step).is_none() || crate::vectorize::is_vector_tail(f, cfg, h, iv) {
+    if step == 0 || ty != f.value_type(pv) || guard_distance(ty, step, FACTOR).is_none() || crate::vectorize::is_vector_tail(f, cfg, h, iv) {
         return None;
     }
     if multi_pointer_vector_loop(f, decls, h, h, &args) {
@@ -485,7 +617,7 @@ fn find_self_loop(f: &Function, cfg: &forge_ir::analysis::Cfg, decls: &ModuleDec
     if crate::unroll::loop_values_used_outside(f, &[h], &in_loop) {
         return None;
     }
-    Some(Plan { h, b: h, iv, step, end, exit: Exit::NotEqual })
+    Some(Plan { h, b: h, iv, step, end, exit: Exit::NotEqual, factor: FACTOR })
 }
 
 /// Associative + commutative integer reduction op certified for 4-way
@@ -620,10 +752,10 @@ fn aligned_limit(f: &mut Function, p: &Plan, ty: Type, span: u128, range: bool) 
     Some(lv)
 }
 
-fn apply(f: &mut Function, p: &Plan, regs: usize) {
+fn apply(f: &mut Function, p: &Plan, regs: usize) -> bool {
     let (h, b) = (p.h, p.b);
     let ty = f.value_type(f.block_params(h)[p.iv]);
-    let (down, dist) = guard_distance(ty, p.step).expect("checked by find");
+    let (down, dist) = guard_distance(ty, p.step, p.factor).expect("checked by find");
     let range = p.exit == Exit::Less;
     let limit = if down { None } else { aligned_limit(f, p, ty, dist, range) };
     let hparams: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(h));
@@ -642,20 +774,21 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
         }
         _ => unreachable!(),
     };
+    let cyclic = ring(f, &hparams, &back);
     let red = reductions(f, p, &body, &back, &exit_args);
     let nr = red.len();
     // Partial sums, or each trip's sum joining one accumulator (see the
     // module documentation).
     let split = nr > 0 && partials_fit(f, p, &body, nr, regs);
-    // D: the new loop entry; params = H's params + (FACTOR-1) partials per
+    // D: the new loop entry; params = H's params + (factor-1) partials per
     // reduction when they are split.
     let d = f.create_block();
     let dparams: SmallVec<[Value; 8]> = hparams.iter().map(|&v| f.append_block_param(d, f.value_type(v))).collect();
-    let mut extra: Vec<SmallVec<[Value; 4]>> = Vec::new(); // per reduction: partials 1..FACTOR
+    let mut extra: Vec<SmallVec<[Value; 4]>> = Vec::new(); // per reduction: partials 1..factor
     if split {
         for r in &red {
             let t = f.value_type(hparams[r.param]);
-            extra.push((1..FACTOR).map(|_| f.append_block_param(d, t)).collect());
+            extra.push((1..p.factor).map(|_| f.append_block_param(d, t)).collect());
         }
     }
     let u = f.create_block();
@@ -745,7 +878,7 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
     let to_u = f.block_call(u, &[]);
     let br = f.make_inst(InstData::Brif { cond: cv, then_dest: to_u, else_dest: to_h }, &[]);
     f.append_inst(d, br);
-    // U: FACTOR copies; reduction k of copy j accumulates into partial j, or
+    // U: `factor` copies; reduction k of copy j accumulates into partial j, or
     // starts from its monoid identity when joining one accumulator after the copies.
     let mut cur: SmallVec<[Value; 8]> = dparams.clone();
     let mut partial: Vec<SmallVec<[Value; 4]>> = if split {
@@ -756,7 +889,7 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
                 let t = f.value_type(hparams[r.param]);
                 let (zi, zv) = make_const(f, t, red_identity(r.op, t)).unwrap();
                 f.append_inst(u, zi);
-                SmallVec::from_elem(zv, FACTOR)
+                SmallVec::from_elem(zv, p.factor)
             })
             .collect()
     };
@@ -764,7 +897,7 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
     // Unsplit: per reduction, the combined values so far (a binary
     // counter: value and how many levels of pairs it combines).
     let mut pending: Vec<SmallVec<[(Value, u32); 4]>> = vec![SmallVec::new(); nr];
-    for j in 0..FACTOR {
+    for j in 0..p.factor {
         let mut vmap: FxHashMap<Value, Value> = FxHashMap::default();
         for (&hp, &c) in hparams.iter().zip(&cur) {
             vmap.insert(hp, c);
@@ -773,6 +906,23 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
             vmap.insert(hparams[r.param], partial[k][j]);
         }
         for &i in &body {
+            if j != 0 && let Some(r) = cyclic.as_ref().filter(|r| r.update == i) {
+                // ((x + k) & m) + k, masked again, equals (x + 2*k) & m.
+                // All copies can start from the group's first index.
+                let base = dparams[r.param];
+                let ty = f.value_type(base);
+                let delta = r.delta.wrapping_mul((j + 1) as u128) & r.low;
+                let (ci, c) = make_const(f, ty, delta).unwrap();
+                let (ai, a) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [base, c] }, ty);
+                let (mi, m) = make_const(f, ty, r.low).unwrap();
+                let (ri, result) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [a, m] }, ty);
+                for new in [ci, ai, mi, ri] {
+                    f.copy_loc(i, new);
+                    f.append_inst(u, new);
+                }
+                vmap.insert(f.first_result(i), result);
+                continue;
+            }
             let dd = *f.inst(i);
             let tys: SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
             let ni = f.make_inst(dd, &tys);
@@ -853,7 +1003,7 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
             let sums = combine(f, x, &red, &partial);
             for a in eargs.iter_mut() {
                 for (k, r) in red.iter().enumerate() {
-                    if *a == crate::unroll::map_v(f, &last_map, r.next) || *a == partial[k][FACTOR - 1] {
+                    if *a == crate::unroll::map_v(f, &last_map, r.next) || *a == partial[k][p.factor - 1] {
                         *a = sums[k];
                     }
                 }
@@ -896,7 +1046,7 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
             if bc.block == h {
                 let mut args: SmallVec<[Value; 8]> = f.list(bc.args).iter().copied().collect();
                 for &z in &id_consts {
-                    for _ in 1..FACTOR {
+                    for _ in 1..p.factor {
                         args.push(z);
                     }
                 }
@@ -909,12 +1059,85 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
     let pos = f.layout.iter().position(|&x| x == h).unwrap();
     f.layout.insert(pos, u);
     f.layout.insert(pos, d);
+    cyclic.is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use forge_interp::{Interpreter, Val};
+
+    #[test]
+    fn masked_recurrences_unroll_without_assuming_the_initial_index_is_in_range() {
+        let src = r#"
+func @sum(i32, i32, i32) -> i32 export {
+block0(start: i32, end: i32, index: i32):
+  zero = iconst.i32 0
+  jump block1(start, index, zero)
+block1(i: i32, pos: i32, acc: i32):
+  more = icmp ugt end, i
+  brif more, block2, block3
+block2:
+  one = iconst.i32 1
+  step = iconst.i32 3
+  mask = iconst.i32 31
+  tmp = iadd pos, step
+  next = band tmp, mask
+  a = bxor pos, next
+  b = iadd acc, a
+  j = iadd i, one
+  jump block1(j, next, b)
+block3:
+  return acc
+}
+"#;
+        for (limit, expected) in [(31, true), (29, false)] {
+            let original = forge_ir::parse::parse_module(
+                &src.replace("iconst.i32 31", &format!("iconst.i32 {limit}")),
+            )
+            .unwrap();
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                for x86 in [true, false] {
+                    let mut m = original.clone();
+                    m.decls.x86_64 = x86;
+                    let id = m.decls.func_by_name("sum").unwrap();
+                    let cx = PassCtx {
+                        decls: &m.decls,
+                        level,
+                        attrs: None,
+                    };
+                    let changed =
+                        crate::run_pass("runroll", m.bodies[id.index()].as_mut().unwrap(), &cx);
+                    let want = expected || level == crate::OptLevel::O3;
+                    assert_eq!(changed, want, "{limit} {level:?} x86={x86}");
+                    forge_ir::verify::verify_module(&m).unwrap();
+                    if !changed {
+                        continue;
+                    }
+                    for (start, end) in [
+                        (5, 0),
+                        (0, 0),
+                        (0, 1),
+                        (0, 3),
+                        (0, 4),
+                        (0, 5),
+                        (1, 21),
+                        (0, 67),
+                        (-20, -1),
+                        (-1, 3),
+                    ] {
+                        for i in [0, 7, 30, -1, i32::MAX, i32::MIN] {
+                            let args = [start, end, i].map(Val::i32);
+                            let eval = |module: &Module| {
+                                Interpreter::new(module).call("sum", &args).unwrap()
+                            };
+                            assert_eq!(eval(&original), eval(&m), "{start} {end} {i}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn unroll(original: &Module) -> (Module, bool) {
         forge_ir::verify::verify_module(original).unwrap();
@@ -935,6 +1158,61 @@ mod tests {
         let changed = crate::run_pass("runroll", m.bodies[id.index()].as_mut().unwrap(), &cx);
         forge_ir::verify::verify_module(&m).unwrap();
         (m, changed)
+    }
+
+    #[test]
+    fn a_local_fold_preserves_call_order_and_the_scalar_remainder() {
+        let src = r#"
+func @mix(i8, i8, i8) -> i8, i8 local noinline nounwind {
+block0(a: i8, b: i8, i: i8):
+  x = isub b, a
+  y = bxor x, i
+  return y, x
+}
+func @fold(i8, i8) -> i8, i8 export {
+block0(start: i8, end: i8):
+  one = iconst.i8 1
+  jump block1(start, start, end)
+block1(i: i8, a: i8, b: i8):
+  more = icmp ult i, end
+  brif more, block2, block3
+block2:
+  j = iadd i, one
+  x, y = call @mix(a, b, i)
+  jump block1(j, x, y)
+block3:
+  return a, b
+}
+"#;
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        let (after, changed) = unroll_named(&m, "fold", true);
+        assert!(changed);
+        let id = m.decls.func_by_name("fold").unwrap();
+        let f = after.bodies[id.index()].as_ref().unwrap();
+        assert_eq!(f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).count(), FACTOR + 1);
+        for start in [0, 1, 2, 247, 252, 255] {
+            for end in 0..=255 {
+                let args = [start, end].map(|v| forge_interp::Val::new(Type::I8, v));
+                let eval = |m| forge_interp::run_outcome(m, id, &args, 20_000);
+                let before = eval(&m);
+                assert!(before.result.is_ok());
+                forge_interp::check_refines(&before, &eval(&after)).unwrap();
+            }
+        }
+        assert!(!unroll_named(&m, "fold", false).1);
+        for excluded in [
+            src.replace("local noinline", "export noinline"),
+            src.replace("noinline ", ""),
+            src.replace(" nounwind", ""),
+            src.replace("block1(j, x, y)", "block1(j, x, b)"),
+            src.replace("  j = iadd", "  q, r = call @mix(b, a, i)\n  j = iadd"),
+            src.replace("  j = iadd", "  ptr = iconst.i64 1\n  store volatile i, ptr\n  j = iadd"),
+            src.replace("iconst.i8 1", "iconst.i8 2"),
+            src.replace("export {", "export {\n  opt_size z"),
+        ] {
+            let m = forge_ir::parse::parse_module(&excluded).unwrap();
+            assert!(!unroll_named(&m, "fold", true).1, "{excluded}");
+        }
     }
 
     #[test]
@@ -1145,10 +1423,10 @@ block3:
 
     #[test]
     fn a_guard_must_fit_the_counter_and_the_constant_encoding() {
-        assert_eq!(guard_distance(Type::I64, i64::MIN as u128), None);
-        assert_eq!(guard_distance(Type::I128, 1 << 61), None);
-        assert_eq!(guard_distance(Type::I128, (-(1i128 << 61)) as u128), None);
-        assert_eq!(guard_distance(Type::I128, 1 << 60), Some((false, 1 << 62)));
+        assert_eq!(guard_distance(Type::I64, i64::MIN as u128, FACTOR), None);
+        assert_eq!(guard_distance(Type::I128, 1 << 61, FACTOR), None);
+        assert_eq!(guard_distance(Type::I128, (-(1i128 << 61)) as u128, FACTOR), None);
+        assert_eq!(guard_distance(Type::I128, 1 << 60, FACTOR), Some((false, 1 << 62)));
     }
 
     #[test]
@@ -1656,4 +1934,101 @@ block0:
         assert_eq!(after.result, Ok(vec![Val::f32(1.0)]));
     }
 
+    /// SHA-512's rounds over words at `p`: eight words of state, six of
+    /// which move one place each trip.
+    const STATE: &str = r#"
+data @mem local data align 8 = "MEM"
+func @kernel(i64, i64) -> i64 export {
+block0(p: i64, n: i64):
+  k = iconst.i64 8
+  s0 = iconst.i64 1
+  s1 = iconst.i64 2
+  s2 = iconst.i64 3
+  s3 = iconst.i64 5
+  s4 = iconst.i64 7
+  s5 = iconst.i64 11
+  s6 = iconst.i64 13
+  s7 = iconst.i64 17
+  zero = iconst.i64 0
+  jump block1(zero, s0, s1, s2, s3, s4, s5, s6, s7)
+block1(i: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  at = iadd p, i
+  w = load.i64 notrap at
+  r = iconst.i64 14
+  q = rotl e, r
+  t = iadd h, w
+  t1 = iadd t, q
+  e2 = iadd d, t1
+  m = band a, b
+  a2 = iadd t1, m
+  i2 = iadd i, k
+  jump block1(i2, a2, a, b, c, e2, e, f, g)
+block3:
+  x1 = bxor a, b
+  x2 = iadd x1, c
+  x3 = bxor x2, d
+  x4 = iadd x3, e
+  x5 = bxor x4, f
+  x6 = iadd x5, g
+  x7 = bxor x6, h
+  return x7
+}
+func @drive(i64) -> i64 export {
+block0(n: i64):
+  p = symbol_addr @mem
+  r = call @kernel(p, n)
+  return r
+}
+"#;
+
+    /// Copies of the body in the unrolled loop, after comparing the results.
+    fn copies(src: &str, tweak: impl Fn(&mut Function)) -> usize {
+        let bytes: String = (0..512u32).map(|k| format!("\\{:02x}", k.wrapping_mul(167) as u8)).collect();
+        let orig = forge_ir::parse::parse_module(&src.replace("MEM", &bytes)).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        m.decls.x86_64 = true;
+        let id = m.decls.func_by_name("kernel").unwrap();
+        tweak(m.bodies[id.index()].as_mut().unwrap());
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_pass("runroll", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        for n in 0..=40u64 {
+            for n in [8 * n, 8 * n + 3] {
+                let eval = |m: &Module| Interpreter::new(m).call("drive", &[Val::u64(n)]).unwrap();
+                assert_eq!(eval(&orig), eval(&m), "n={n}\n{m}");
+            }
+        }
+        let f = m.body(id).unwrap();
+        let loads = |b: &Block| f.block_insts(*b).iter().filter(|&&i| matches!(f.inst(i), InstData::Load { .. })).count();
+        f.layout.iter().map(loads).max().unwrap()
+    }
+
+    #[test]
+    fn a_loop_that_rotates_its_state_takes_eight_copies() {
+        assert_eq!(copies(STATE, |_| ()), ROTATION_FACTOR);
+        assert_eq!(copies(&STATE.replace("icmp ult i, n", "icmp ugt n, i"), |_| ()), ROTATION_FACTOR);
+        // Three words that move are not a rotation of the state.
+        let few = STATE.replace("block1(i2, a2, a, b, c, e2, e, f, g)", "block1(i2, a2, a, b, d, e2, e, g, h)");
+        assert_ne!(copies(&few, |_| ()), ROTATION_FACTOR);
+        // Size and cold code.
+        assert_ne!(copies(STATE, |f| f.opt_size = OptSize::Size), ROTATION_FACTOR);
+        assert_ne!(copies(STATE, |f| f.opt_size = OptSize::MinSize), ROTATION_FACTOR);
+        assert_ne!(copies(STATE, |f| f.pgo_entry_count = Some(0)), ROTATION_FACTOR);
+    }
+
+    #[test]
+    fn eight_copies_need_eight_steps_in_the_counter() {
+        let fits = |ty, step: i128, factor| guard_distance(ty, step as u128, factor).is_some();
+        assert!(fits(Type::I32, 1 << 27, ROTATION_FACTOR));
+        assert_eq!(guard_distance(Type::I64, 24, ROTATION_FACTOR), Some((false, 24 * 8)));
+        // Eight steps wrap where four do not.
+        assert!(fits(Type::I32, 1 << 29, FACTOR));
+        assert!(!fits(Type::I32, 1 << 29, ROTATION_FACTOR));
+        assert!(!fits(Type::I32, 1 << 30, FACTOR));
+        assert!(!fits(Type::I64, i128::from(i64::MIN), ROTATION_FACTOR));
+    }
 }

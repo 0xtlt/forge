@@ -6,6 +6,7 @@ use crate::function::*;
 use crate::inst::*;
 use crate::module::*;
 use crate::types::*;
+use rustc_hash::FxHashSet;
 
 #[derive(Debug, Clone)]
 pub struct VerifyError {
@@ -22,8 +23,14 @@ impl std::error::Error for VerifyError {}
 
 pub fn verify_module(m: &Module) -> Result<(), VerifyError> {
     check_decls(&m.decls).map_err(|msg| VerifyError { func: "<module>".into(), msg })?;
-    for (_, f) in m.defined_funcs() {
+    let frame_address = m.decls.frame_address();
+    for (id, f) in m.defined_funcs() {
         verify_function(f, Some(&m.decls))?;
+        // Inlining would expose the caller's frame.
+        if m.decls.func(id).inline != InlineHint::Never && f.reads_frame(frame_address) {
+            let op = if f.reads_return_address() { "return_address" } else { "frame_address" };
+            return Err(VerifyError { func: f.name.clone(), msg: format!("{op} requires a noinline function") });
+        }
     }
     Ok(())
 }
@@ -45,6 +52,11 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
         .map(|f| &f.name)
         .chain(d.datas.iter().map(|d| &d.name))
         .chain(d.data_aliases.iter().map(|a| &a.name))
+        .chain(d.func_aliases.iter().map(|a| &a.name))
+        .chain(&d.undefined)
+        .map(String::as_str)
+        .chain(d.funcs.iter().filter_map(|f| f.comdat.as_deref()))
+        .chain(d.datas.iter().filter_map(|d| d.comdat.as_deref()))
         .find(|n| n.contains('\0'))
     {
         return Err(format!("symbol name {name:?} contains a NUL byte"));
@@ -61,6 +73,10 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
         {
             return Err(format!("@{}: invalid target feature {bad:?}", func.name));
         }
+        check_swift_regs(&func.sig).map_err(|e| format!("@{}: {e}", func.name))?;
+        if func.linkage.is_available_externally() && func.comdat.is_some() {
+            return Err(format!("@{}: an available_externally copy is in no COMDAT group", func.name));
+        }
     }
     if d.debug.as_ref().is_some_and(|dbg| dbg.funcs.iter().any(|f| f.func.index() >= nf)) {
         return Err("debug function out of range".into());
@@ -72,8 +88,14 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
         return Err("debug variables not sorted by function".into());
     }
     for data in &d.datas {
+        if data.linkage.is_available_externally() {
+            return Err(format!("@{}: only functions can be available_externally", data.name));
+        }
         if !data.align.is_power_of_two() {
             return Err(format!("@{}: alignment {} is not a power of two", data.name, data.align));
+        }
+        if data.kind == DataKind::Common && !data.is_valid_common() {
+            return Err(format!("@{}: invalid common storage", data.name));
         }
         for r in &data.relocs {
             let in_range = match r.target {
@@ -83,7 +105,7 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
             if !in_range {
                 return Err(format!("@{}: relocation target out of range", data.name));
             }
-            if data.kind == DataKind::Zeroed || data.bytes.len().saturating_sub(r.offset as usize) < ptr {
+            if data.kind == DataKind::Zeroed || data.bytes.len().saturating_sub(r.offset as usize) < r.size(ptr as u32) as usize {
                 return Err(format!("@{}: relocation has no initialized pointer-sized slot", data.name));
             }
         }
@@ -95,9 +117,33 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
         if !alias.linkage.is_definition() {
             return Err(format!("@{}: data alias must have a definition linkage", alias.name));
         }
+        if alias.offset != 0 && alias.offset as usize >= d.datas[alias.target.index()].bytes.len() {
+            return Err(format!("@{}: data alias past the end of @{}", alias.name, d.datas[alias.target.index()].name));
+        }
         if !d.datas[alias.target.index()].linkage.is_definition() {
             return Err(format!("@{}: data alias target @{} is not defined", alias.name, d.datas[alias.target.index()].name));
         }
+    }
+    let mut names = FxHashSet::default();
+    for alias in &d.func_aliases {
+        let Some(target) = d.funcs.get(alias.target.index()) else {
+            return Err(format!("@{}: function alias target out of range", alias.name));
+        };
+        if !alias.linkage.is_definition() || alias.linkage == Linkage::Local {
+            return Err(format!("@{}: function alias must have the linkage of a definition other objects see", alias.name));
+        }
+        if !target.linkage.is_definition() || !target.is_root() {
+            return Err(format!("@{}: function alias target @{} is not a definition the object keeps", alias.name, target.name));
+        }
+        if !names.insert(&alias.name) {
+            return Err(format!("@{}: two function aliases with this name", alias.name));
+        }
+    }
+    // A use of an alias is an import with its name.
+    if !names.is_empty()
+        && let Some(f) = d.funcs.iter().find(|f| (f.linkage.is_definition() || f.linkage.is_available_externally()) && names.contains(&f.name))
+    {
+        return Err(format!("@{}: both a function and the alias of one", f.name));
     }
     Ok(())
 }
@@ -215,6 +261,7 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
         return Err(format!("ss{k}: alignment {} is not a power of two up to 2^29", f.slots[k].align));
     }
     f.pool.iter().try_for_each(|&v| value(v))?;
+    std::iter::once(&f.sig).chain(&f.sigs).try_for_each(check_swift_regs)?;
     let nparams = f.sig.params.len();
     if f.ro_args.iter().chain(&f.deref_args).map(|a| a.0).chain(f.noalias_args.iter().copied()).any(|p| p as usize >= nparams) {
         return Err("argument attribute out of range".into());
@@ -251,6 +298,18 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
                 return Err("ro_slice_loads element size must be positive".into());
             }
         }
+    }
+    if f.entry_deref_args
+        .iter()
+        .chain(&f.entry_read_args)
+        .any(|&(n, size)| {
+        size == 0
+            || f.sig
+                .params
+                .get(n as usize)
+                .is_none_or(|p| p.ty != f.ptr_ty())
+    }) {
+        return Err("invalid entry pointer bounds".into());
     }
     // Symbols only on laid-out instructions: a dead one may still name a
     // data object a later pass removed (nothing reads it again). Their
@@ -311,6 +370,24 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
         t.cases.iter().try_for_each(|(_, bc)| call(bc))?;
         call(&t.default)?;
     }
+    // The unwind tables: types in range, and every number that indexes
+    // them (in actions, `invoke`, `eh_typeid`).
+    let (n_types, n_actions) = f.eh.as_ref().map_or((0, 0), |eh| (eh.types.len(), eh.actions.len()));
+    if let Some(eh) = &f.eh {
+        eh.types.iter().try_for_each(|&t| data(t))?;
+        if let Some(t) = eh.actions.iter().flat_map(|a| a.types()).find(|&t| t as usize >= n_types) {
+            return Err(format!("eh type {t} out of range"));
+        }
+    }
+    for d in &f.insts {
+        match *d {
+            InstData::Invoke { action, .. } if action as usize >= crate::FIRST_TABLE_ACTION as usize + n_actions => {
+                return Err(format!("unwind action {action} out of range"));
+            }
+            InstData::EhTypeId { ty } if ty as usize >= n_types => return Err(format!("eh type {ty} out of range")),
+            _ => {}
+        }
+    }
     for i in 0..ni {
         let mut bad = None;
         f.for_each_arg(Inst::new(i), |v| {
@@ -340,8 +417,44 @@ pub fn check_pool_ownership(f: &Function) -> Result<(), String> {
     f.first_shared_pool_entry().map_or(Ok(()), Err)
 }
 
+/// The registers of the Swift calling convention in `sig`: each at most once,
+/// pointer-sized, and the error register both on the way in and as the last
+/// result. Nothing restores it, so a function that has only one of the two
+/// would leave its caller without the register's value.
+fn check_swift_regs(sig: &Signature) -> Result<(), String> {
+    if sig.is_swift_tail() && (!sig.returns.is_empty() || sig.variadic_from.is_some()) {
+        return Err("a swifttailcc signature with a result or variadic arguments".into());
+    }
+    if !sig.uses_swift_regs() {
+        return Ok(());
+    }
+    let count = |l: &[AbiParam], purpose| l.iter().filter(|p| p.purpose == purpose).count();
+    let of_swift = |p: &&AbiParam| matches!(p.purpose, ArgPurpose::SwiftSelf | ArgPurpose::SwiftError | ArgPurpose::SwiftAsync);
+    if sig.params.iter().chain(&sig.returns).filter(of_swift).any(|p| !matches!(p.ty, Type::I32 | Type::I64)) {
+        return Err("a Swift register of another size than a pointer".into());
+    }
+    if count(&sig.params, ArgPurpose::SwiftSelf) > 1 || count(&sig.returns, ArgPurpose::SwiftSelf) != 0 {
+        return Err("more than one swiftself parameter, or one that is returned".into());
+    }
+    let contexts = count(&sig.params, ArgPurpose::SwiftAsync) + count(&sig.returns, ArgPurpose::SwiftAsync);
+    if contexts > usize::from(sig.is_swift_tail()) {
+        return Err("a swiftasync parameter outside swifttailcc, or more than one".into());
+    }
+    let errors = (count(&sig.params, ArgPurpose::SwiftError), count(&sig.returns, ArgPurpose::SwiftError));
+    let last = sig.returns.last().is_some_and(|r| r.purpose == ArgPurpose::SwiftError);
+    if errors != (0, 0) && !(errors == (1, 1) && last) {
+        return Err("a swifterror parameter without the result that goes with it".into());
+    }
+    if sig.variadic_from.is_some() || sig.call_conv == CallConv::Win64 {
+        return Err("a Swift register in a variadic or Windows signature".into());
+    }
+    Ok(())
+}
 pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), VerifyError> {
     let err = |msg: String| Err(VerifyError { func: f.name.clone(), msg });
+    if f.opt_speed && f.opt_size != OptSize::None {
+        return err("conflicting speed and size preferences".into());
+    }
     if let Err(msg) = check_indices(f, decls) {
         return err(msg);
     }
@@ -632,7 +745,11 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         check_bc(normal).err().or_else(|| check_bc(unwind).err())
                     }
                 }
-                InstData::LandingPad => (res(0) != ptr_ty).then(|| "landingpad result must be a pointer".into()),
+                // (The Rust routine has no catch clauses: no selector.)
+                InstData::LandingPad => (f.num_results(inst) == 2 && f.personality() == crate::Personality::Rust).then(|| {
+                    "a landingpad selector needs the function's unwind tables (eh_type, eh_action) under the C++ or C routine: the Rust personality has no selector".into()
+                }),
+                InstData::EhTypeId { .. } => None,
                 InstData::Brif { cond, ref then_dest, ref else_dest } => {
                     if !t(cond).is_int() {
                         Some("brif condition must be an integer".into())
@@ -763,6 +880,80 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
             }
         }
     }
+    if let Err(m) = check_eh(f, decls) {
+        return err(m);
+    }
+    Ok(())
+}
+
+/// What the personality routine of `f` can read from its tables: the Rust
+/// routine knows cleanups and catch-alls only (no types, no selector), C's
+/// cleanups only. And the safety net of in-frame resumes: under a landing
+/// pad that catches, a C++ or C function must not resume. In the second
+/// phase `__gxx_personality_v0` lands again in the pad it chose in the first
+/// one for that frame, the cleanup that resumed: the program would run it
+/// forever. The optimizer turns such resumes into jumps to the pad
+/// (`forge_opt::cfg_simplify::chain_resumes`).
+fn check_eh(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), String> {
+    use crate::Personality;
+    let personality = f.personality();
+    if let Some(eh) = &f.eh {
+        match personality {
+            Personality::Rust if !eh.types.is_empty() || !eh.actions.is_empty() => {
+                return Err("the Rust personality has no catch types or clauses".into());
+            }
+            Personality::C if eh.actions.iter().any(|a| !a.clauses.is_empty()) || !eh.types.is_empty() => {
+                return Err("the C personality has cleanups only".into());
+            }
+            _ => {}
+        }
+        // (A pad the unwinder never enters has no business on an edge.)
+        if let Some(k) = eh.actions.iter().position(|a| a.clauses.is_empty() && !a.cleanup) {
+            return Err(format!("eh_action {}: neither a clause nor a cleanup", k as u32 + crate::FIRST_TABLE_ACTION));
+        }
+        // The LSDA lists each type once: `eh_typeid` of a second entry
+        // would be a selector the personality routine never gives.
+        let mut seen = FxHashSet::default();
+        if let Some(k) = eh.types.iter().position(|&t| !seen.insert(t)) {
+            return Err(format!("eh_type {k}: the same type as an earlier entry"));
+        }
+    }
+    // A resume always unwinds. Declared `nounwind`, its calls get no unwind
+    // edge (inlining, `invoke` demotion), and the rule below cannot see one
+    // under a pad that catches, which the routine would then enter again
+    // forever.
+    if personality != Personality::Rust
+        && let Some(d) = decls
+    {
+        for (b, i) in f.layout_insts() {
+            if let InstData::Call { callee, .. } = *f.inst(i)
+                && d.func(callee).nounwind
+                && crate::unwind::is_resume_name(&d.func(callee).name)
+            {
+                return Err(format!("{b}: @{} is declared nounwind, and a resume unwinds", d.func(callee).name));
+            }
+        }
+    }
+    for &b in &f.layout {
+        let Some(t) = f.terminator(b) else { continue };
+        let InstData::Invoke { action, .. } = *f.inst(t) else { continue };
+        if personality == Personality::C && action != crate::ACTION_CLEANUP {
+            return Err(format!("{b}: the C personality has cleanups only (unwind action {action})"));
+        }
+        if personality == Personality::Rust || action == crate::ACTION_CLEANUP {
+            continue;
+        }
+        let Some(d) = decls else { continue };
+        if let Some(c) = f.invoking_call(b)
+            && let InstData::Call { callee, .. } = *f.inst(c)
+            && crate::unwind::is_resume_name(&d.func(callee).name)
+        {
+            return Err(format!(
+                "{b}: resumes under a landing pad that catches (action {action}): the {} personality would enter the same pad again",
+                personality.name()
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -861,7 +1052,10 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
             Type::I64 => &[Type::I64],
             _ => &[Type::I32],
         },
+        InstData::LandingPad if f.num_results(inst) == 2 => &[ptr_ty, Type::I32],
+        InstData::EhTypeId { .. } => &[Type::I32],
         InstData::VariadicStart
+        | InstData::ReturnAddress
         | InstData::StackAddr { .. }
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }

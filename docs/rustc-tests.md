@@ -40,7 +40,7 @@ Run with unmodified upstream `compiletest` built from commit `8eb778d04`, 16 par
 | LLVM baseline (`rustc 1.102.0-nightly`) | 22,098 | 38 | 818 | 22,136 | 99.83% | 4,805 / 4,809 (99.92%) | 83.6 s |
 | Forge (unmodified `compiletest`, `-C prefer-dynamic`) | 21,994 | 142 | 818 | 22,136 | **99.36%** | 4,742 / 4,809 (98.61%) | 75.3 s |
 | Forge (`-C prefer-dynamic=no`, static `std`) | 21,587 | 549 | 818 | 22,136 | **97.52%** | 4,371 / 4,809 (90.89%) | 85.3 s |
-| Forge (LLVM-passing tests passing in default **or** static mode) | 21,994 | 104 | — | 22,098 | **99.53%** | 4,742 / 4,805 (98.69%) | — |
+| Forge (LLVM-passing tests passing in default **or** static mode) | 21,994 | 104 | - | 22,098 | **99.53%** | 4,742 / 4,805 (98.69%) | - |
 
 The LLVM baseline row, the combined default-or-static row, and the cross-mode overlap analysis below come from a separate baseline comparison run alongside `tests/run_rustc_suite.sh --suite all --ui-mode both`.
 
@@ -65,15 +65,15 @@ Per-mode breakdown of the 22,136 executed `tests/ui` tests (22,954 total minus 8
 
 1. **Static-mode auxiliary dylib conflict (`409` tests in `static` mode):** With `-C prefer-dynamic=no`, `compiletest` still compiles `aux-build` crates as `dylib`s against `libstd.so`, causing rustc to reject mixing dynamic and static `std` (`cannot satisfy dependencies so std only shows up once`). `tests/run_rustc_suite.sh` puts 409 static-mode failures in this bucket. It is a harness conflict, not a code generation failure: 407 tests fail in static mode only, and every other static-mode failure also fails in default mode. Default mode is the better measure of the two since the allocator-shim fix.
 2. **`104` LLVM-passing tests fail in both modes** (the same 104 tests in default and in static mode):
-   - **61** — LLVM-specific sanitizer / CFI / kCFI / Control Flow Guard target-modifier tests (`sanitizer/`, `allow-partial-mitigations/`, `target_modifiers/`).
-   - **12** — `tests/ui/codegen/equal-pointers-unequal/*` (0 / 12 pass), expected: these `known-bug` tests (rust-lang/rust#107975) record what LLVM does with the addresses of two locals whose scopes ended. 9 of them pass only when the compiler contradicts itself (`a == b` folded to `false`, then both locals given one address); Forge gives every comparison the same answer. The 3 `inline2.rs` tests assert that both locals share one address, and Forge gives each local its own stack slot.
-   - **6** — Tests of LLVM's own diagnostics for intrinsics, targets and passes (`codegen/unknown-llvm-intrinsic.rs`, `codegen/incorrect-llvm-intrinsic-signature.rs`, `codegen/incorrect-arch-intrinsic.rs`, `codegen/custom-target-invalid-llvm-target.rs`, `compile-flags/invalid/invalid-llvm-passes.rs`, `target-feature/missing-plusminus-llvm.rs`).
-   - **6** — LTO tests: `-C lto` requested on a `staticlib` or a `cdylib` (`codegen/virtual-function-elimination/basic.rs`, `lto/lto-global-allocator.rs`) or on an incremental build (`lto/debuginfo-lto-alloc.rs`), which Forge refuses, plus `lto/issue-100772.rs`, `lto/issue-105637.rs` and `lto/lto-duplicate-symbols.rs`.
-   - **5** — Explicit LLVM-only CLI/remark tests (`-Cllvm-args`, `-Zremark`): `codegen/llvm-args-invalid-flag.rs` and the 4 revisions of `codegen/remark-flag-functionality.rs`. The other 6 of the 11 `--emit=llvm-ir` / `-Cllvm-args` / remark tests pass.
-   - **4** — Unsupported calling conventions (`abi/rust-preserve-none-cc.rs`, `abi/rust-tail-cc.rs#x64`, `explicit-tail-calls/tailcc-no-signature-restriction.rs#x86_64`, `extern/extern-vectorcall.rs#x64`).
-   - **3** — The remaining `asm/` failures (71 / 74 pass): `asm/global-asm-isnt-really-a-mir-body.rs#cfi` (a CFI revision), `asm/normalize-offsets-for-crlf.rs` and `asm/x86_64/type-check-3.rs` (diagnostic differences).
-   - **2** — Runtime exit-code mismatches (exit code 101 where the test expects success): `backtrace/dylib-dep.rs`, `runtime/backtrace-debuginfo.rs`.
-   - **5** — Other individual failures: `codegen/cfguard-run.rs`, `intrinsics/not-overridden.rs`, `layout/size-of-val-raw-too-big-64.rs#full-debuginfo`, `rmeta/no_optimized_mir.rs`, `traits/next-solver/normalize/old-solver-hr-alias-norm-not-idempotent-129372.rs#old`.
+   - **61** - LLVM-specific sanitizer / CFI / kCFI / Control Flow Guard target-modifier tests (`sanitizer/`, `allow-partial-mitigations/`, `target_modifiers/`).
+   - **12** - `tests/ui/codegen/equal-pointers-unequal/*` (0 / 12 pass), expected: these `known-bug` tests (rust-lang/rust#107975) record what LLVM does with the addresses of two locals whose scopes ended. 9 of them pass only when the compiler contradicts itself (`a == b` folded to `false`, then both locals given one address); Forge gives every comparison the same answer. The 3 `inline2.rs` tests assert that both locals share one address, and Forge gives each local its own stack slot.
+   - **6** - Tests of LLVM's own diagnostics for intrinsics, targets and passes (`codegen/unknown-llvm-intrinsic.rs`, `codegen/incorrect-llvm-intrinsic-signature.rs`, `codegen/incorrect-arch-intrinsic.rs`, `codegen/custom-target-invalid-llvm-target.rs`, `compile-flags/invalid/invalid-llvm-passes.rs`, `target-feature/missing-plusminus-llvm.rs`).
+   - **6** - LTO tests: `-C lto` requested on a `staticlib` or a `cdylib` (`codegen/virtual-function-elimination/basic.rs`, `lto/lto-global-allocator.rs`) or on an incremental build (`lto/debuginfo-lto-alloc.rs`), which Forge refuses, plus `lto/issue-100772.rs`, `lto/issue-105637.rs` and `lto/lto-duplicate-symbols.rs`.
+   - **5** - Explicit LLVM-only CLI/remark tests (`-Cllvm-args`, `-Zremark`): `codegen/llvm-args-invalid-flag.rs` and the 4 revisions of `codegen/remark-flag-functionality.rs`. The other 6 of the 11 `--emit=llvm-ir` / `-Cllvm-args` / remark tests pass.
+   - **4** - Unsupported calling conventions (`abi/rust-preserve-none-cc.rs`, `abi/rust-tail-cc.rs#x64`, `explicit-tail-calls/tailcc-no-signature-restriction.rs#x86_64`, `extern/extern-vectorcall.rs#x64`).
+   - **3** - The remaining `asm/` failures (71 / 74 pass): `asm/global-asm-isnt-really-a-mir-body.rs#cfi` (a CFI revision), `asm/normalize-offsets-for-crlf.rs` and `asm/x86_64/type-check-3.rs` (diagnostic differences).
+   - **2** - Runtime exit-code mismatches (exit code 101 where the test expects success): `backtrace/dylib-dep.rs`, `runtime/backtrace-debuginfo.rs`.
+   - **5** - Other individual failures: `codegen/cfguard-run.rs`, `intrinsics/not-overridden.rs`, `layout/size-of-val-raw-too-big-64.rs#full-debuginfo`, `rmeta/no_optimized_mir.rs`, `traits/next-solver/normalize/old-solver-hr-alias-norm-not-idempotent-129372.rs#old`.
 3. **`38` tests fail on the LLVM baseline too** in this container (9 in `thir-print/`, 8 in `symbol-names/`, and others), and with Forge in both modes. They are counted in the Forge rows above.
 
 The script's own classifier reports no compiler ICE, no `SIGSEGV`, `SIGILL` or `SIGABRT`, and no timeout in either mode.
@@ -103,7 +103,7 @@ Measured on **2026-12-11** at the same commit with `librustc_codegen_forge.dylib
 | LLVM baseline | 21,931 | 39 | 99.82% | 4,720 / 4,725 (99.89%) | 183.1 s |
 | Forge (`-C prefer-dynamic`) | 21,866 | 104 | **99.53%** | 4,685 / 4,725 (99.15%) | 174.3 s |
 | Forge (`-C prefer-dynamic=no`, static `std`) | 21,463 | 507 | **97.69%** | 4,318 / 4,725 (91.39%) | 180.3 s |
-| Forge (LLVM-passing tests passing in default **or** static mode) | 21,865 | 66 | **99.70%** | 4,684 / 4,720 (99.24%) | — |
+| Forge (LLVM-passing tests passing in default **or** static mode) | 21,865 | 66 | **99.70%** | 4,684 / 4,720 (99.24%) | - |
 
 Of the 66 LLVM-passing tests that fail in both modes, 9 are specific to this target: 6 SVE scalable-vector tests (`scalable-vectors/*`) and 3 Objective-C class and selector statics (`darwin-objc/*`, a link error). The others fall in the categories of the Linux run: 21 sanitizer / CFI / Control Flow Guard tests, the 12 `equal-pointers-unequal` tests, 6 tests of LLVM's own diagnostics, 5 `-Cllvm-args` / `-Zremark` tests, 4 LTO tests, 2 calling conventions, 2 backtrace tests that exit with 101, 1 `asm/` type check and 4 others.
 

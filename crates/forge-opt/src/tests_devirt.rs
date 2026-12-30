@@ -922,3 +922,68 @@ block0(n: i64):
     assert!(!t.contains("call_indirect"), "2-way loop call_indirect must devirtualize:\n{t}");
     assert!(!t.contains("call @"), "both tiny methods must inline into join_two:\n{t}");
 }
+
+// ---- C++'s shared definitions ----
+
+/// Every object has a copy of an inline function, and the linker picks one:
+/// all of them mean the same, so this one can be inlined or read, but another
+/// compiler may have left more in its own.
+#[test]
+fn shared_definitions_inline_but_promise_nothing() {
+    let source = |linkage: &str, inline: &str| {
+        format!(
+            "data @table {linkage} rodata align 4 = \"\\07\\00\\00\\00\"\n\
+             func @seven() -> i32 {linkage}{inline} {{\nblock0:\n  v0 = symbol_addr @table\n  v1 = load.i32 notrap aligned v0\n  return v1\n}}\n\
+             func @f(i64) -> i32 export {{\nblock0(v0: i64):\n  v1 = iconst.i32 1\n  store.i32 notrap aligned v1, v0\n  v2 = call @seven()\n  v3 = load.i32 notrap aligned v0\n  v4 = iadd v2, v3\n  return v4\n}}\n"
+        )
+    };
+    let optimize = |source: &str| {
+        let mut m = parse(source);
+        optimize_module(&mut m, OptLevel::O2);
+        verify_module(&m).unwrap();
+        m
+    };
+    let defined = |m: &Module, name: &str| m.decls.func_by_name(name).is_some_and(|f| m.body(f).is_some());
+    for (linkage, inlined, kept) in
+        [("local", true, false), ("once_odr", true, false), ("once_odr_hidden", true, false), ("weak_odr", true, true), ("weak", false, true), ("weak_hidden", false, true)]
+    {
+        let m = optimize(&source(linkage, ""));
+        let f = text(&m, "f");
+        assert_eq!(!f.contains("call @seven"), inlined, "{linkage}: {f}");
+        assert_eq!(f.contains("iconst.i32 8"), inlined, "{linkage}: {f}");
+        assert_eq!(defined(&m, "seven"), kept, "{linkage}");
+        let table = m.decls.data_by_name("table").map(|d| m.decls.data(d));
+        assert_eq!(table.is_some_and(|t| t.linkage.is_definition()), kept, "{linkage}");
+    }
+    // Called: what this copy does not write, the one that runs may.
+    for (linkage, known) in [("local", true), ("once_odr", false), ("weak_odr_hidden", false), ("weak", false)] {
+        let m = optimize(&source(linkage, " noinline"));
+        let f = text(&m, "f");
+        assert_eq!(!f.contains("load.i32"), known, "{linkage}: {f}");
+        assert!(linkage == "local" || f.contains("call @seven"), "{linkage}: {f}");
+    }
+}
+
+/// The linker keeps the group of one object: it must have all that another
+/// one expects of it.
+#[test]
+fn a_comdat_group_stays_whole_or_goes_whole() {
+    let source = |named: &str| {
+        format!(
+            "data @n once_odr data align 4 zero 4 comdat @key\ndata @guard once_odr data align 8 zero 8 comdat @key\n\
+             func @in_group() once_odr comdat @key {{\nblock0:\n  return\n}}\n\
+             func @alone() once_odr {{\nblock0:\n  return\n}}\n\
+             data @other once_odr data align 8 zero 8\n\
+             func @f() -> i64 export {{\nblock0:\n  v0 = symbol_addr @{named}\n  return v0\n}}\n"
+        )
+    };
+    for (named, left) in [("n", true), ("guard", true), ("in_group", true), ("other", false)] {
+        let mut m = parse(&source(named));
+        optimize_module(&mut m, OptLevel::O2);
+        verify_module(&m).unwrap();
+        let data = |name: &str| m.decls.data_by_name(name).is_some_and(|d| m.decls.data(d).linkage.is_definition());
+        let func = |name: &str| m.decls.func_by_name(name).is_some_and(|f| m.body(f).is_some());
+        assert_eq!([data("n"), data("guard"), func("in_group")], [left; 3], "{named}");
+        assert!(!func("alone") && data("other") == (named == "other"), "{named}");
+    }
+}

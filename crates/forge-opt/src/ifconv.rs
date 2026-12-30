@@ -67,16 +67,19 @@ pub(crate) fn early_comparator(f: &mut Function, cx: &PassCtx) -> bool {
     crate::run_pass("ifconv", f, cx)
 }
 
+mod repeated;
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Converting an inner diamond can make the one around it convertible
     // (`if x == y { if z ^ x { c } else { b } } else { a }`).
-    let mut a = cx.level == crate::OptLevel::O3
+    let mut a = repeated::run(f, cx);
+    a |= cx.level == crate::OptLevel::O3
         && cx.decls.x86_64
         && f.opt_size.level() == 0
         && select_load_arms(f);
     if f.layout.len() >= 2 {
+        let bit_updates = cx.level == crate::OptLevel::O3 && f.opt_size.level() == 0;
         for round in 0..MAX_ROUNDS {
-            if !ifconv_where(f, None, Mode::round(round)) {
+            if !ifconv_where(f, None, Mode::round(round), bit_updates) {
                 break;
             }
             a = true;
@@ -528,8 +531,8 @@ const MAX_PURE_SIDE_INSTS: usize = 4;
 /// chains (e.g. piecewise `lerp` / `smoothstep` / multi-arm clamps) unblock
 /// the loop vectorizer, which requires a single block chain. Cheap integer
 /// loop arms without heavy multiply/divide/overflow ops may use up to
-/// `MAX_LOOP_INT_PURE_SIDE_INSTS`, while heavier integer arms keep the
-/// standard `MAX_PURE_SIDE_INSTS` budget.
+/// `MAX_LOOP_INT_PURE_SIDE_INSTS`, and bitmap-update triangles may use the
+/// widened loop budget at O3; other integer arms keep `MAX_PURE_SIDE_INSTS`.
 const MAX_LOOP_PURE_SIDE_INSTS: usize = 10;
 const MAX_LOOP_INT_PURE_SIDE_INSTS: usize = 6;
 const MAX_LOOP_SHARED_PURE_INSTS: usize = 5;
@@ -623,6 +626,54 @@ fn is_in_loop(f: &Function, b: Block, cache: &mut Option<Option<BitSet>>) -> boo
     set.as_ref().is_some_and(|s| s.contains(b.index()))
 }
 
+/// The uses of every value among placed instructions, counted on first use
+/// and then kept exact through each conversion. A scanner's state machine
+/// (tree-sitter's `ts_lex`) is one function with hundreds of convertible
+/// branches: counting it again after each of them is quadratic.
+#[derive(Default)]
+struct Uses(Option<Vec<u32>>);
+
+impl Uses {
+    fn get(&mut self, f: &Function) -> &[u32] {
+        if let Some(uses) = &self.0 {
+            debug_assert_eq!(*uses, use_counts(f), "use counts out of date");
+        }
+        self.0.get_or_insert_with(|| use_counts(f))
+    }
+
+    /// `insts` are about to leave their block.
+    fn remove(&mut self, f: &Function, insts: &[Inst]) {
+        let Some(uses) = &mut self.0 else { return };
+        for &i in insts {
+            f.for_each_arg(i, |v| uses[f.resolve(v).index()] -= 1);
+        }
+    }
+
+    /// `insts` were placed in a block.
+    fn add(&mut self, f: &Function, insts: &[Inst]) {
+        let Some(uses) = &mut self.0 else { return };
+        uses.resize(f.values.len(), 0);
+        for &i in insts {
+            f.for_each_arg(i, |v| uses[f.resolve(v).index()] += 1);
+        }
+    }
+
+    /// Replaces the uses of `old` in `f` with `new`.
+    fn replace(&mut self, f: &mut Function, old: Value, new: Value) {
+        // The uses of an alias are counted for what it stands for.
+        if f.resolve(old) != old {
+            self.0 = None;
+        }
+        f.replace_uses(old, new);
+        let new = f.resolve(old);
+        if let Some(uses) = &mut self.0
+            && new != old
+        {
+            uses[new.index()] += std::mem::take(&mut uses[old.index()]);
+        }
+    }
+}
+
 /// If `b` is a candidate side block, returns its jump target, whether it is
 /// shared with other predecessors (`npreds[b] > 1`, meaning it must be cloned
 /// rather than moved into `h`), its weighted pure instruction cost, and
@@ -635,7 +686,7 @@ fn side_block(
     h: Block,
     entry: Block,
     an: &mut Option<Analyses>,
-    uses_cache: &mut Option<Vec<u32>>,
+    uses: &mut Uses,
     loop_blocks: &mut Option<Option<BitSet>>,
     mode: Mode,
 ) -> Option<(BlockCall, bool, usize, SideBudget)> {
@@ -690,7 +741,7 @@ fn side_block(
             }
         }
         if !defs.is_empty() {
-            let uses = uses_cache.get_or_insert_with(|| use_counts(f));
+            let uses = uses.get(f);
             let mut internal: SmallVec<[u32; 8]> = smallvec::smallvec![0; defs.len()];
             for &i in insts {
                 f.for_each_arg(i, |v| {
@@ -847,7 +898,13 @@ fn loaded_before_cached(f: &Function, i: Inst, h: Block, an: &mut Option<Analyse
 }
 
 /// [`loaded_before_cached`] with the CFG and dominator tree of `f` at hand.
-pub(crate) fn loaded_before_in(f: &Function, cfg: &forge_ir::analysis::Cfg, dt: &forge_ir::analysis::DomTree, i: Inst, h: Block) -> bool {
+pub(crate) fn loaded_before_in(
+    f: &Function,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &forge_ir::analysis::DomTree,
+    i: Inst,
+    h: Block,
+) -> bool {
     use crate::alias::{Base, decompose};
     let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
     if flags.contains(MemFlags::VOLATILE) || ty.is_vector() {
@@ -872,9 +929,22 @@ pub(crate) fn loaded_before_in(f: &Function, cfg: &forge_ir::analysis::Cfg, dt: 
             }
             _ => false,
         });
-        if let Some(k) = cover {
+        // A pointer argument may guarantee readable bytes at entry only.
+        // Apply the same all-path invalidation check as for a prior load,
+        // starting at the first instruction if we rely on that guarantee.
+        let entry_covers = !f.entry_deref_args.is_empty()
+            && f.entry_block() == Some(db)
+            && cfg.preds(db).is_empty()
+            && flags.0 & !MemFlags::ALIGNED.0 == 0
+            && matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+            && s1 <= i64::from(f.ptr_ty().bytes())
+            && (!flags.contains(MemFlags::ALIGNED) || o1 % s1 == 0)
+            && matches!(b1, Base::Val(base) if f.entry_deref_args.iter().any(|&(n, size)| {
+                f.block_params(db).get(n as usize) == Some(&base) && within(o1, s1, 0, i64::from(size))
+            }));
+        if cover.is_some() || entry_covers {
             // No call or barrier after it in its block, nor on any path from it to h.
-            if ins[k + 1..].iter().any(is_call) {
+            if ins[cover.map_or(0, |k| k + 1)..].iter().any(is_call) {
                 return false;
             }
             if db == h {
@@ -907,7 +977,7 @@ fn needs_vector_select(f: &Function, a: &[Value], b: &[Value]) -> bool {
 }
 
 pub fn ifconv(f: &mut Function) -> bool {
-    ifconv_where(f, None, Mode::Normal)
+    ifconv_where(f, None, Mode::Normal, false)
 }
 
 /// [`ifconv`] of the branches that end one of `blocks` (by index), as many
@@ -915,7 +985,7 @@ pub fn ifconv(f: &mut Function) -> bool {
 pub(crate) fn run_in(f: &mut Function, blocks: &BitSet) -> bool {
     let mut changed = false;
     for round in 0..MAX_ROUNDS {
-        if !ifconv_where(f, Some(blocks), Mode::round(round)) {
+        if !ifconv_where(f, Some(blocks), Mode::round(round), false) {
             break;
         }
         changed = true;
@@ -1032,10 +1102,92 @@ fn is_tag_switched_join(f: &Function, join: Block, npreds: &[u32], targs: &[Valu
 pub(crate) fn trial_reduction(f: &mut Function, head: Block) -> bool {
     let mut only = BitSet::new(f.blocks.len());
     only.insert(head.index());
-    ifconv_where(f, Some(&only), Mode::ReductionTrial)
+    ifconv_where(f, Some(&only), Mode::ReductionTrial, false)
 }
 
-fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
+/// A conditional bitmap update: each changed accumulator only sets
+/// or toggles bits. The shifted masks can be computed independently,
+/// without waiting for the previous iteration's accumulator.
+fn bitmap_updates(f: &Function, updated: &[Value], old: &[Value]) -> bool {
+    let mut changed = false;
+    for (&new, &prev) in updated.iter().zip(old) {
+        if new == prev {
+            continue;
+        }
+        let Some(&InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor, args: [a, b] }) = f.value_inst_data(new) else {
+            return false;
+        };
+        let mask = if f.resolve(a) == prev {
+            b
+        } else if f.resolve(b) == prev {
+            a
+        } else {
+            return false;
+        };
+        if !matches!(f.value_inst_data(f.resolve(mask)), Some(InstData::Binary { op: BinaryOp::Ishl, .. })) {
+            return false;
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// Group the two strict outcomes of an integer comparison when they
+/// compute small alternatives for the same join. Testing equality first
+/// leaves a diamond for the ordinary speculation and select checks.
+fn group_ordered_arms(f: &mut Function, entry: Block, npreds: &[u32]) -> bool {
+    let mut changed = false;
+    let mut counts = None;
+    for bi in 0..f.layout.len() {
+        let h = f.layout[bi];
+        let &[.., first, branch] = f.block_insts(h) else { continue };
+        let InstData::Brif { cond, then_dest: low, else_dest: next } = *f.inst(branch) else { continue };
+        let InstData::Icmp { cc, args } = *f.inst(first) else { continue };
+        if !matches!(cc, IntCC::Slt | IntCC::Sgt | IntCC::Ult | IntCC::Ugt)
+            || f.resolve(cond) != f.first_result(first)
+            || next.block == h || next.block == entry || npreds[next.block.index()] != 1
+            || !f.block_params(next.block).is_empty()
+        {
+            continue;
+        }
+        let &[second, tail] = f.block_insts(next.block) else { continue };
+        let InstData::Icmp { cc: other, args: rhs } = *f.inst(second) else { continue };
+        let InstData::Brif { cond: test, then_dest: high, else_dest: equal } = *f.inst(tail) else { continue };
+        if f.resolve(test) != f.first_result(second)
+            || !(cc.swap() == other && args == rhs || cc == other && args == [rhs[1], rhs[0]])
+        {
+            continue;
+        }
+        let arm = |b: Block| {
+            if b == entry || npreds[b.index()] != 1 || f.blocks[b.index()].cold {
+                return None;
+            }
+            let (&jump, body) = f.block_insts(b).split_last()?;
+            let InstData::Jump { dest } = *f.inst(jump) else { return None };
+            (body.len() <= 2 && body.iter().all(|&i| speculatable_pure(f.inst(i)))
+                && (1..=2).contains(&f.list(dest.args).len())).then_some(dest.block)
+        };
+        let Some(join) = arm(low.block) else { continue };
+        if arm(high.block) != Some(join) || join == h || join == next.block {
+            continue;
+        }
+        // The second test is now bypassed on equal inputs. Neither its
+        // result nor the first (changed) comparison may escape. The two
+        // terminators exchange destinations, keeping all use counts and
+        // predecessor counts valid, including for edge arguments.
+        let uses = counts.get_or_insert_with(|| use_counts(f));
+        if uses[f.first_result(first).index()] != 1 || uses[f.first_result(second).index()] != 1 {
+            continue;
+        }
+        *f.inst_mut(first) = InstData::Icmp { cc: IntCC::Eq, args };
+        *f.inst_mut(branch) = InstData::Brif { cond, then_dest: equal, else_dest: next };
+        *f.inst_mut(tail) = InstData::Brif { cond: test, then_dest: high, else_dest: low };
+        changed = true;
+    }
+    changed
+}
+
+fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode, bit_updates: bool) -> bool {
     let float_loop_only = mode == Mode::FloatLoop;
     let Some(entry) = f.entry_block() else { return false };
     let mut npreds = vec![0u32; f.blocks.len()];
@@ -1044,10 +1196,11 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
             f.for_each_dest(t, |bc| npreds[bc.block.index()] += 1);
         }
     }
-    let mut changed = false;
+    let mut changed = only.is_none() && !float_loop_only && f.opt_size.level() == 0
+        && f.pgo_block_counts.is_empty() && group_ordered_arms(f, entry, &npreds);
     let mut an: Option<Analyses> = None;
     let mut facts = CondStoreFacts::default();
-    let mut uses_cache: Option<Vec<u32>> = None;
+    let mut uses = Uses::default();
     let mut loop_blocks: Option<Option<BitSet>> = None;
     let mut sw_defaults: Option<FxHashMap<Block, SmallVec<[Value; 2]>>> = None;
     for bi in 0..f.layout.len() {
@@ -1091,16 +1244,18 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
                 }
             }
             let dest = f.block_call(tb, &vals);
+            uses.remove(f, &[t]);
             let insts = &mut f.blocks[h.index()].insts;
             let term = insts.pop().unwrap();
-            insts.extend(new_insts);
+            insts.extend(&new_insts);
             insts.push(term);
             f.insts[term.index()] = InstData::Jump { dest };
+            uses.add(f, &new_insts);
+            uses.add(f, &[term]);
             npreds[tb.index()] -= 1;
             changed = true;
             an = None;
             facts.alias = None;
-            uses_cache = None;
             loop_blocks = None;
             sw_defaults = None;
             continue;
@@ -1109,7 +1264,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
             continue;
         }
         if !float_loop_only
-            && let Some((tr, er)) = return_arms(f, h, tb, eb, &npreds)
+            && let Some((tr, er)) = return_arms(f, h, tb, eb, &npreds, &mut an)
         {
             // Both sides return: merge them into one select + return.
             let targs = subst(f, tb, then_dest.args, tr);
@@ -1126,9 +1281,10 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
                 let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(side));
                 let args: SmallVec<[Value; 4]> = f.list(bc.args).iter().map(|&v| f.resolve(v)).collect();
                 for (&p, &a) in params.iter().zip(&args) {
-                    f.replace_uses(p, a);
+                    uses.replace(f, p, a);
                 }
             }
+            uses.remove(f, &[t]);
             let mut moved: Vec<Inst> = Vec::new();
             for side in [tb, eb] {
                 npreds[side.index()] -= 1;
@@ -1137,6 +1293,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
                 }
                 let insts = std::mem::take(&mut f.blocks[side.index()].insts);
                 let (&last, body) = insts.split_last().unwrap();
+                uses.remove(f, body);
                 moved.extend_from_slice(body);
                 f.blocks[side.index()].insts = vec![last];
             }
@@ -1156,19 +1313,20 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
             crate::util::drop_speculation_unsafe_flags(f, &moved);
             let insts = &mut f.blocks[h.index()].insts;
             insts.pop();
-            insts.extend(moved);
+            insts.extend(&moved);
             let r = f.make_inst(InstData::Return { args }, &[]);
             f.append_inst(h, r);
+            uses.add(f, &moved);
+            uses.add(f, &[r]);
             changed = true;
             an = None;
             facts.alias = None;
-            uses_cache = None;
             loop_blocks = None;
             sw_defaults = None;
             continue;
         }
-        let ts = side_block(f, tb, &npreds, h, entry, &mut an, &mut uses_cache, &mut loop_blocks, mode);
-        let es = side_block(f, eb, &npreds, h, entry, &mut an, &mut uses_cache, &mut loop_blocks, mode);
+        let ts = side_block(f, tb, &npreds, h, entry, &mut an, &mut uses, &mut loop_blocks, mode);
+        let es = side_block(f, eb, &npreds, h, entry, &mut an, &mut uses, &mut loop_blocks, mode);
         // (join, then-side info, else-side info, combined weight, merged budget)
         // Each side is `Option<(Block, BlockCall /* jump dest */, bool /* shared */)>`.
         let (join, t_side, e_side, total_weight, budget) = match (ts, es) {
@@ -1197,7 +1355,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
                     changed = true;
                     an = None;
                     facts.alias = None;
-                    uses_cache = None;
+                    uses = Uses::default();
                     loop_blocks = None;
                     sw_defaults = None;
                 }
@@ -1254,7 +1412,18 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
                 }
             }
             SideBudget::FloatLoop => {
-                if (!is_float && mode != Mode::ReductionTrial) || total_weight > MAX_LOOP_DIAMOND_COST {
+                // A private, widened triangle has already passed the loop,
+                // pure speculation and cost checks in side_block.
+                let profitable = if is_float || mode == Mode::ReductionTrial {
+                    total_weight <= MAX_LOOP_DIAMOND_COST
+                } else {
+                    bit_updates && match (t_side, e_side) {
+                        (Some((_, _, false)), None) => bitmap_updates(f, &targs_preview, &eargs_preview),
+                        (None, Some((_, _, false))) => bitmap_updates(f, &eargs_preview, &targs_preview),
+                        _ => false,
+                    }
+                };
+                if !profitable {
                     continue;
                 }
             }
@@ -1277,6 +1446,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
             (Some(_), Some(_)) => 1,
             _ => 0,
         };
+        uses.remove(f, &[t]);
         let mut lower_side = |f: &mut Function, side: Option<(Block, BlockCall, bool)>, bc: BlockCall| -> SmallVec<[Value; 4]> {
             let Some((s, dest, shared)) = side else {
                 return f.list(bc.args).iter().map(|&v| f.resolve(v)).collect();
@@ -1285,11 +1455,12 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
                 let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(s));
                 let args: SmallVec<[Value; 4]> = f.list(bc.args).iter().map(|&v| f.resolve(v)).collect();
                 for (&p, &a) in params.iter().zip(&args) {
-                    f.replace_uses(p, a);
+                    uses.replace(f, p, a);
                 }
                 let res: SmallVec<[Value; 4]> = f.list(dest.args).iter().map(|&v| f.resolve(v)).collect();
                 let insts = std::mem::take(&mut f.blocks[s.index()].insts);
                 let (&last, body) = insts.split_last().unwrap();
+                uses.remove(f, body);
                 moved.extend_from_slice(body);
                 // Keep the (now unreachable) side block well-formed.
                 f.blocks[s.index()].insts = vec![last];
@@ -1345,14 +1516,15 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, mode: Mode) -> bool {
         crate::util::drop_speculation_unsafe_flags(f, &moved);
         let insts = &mut f.blocks[h.index()].insts;
         insts.pop();
-        insts.extend(moved);
+        insts.extend(&moved);
         let j = f.make_inst(InstData::Jump { dest }, &[]);
         f.append_inst(h, j);
+        uses.add(f, &moved);
+        uses.add(f, &[j]);
         npreds[join.index()] = (npreds[join.index()] as i32 + join_delta).max(0) as u32;
         changed = true;
         an = None;
         facts.alias = None;
-        uses_cache = None;
         loop_blocks = None;
         sw_defaults = None;
     }
@@ -2026,7 +2198,14 @@ fn try_cond_store_ifconv(
 
 /// At least one return must be private: it moves into the head. A shared
 /// return stays in place and supplies only its operands on this edge.
-fn return_arms(f: &Function, h: Block, t: Block, e: Block, npreds: &[u32]) -> Option<(ValueList, ValueList)> {
+fn return_arms(
+    f: &Function,
+    h: Block,
+    t: Block,
+    e: Block,
+    npreds: &[u32],
+    an: &mut Option<Analyses>,
+) -> Option<(ValueList, ValueList)> {
     let arm = |b: Block| {
         let n = npreds[b.index()];
         if n == 0 || b == h || f.blocks[b.index()].cold {
@@ -2046,7 +2225,13 @@ fn return_arms(f: &Function, h: Block, t: Block, e: Block, npreds: &[u32]) -> Op
     if private == (true, true) && tb.len().max(eb.len()) <= MAX_SIDE_INSTS {
         // Both arms execute eagerly. Wave29Sort.guarded_comparator requires
         // every load on both sides to be covered by an entry reference.
-        return insts.all(|&i| speculatable_pure(f.inst(i)) || dereferenceable_load(f, i)).then_some((ta, ea));
+        return insts
+            .all(|&i| {
+                speculatable_pure(f.inst(i))
+                    || dereferenceable_load(f, i)
+                    || (!f.entry_deref_args.is_empty() && loaded_before_cached(f, i, h, an))
+            })
+            .then_some((ta, ea));
     }
     // Across a shared exit, or when small immediates pushed an arm over
     // its usual limit, bound the cost of executing both sides together.
@@ -3135,6 +3320,179 @@ block2(out: i64):
         assert!(ifconv(m2.bodies[0].as_mut().unwrap()));
     }
 
+    const ORDER: &str = r#"
+func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  low = icmp slt a, b
+  brif low, block2(a), block1
+block1:
+  high = icmp sgt a, b
+  brif high, block3(b), block4(a)
+block2(x: i64):
+  t = iadd x, b
+  jump block5(t, a)
+block3(y: i64):
+  u = isub y, a
+  jump block5(b, u)
+block4(z: i64):
+  return z
+block5(p: i64, q: i64):
+  r = bxor p, q
+  return r
+}
+"#;
+
+    #[test]
+    fn strict_order_keeps_equality_and_selects_both_join_values() {
+        let inputs = [i64::MIN, -9, -1, 0, 1, 8, i64::MAX];
+        for (one, two) in [("slt a, b", "sgt a, b"), ("sgt a, b", "sgt b, a"),
+                           ("ult a, b", "ult b, a"), ("ugt a, b", "ult a, b")] {
+            let src = ORDER.replace("sgt a, b", two).replacen("slt a, b", one, 1);
+            let orig = forge_ir::parse::parse_module(&src).unwrap();
+            forge_ir::verify::verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert!(ifconv(f));
+            assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Select { .. })).count(), 2);
+            crate::run_pass("cfg_simplify", f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None });
+            forge_ir::verify::verify_module(&m).unwrap();
+            for a in inputs {
+                for b in inputs {
+                    let args = [Val::i64(a), Val::i64(b)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_arms_require_matching_tests_and_private_effect_free_paths() {
+        for src in [
+            ORDER.replace("sgt a, b", "ugt a, b"),
+            ORDER.replace("sgt a, b", "slt a, b"),
+            ORDER.replace("sgt a, b", "sge a, b"),
+            ORDER.replace("sgt a, b", "sgt b, b"),
+            ORDER.replace("high = icmp", "store b, a\n  high = icmp"),
+            ORDER.replace("t = iadd x, b", "t = load.i64 x"),
+            ORDER.replace("t = iadd x, b", "t = uext.i64 low"),
+            ORDER.replace("u = isub y, a", "u = uext.i64 high"),
+            ORDER.replace("block0(a:", "block9(m: i64, n: i64):\n  jump block0(m, n)\nblock0(a:")
+                .replace("return z", "jump block1"),
+        ] {
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let mut preds = vec![0; f.blocks.len()];
+            for &b in &f.layout {
+                f.for_each_dest(f.terminator(b).unwrap(), |bc| preds[bc.block.index()] += 1);
+            }
+            assert!(!group_ordered_arms(f, f.entry_block().unwrap(), &preds), "{src}");
+        }
+    }
+
+    /// The use counts outlive a conversion. One that moves, clones or drops
+    /// instructions without saying so fails the assertion in [`Uses::get`]
+    /// at the next shared side block.
+    #[test]
+    fn use_counts_stay_exact_through_every_kind_of_conversion() {
+        let orig = forge_ir::parse::parse_module(r#"
+func @f(i8, i8, i8, i8, i64, i64) -> i64 export {
+block0(a: i8, b: i8, c: i8, d: i8, x: i64, y: i64):
+  switch a, block30 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]
+block1:
+  brif b, block20, block21
+block2:
+  brif b, block7(x), block8(y)
+block7(p: i64):
+  p1 = iadd p, p
+  jump block9(p1)
+block8(q: i64):
+  q1 = iadd q, x
+  jump block9(q1)
+block9(r: i64):
+  brif c, block20, block21
+block3:
+  brif b, block10(x), block10(y)
+block10(s: i64):
+  brif d, block21, block20
+block4:
+  brif b, block11(x), block22(y)
+block11(t: i64):
+  t1 = isub t, y
+  return t1
+block22(u: i64):
+  return u
+block5:
+  brif c, block22(x), block12(y)
+block12(w: i64):
+  w1 = iadd w, x
+  return w1
+block6:
+  brif d, block20, block21
+block20:
+  k = iconst.i64 11
+  m = iadd x, k
+  jump block30x(m)
+block21:
+  n = iconst.i64 22
+  jump block30x(n)
+block30x(z: i64):
+  z1 = bxor z, y
+  return z1
+block30:
+  brif d, block21, block20
+}
+"#).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(ifconv(f));
+        let text = forge_ir::print::function_to_string(f, None);
+        assert_eq!(text.matches("brif ").count(), 0, "{text}");
+        forge_ir::verify::verify_module(&m).unwrap();
+        for a in 0..7 {
+            for bits in 0..8 {
+                let flag = |k: i32| Val::i8((bits >> k & 1) as i8);
+                let args = [Val::i8(a), flag(0), flag(1), flag(2), Val::i64(1000), Val::i64(-7)];
+                check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
+
+    /// The same, for what `use_counts` itself counts.
+    #[test]
+    fn use_counts_follow_aliases() {
+        let mut m = forge_ir::parse::parse_module(r#"
+func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  jump block1(b, a)
+block1(p: i64, q: i64):
+  r = iadd p, p
+  s = iadd r, q
+  return s
+}
+"#).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        let (entry, next) = (f.layout[0], f.layout[1]);
+        let (args, params) = (f.block_params(entry).to_vec(), f.block_params(next).to_vec());
+        let mut uses = Uses::default();
+        uses.get(f);
+        uses.replace(f, params[0], args[1]);
+        assert_eq!(uses.get(f)[args[1].index()], 3);
+        // `params[0]` is `args[1]` by now.
+        uses.replace(f, params[1], params[0]);
+        assert_eq!(uses.get(f)[args[1].index()], 4);
+        let insts = f.block_insts(next).to_vec();
+        uses.remove(f, &insts[..1]);
+        f.blocks[next.index()].insts.remove(0);
+        assert_eq!(uses.get(f)[args[1].index()], 2);
+        // An alias made to stand for something else: counted again.
+        uses.replace(f, params[0], args[0]);
+        uses.get(f);
+    }
+
     #[test]
     fn in_loop_saturating_add_triangle_is_still_speculated() {
         // Inside a loop, a plain `if p { acc = acc.saturating_add(x) }` triangle
@@ -3967,6 +4325,54 @@ block5:
 "#;
         assert!(converts(&on_a_private_slot(neg4, "a", 64, "")).is_none(), "neg4: must reject atomic_store");
         assert!(converts(&on_a_private_slot(&neg4.replace("atomic_store release", "store"), "a", 64, "")).is_some(), "neg4 control");
+    }
+
+    #[test]
+    fn conditional_bitmap_updates_need_a_private_pure_loop_arm() {
+        // 7 pure ops exceed `MAX_LOOP_INT_PURE_SIDE_INSTS` (6), exercising the
+        // widened `bit_updates` bitmap-triangle path up to `MAX_LOOP_PURE_SIDE_INSTS`.
+        let source = r#"
+func @bits(i64, i64) -> i64 export {
+block0(n: i64, v: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(z, z, z)
+block1(i: i64, a: i64, b: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  flag = band v, i
+  brif flag, block3, block4(a, b)
+block3:
+  m = ishl one, i
+  t = iadd i, v
+  t2 = iadd t, one
+  t3 = bxor t2, v
+  k = ishl t3, i
+  x = bor a, m
+  y = bxor k, b
+  jump block4(x, y)
+block4(l: i64, r: i64):
+  ni = iadd i, one
+  jump block1(ni, l, r)
+block5:
+  result = bxor a, b
+  return result
+}
+"#;
+        let converts = |src: &str, enabled| {
+            let mut m = forge_ir::parse::parse_module(src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let changed = ifconv_where(m.bodies[0].as_mut().unwrap(), None, Mode::Normal, enabled);
+            forge_ir::verify::verify_module(&m).unwrap();
+            changed
+        };
+        assert!(!converts(source, false));
+        assert!(converts(source, true));
+        assert!(converts(&source.replace("block3, block4(a, b)", "block4(a, b), block3"), true));
+        assert!(!converts(&source.replace("iadd i, v", "udiv i, v"), true));
+        assert!(!converts(&source.replace("bxor k, b", "bxor k, a"), true));
+        assert!(!converts(&source.replace("ishl t3, i", "imul t3, i"), true));
     }
 
     #[test]

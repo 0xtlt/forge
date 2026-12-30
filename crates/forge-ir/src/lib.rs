@@ -17,10 +17,12 @@ pub mod a64_intrinsic;
 pub mod analysis;
 pub mod body_cache;
 pub mod builder;
+pub mod c_payload;
 pub mod crc;
 mod entity;
 mod function;
 mod inst;
+pub mod llvm_intrinsic;
 mod module;
 pub mod packed;
 pub mod parse;
@@ -42,6 +44,9 @@ pub use function::*;
 pub use inst::*;
 pub use module::*;
 pub use types::*;
+pub use unwind::{
+    ACTION_CATCH_ALL, ACTION_CLEANUP, EH_RESUME, EhAction, EhClause, EhImport, EhLayout, EhTable, FIRST_TABLE_ACTION, Personality,
+};
 pub use wasm_features::WasmFeatures;
 
 #[cfg(test)]

@@ -4,14 +4,13 @@ description = "Object file emission for Forge (Mach-O, ELF, COFF, and WebAssembl
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
 
 [dependencies]
 forge-ir.workspace = true
 forge-codegen.workspace = true
 forge-wasm.workspace = true
-object.workspace = true
+object = { workspace = true, features = ["read"] }
 rustc-hash.workspace = true
 rustc-demangle = "0.1.28"
-
-[dev-dependencies]
-object = { workspace = true, features = ["read"] }

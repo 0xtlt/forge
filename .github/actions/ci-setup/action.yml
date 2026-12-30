@@ -1,0 +1,45 @@
+name: Prepare a CI job
+description: Install the pinned tools. Only jobs that compile restore a Forge store.
+inputs:
+  target:
+    description: Runner target triple
+    required: true
+  store:
+    description: Independent working set for a compilation job
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/setup-toolchain
+    - uses: taiki-e/install-action@v2
+      if: inputs.store != 'clippy'
+      with:
+        tool: nextest@0.9.155
+    - uses: actions/cache@v4
+      if: >-
+        (inputs.store == 'test' || inputs.store == 'test-tool') &&
+        (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry-${{ inputs.target }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cargo-registry-${{ inputs.target }}-
+    - uses: actions/cache/restore@v4
+      if: >-
+        (inputs.store != 'test' && inputs.store != 'test-tool') ||
+        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry-${{ inputs.target }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cargo-registry-${{ inputs.target }}-
+    - uses: ./.github/actions/setup-ci-forge
+      if: inputs.store != ''
+      with:
+        version: ${{ env.CI_FORGE_VERSION }}
+        target: ${{ inputs.target }}
+        store: ${{ inputs.store }}

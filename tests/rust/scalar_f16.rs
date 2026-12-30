@@ -73,7 +73,10 @@ fn main() {
             (x as f64).to_bits()
         );
         unsafe {
-            assert_eq!(llvm_half_scalar(x).to_bits(), (-x).to_bits());
+            // Without half registers (x86-64), C negates through `float`,
+            // which quiets a signalling NaN.
+            let quiet = if x.is_nan() { 0x200 } else { 0 };
+            assert_eq!(llvm_half_scalar(x).to_bits() | quiet, (-x).to_bits() | quiet);
             let h = llvm_half_hfa(bb(Hfa(x, y, -x, -y)));
             assert_eq!(h.3.to_bits(), x.to_bits());
             assert_eq!(h.0.to_bits(), (-y).to_bits());

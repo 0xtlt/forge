@@ -2080,3 +2080,87 @@ int main(void) {
         assert_eq!(common::run_opt("sysv_va_def", &ir, c, opt), want, "{opt:?}");
     }
 }
+
+/// Swift's `self` and error registers, between Forge's code and C that puts
+/// them there by hand. Every other register the C convention has the callee
+/// keep must still be kept.
+#[test]
+fn swift_self_and_error_registers() {
+    require_cc!();
+    if cfg!(windows) {
+        return;
+    }
+    let ir = "decl @c_take(i64, i64 swiftself, i64 swifterror) -> i64, i64 swifterror import
+func @ir_take(i64, i64 swiftself, i64 swifterror) -> i64, i64 swifterror export {
+block0(k: i64, me: i64, e: i64):
+  n = load.i64 me
+  over = icmp sgt k, n
+  brif over, block1, block2
+block1:
+  return n, k
+block2:
+  r = isub n, k
+  store r, me
+  return r, e
+}
+func @ir_twice(i64, i64 swiftself) -> i64 export {
+block0(k: i64, me: i64):
+  none = iconst.i64 0
+  a, e1 = call @c_take(k, me, none)
+  b, e2 = call @c_take(k, me, e1)
+  hundred = iconst.i64 100
+  c = imul b, hundred
+  d = iadd c, e2
+  f = iadd d, a
+  return f
+}
+";
+    let (me, error, abi) = if common::aarch64() {
+        ("x20", "x21", "\"x1\",\"x2\",\"x3\",\"x4\",\"x5\",\"x6\",\"x7\",\"x8\",\"x9\",\"x10\",\"x11\",\"x12\",\"x13\",\"x14\",\"x15\",\"x16\",\"x17\",\"x30\",\"cc\",\"memory\"")
+    } else {
+        ("r13", "r12", "\"rdx\",\"rcx\",\"rsi\",\"r8\",\"r9\",\"r10\",\"r11\",\"cc\",\"memory\"")
+    };
+    let call = |to: &str| {
+        let sym = if cfg!(target_os = "macos") { format!("_{to}") } else { to.to_string() };
+        if common::aarch64() {
+            format!(
+                "register long x0 __asm__(\"x0\") = k; register long s __asm__(\"{me}\") = (long)self; register long e __asm__(\"{error}\") = *err;\n\
+                 __asm__ volatile(\"bl {sym}\" : \"+r\"(x0), \"+r\"(e), \"+r\"(s) : : {abi}); *err = e; return x0;"
+            )
+        } else {
+            format!(
+                "register long a __asm__(\"rax\"); register long d __asm__(\"rdi\") = k; register long s __asm__(\"{me}\") = (long)self; register long e __asm__(\"{error}\") = *err;\n\
+                 __asm__ volatile(\"subq $128, %%rsp; call {sym}; addq $128, %%rsp\" : \"=r\"(a), \"+r\"(e), \"+r\"(s), \"+r\"(d) : : {abi}); *err = e; return a;"
+            )
+        }
+    };
+    // `c_take` is the same function for the other side: its registers are
+    // moved to C's arguments, and the error back.
+    let sym = |s: &str| if cfg!(target_os = "macos") { format!("_{s}") } else { s.to_string() };
+    let thunk = if common::aarch64() {
+        format!(
+            ".globl {0}\\n.p2align 2\\n{0}:\\n stp x29, x30, [sp, #-32]!\\n str x21, [sp, #16]\\n mov x1, x20\\n add x2, sp, #16\\n bl {1}\\n ldr x21, [sp, #16]\\n ldp x29, x30, [sp], #32\\n ret\\n",
+            sym("c_take"),
+            sym("c_take_in_c")
+        )
+    } else {
+        format!(
+            ".globl {0}\\n{0}:\\n subq $24, %rsp\\n movq %r12, 8(%rsp)\\n movq %r13, %rsi\\n leaq 8(%rsp), %rdx\\n call {1}\\n movq 8(%rsp), %r12\\n addq $24, %rsp\\n ret\\n",
+            sym("c_take"),
+            sym("c_take_in_c")
+        )
+    };
+    let c = format!(
+        "#include <stdio.h>\n__asm__(\".text\\n{thunk}\");\n\
+         long c_take_in_c(long k, long *me, long *err) {{ if (k > *me) {{ *err = k; return *me; }} return *me -= k; }}\n\
+         __attribute__((noinline)) long take(long k, long *self, long *err) {{ {} }}\n\
+         __attribute__((noinline)) long twice(long k, long *self, long *err) {{ {} }}\n\
+         int main(void) {{\n  long n = 10, e = 0; long a = take(4, &n, &e); printf(\"%ld %ld %ld\\n\", a, n, e);\n\
+         \x20 a = take(7, &n, &e); printf(\"%ld %ld %ld\\n\", a, n, e);\n  n = 10; e = 77; a = twice(3, &n, &e); printf(\"%ld %ld %ld\\n\", a, n, e);\n\
+         \x20 n = 10; a = twice(6, &n, &e); printf(\"%ld %ld\\n\", a, n);\n  return 0;\n}}\n",
+        call("ir_take"),
+        call("ir_twice")
+    );
+    // `ir_twice` has no error of its own: it keeps the caller's.
+    assert_eq!(common::run("swift_registers", ir, &c), "6 6 0\n6 6 7\n407 4 77\n410 4\n");
+}

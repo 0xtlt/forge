@@ -1,0 +1,41 @@
+namespace app
+
+pub struct Lab { l: f64, a: f64, b: f64 }
+
+@inline(never)
+priv fn lab(n: u64) -> Lab {
+    let x = n.to_f64()
+    Lab { l: x + 0.5, a: x * 0.25, b: 1.5 - x }
+}
+
+@inline(never)
+priv fn reversed(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = bytes.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(bytes[i])
+    }
+    out
+}
+
+@inline(never)
+priv fn digits(bytes: [u8], low: [u8; 32]) -> u32 {
+    let table: simd<u8, 32> = std.simd.u8x32.from_array(low)
+    let v: simd<u8, 32> = std.simd.u8x32.load(bytes, 0u64)
+    (std.simd.u8x32.swizzle(table, v & std.simd.u8x32.splat(15u8)) == 0u8).bitmask()
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let n = std.num.parse_u64(std.sys.Env.arg(0) ?? "3") ?? 0u64
+    let bytes: [u8; 40] = [n.to_u8(); 40]
+    bytes[3] = 7u8
+    bytes[30] = 200u8
+    let low: [u8; 32] = [0u8; 32]
+    low[7] = 1u8
+    low[24] = 1u8
+    let back = reversed(bytes[0..40])
+    let c = lab(n)
+    std.sys.Stdio.write_out("${c.l} ${c.a} ${c.b} ${back.len()} ${back[9]} ${back[36]} ${digits(bytes[0..40], low)}\n")?
+    0
+}

@@ -260,7 +260,10 @@ pub(crate) fn compute_acyclic_umax(
                     let mut walk_dst = b;
                     let mut seen_walk: SmallVec<[Block; 5]> = SmallVec::new();
                     seen_walk.push(b);
-                    for _ in 0..4 {
+                    // Always inspect the incoming branch itself. Only look
+                    // behind a jump when optimizing for speed.
+                    let hops = if f.opt_size == OptSize::None && matches!(f.inst(t), InstData::Jump { .. }) { 4 } else { 1 };
+                    for hop in 0..hops {
                         if seen_walk.contains(&walk_src) {
                             break;
                         }
@@ -284,7 +287,7 @@ pub(crate) fn compute_acyclic_umax(
                             InstData::Jump { .. } => {}
                             _ => break,
                         }
-                        if Some(walk_src) == entry {
+                        if hop + 1 == hops || Some(walk_src) == entry {
                             break;
                         }
                         let wpreds = cfg.preds(walk_src);
@@ -2311,7 +2314,9 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                                 mem.extend(pmem.iter().filter(|m| m.readonly));
                             }
                             if let Some(alias) = &alias {
-                                if cx.level == crate::OptLevel::O3 && f.opt_size.level() == 0 {
+                                if f.opt_size.level() == 0
+                                    && (cx.level == crate::OptLevel::O3 || ((track_local || has_exposed) && cx.level == crate::OptLevel::O2))
+                                {
                                     preserve_region_load_facts(f, cx, alias, cfg, dt, b, pmem, &mut mem, &mut region_budget);
                                 }
                                 changed |= merge_loads(f, cx, alias, cfg, dt, b, p, pmem, &mut mem, &mut clobbers, &mut clean);
@@ -2782,7 +2787,7 @@ fn latch_counter(f: &Function, latch: Block) -> Option<(Loc, MemFlags, Type)> {
     let InstData::Store { flags, value, addr, offset } = *f.inst(*store) else { return None };
     let ty = f.value_type(value);
     let l = loc(f, addr, offset as i64, ty.bytes() as u64);
-    if flags.contains(MemFlags::VOLATILE) || !matches!(l.base, Base::Slot(_)) { return None }
+    if flags.contains(MemFlags::VOLATILE) || !matches!(l.base, Base::Slot(_) | Base::Val(_)) { return None }
     let &InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = f.value_inst_data(value)? else { return None };
     let old = if f.iconst_value(y) == Some(1) { x } else if f.iconst_value(x) == Some(1) { y } else { return None };
     let &InstData::Load { ty: t, addr, offset, flags } = f.value_inst_data(old)? else { return None };
@@ -2838,12 +2843,17 @@ fn header_loads(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, cfg: &forge_i
     // the two values to the header without speculating a load on entry.
     let counter = if let [p, q] = *preds
         && let Some(latch) = [p, q].into_iter().find(|&x| dt.dominates(b, x))
-        && [p, q].iter().all(|&x| f.terminator(x).is_some_and(|t| matches!(f.inst(t), InstData::Jump { .. })))
+        && [p, q].iter().any(|&x| !dt.dominates(b, x))
+        && [p, q].iter().all(|&x| f.terminator(x).is_some_and(|t| matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. })))
     {
         latch_counter(f, latch)
     } else { None };
+    let counter = counter.filter(|c| !wanted.iter().any(|w| w.0 == c.0));
     if let Some((l, flags, ty)) = counter
         && !mem.iter().any(|m| m.loc == l)
+        // A parameter of this header may name a different object next turn.
+        // A result used on both incoming paths must already dominate b.
+        && !matches!(l.base, Base::Val(v) if matches!(f.value_def(v), ValueDef::Param(pb, _) if pb == b))
     {
         wanted.push((l, flags, ty));
     }
@@ -2885,9 +2895,10 @@ fn header_loads(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, cfg: &forge_i
         if pms.iter().zip(&vals).any(|(&(_, latch, jumps), v)| v.is_none() && (latch || !jumps)) {
             continue;
         }
-        if matches!(l.base, Base::Slot(_)) && vals.iter().any(Option::is_none) { continue }
+        let guarded = counter.is_some_and(|c| c.0 == l);
+        if guarded && vals.iter().any(Option::is_none) { continue }
         // Reuse an already carried field on later CSE rounds.
-        if matches!(l.base, Base::Slot(_)) && let Some((_, &v)) = f.block_params(b).iter().enumerate().find(|(k, v)| f.value_type(**v) == ty
+        if guarded && let Some((_, &v)) = f.block_params(b).iter().enumerate().find(|(k, v)| f.value_type(**v) == ty
             && edges.iter().all(|&(pi, t, e)| f.list(edge(f, t, e).args).get(*k).is_some_and(|&a| Some(f.resolve(a)) == vals[pi]))) {
             push_fact(mem, MemFact { loc: l, val: v, readonly: false });
             continue;
@@ -3198,6 +3209,28 @@ fn incoming_edges(f: &Function, preds: &[Block], b: Block) -> Option<JoinEdges> 
     Some(edges)
 }
 
+/// The short arm of a guarded loop skips the inner loop. If *both* arms
+/// start with exactly the same load, it can run just before the fork. Never
+/// move it above the enclosing empty-input test or across another operation.
+fn common_entry_load(f: &Function, dt: &DomTree, fork: Block, join: Block, exit: Block, l: Loc, ty: Type) -> Option<InstData> {
+    let InstData::Brif { then_dest, else_dest, .. } = *f.inst(f.terminator(fork)?) else { return None };
+    let inner = if then_dest.block == join { else_dest.block } else { then_dest.block };
+    if inner == join || !dt.dominates(inner, exit) || !dt.dominates(fork, inner) || dt.dominates(join, fork) {
+        return None;
+    }
+    let InstData::Brif { then_dest, else_dest, .. } = *f.inst(f.terminator(exit)?) else { return None };
+    let header = if then_dest.block == join { else_dest.block } else { then_dest.block };
+    if !dt.dominates(inner, header) || !dt.dominates(header, exit) || header == join {
+        return None;
+    }
+    let first = |b| f.block_insts(b).first().map(|&i| *f.inst(i));
+    let d @ InstData::Load { ty: t, addr, offset, flags } = first(join)? else { return None };
+    let InstData::Load { ty: u, addr: a, offset: off, flags: fl } = first(inner)? else { return None };
+    // The same SSA address, used by both successors, is available at the fork.
+    (t == ty && u == ty && addr == a && offset == off && flags == fl
+        && !flags.contains(MemFlags::VOLATILE) && loc(f, addr, i64::from(offset), l.size) == l).then_some(d)
+}
+
 /// Loads at the start of a join whose location every way in has stored or
 /// loaded, while nothing of it was known at the immediate dominator:
 ///
@@ -3211,7 +3244,8 @@ fn incoming_edges(f: &Function, preds: &[Block], b: Block) -> Option<JoinEdges> 
 /// that cannot reach the location, through inner joins and around loops
 /// that leave it alone. An address that is a parameter of the join is the
 /// argument of each edge. The load goes away only when every path has a
-/// value: none gets a load (or a trap) it did not have.
+/// value. On the short edge of a nested loop we may also use a load
+/// common to both arms of the fork (see [`common_entry_load`]).
 #[allow(clippy::too_many_arguments)]
 fn join_loads(
     f: &mut Function,
@@ -3284,16 +3318,35 @@ fn join_loads(
     for (l, ty) in wanted {
         let mut search = Reaching { f, cx, alias, cfg, dt, npreds, start: b, want: l, ty, joins: SmallVec::new(), ends: SmallVec::new(), blocks: 0, shared };
         let mut vals: SmallVec<[Reach; 6]> = SmallVec::with_capacity(edges.len());
-        let mut all_ok = true;
-        for &(p, t, e) in &edges {
+        let mut missing = None;
+        for (i, &(p, t, e)) in edges.iter().enumerate() {
             if let Some(r) = search.edge_value(p, t, e, l, 0) {
                 vals.push(r.0);
+            } else if edges.len() == 2 && missing.is_none() && can_add && added < MAX_NEW
+                && f.opt_size == OptSize::None && dt.is_reachable(p)
+                && let Some(load) = common_entry_load(f, dt, p, b, edges[1 - i].0, l, ty)
+            {
+                missing = Some((i, p, load));
+                vals.push(Reach::Cycle); // placeholder until the other arm is proven
             } else {
-                all_ok = false;
                 break;
             }
         }
-        if !all_ok {
+        if vals.len() != edges.len() { continue; }
+        if let Some((i, p, load)) = missing {
+            let Reach::Val(v) = vals[1 - i] else { continue };
+            if !shared.def_block(f, v).is_some_and(|d| dt.dominates(d, edges[1 - i].0)) { continue; }
+            let (inst, value) = make1(f, load, ty);
+            let ins = &mut f.blocks[p.index()].insts;
+            ins.insert(ins.len() - 1, inst);
+            vals[i] = Reach::Val(value);
+            let pv = f.append_block_param(b, ty);
+            for (&(_, t, e), r) in edges.iter().zip(&vals) {
+                let Reach::Val(v) = *r else { unreachable!() };
+                append_edge_args(f, t, e, &[v]);
+            }
+            push_fact(mem, MemFact { loc: l, val: pv, readonly: false });
+            added += 1;
             continue;
         }
         let value = |r: &Reach| if let Reach::Val(v) = *r { Some(v) } else { None };
@@ -3458,14 +3511,14 @@ fn preserve_region_load_facts(
     if *budget == 0 || !pmem.iter().any(|m| !m.readonly && matches!(m.loc.base, Base::Val(_))) {
         return;
     }
+    let mut cyclic = false;
     let Some(d) = dt.idom(b) else { return };
     let mut seen: SmallVec<[Block; 24]> = SmallVec::new();
     let mut pending: SmallVec<[(Block, Block); 8]> = cfg.preds(b).iter().map(|&p| (p, b)).collect();
     let mut effects: SmallVec<[(Block, Inst, Option<Loc>); 16]> = SmallVec::new();
     while let Some((q, succ)) = pending.pop() {
         if q == d || !dt.is_reachable(q) { continue; }
-        // Do not carry a fact from a previous dynamic iteration through a cycle.
-        if dt.rpo_index[q.index()] >= dt.rpo_index[succ.index()] { return; }
+        cyclic |= dt.rpo_index[q.index()] >= dt.rpo_index[succ.index()];
         if seen.contains(&q) { continue; }
         if seen.len() == 24 || !dt.dominates(d, q) { return; }
         seen.push(q);
@@ -3488,14 +3541,41 @@ fn preserve_region_load_facts(
         }
         pending.extend(cfg.preds(q).iter().map(|&p| (p, q)));
     }
+    // A disjoint range computed for this iteration need not remain
+    // disjoint on another trip. Across cycles, require a stronger proof:
+    // every write goes into a noncaptured stack object, and the incoming
+    // address cannot refer to any such object. No loop bounds required.
+    if cyclic {
+        if effects.is_empty()
+            || f.slots.is_empty()
+            || !effects.iter().all(|&(_, i, _)| match *f.inst(i) {
+                InstData::Store { addr, .. } => matches!(alias.private_slot_of(f, addr),
+                    Ok(Some(slot)) if !alias.is_captured(slot)),
+                InstData::Call { callee, .. } => {
+                    crate::util::is_prefetch_hint(cx.decls.func(callee))
+                }
+                _ => false,
+            })
+        {
+            return;
+        }
+    } else if cx.level != crate::OptLevel::O3 {
+        return;
+    }
     let mut added = 0;
     for m in pmem.iter().rev() {
         if added == 8 || mem.len() == MAX_MEM_FACTS { break; }
-        if m.readonly || !matches!(m.loc.base, Base::Val(_)) || mem.iter().any(|k| k.loc == m.loc) { continue; }
-        if effects.iter().all(|&(q, i, w)| match w {
-            Some(w) => !may_alias_at(alias, q, i, &w, &m.loc),
-            None => !alias.call_may_write(f, cx, i, &m.loc),
-        }) {
+        if m.readonly || mem.iter().any(|k| k.loc == m.loc) { continue; }
+        let Base::Val(v) = m.loc.base else { continue };
+        let disjoint = if cyclic {
+            matches!(alias.private_slot_of(f, v), Ok(None))
+        } else {
+            effects.iter().all(|&(q, i, w)| match w {
+                Some(w) => !may_alias_at(alias, q, i, &w, &m.loc),
+                None => !alias.call_may_write(f, cx, i, &m.loc),
+            })
+        };
+        if disjoint {
             push_fact(mem, *m);
             added += 1;
         }
@@ -3601,7 +3681,7 @@ fn math_clobbers_at(f: &Function, cx: &PassCtx, flags: &mut [u8], q: Block) -> b
         _ => {
             let w = f.blocks[q.index()].insts.iter().any(|&i| match *f.inst(i) {
                 InstData::Call { callee, .. } => {
-                    !is_pure_math_libcall(cx.decls, callee) && !is_pure_backend_intrinsic(cx.decls.func(callee))
+                    !is_pure_math_libcall(cx.decls, callee) && !preserves_memory(cx.decls.func(callee))
                 }
                 InstData::CallIndirect { .. }
                 | InstData::AtomicLoad { .. }
@@ -3720,6 +3800,7 @@ fn process_block(
                     | InstData::LandingPad
                     | InstData::Fence { .. }
                     | InstData::VariadicStart
+                    | InstData::ReturnAddress
             )
         {
             let mut subst: SmallVec<[(Value, Value); 2]> = SmallVec::new();
@@ -4176,7 +4257,7 @@ fn process_block(
                         math.push(MathCallFact { callee, args: a, nargs, val: f.first_result(inst) });
                     }
                 }
-                InstData::Call { callee, .. } if !is_pure_backend_intrinsic(cx.decls.func(callee)) => {
+                InstData::Call { callee, .. } if !preserves_memory(cx.decls.func(callee)) => {
                     math.clear();
                 }
                 InstData::CallIndirect { .. }
@@ -5697,6 +5778,90 @@ block3:
 }
 "#;
         assert_eq!(loads_after_cse(body, &JOIN_CASES), 2);
+    }
+
+    #[test]
+    fn short_edge_uses_only_a_load_shared_by_both_nonempty_arms() {
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(p: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  empty = icmp eq n, zero
+  brif empty, block5, block1
+block1:
+  short = icmp eq n, one
+  brif short, block4, block2
+block2:
+  init = load.i64 p
+  jump block3(n, init)
+block3(i: i64, len: i64):
+  next = iadd len, one
+  store next, p
+  left = isub i, one
+  more = icmp ugt left, one
+  brif more, block3(left, next), block4
+block4:
+  value = load.i64 p
+  return value
+block5:
+  return zero
+}"#;
+        for (addr, carried) in [("p", true), ("p+8", false)] {
+            let case = src.replace("init = load.i64 p", &format!("init = load.i64 {addr}"));
+            let mut m = forge_ir::parse::parse_module(&case).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            cse(f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
+            let loads = |b: usize| f.block_insts(f.layout[b]).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. }));
+            assert!(!loads(0), "{f}");
+            assert_eq!(loads(1), carried, "{f}");
+            assert_eq!(loads(4), !carried, "{f}");
+            forge_ir::verify::verify_module(&m).unwrap();
+        }
+    }
+
+    #[test]
+    fn guarded_counter_requires_initialization_and_an_unclobbered_latch() {
+        let src = r#"
+decl @touch(i64) import
+func @f(i64, i64, i64) -> i64 export {
+block0(p: i64, q: i64, count: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  empty = icmp eq count, zero
+  brif empty, block4(zero), block1
+block1:
+  store zero, p
+  jump block2(count)
+block2(n: i64):
+  jump block3
+block3:
+  old = load.i64 p
+  next = iadd old, one
+  store next, p
+  left = isub n, one
+  more = icmp ne left, zero
+  brif more, block2(left), block4(next)
+block4(result: i64):
+  return result
+}"#;
+        for (init, clobber, carries) in [
+            ("store zero, p", "", true),
+            ("", "", false),
+            ("store zero, p", "store zero, q", false),
+            ("store zero, p", "call @touch(p)", false),
+        ] {
+            let case = src.replace("store zero, p", init).replace("  left =", &format!("  {clobber}\n  left ="));
+            let mut m = forge_ir::parse::parse_module(&case).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            cse(f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
+            assert_eq!(f.block_params(f.layout[2]).len(), if carries { 2 } else { 1 }, "{f}");
+            assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(),
+                usize::from(!carries), "{f}");
+            forge_ir::verify::verify_module(&m).unwrap();
+        }
     }
 
     #[test]

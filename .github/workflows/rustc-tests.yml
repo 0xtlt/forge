@@ -37,57 +37,147 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
+  CI_FORGE_VERSION: v0.2.0
+  TARGET: x86_64-unknown-linux-gnu
+  PLUGIN: target-plugin/release/librustc_codegen_forge.so
+  SUITE: ${{ inputs.suite || 'all' }}
+  UI_MODE: ${{ inputs.ui_mode || 'both' }}
 
 jobs:
-  rustc-tests:
-    name: official rustc suites (x86_64-unknown-linux-gnu)
+  build:
+    name: Build rustc backend (x86_64-unknown-linux-gnu)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      digest: ${{ steps.backend.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup-toolchain
-      - uses: actions/cache@v4
+      - &checkout
+        uses: actions/checkout@v4
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-rustc-tests-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-registry-rustc-tests-
-
-      - name: Ensure clang is available for Linux global_asm!
+          persist-credentials: false
+      - name: Select requested suites
+        id: plan
+        run: |
+          matrix=$(python3 scripts/ci/rustc_tests.py matrix)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-toolchain
+      - &clang
+        name: Ensure clang is available for Linux global_asm!
         run: |
           if ! command -v clang >/dev/null 2>&1; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends clang
           fi
           clang --version | head -n 1
-
+      - uses: actions/cache@v4
+        with:
+          path: &registry |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-rustc-tests-backend-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-rustc-tests-
+      - uses: ./.github/actions/setup-ci-forge
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ env.TARGET }}
+          store: rustc-tests
       - name: Build release rustc_codegen_forge
-        run: cargo build --release --locked -p rustc_codegen_forge --target-dir target-plugin
-
-      - name: Run official rustc and stdlib test suites
-        env:
-          SUITE: ${{ inputs.suite || 'all' }}
-          UI_MODE: ${{ inputs.ui_mode || 'both' }}
-          PLUGIN: ${{ github.workspace }}/target-plugin/release/librustc_codegen_forge.so
+        id: backend
         run: |
-          set -eu
-          tests/run_rustc_suite.sh \
-            --suite "$SUITE" \
-            --ui-mode "$UI_MODE" \
-            --plugin "$PLUGIN" \
-            --summary-md rustc-tests-summary.md \
-            --allow-ui-failures
+          scripts/ci/forge.sh build --release --locked -p rustc_codegen_forge --target-dir target-plugin
+          test -s "$PLUGIN"
+          echo "digest=$(sha256sum "$PLUGIN" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustc-backend
+          compression-level: 1
+          path: ${{ env.PLUGIN }}
+          if-no-files-found: error
+          retention-days: 7
+      - uses: ./.github/actions/save-ci-forge-store
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ env.TARGET }}
+          store: rustc-tests
+          max-size: 1G
 
-      - name: Publish summary
-        if: always() && hashFiles('rustc-tests-summary.md') != ''
-        run: cat rustc-tests-summary.md >> "$GITHUB_STEP_SUMMARY"
+  suites:
+    name: official rustc suites (${{ matrix.name }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
+    env:
+      SHARD: ${{ matrix.name }}
+    steps:
+      - run: echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - *checkout
+      - uses: ./.github/actions/setup-toolchain
+      - *clang
+      - uses: actions/cache@v4
+        with:
+          path: *registry
+          key: cargo-registry-rustc-tests-${{ matrix.suite }}-${{ hashFiles('rust-toolchain.toml') }}
+          restore-keys: cargo-registry-rustc-tests-
+      - uses: actions/download-artifact@v4
+        with:
+          name: rustc-backend
+          path: target-plugin/release
+      - name: Verify the shared plugin and run the suite
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+          REQUESTED: ${{ matrix.suite }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          test "$(sha256sum "$PLUGIN" | cut -d' ' -f1)" = "$DIGEST"
+          if [ "$REQUESTED" = stdlib ]; then
+            # Three independent Cargo invocations share this runner.
+            export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
+          fi
+          tests/run_rustc_suite.sh --suite "$REQUESTED" --ui-mode "$MODE" \
+            --plugin "$PLUGIN" --summary-json "reports/$SHARD.json" --allow-ui-failures
+      - name: Record job result
+        if: always()
+        run: |
+          mkdir -p reports
+          echo "${{ job.status }} $(( $(date +%s) - STARTED ))" > "reports/$SHARD.status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rustc-result-${{ matrix.name }}
+          path: reports/
+          if-no-files-found: error
+          retention-days: 7
 
+  summary:
+    name: official rustc suites (x86_64-unknown-linux-gnu)
+    needs: [build, suites]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rustc-result-*
+          path: reports
+          merge-multiple: true
+      - name: Publish all results and check completeness
+        if: always()
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          SUITES_RESULT: ${{ needs.suites.result }}
+        run: python3 scripts/ci/rustc_tests.py summary >> "$GITHUB_STEP_SUMMARY"
       - name: Upload summary artifact
-        if: always() && hashFiles('rustc-tests-summary.md') != ''
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: rustc-tests-summary
           path: rustc-tests-summary.md
+          if-no-files-found: error
           retention-days: 30

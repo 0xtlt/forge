@@ -10,11 +10,12 @@
 //! again each time. A unit only gets one when its record is on disk, and
 //! where Forge has no evidence, Cargo decides by date as it does alone.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{front, hash, store};
@@ -83,14 +84,130 @@ fn name_of(path: &Path) -> String {
 }
 
 pub(crate) fn digest(path: &Path) -> Option<blake3::Hash> {
-    let file = store::open_nonblocking(path, false).ok()?;
+    checked_digest(path, None)
+}
+
+fn checked_digest(path: &Path, expected: Option<store::FileIdentity>) -> Option<blake3::Hash> {
+    let file = store::open_nonblocking(path, expected.is_some()).ok()?;
     let id = store::FileIdentity::from_file(&file)?;
+    if expected.is_some_and(|expected| id != expected) {
+        return None;
+    }
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(&file).ok()?;
     (store::FileIdentity::from_path(path)? == id).then(|| hasher.finalize())
 }
 
+/// A hint shared by units and build-script watches in this checkout. Only
+/// content digests ever enter the variable that Cargo consumes. A writer
+/// losing a race to publish the hint merely leaves more files to hash.
+struct Digests {
+    started: SystemTime,
+    previous: HashMap<String, blake3::Hash>,
+    added: Mutex<HashMap<String, blake3::Hash>>,
+}
+
+const DIGESTS: &str = "digests-v1";
+const MAX_DIGESTS: usize = 2 * MAX_WATCHES;
+
+impl Digests {
+    fn load(dir: &Path) -> Self {
+        let started = now();
+        let mut previous = HashMap::new();
+        if let Some(bytes) = read(&dir.join(DIGESTS))
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && let Some((check, rows)) = text.split_once('\n')
+            && hash::matches(rows.as_bytes(), check)
+        {
+            for row in rows.lines().take(MAX_DIGESTS) {
+                if let Some((key, value)) = row.split_once('\t')
+                    && let Ok(digest) = blake3::Hash::from_hex(value)
+                {
+                    previous.insert(key.to_owned(), digest);
+                }
+            }
+        }
+        Self {
+            started,
+            previous,
+            added: Mutex::default(),
+        }
+    }
+
+    fn eligible(id: &store::FileIdentity, at: SystemTime) -> bool {
+        // Whole seconds and even microsecond-aligned stamps can come
+        // from rounded clocks. Never seed the memo within the write tick.
+        cfg!(unix)
+            && id.ino != 0
+            && id.dev != 0
+            && id.ctime_nsec % 1000 != 0
+            && id.mtime_nsec % 1000 != 0
+            && id.settled(at)
+    }
+
+    fn get(&self, path: &Path) -> Option<(SystemTime, blake3::Hash)> {
+        let md = fs::symlink_metadata(path).ok()?;
+        let Some(id) = store::FileIdentity::from_path_with_metadata(path, &md).filter(|id| {
+            md.is_file()
+                && md.modified().is_ok_and(|at| before(at, self.started))
+                && Self::eligible(id, self.started)
+        }) else {
+            // Follow links only for the content read, never to seed the memo.
+            return Some((fs::metadata(path).ok()?.modified().ok()?, digest(path)?));
+        };
+        let date = md.modified().ok()?;
+        let key = id.stamp_string();
+        let cached = self
+            .previous
+            .get(&key)
+            .copied()
+            .or_else(|| self.added.lock().ok()?.get(&key).copied());
+        if let Some(value) = cached {
+            // A concurrent replacement must not inherit the previous
+            // file's memo entry, even if it restores its mtime.
+            let after = fs::symlink_metadata(path).ok()?;
+            if !after.is_file() || store::FileIdentity::from_path_with_metadata(path, &after)? != id
+            {
+                return None;
+            }
+            return Some((date, value));
+        }
+        let value = checked_digest(path, Some(id))?;
+        let mut added = self.added.lock().ok()?;
+        if added.len() < MAX_DIGESTS {
+            added.insert(key, value);
+        }
+        Some((date, value))
+    }
+
+    fn publish(self, dir: &Path) {
+        let Ok(added) = self.added.into_inner() else {
+            return;
+        };
+        if added.is_empty() {
+            return;
+        }
+        use std::fmt::Write as _;
+        let mut rows = String::new();
+        for (key, value) in added.into_iter().chain(self.previous).take(MAX_DIGESTS) {
+            let _ = writeln!(rows, "{key}\t{value}");
+        }
+        let text = format!("{}\n{rows}", hash::hex_of(rows.as_bytes()));
+        if text.len() as u64 <= LIMIT {
+            let _ = front::write_cache_atomic(&dir.join(DIGESTS), &text);
+        }
+    }
+}
+
 fn variable(dep: &Path, files: &[PathBuf]) -> Option<String> {
+    variable_with(dep, files, digest)
+}
+
+fn variable_with(
+    dep: &Path,
+    files: &[PathBuf],
+    digest: impl Fn(&Path) -> Option<blake3::Hash>,
+) -> Option<String> {
     let mut h = hash::Hasher::derive_key("forge local dep-info inputs v1");
     h.field(dep.as_os_str().as_encoded_bytes());
     for path in files {
@@ -189,7 +306,7 @@ fn each<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> 
 
 /// Provide the variables whose files still have the same contents. Without a
 /// checkout, the units of this invocation are not followed.
-pub(crate) fn configure(cmd: &mut Command, root: Option<&Path>) {
+pub(crate) fn configure(cmd: &mut Command, root: Option<&Path>, profiles: Option<&[PathBuf]>) {
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(PREFIX.as_bytes()) {
             cmd.env_remove(name);
@@ -208,18 +325,51 @@ pub(crate) fn configure(cmd: &mut Command, root: Option<&Path>) {
         }
         return;
     }
-    for name in provided(&dir) {
+    for name in provided_for(&dir, profiles) {
         cmd.env(name, "1");
     }
 }
 
+#[cfg(test)]
 fn provided(dir: &Path) -> Vec<String> {
+    provided_for(dir, None)
+}
+
+// The caller includes the host profile when cross-compiling. With an
+// unresolved target or an ambiguous path, inspect every candidate.
+fn relevant(path: &Path, profiles: Option<&[PathBuf]>) -> bool {
+    profiles.is_none_or(|dirs| {
+        dirs.is_empty()
+            || dirs.iter().any(|dir| path.starts_with(dir))
+            || path
+                .canonicalize()
+                .ok()
+                .is_none_or(|real| dirs.iter().any(|dir| real.starts_with(dir)))
+    })
+}
+
+fn provided_for(dir: &Path, profiles: Option<&[PathBuf]>) -> Vec<String> {
+    let profiles = profiles.and_then(|dirs| {
+        dirs.iter()
+            .map(|dir| dir.canonicalize().ok())
+            .collect::<Option<Vec<_>>>()
+    });
+    let profiles = profiles.as_deref();
+    let digests = Digests::load(dir);
     let files = records(dir);
     let full = files.len() >= MAX_UNITS;
     let units = each(&files, |file| {
         // Cargo removed the unit, or its target directory is gone.
         let unit = read_unit(file).filter(|(dep, ..)| dep.is_file());
-        let current = unit.as_ref().is_some_and(|(dep, name, files, _)| variable(dep, files).as_ref() == Some(name));
+        if unit
+            .as_ref()
+            .is_some_and(|(dep, ..)| !relevant(dep, profiles))
+        {
+            return None;
+        }
+        let current = unit.as_ref().is_some_and(|(dep, name, files, _)| {
+            variable_with(dep, files, |path| Some(digests.get(path)?.1)).as_ref() == Some(name)
+        });
         // A unit that changed is compiled again with or without its record.
         if unit.is_none() || full && !current {
             let _ = fs::remove_file(file);
@@ -228,7 +378,8 @@ fn provided(dir: &Path) -> Vec<String> {
     });
     let units: Vec<Unit> = units.into_iter().flatten().collect();
     let scripts: BTreeSet<_> = units.iter().filter_map(|(.., script)| Some(&script.as_ref()?.0)).collect();
-    let changed = changed_runs(dir, &scripts);
+    let changed = changed_runs(dir, &scripts, profiles, &digests);
+    digests.publish(dir);
     let current = |(.., script): &Unit| {
         script.as_ref().is_none_or(|(package, started)| {
             // Cargo itself runs a script again after compiling it. Only a
@@ -242,7 +393,12 @@ fn provided(dir: &Path) -> Vec<String> {
 /// When the scripts of each package ran whose files have changed since in a
 /// way that Cargo cannot see. It compares the date of a watched file with the
 /// one of the run, and never looks at a generated file.
-fn changed_runs(dir: &Path, packages: &BTreeSet<&String>) -> BTreeMap<String, Vec<SystemTime>> {
+fn changed_runs(
+    dir: &Path,
+    packages: &BTreeSet<&String>,
+    profiles: Option<&[PathBuf]>,
+    digests: &Digests,
+) -> BTreeMap<String, Vec<SystemTime>> {
     let mut runs = Vec::new();
     for &package in packages {
         for file in records(&dir.join(RUNS).join(package)) {
@@ -250,6 +406,9 @@ fn changed_runs(dir: &Path, packages: &BTreeSet<&String>) -> BTreeMap<String, Ve
                 let _ = fs::remove_file(file);
                 continue;
             };
+            if !relevant(&run.0, profiles) {
+                continue;
+            }
             // Another run came later and left no evidence.
             if transcript(&run.0).is_some_and(|(_, at)| at == run.1) {
                 runs.push((package, run));
@@ -259,12 +418,14 @@ fn changed_runs(dir: &Path, packages: &BTreeSet<&String>) -> BTreeMap<String, Ve
     // The runs of a package mostly read the same files.
     let paths: BTreeSet<_> = runs.iter().flat_map(|(_, run)| run.2.iter().map(|(path, ..)| path)).collect();
     let paths: Vec<_> = paths.into_iter().collect();
-    let state = |path: &&PathBuf| Some((fs::metadata(path).ok()?.modified().ok()?, digest(path)?.to_hex()));
+    let state = |path: &&PathBuf| digests.get(path).map(|(date, hash)| (date, hash.to_hex()));
     let now: BTreeMap<_, _> = paths.iter().copied().zip(each(&paths, state)).collect();
     let mut changed: BTreeMap<String, Vec<SystemTime>> = BTreeMap::new();
     for (package, (_, at, files)) in &runs {
         let differs = |(path, date, hash): &(PathBuf, SystemTime, String)| {
-            now[path].as_ref().is_some_and(|(new, text)| text.as_str() != hash && (new == date || new <= at))
+            now[path]
+                .as_ref()
+                .is_none_or(|(new, text)| text.as_str() != hash && (new == date || new <= at))
         };
         if files.iter().any(differs) {
             changed.entry((*package).clone()).or_default().push(*at);
@@ -384,6 +545,99 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
         fs::File::options().write(true).open(path).unwrap().set_modified(date).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_regression_local_inputs_are_content_checked_before_memoization() {
+        use std::os::unix::fs::symlink;
+        let tmp = PrivateDir::new("memo").unwrap();
+        let dir = tmp.path().join("records");
+        let dep = tmp.path().join("debug/unit.d");
+        let source = tmp.path().join("source");
+        let old = SystemTime::now() - Duration::from_secs(60);
+        write(&dep, "", old);
+        write(&source, "old", old);
+        let expected = save_unit(&dir, &dep, std::slice::from_ref(&source), None);
+        let fresh = || provided(&dir) == [expected.as_str()];
+        assert!(fresh());
+        // Move beyond both the current filesystem tick and the settle margin.
+        std::thread::sleep(Duration::from_millis(55));
+        assert!(fresh());
+        let meta = fs::symlink_metadata(&source).unwrap();
+        let stamp = store::FileIdentity::from_metadata(&meta).unwrap();
+        let fine = stamp.ctime_nsec % 1000 != 0 && stamp.mtime_nsec % 1000 != 0;
+        if fine {
+            assert!(dir.join("digests-v1").is_file(), "missing reusable digest");
+        }
+        write(&source, "new", old);
+        assert!(!fresh());
+        write(&source, "old", old);
+        assert!(fresh());
+        let other = tmp.path().join("other");
+        write(&other, "new", old);
+        fs::rename(&other, &source).unwrap();
+        assert!(!fresh());
+        fs::remove_file(&source).unwrap();
+        write(&other, "old", old);
+        symlink(&other, &source).unwrap();
+        assert!(fresh());
+        write(&other, "new", old);
+        assert!(!fresh());
+        fs::write(dir.join("digests-v1"), b"truncated\n").unwrap();
+        assert!(!fresh());
+    }
+
+    #[test]
+    fn only_selected_profiles_and_their_host_units_are_provided() {
+        let tmp = PrivateDir::new("profiles").unwrap();
+        let dir = tmp.path().join("records");
+        let roots =
+            ["debug", "target-a/debug", "target-b/debug", "release"].map(|p| tmp.path().join(p));
+        let source = tmp.path().join("source");
+        let at = SystemTime::now();
+        write(&source, "a", at);
+        let mut names = Vec::new();
+        for root in &roots {
+            let dep = root.join("deps/test.d");
+            write(&dep, "", at);
+            names.push(save_unit(&dir, &dep, std::slice::from_ref(&source), None));
+        }
+        let mut selected = provided_for(&dir, Some(&roots[..2]));
+        selected.sort();
+        names[..2].sort();
+        assert_eq!(selected, names[..2]);
+        assert_eq!(provided_for(&dir, Some(&roots[2..3])), names[2..3]);
+        assert_eq!(provided(&dir).len(), 4);
+        assert_eq!(records(&dir).len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rounded_and_recent_identities_never_supply_cached_contents() {
+        let mut id = store::FileIdentity {
+            dev: 1,
+            ino: 2,
+            len: 3,
+            mtime: 1,
+            mtime_nsec: 123456789,
+            ctime: 1,
+            ctime_nsec: 123456789,
+        };
+        let later = UNIX_EPOCH + Duration::from_secs(10);
+        assert!(Digests::eligible(&id, later));
+        let changed = UNIX_EPOCH + Duration::from_nanos(1_123_456_789);
+        assert!(!Digests::eligible(&id, changed));
+        if !cfg!(target_os = "macos") {
+            assert!(!Digests::eligible(&id, changed + Duration::from_nanos(1)));
+        }
+        // A whole-second timestamp needs a margin even on macOS.
+        let rounded = store::FileIdentity { ctime_nsec: 0, mtime_nsec: 0, ..id };
+        assert!(!rounded.settled(UNIX_EPOCH + Duration::from_nanos(1_000_000_001)));
+        for rounded in [0, 1000, 123000000] {
+            id.ctime_nsec = rounded;
+            assert!(!Digests::eligible(&id, later));
+        }
     }
 
     fn save_unit(dir: &Path, dep: &Path, files: &[PathBuf], script: Option<(String, SystemTime)>) -> String {

@@ -15,7 +15,7 @@
 //! empty edge may pass b instead of a. This can leave a dead and lets b
 //! stay in its register. DCE removes the unused parameter and its inputs.
 use crate::PassCtx;
-use crate::util::{analyses_dom, edge, edge_mut, incoming_edges, use_counts};
+use crate::util::{analyses_dom, edge, edge_mut, use_counts};
 use forge_ir::analysis::DomTree;
 use forge_ir::*;
 
@@ -86,7 +86,7 @@ pub fn run(f: &mut Function, _: &PassCtx) -> bool {
     }
     let ana = analyses_dom(f);
     let dt = ana.dt();
-    let incoming = incoming_edges(f);
+    let incoming = ana.incoming(f);
     let mut counts = use_counts(f);
     let mut changed = false;
     let mut budget = MAX_CHECKS;

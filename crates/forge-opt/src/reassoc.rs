@@ -42,6 +42,12 @@
 //! the outermost operand, where the passes before put it and where an
 //! address or an immediate form takes it (`base + index * 8 + 16`).
 //!
+//! On x86-64 `(x + y) + k` of `i32` is one `lea k(x, y)`, which on Zen 4 has
+//! its result one cycle after the index and two after the base: the operand
+//! that arrives last goes second, where the index comes from (MD5 waits for
+//! one such sum in each of its 64 steps). A sum of `i64` keeps its order: it
+//! may be an address, and a load takes base and index alike.
+//!
 //! The new nodes take the place of the root: every leaf is computed before
 //! it, and the old inner nodes, which only it used, are removed. Integer
 //! arithmetic wraps, so the result is the same bit for bit.
@@ -51,6 +57,11 @@
 //! waits for every addition on the path that goes from trip to trip. As
 //! `x + (k1 + k2)`, with the steps summed before the loop, it waits for
 //! one ([`loop_steps`]).
+//!
+//! A vector sum that moves the lanes of what it adds on every trip
+//! (`acc = (acc + swap(x)) + y`, XXH3's accumulators) adds the `x` as they
+//! are to a sum of their own, and moves the lanes of that once after the
+//! loop ([`hoist_lane_moves`]).
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -107,8 +118,434 @@ fn latency(f: &Function, i: Inst) -> u32 {
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    let moved = hoist_lane_moves(f, cx);
     let stepped = loop_steps(f, two_operand_lanes(cx, f));
-    stepped | trees(f)
+    moved | stepped | trees(f, cx.decls.x86_64)
+}
+
+/// The most vectors a loop may carry once [`hoist_lane_moves`] gave its sums
+/// their second accumulators. The other half of SSE's sixteen registers is
+/// for what a trip computes.
+const MAX_CARRIED_LANES: usize = 8;
+/// The most additions of one trip's sum.
+const MAX_LANE_CHAIN: usize = 8;
+
+/// Where a [`LaneSum`] is from one trip to the next.
+#[derive(Copy, Clone)]
+enum Carried {
+    /// The loop's param at this index.
+    Param(usize),
+    /// Memory: the trip starts with this load and ends with this store, and
+    /// nothing else in the loop can touch the bytes.
+    Memory { load: Inst, store: Inst },
+}
+
+/// A loop that [`hoist_lane_moves`] looks at. `body` is `header` itself where
+/// one block computes the sums and tests at its end, or the one other block
+/// of a loop that tests first. The edges are (terminator, index).
+struct LaneLoop {
+    header: Block,
+    body: Block,
+    back: (Inst, usize),
+    exit: (Inst, usize),
+}
+
+impl LaneLoop {
+    fn at(f: &Function, header: Block) -> Option<LaneLoop> {
+        let t = f.terminator(header)?;
+        let InstData::Brif { then_dest, else_dest, .. } = *f.inst(t) else { return None };
+        if (then_dest.block == header) != (else_dest.block == header) {
+            let back = usize::from(else_dest.block == header);
+            return Some(LaneLoop { header, body: header, back: (t, back), exit: (t, 1 - back) });
+        }
+        // Tested first: `header` only tests, `body` only goes back.
+        [then_dest, else_dest].into_iter().enumerate().find_map(|(k, d)| {
+            let jump = f.terminator(d.block)?;
+            let InstData::Jump { dest } = *f.inst(jump) else { return None };
+            (dest.block == header && d.block != header && d.args.is_empty() && f.block_params(d.block).is_empty())
+                .then_some(LaneLoop { header, body: d.block, back: (jump, 0), exit: (t, 1 - k) })
+        })
+    }
+
+    fn tests_first(&self) -> bool {
+        self.header != self.body
+    }
+}
+
+/// `root = acc + .. + move(x) + ..`, a sum of integer lanes that a loop
+/// carries from trip to trip.
+struct LaneSum {
+    carried: Carried,
+    shape: VecShape,
+    /// The last addition of the trip.
+    root: Inst,
+    /// The addition of `moved`, its other operand, and `x`.
+    add: Inst,
+    rest: Value,
+    x: Value,
+    idx: [u8; 16],
+}
+
+/// Takes a move of lanes out of the sum a loop accumulates:
+///
+/// ```text
+/// h(a):    ...                       h(a, s):  ...
+///          t = a + move(x)      =>             s' = s + x
+///          a' = t + y                          a' = a + y
+///          brif c, h(a'), e                    brif c, h(a', s'), e
+/// e:       use a'                    e:        use a' + move(s')
+/// ```
+///
+/// Lanes of the result of `move` are lanes of its operand, so it distributes
+/// over the wrapping addition of lanes: the sum of the moved values is the
+/// moved sum, and `s` starts from zero. As many additions, and one shuffle
+/// less for each sum and trip.
+///
+/// A loop that tests first leaves with its params instead: `a + move(s)`,
+/// which is `a` if it made no trip.
+///
+/// Only without AVX2, whose shuffles do not take the place of an addition:
+/// there the second accumulators cost more than they save.
+fn hoist_lane_moves(f: &mut Function, cx: &PassCtx) -> bool {
+    if cx.level != crate::OptLevel::O3
+        || !cx.decls.x86_64
+        || f.ptr_32
+        || !crate::unroll::wants_speed(f)
+        || !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Shuffle { .. }))
+        || !crate::util::may_have_loops(f)
+        || crate::vectorize::has_avx2(f, cx)
+    {
+        return false;
+    }
+    let mut changed = false;
+    // Uses of each value in the whole function, asked for by few loops.
+    let mut counts: Option<Vec<u32>> = None;
+    for h in f.layout.clone() {
+        let Some(l) = LaneLoop::at(f, h).filter(|l| !f.blocks[h.index()].cold && !f.blocks[l.body.index()].cold) else { continue };
+        let sums = lane_sums(f, &l, &mut counts);
+        if sums.is_empty() {
+            continue;
+        }
+        let edges = crate::util::incoming_edges(f);
+        if l.tests_first() && edges[l.body.index()].len() != 1 {
+            continue;
+        }
+        let entries: SmallVec<[(Inst, u32); 2]> = edges[h.index()].iter().copied().filter(|&(i, _)| i != l.back.0).collect();
+        let &[(entry, e)] = &entries[..] else { continue };
+        // The loads that memory sums move to the entry run whenever it does.
+        if !matches!(f.inst(entry), InstData::Jump { .. }) {
+            continue;
+        }
+        let Some(pre) = f.layout.iter().copied().find(|&b| f.terminator(b) == Some(entry)) else { continue };
+        let exit = crate::util::edge(f, l.exit.0, l.exit.1);
+        let alone = edges[exit.block.index()].len() == 1 && exit.args.is_empty();
+        hoist_from(f, &l, (pre, entry, e as usize), alone, &sums);
+        counts = None;
+        changed = true;
+    }
+    if changed {
+        crate::util::resolve_aliases(f);
+    }
+    changed
+}
+
+/// The sums of loop `l` that [`hoist_lane_moves`] can take a move out of, if
+/// the registers hold all of them.
+fn lane_sums(f: &Function, l: &LaneLoop, counts: &mut Option<Vec<u32>>) -> SmallVec<[LaneSum; 4]> {
+    let mut sums: SmallVec<[LaneSum; 4]> = SmallVec::new();
+    let h = l.header;
+    let insts = f.block_insts(l.body);
+    if !insts.iter().any(|&i| matches!(f.inst(i), InstData::Shuffle { .. })) {
+        return sums;
+    }
+    let mut uses: rustc_hash::FxHashMap<Value, u32> = rustc_hash::FxHashMap::default();
+    let test = if l.tests_first() { f.block_insts(h) } else { &[] };
+    for &i in insts.iter().chain(test) {
+        f.for_each_arg(i, |v| *uses.entry(f.resolve(v)).or_default() += 1);
+    }
+    let used = |v: Value| uses.get(&f.resolve(v)).copied().unwrap_or(0);
+    // What the sum was before the last trip, or halfway through one, is gone:
+    // nothing may read it, in the loop or after.
+    let counts: &[u32] = counts.get_or_insert_with(|| crate::util::use_counts(f));
+    let once = |v: Value| counts[f.resolve(v).index()] == 1;
+    let here = |v: Value| f.value_inst(f.resolve(v)).filter(|i| insts.contains(i));
+    // The sum that ends with `root` and starts from `acc`.
+    let sum = |root: Value, acc: Value, carried: Carried| -> Option<LaneSum> {
+        let root = here(root)?;
+        let (add @ Add::Lanes(shape), _) = add_of(f, root)? else { return None };
+        if shape.bits() != 128 {
+            return None;
+        }
+        let (mut found, mut from) = (None, false);
+        let mut todo: SmallVec<[Inst; MAX_LANE_CHAIN]> = SmallVec::from_slice(&[root]);
+        let mut n = 0;
+        while let Some(i) = todo.pop() {
+            n += 1;
+            if n > MAX_LANE_CHAIN {
+                return None;
+            }
+            let (_, args) = add_of(f, i)?;
+            for (k, v) in args.map(|v| f.resolve(v)).into_iter().enumerate() {
+                if v == acc {
+                    from = true;
+                    continue;
+                }
+                let Some(d) = here(v).filter(|_| once(v)) else { continue };
+                if add_of(f, d).is_some_and(|(a, _)| a == add) {
+                    todo.push(d);
+                } else if let InstData::Shuffle { args: [x, y], idx } = *f.inst(d)
+                    && moves_lanes(shape, &idx)
+                    && (f.resolve(x) == f.resolve(y) || idx.iter().all(|&b| b < 16))
+                    && found.is_none()
+                {
+                    found = Some((i, f.resolve(args[1 - k]), f.resolve(x), idx));
+                }
+            }
+        }
+        let (add, rest, x, idx) = found.filter(|_| from)?;
+        Some(LaneSum { carried, shape, root, add, rest, x, idx: idx.map(|b| b & 15) })
+    };
+    let params = f.block_params(h);
+    let args = f.list(crate::util::edge(f, l.back.0, l.back.1).args);
+    let exits = f.list(crate::util::edge(f, l.exit.0, l.exit.1).args);
+    for (k, (&p, &v)) in params.iter().zip(args).enumerate() {
+        if f.value_type(p) != Type::V128 {
+            continue;
+        }
+        // The sum the loop leaves with, a param if it tests first, may be
+        // read after it and passed on the exit edge. Else each has one use:
+        // the back edge the root's, an addition the param's.
+        let (left, gone) = if l.tests_first() { (p, v) } else { (v, p) };
+        let exit = exits.iter().filter(|&&a| f.resolve(a) == f.resolve(left)).count();
+        if used(left) as usize == 1 + exit
+            && once(gone)
+            && let Some(s) = sum(v, p, Carried::Param(k))
+        {
+            sums.push(s);
+        }
+    }
+    let mut alias = None;
+    // (A loop that tests first may make no trip, and then stores nothing.)
+    let stores = if l.tests_first() { &[] } else { insts };
+    for (at, &store) in stores.iter().enumerate() {
+        let InstData::Store { flags, value, addr, offset } = *f.inst(store) else { continue };
+        if f.value_type(value) != Type::V128 || !flags.contains(MemFlags::NOTRAP) || flags.contains(MemFlags::VOLATILE)
+            || !once(value) || !shuffles_into(f, value)
+        {
+            continue;
+        }
+        let outside = |v: Value| match f.value_def(v) {
+            ValueDef::Param(b, _) => b != h,
+            ValueDef::Result(i, _) => !insts.contains(&i),
+            ValueDef::Alias(_) => false,
+        };
+        let addr = f.resolve(addr);
+        let Some(&load) = insts[..at].iter().find(|&&i| {
+            matches!(*f.inst(i), InstData::Load { ty: Type::V128, flags, addr: a, offset: o }
+                if f.resolve(a) == addr && o == offset && flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE))
+        }) else {
+            continue;
+        };
+        if !outside(addr) {
+            continue;
+        }
+        let acc = f.first_result(load);
+        let Some(s) = sum(value, acc, Carried::Memory { load, store }).filter(|_| once(acc)) else { continue };
+        // Every other access of the loop stays clear of the location.
+        let place = crate::alias::loc(f, addr, i64::from(offset), 16);
+        let a = alias.get_or_insert_with(|| crate::alias::AliasInfo::compute(f));
+        let clear = insts.iter().all(|&i| {
+            if i == load || i == store {
+                return true;
+            }
+            let other = match *f.inst(i) {
+                InstData::Load { flags, ty, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                    crate::alias::loc(f, addr, i64::from(offset), u64::from(ty.bytes()))
+                }
+                InstData::Store { flags, value, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                    crate::alias::loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))
+                }
+                ref d => return !(d.reads_memory() || d.writes_memory() || d.is_sync_barrier() || d.is_call()),
+            };
+            !a.may_alias(&place, &other)
+        });
+        if clear {
+            sums.push(s);
+        }
+    }
+    // Every carried vector, and every one from outside the loop.
+    let mut live = params.iter().filter(|&&p| f.value_type(p).is_vector()).count();
+    live += sums.iter().map(|s| 1 + usize::from(matches!(s.carried, Carried::Memory { .. }))).sum::<usize>();
+    if live > MAX_CARRIED_LANES {
+        sums.clear();
+    }
+    sums
+}
+
+/// Whether a shuffle with `idx` moves whole lanes of `shape`.
+fn moves_lanes(shape: VecShape, idx: &[u8; 16]) -> bool {
+    let n = shape.lane_ty().bytes() as usize;
+    idx.chunks_exact(n).all(|c| usize::from(c[0]).is_multiple_of(n) && c.iter().zip(c[0]..).all(|(&a, b)| a == b))
+}
+
+/// A quick look for a shuffle among the operands of the last two additions of `v`.
+fn shuffles_into(f: &Function, v: Value) -> bool {
+    let shuffled = |v: Value| matches!(f.value_inst_data(v), Some(InstData::Shuffle { .. }));
+    let Some((_, args)) = f.value_inst(f.resolve(v)).and_then(|i| add_of(f, i)) else { return false };
+    args.iter().any(|&a| {
+        shuffled(a) || f.value_inst(f.resolve(a)).and_then(|i| add_of(f, i)).is_some_and(|(_, args)| args.iter().any(|&a| shuffled(a)))
+    })
+}
+
+/// Rewrites the `sums` of loop `l`, which is entered on edge `e` of `entry`
+/// in block `pre`. `alone`: the loop is the only way into its exit, which
+/// takes no params.
+fn hoist_from(f: &mut Function, l: &LaneLoop, (pre, entry, e): (Block, Inst, usize), alone: bool, sums: &[LaneSum]) {
+    use crate::util::{append_edge_args, edge, edge_mut, make1, make_vconst};
+    let (h, body) = (l.header, l.body);
+    let mut before: SmallVec<[Inst; 8]> = SmallVec::new();
+    let mut after: SmallVec<[Inst; 16]> = SmallVec::new();
+    let (mut first, mut next): (SmallVec<[Value; 8]>, SmallVec<[Value; 8]>) = Default::default();
+    let mut totals: SmallVec<[(Value, Value); 4]> = SmallVec::new();
+    let (zero_inst, zero) = make_vconst(f, 0);
+    before.push(zero_inst);
+    for s in sums {
+        let v128 = s.shape.vec_type();
+        // The second accumulator, next to the addition it takes over.
+        let acc = f.append_block_param(h, v128);
+        let (plain, sum) = make1(f, InstData::VBinary { op: BinaryOp::Iadd, shape: s.shape, args: [acc, s.x] }, v128);
+        f.copy_loc(s.add, plain);
+        first.push(zero);
+        next.push(sum);
+        let root = f.first_result(s.root);
+        let at = f.block_insts(body).iter().position(|&i| i == s.add).expect("in the loop");
+        f.blocks[body.index()].insts.insert(at, plain);
+        // `rest + move(x)` is `rest`. The root itself keeps its value name
+        // unless it is that addition.
+        let kept = if s.add == s.root { s.rest } else { root };
+        let dropped = f.first_result(s.add);
+        // (By hand: outside the loop, `dropped` may stand for the whole sum.)
+        let insts = f.block_insts(body).to_vec();
+        for &i in insts.iter().filter(|&&i| i != l.back.0) {
+            if f.inst_args(i).iter().any(|&a| f.resolve(a) == dropped) {
+                let aliased: SmallVec<[(Value, Value); 4]> = f.inst_args(i).iter().map(|&a| (a, f.resolve(a))).collect();
+                f.map_args(i, |a| {
+                    if aliased.iter().any(|&(old, r)| old == a && r == dropped) { s.rest } else { a }
+                });
+            }
+        }
+        // After the loop: `kept + move(sum)`, or the params of a loop that
+        // tests first.
+        let (whole, left, moves) = match s.carried {
+            Carried::Param(k) if l.tests_first() => {
+                let p = f.block_params(h)[k];
+                (p, p, acc)
+            }
+            _ => (root, kept, sum),
+        };
+        let (mi, moved) = make1(f, InstData::Shuffle { args: [moves, moves], idx: s.idx }, v128);
+        let (ti, total) = make1(f, InstData::VBinary { op: BinaryOp::Iadd, shape: s.shape, args: [left, moved] }, v128);
+        after.extend([mi, ti]);
+        match s.carried {
+            Carried::Param(_) => totals.push((whole, total)),
+            Carried::Memory { load, store } => {
+                // The location's value in a param of its own.
+                let InstData::Load { flags, addr, offset, .. } = *f.inst(load) else { unreachable!() };
+                let InstData::Store { flags: store_flags, .. } = *f.inst(store) else { unreachable!() };
+                let p = f.append_block_param(h, v128);
+                let (li, initial) = make1(f, InstData::Load { ty: Type::V128, flags, addr, offset }, v128);
+                let si = f.make_inst(InstData::Store { flags: store_flags, value: total, addr, offset }, &[]);
+                f.copy_loc(load, li);
+                f.copy_loc(store, si);
+                before.push(li);
+                after.push(si);
+                first.push(initial);
+                next.push(kept);
+                f.blocks[body.index()].insts.retain(|i| *i != load && *i != store);
+                f.replace_uses(f.first_result(load), p);
+            }
+        }
+        if s.add == s.root {
+            f.blocks[body.index()].insts.retain(|i| *i != s.add);
+        }
+    }
+    // A sum whose last addition was the one that went: the back edge passes
+    // what is left of it, the rest of the function the whole.
+    let at = f.end_insert_pos(pre);
+    f.blocks[pre.index()].insts.splice(at..at, before);
+    append_edge_args(f, entry, e, &first);
+    let mut args: SmallVec<[Value; 8]> = f.list(edge(f, l.back.0, l.back.1).args).iter().map(|&a| f.resolve(a)).collect();
+    for s in sums {
+        if let Carried::Param(k) = s.carried
+            && s.add == s.root
+        {
+            args[k] = s.rest;
+        }
+    }
+    args.extend(next);
+    let args = args.iter().map(|&a| f.resolve(a)).collect::<SmallVec<[Value; 8]>>();
+    let list = f.make_list(&args);
+    edge_mut(f, l.back.0, l.back.1).args = list;
+    let exit = edge(f, l.exit.0, l.exit.1);
+    let landing = if alone {
+        let n = after.len();
+        f.blocks[exit.block.index()].insts.splice(0..0, after);
+        (exit.block, n)
+    } else {
+        let args: SmallVec<[Value; 8]> = f
+            .list(exit.args)
+            .iter()
+            .map(|&a| totals.iter().find(|x| x.0 == f.resolve(a)).map_or(a, |x| x.1))
+            .collect();
+        let x = f.create_block();
+        crate::util::pipe_fast_mark_cfg_dirty();
+        let dest = f.block_call(exit.block, &args);
+        let jump = f.make_inst(InstData::Jump { dest }, &[]);
+        let n = after.len();
+        f.blocks[x.index()].insts = after.into_iter().chain([jump]).collect();
+        let pos = f.layout.iter().position(|&b| b == body).expect("placed");
+        f.layout.insert(pos + 1, x);
+        let to = f.block_call(x, &[]);
+        *edge_mut(f, l.exit.0, l.exit.1) = to;
+        (x, n)
+    };
+    // The loop leaves on this edge only: whatever read the sum after it
+    // comes from here.
+    if !totals.is_empty() {
+        for b in f.layout.clone() {
+            if b == h || b == body {
+                continue;
+            }
+            let skip = if b == landing.0 { landing.1 } else { 0 };
+            for k in skip..f.block_insts(b).len() {
+                let i = f.block_insts(b)[k];
+                let olds: SmallVec<[(Value, Value); 4]> = f
+                    .inst_args(i)
+                    .iter()
+                    .filter_map(|&a| Some((a, totals.iter().find(|x| x.0 == f.resolve(a))?.1)))
+                    .collect();
+                if !olds.is_empty() {
+                    f.map_args(i, |a| olds.iter().find(|x| x.0 == a).map_or(a, |x| x.1));
+                }
+            }
+        }
+    }
+}
+
+/// The inner addition of `(x + y) + k`, an `i32` sum for one `lea`.
+fn lea_sum(f: &Function, i: Inst) -> Option<(Inst, [Value; 2])> {
+    let InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = *f.inst(i) else { return None };
+    // (`cse` puts a constant with more uses first.)
+    let sum = match (f.iconst_value(a), f.iconst_value(b)) {
+        (None, Some(_)) => a,
+        (Some(_), None) => b,
+        _ => return None,
+    };
+    if f.value_type(sum) != Type::I32 {
+        return None;
+    }
+    let inner = f.value_inst(sum)?;
+    chain_op(f, inner).filter(|c| c.0 == BinaryOp::Iadd).map(|(_, args)| (inner, args))
 }
 
 /// Whether lane operations take SSE's two-operand forms, which overwrite
@@ -603,12 +1040,16 @@ fn computed_from(f: &Function, v: Value, p: Value) -> bool {
     false
 }
 
-fn trees(f: &mut Function) -> bool {
+fn trees(f: &mut Function, x86_64: bool) -> bool {
     // Three leaves take two nodes of one operation in one block.
     let mut any = false;
     'scan: for &b in &f.layout {
         let mut seen = [false; 8];
         for &i in f.block_insts(b) {
+            if x86_64 && lea_sum(f, i).is_some() {
+                any = true;
+                break 'scan;
+            }
             if let Some((op, _)) = chain_op(f, i) {
                 let k = match op {
                     BinaryOp::Iadd => 0,
@@ -651,6 +1092,7 @@ fn trees(f: &mut Function) -> bool {
         let mut trees = false;
         for &i in &insts {
             home[i.index()] = tag;
+            trees |= x86_64 && lea_sum(f, i).is_some();
             let Some((op, args)) = chain_op(f, i) else { continue };
             for a in args {
                 if uses[a.index()] == 1
@@ -711,6 +1153,14 @@ fn trees(f: &mut Function) -> bool {
                 }
             }
             let Some((op, args)) = chain_op(f, i).filter(|_| !inner[i.index()]) else {
+                if x86_64
+                    && let Some((n, [x, y])) = lea_sum(f, i)
+                    && home[n.index()] == tag
+                    && depth[x.index()] > depth[y.index()]
+                {
+                    *f.inst_mut(n) = InstData::Binary { op: BinaryOp::Iadd, args: [y, x] };
+                    changed = true;
+                }
                 out.push(i);
                 continue;
             };
@@ -911,6 +1361,57 @@ block0(e: i64, a: i64, f: i64, w: i64):
   return u2
 }
 "#;
+
+    /// The step of MD5: the sum of the logic, the word and the constant is
+    /// one `lea`, with the logic (which arrives last) as the index.
+    #[test]
+    fn the_operand_that_arrives_last_is_the_index_of_a_lea() {
+        for ty in ["i32", "i64"] {
+            for (swapped, first) in [(false, false), (true, false), (false, true)] {
+                let sum = if swapped { "w, l2" } else { "l2, w" };
+                let with_k = if first { "k, t0" } else { "t0, k" };
+                let src = format!(
+                    r#"
+func @step({ty}, {ty}, {ty}, {ty}, {ty}) -> {ty} export {{
+block0(a: {ty}, b: {ty}, c: {ty}, d: {ty}, w: {ty}):
+  l0 = bxor c, d
+  l1 = band l0, b
+  l2 = bxor l1, d
+  t0 = iadd {sum}
+  k = iconst.{ty} 1163531501
+  t1 = iadd {with_k}
+  t2 = iadd a, t1
+  seven = iconst.{ty} 7
+  r = rotl t2, seven
+  n = iadd r, b
+  return n
+}}
+"#
+                );
+                for x86_64 in [true, false] {
+                    let orig = parse_module(&src).unwrap();
+                    let mut m = orig.clone();
+                    m.decls.x86_64 = x86_64;
+                    let mut f = m.bodies[0].take().unwrap();
+                    run(&mut f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
+                    let index = f.layout_insts().find_map(|(_, i)| lea_sum(&f, i)).map(|(_, args)| f.value_inst(args[1]).is_some());
+                    m.bodies[0] = Some(f);
+                    verify_module(&m).unwrap();
+                    if ty == "i32" {
+                        assert_eq!(index, Some(x86_64 || swapped), "x86_64 {x86_64}\n{m}");
+                    } else {
+                        assert!(body(&m, "step").contains("iadd") && index.is_none(), "{m}");
+                    }
+                    let id = orig.decls.func_by_name("step").unwrap();
+                    let vals: Vec<Val> = [3u128, 0x8000_0001, 77, 0xffff_fffe, 12345].iter().map(|&v| Val::new(if ty == "i32" { Type::I32 } else { Type::I64 }, v)).collect();
+                    check_refines(&run_outcome(&orig, id, &vals, 1000), &run_outcome(&m, id, &vals, 1000)).unwrap();
+                    if ty == "i64" {
+                        assert_eq!(m.to_string(), orig.to_string());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_operand_that_arrives_last_is_added_last() {
@@ -1482,5 +1983,192 @@ block3:
         let id2 = m2.decls.func_by_name("pair").unwrap();
         let f2 = m2.bodies[id2.index()].as_mut().unwrap();
         assert!(!loop_operands(f2, false), "hoisted across direct use of x:\n{f2}");
+    }
+
+    /// XXH3's round on two accumulators in params and one in memory at
+    /// `out`: `acc = acc + swap(x) + y`, each a sum of three.
+    const ROUNDS: &str = r#"
+data @mem local data align 16 = "MEM"
+func @kernel(i64, i64, i64) export {
+  noalias_args 2
+block0(p: i64, n: i64, out: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  a0 = load.v128 notrap p
+  b0 = load.v128 notrap p+16
+  jump block1(zero, a0, b0)
+block1(i: i64, a: v128, b: v128):
+  sh = iconst.i64 4
+  off = ishl i, sh
+  at = iadd p, off
+  x = load.v128 notrap at
+  y = load.v128 notrap at+16
+  z = load.v128 notrap at+32
+  sx = shuffle x, x, [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7]
+  sy = shuffle y, y, [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7]
+  m = vbxor.i64x2 x, y
+  a1 = viadd.i64x2 a, sx
+  a2 = viadd.i64x2 a1, m
+  b1 = viadd.i64x2 b, z
+  b2 = viadd.i64x2 sy, b1
+  c = load.v128 notrap out+32
+  sz = shuffle z, z, [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7]
+  c1 = viadd.i64x2 c, sz
+  c2 = viadd.i64x2 c1, y
+  store notrap c2, out+32
+  i2 = iadd i, one
+  more = icmp ult i2, n
+  brif more, block1(i2, a2, b2), block2
+block2:
+  store notrap a2, out
+  store notrap b2, out+16
+  return
+}
+func @drive(i64, i64) -> i64 export {
+  ss0 = slot 48 align 16
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  s = stack_addr ss0
+  k = load.v128 p+64
+  store k, s+32
+  call @kernel(p, n, s)
+  r0 = load.i64 s
+  r1 = load.i64 s+8
+  r2 = load.i64 s+16
+  r3 = load.i64 s+24
+  r4 = load.i64 s+32
+  r5 = load.i64 s+40
+  three = iconst.i64 3
+  t1 = imul r0, three
+  t2 = iadd t1, r1
+  t3 = imul t2, three
+  t4 = iadd t3, r2
+  t5 = imul t4, three
+  t6 = iadd t5, r3
+  t7 = imul t6, three
+  t8 = iadd t7, r4
+  t9 = imul t8, three
+  t10 = iadd t9, r5
+  return t10
+}
+"#;
+
+    fn rounds() -> String {
+        let bytes: String = (0..512u64).map(|k| format!("\\{:02x}", (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as u8)).collect();
+        ROUNDS.replace("MEM", &bytes)
+    }
+
+    /// (shuffles, vector accumulators, stores) of the loop after the pass.
+    fn moved(src: &str, x86_64: bool, tweak: impl Fn(&mut Function)) -> (usize, usize, usize) {
+        moved_in(src, x86_64, |f| f.layout[1], tweak)
+    }
+
+    /// The same, the instructions counted in block `body`.
+    fn moved_in(src: &str, x86_64: bool, body: impl Fn(&Function) -> Block, tweak: impl Fn(&mut Function)) -> (usize, usize, usize) {
+        let orig = parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        m.decls.x86_64 = x86_64;
+        let k = m.decls.func_by_name("kernel").unwrap();
+        let mut f = m.bodies[k.index()].take().unwrap();
+        tweak(&mut f);
+        run(&mut f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
+        crate::dce::run(&mut f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
+        m.bodies[k.index()] = Some(f);
+        verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+        let driver = orig.decls.func_by_name("drive").unwrap();
+        for skip in [0, 8, 40] {
+            for n in [0, 1, 2, 3, 4, 7, 16] {
+                let args = [Val::i64(skip), Val::i64(n)];
+                let before = run_outcome(&orig, driver, &args, 10_000);
+                assert!(before.result.is_ok(), "{before:?}");
+                check_refines(&before, &run_outcome(&m, driver, &args, 10_000)).unwrap_or_else(|e| panic!("{args:?}: {e}\n{m}"));
+            }
+        }
+        let f = m.body(k).unwrap();
+        let h = f.layout[1];
+        let count = |p: fn(&InstData) -> bool| f.block_insts(body(f)).iter().filter(|&&i| p(f.inst(i))).count();
+        (
+            count(|d| matches!(d, InstData::Shuffle { .. })),
+            f.block_params(h).iter().filter(|&&p| f.value_type(p) == Type::V128).count(),
+            count(|d| matches!(d, InstData::Store { .. })),
+        )
+    }
+
+    #[test]
+    fn moves_of_lanes_leave_the_sums_of_a_loop() {
+        // Each of the three sums gets a second accumulator, and the one in
+        // memory a register.
+        assert_eq!(moved(&rounds(), true, |_| ()), (0, 6, 0));
+        // The sum after the loop where the exit has params, or another way in.
+        let params = rounds()
+            .replace("block1(i2, a2, b2), block2\nblock2:", "block1(i2, a2, b2), block2(a2, b2)\nblock2(ra: v128, rb: v128):")
+            .replace("store notrap a2, out\n", "store notrap ra, out\n")
+            .replace("store notrap b2, out+16", "store notrap rb, out+16");
+        assert!(params.contains("block2(ra"));
+        assert_eq!(moved(&params, true, |_| ()), (0, 6, 0));
+        // Tested first, as XXH3's 128-bit hash is: the sums are the params,
+        // read after the loop or passed out of it.
+        let first = rounds()
+            .replace("  sh = iconst.i64 4\n", "  more = icmp ult i, n\n  brif more, block3, block2\nblock3:\n  sh = iconst.i64 4\n")
+            .replace("  more = icmp ult i2, n\n  brif more, block1(i2, a2, b2), block2\n", "  jump block1(i2, a2, b2)\n")
+            .replace("store notrap a2, out\n", "store notrap a, out\n")
+            .replace("store notrap b2, out+16", "store notrap b, out+16");
+        let passed = first
+            .replace("brif more, block3, block2\n", "brif more, block3, block2(b, a)\n")
+            .replace("block2:\n", "block2(rb: v128, ra: v128):\n")
+            .replace("store notrap a, out\n", "store notrap ra, out\n")
+            .replace("store notrap b, out+16", "store notrap rb, out+16");
+        for src in [&first, &passed] {
+            // (The third stays in memory: a loop that makes no trip must not
+            // write there.)
+            assert_eq!(moved_in(src, true, |f| LaneLoop::at(f, f.layout[1]).unwrap().body, |_| ()), (1, 4, 1), "{src}");
+        }
+        let entered = rounds()
+            .replace("  jump block1(zero, a0, b0)\nblock1(", "  go = icmp ult zero, n\n  brif go, block3, block2(a0, b0)\nblock3:\n  jump block1(zero, a0, b0)\nblock1(")
+            .replace("block1(i2, a2, b2), block2\nblock2:", "block1(i2, a2, b2), block2(a2, b2)\nblock2(ra: v128, rb: v128):")
+            .replace("store notrap a2, out\n", "store notrap ra, out\n")
+            .replace("store notrap b2, out+16", "store notrap rb, out+16");
+        let orig = parse_module(&entered).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        m.decls.x86_64 = true;
+        let k = m.decls.func_by_name("kernel").unwrap();
+        let mut f = m.bodies[k.index()].take().unwrap();
+        assert!(run(&mut f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None }));
+        m.bodies[k.index()] = Some(f);
+        verify_module(&m).unwrap();
+        for n in [0, 1, 2, 5] {
+            // No trip at all: nothing is added to the entry values.
+            same(&orig, &m, "drive", &[8, n]);
+        }
+    }
+
+    #[test]
+    fn moves_of_lanes_stay_where_hoisting_them_is_wrong_or_costs_more() {
+        let src = rounds();
+        // Another target, size, no calls, and shuffles as cheap as an addition.
+        assert_eq!(moved(&src, false, |_| ()), (3, 2, 1));
+        assert_eq!(moved(&src, true, |f| f.opt_size = OptSize::Size), (3, 2, 1));
+        assert_eq!(moved(&src, true, |f| f.opt_size = OptSize::MinSize), (3, 2, 1));
+        assert_eq!(moved(&src, true, |f| f.pgo_entry_count = Some(0)), (3, 2, 1));
+        let avx2 = src.replacen(" export {", " export target_features \"avx2\" {", 1);
+        assert_eq!(moved(&avx2, true, |_| ()), (3, 2, 1));
+        // The memory sum may be, or is, read elsewhere in the loop: it stays.
+        let unknown = src.replace("  noalias_args 2\n", "");
+        assert_eq!(moved(&unknown, true, |_| ()), (1, 4, 1));
+        let read = src.replace("z = load.v128 notrap at+32\n", "z = load.v128 notrap out+40\n").replace("slot 48", "slot 64")
+            .replace("store k, s+32\n", "store k, s+32\n  store k, s+48\n");
+        assert_eq!(moved(&read, true, |_| ()), (1, 4, 1));
+        // Half a sum is stored in every trip: only that sum stays.
+        let seen = src.replace("  store notrap c2, out+32\n", "  store notrap c2, out+32\n  store notrap a1, out\n");
+        assert_eq!(moved(&seen, true, |_| ()).0, 1);
+        // Lanes of another width than the shuffle moves.
+        let halves = src.replace("a1 = viadd.i64x2 a, sx", "a1 = viadd.i64x2 a, sw")
+            .replace("  m = vbxor", "  sw = shuffle x, x, [4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11]\n  m = vbxor");
+        assert_eq!(moved(&halves, true, |_| ()).0, 1);
+        let words = halves.replace("viadd.i64x2 a", "viadd.i32x4 a");
+        assert_eq!(moved(&words, true, |_| ()).0, 0);
     }
 }

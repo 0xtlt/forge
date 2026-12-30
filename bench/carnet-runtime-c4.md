@@ -1,27 +1,8 @@
 # Forge runtime measurements, cycle 4
 
+This historical note covers the carnet application and related compiler work. See the [Forge 0.3.0 measurements](../docs/benchmarks.md) for the release comparisons.
+
 Measured on November 22, 2026, against Forge `71b641d`. Commit `d99fdb7` retains the independent IEEE CRC lookup. Commit `3e63f98` reverts the Windows allocator trial `6ffbc3f` after repeated local-edit slowdowns. Unless a table labels the allocator trial explicitly, triplets give **cargo best / previous Forge / retained Forge**. Lower values are better. The Windows PC and the Mac host were shared during these runs.
-
-The retained compiler beat cargo best in **18 of 45 runtime comparisons**. Windows x64 3/9, Mac arm64 6/9, Mac x64 (Rosetta) 2/9, Linux arm64 2/9, Linux x64 (emulated) 5/9. All 15 measured application executables and their code sections were equal in size or smaller than the previous Forge build.
-
-## Application runtimes and sizes
-
-Realworld and synbench used the minimum of 21 alternating-direction, interleaved runs on Windows, or 17 alternating-direction runs on each Unix platform. Windows and macOS report millions of process cycles. Linux reports milliseconds of user plus system CPU. Synbench parsed the same large Rust source in each comparison. Every measured binary produced the expected stdout.
-
-| Platform | Workload | Minimum runtime | Executable bytes |
-|---|---|---|---|
-| Windows x64 | realworld | 106.29 / 110.98 / 110.63 | 1,778,006 / 2,259,857 / 2,259,857 |
-| Windows x64 | synbench | 3,515.43 / 2,722.97 / 2,698.56 | 1,223,886 / 1,720,594 / 1,720,594 |
-| Mac arm64 | realworld | 36.98 / 33.43 / 34.17 | 1,564,544 / 1,672,544 / 1,672,544 |
-| Mac arm64 | synbench | 1,302.37 / 971.91 / 963.1 | 1,079,120 / 1,070,784 / 1,070,784 |
-| Mac x64 (Rosetta) | realworld | 90.15 / 103.33 / 102.51 | 1,734,416 / 1,946,760 / 1,946,760 |
-| Mac x64 (Rosetta) | synbench | 3,159.04 / 2,612.27 / 2,662.7 | 1,120,600 / 1,175,968 / 1,175,968 |
-| Linux arm64 | realworld | 11.88 / 10.95 / 11.35 | 1,925,240 / 1,997,560 / 1,997,560 |
-| Linux arm64 | synbench | 440.6 / 363.78 / 346.96 | 1,221,072 / 1,214,416 / 1,214,416 |
-| Linux x64 (emulated) | realworld | 57.42 / 59.07 / 62.66 | 1,989,472 / 2,253,568 / 2,253,568 |
-| Linux x64 (emulated) | synbench | 667.57 / 594.64 / 591.14 | 1,212,152 / 1,278,064 / 1,278,064 |
-
-For both small workloads the executable code section is byte-identical between the previous and retained Forge builds on all five targets. Their timing differences measure run-to-run variation.
 
 ## Seven carnet scenarios
 
@@ -32,12 +13,12 @@ Each cell gives the lowest completed process median for each binary. Each proces
 | Scenario | Windows x64 | Mac arm64 | Mac x64 (Rosetta) | Linux arm64 | Linux x64 (emulated) |
 |---|---|---|---|---|---|
 | Page open (ms) | 77.09 / 80.19 / 73.91 | 36.53 / 39.53 / 34.63 | 81.88 / 77.57 / 87.81 | 47.55 / 49.74 / 51.61 | 69.45 / 54.39 / 51.03 |
-| Typing (µs) | 6.3 / 7.5 / 7.2 | 4.62 / 3.71 / 3.79 | 6.92 / 7.29 / 7.21 | 3.75 / 3.88 / 4.08 | 5.08 / 4.88 / 4.71 |
+| Typing (us) | 6.3 / 7.5 / 7.2 | 4.62 / 3.71 / 3.79 | 6.92 / 7.29 / 7.21 | 3.75 / 3.88 / 4.08 | 5.08 / 4.88 / 4.71 |
 | Sync (ms) | 14,892.49 / 18,885.62 / 17,944.26 | 11,915.67 / 26,828.88 / 13,788.62 | 26,200.12 / 21,935.05 / 25,984.42 | 13,722.71 / 13,850.02 / 18,213.29 | 23,423.78 / 20,019.07 / 17,722.35 |
 | Compaction (ms) | 75.46 / 83.15 / 83.87 | 87.57 / 90.06 / 81.28 | 183.29 / 148.89 / 191.79 | 34.32 / 37.99 / 40.95 | 75.26 / 66.13 / 55.74 |
 | Design open (ms) | 170.27 / 166.44 / 172.19 | 85.12 / 104.91 / 90.64 | 183.97 / 174.41 / 185.18 | 83.56 / 85.17 / 85.7 | 104.52 / 118.78 / 114.03 |
 | Remote import (ms) | 1,228.4 / 1,122.63 / 1,146.72 | 488.03 / 694.21 / 500.48 | 737.85 / 846.19 / 904.61 | 599.71 / 608.34 / 628.44 | 838.26 / 981.79 / 1,024.45 |
-| Local node edit (µs) | 37.6 / 43.3 / 42.8 | 20.12 / 20.21 / 19.79 | 43.88 / 44.17 / 46.21 | 19.12 / 19.71 / 20.79 | 27.25 / 29.62 / 30.58 |
+| Local node edit (us) | 37.6 / 43.3 / 42.8 | 20.12 / 20.21 / 19.79 | 43.88 / 44.17 / 46.21 | 19.12 / 19.71 / 20.79 | 27.25 / 29.62 / 30.58 |
 
 Completed seven-scenario rounds in best / previous / retained order. Windows x64 10 / 3 / 3, Mac arm64 3 / 3 / 3, Mac x64 (Rosetta) 3 / 4 / 3, Linux arm64 3 / 2 / 2, Linux x64 (emulated) 3 / 5 / 6.
 
@@ -71,16 +52,7 @@ The stock Rosetta executable hit its 60-second sync timeout under shared load. T
 
 ## Windows diagnosis
 
-The IEEE checksum rewrite computes the second table index directly from the original state. The two loads reuse the original 64-byte table. The retained Windows carnet file shrank by 12 bytes, with the same executable code size. The Windows checksum diagnostic used 21 interleaved runs per compiler and the Unix diagnostics used 17. The checksum diagnostic returned `97a1af75` in every compiler configuration.
-
-| Software CRC workload | Unit | Previous Forge | Candidate | cargo best |
-|---|---|---|---|---|
-| Windows x64 | Mcycles | 340.54 | 251.18 | 439.85 |
-| Mac x64 | Mcycles | 409.93 | 290.35 | 421.43 |
-| Linux arm64 | CPU ms | 113.80 | 84.47 | 135.06 |
-| Linux x64 | CPU ms | 149.95 | 110.41 | 152.10 |
-
-Mac arm64 already lowers this operation to hardware CRC. Its before and after samples were 79.63 and 80.30 Mcycles.
+The IEEE checksum rewrite computes the second table index directly from the original state. The two loads reuse the original 64-byte table. The retained Windows carnet file shrank by 12 bytes, with the same executable code size.
 
 A linker wrapper traced two UTF-8 scans per keystroke in the native typing workload. Across 300 insertions the first call counted 1,545,150 bytes and the second counted 1,544,850. These match the post-insertion prefix and the prefix preceding the inserted byte in `edit_at_cursor`. Deferring the deletion-only prefix count in a diagnostic copy of the application reduced the median paired process-cycle ratio by 2.8% across 41 pairs. The timing harness checked the resulting block text on each run.
 
@@ -99,9 +71,9 @@ A separate sync diagnostic split the timed region into foreground edits, repeate
 
 ## Reverted Windows allocator trial
 
-The trial specialized calls to the executable’s default system allocator when alignment was known to be at most 16. Custom allocators, dynamic allocator providers and over-aligned layouts retained the Rust entry points. The mixed-dylib test caught the need to check which module supplies the allocator shim.
+The trial specialized calls to the executable's default system allocator when alignment was known to be at most 16. Custom allocators, dynamic allocator providers and over-aligned layouts retained the Rust entry points. The mixed-dylib test caught the need to check which module supplies the allocator shim.
 
-The trial cut 273,488 executable code bytes in Windows carnet and won the pinned realworld comparison, 110.74 Mcycles versus 112.13 for previous Forge and 111.48 for cargo best. Local edits regressed in repeated application runs. The table in this section compares the reverted allocator trial with previous Forge. Short runs on this PC varied widely during concurrent work. The repeat tests below show both the best case and the median of within-round ratios. Ratios below 1 favor the candidate.
+The trial cut 273,488 executable code bytes in Windows carnet. Local edits regressed in repeated application runs. The table in this section compares the reverted allocator trial with previous Forge. Short runs on this PC varied widely during concurrent work. The repeat tests below show both the best case and the median of within-round ratios. Ratios below 1 favor the candidate.
 
 | Scenario | Ordering | Complete pairs | Minimum process Mcycles | Paired candidate / previous |
 |---|---|---|---|---|
@@ -122,9 +94,7 @@ The workspace suite passed 554 tests (five ignored). Release tests for the shipp
 
 Each macOS target matched LLVM for all 24 Rust programs at O0 and O3. Each stock Linux target matched on 23 programs at each level. The arm64 inline assembly additionally required `+crc`. The x64 128-bit atomic program matched with a CX16 target specification, a rebuilt standard library and `libatomic`.
 
-The three-round `bench/cargo_vs_forge.py` build and install workload ran on Mac arm64 with retained codegen and on native Windows with the allocator trial. The scratch harness used the worktree’s compiler, capped Windows builds at 12 jobs, and removed completed intermediate builds. Built and installed realworld output matched cargo. Synbench output matched for the shared input. The Windows workload script also passed both projects with the retained compiler.
-
-For the seven scenarios, use the carnet `perf` bench and run each binary with `TOKIO_WORKER_THREADS=2`. The native Mac also ran the shared `run-perf.sh` harness. For the small suites, use `python3 bench/cargo_vs_forge.py --runs 3 --work <private-directory> --input <big.rs>`. The x64 Mac and Linux cargo-best cross builds used `x86-64-v2`, matching the existing cross-target benchmark convention. Linux x64 ran under emulation.
+For the seven scenarios, use the carnet `perf` bench and run each binary with `TOKIO_WORKER_THREADS=2`. The native Mac also ran the shared `run-perf.sh` harness.
 
 ## Remaining leads
 

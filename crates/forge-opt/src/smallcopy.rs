@@ -43,6 +43,20 @@ fn is_coarse(f: &Function, n: Value) -> bool {
     }
 }
 
+/// The size of a value whose type Swift knows at run time only: a field of the
+/// value witness table, which the word before the type's metadata points to.
+fn is_witness_size(f: &Function, n: Value) -> bool {
+    let loaded = |v: Value, at: i64| match f.value_inst_data(f.resolve(v)) {
+        Some(&InstData::Load { addr, offset, .. }) => {
+            let (base, offset) = decompose(f, addr, i64::from(offset));
+            (offset == at).then_some(base)
+        }
+        _ => None,
+    };
+    let Some(Base::Val(table)) = loaded(n, 64) else { return false };
+    loaded(table, -8).is_some()
+}
+
 /// Number and size of the elements in a move of medium-sized records.
 fn element_count(f: &Function, n: Value) -> Option<(Value, i32)> {
     let &InstData::Binary { op, args: [x, y] } = f.value_inst_data(n)? else { return None };
@@ -166,6 +180,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                 return None;
             };
             if done.contains(&i) || iconst_of(f, len).is_some() || f.value_type(len) != f.ptr_ty() {
+                return None;
+            }
+            // Any type may come here, and one call copies them all.
+            if is_witness_size(f, len) {
                 return None;
             }
             if !is_coarse(f, len) {
@@ -425,6 +443,33 @@ block0(dst: ptr, src: ptr, n: i64):
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_copy_of_any_type_stays_a_call() {
+        // The size of a Swift value of a type known at run time: field 64 of
+        // the table that the word before its metadata points to.
+        let src = |table: i32, size: i32| {
+            format!("func @copy(ptr, ptr, ptr) export {{
+block0(dst: ptr, src: ptr, metadata: ptr):
+  witnesses = load.i64 metadata{table:+}
+  n = load.i64 witnesses{size:+}
+  memcpy dst, src, n
+  return
+}}")
+        };
+        let expands = |src: &str| {
+            let mut m = forge_ir::parse::parse_module(src).unwrap();
+            let changed = run(m.bodies[0].as_mut().unwrap(), &PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None });
+            forge_ir::verify::verify_module(&m).unwrap();
+            changed
+        };
+        assert!(!expands(&src(-8, 64)));
+        // Other lengths in memory are those of small things too.
+        for (table, size) in [(-8, 72), (0, 64), (8, 64)] {
+            assert!(expands(&src(table, size)), "{table}, {size}");
+        }
+        assert!(expands(&src(-8, 64).replace("witnesses+64", "metadata+64")));
     }
 
     #[test]

@@ -148,6 +148,23 @@ fn sysv_definition_saves_the_free_vector_registers() {
     assert_eq!(xmm_saves(&compile(&ints, WINDOWS).code), 0);
 }
 
+/// `gp_offset` and `fp_offset` of the list are written together: whoever
+/// copies the list reads them with one load, which would wait for two
+/// separate stores to leave the store buffer.
+#[test]
+fn sysv_definition_writes_both_offsets_in_one_store() {
+    let one = definition("i64, f64, ", "a: i64, b: f64");
+    let many = definition("i64, i64, i64, i64, i64, i64, i64, f64, f64, ", "a: i64, b: i64, c: i64, d: i64, e: i64, g: i64, h: i64, i: f64, j: f64");
+    for (ir, gp, fp) in [(definition("i64, ", "a: i64"), 8, 48), (one, 8, 64), (many, 48, 80)] {
+        for triple in SYSV {
+            let code = compile(&ir, triple).code;
+            // `movabs r64, imm64`.
+            let list = (u64::from(fp as u32) << 32 | gp as u64).to_le_bytes();
+            assert_eq!(code.windows(8).filter(|w| **w == list).count(), 1, "{triple}");
+        }
+    }
+}
+
 /// Each calling convention keeps its own list in a definition of the
 /// other platform: `sysv64` on Windows saves registers, `win64cc` off
 /// Windows does not.

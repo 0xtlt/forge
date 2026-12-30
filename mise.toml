@@ -8,8 +8,8 @@ run_windows = "cargo build --workspace --locked --target-dir target"
 
 [tasks.test]
 description = "Run workspace unit, integration and documentation tests"
-run = "~/.cargo/bin/cargo test --workspace --locked --target-dir target"
-run_windows = "cargo test --workspace --locked --target-dir target"
+run = "~/.cargo/bin/cargo test --workspace --locked --no-fail-fast --target-dir target"
+run_windows = "cargo test --workspace --locked --no-fail-fast --target-dir target"
 
 [tasks.build]
 description = "Build the release CLI and compiler backend"
@@ -22,6 +22,7 @@ run = """
 ~/.cargo/bin/cargo clean --target-dir target
 ~/.cargo/bin/cargo clean --target-dir target-plugin
 ~/.cargo/bin/cargo clean --target-dir rp-target
-rm -rf target-tests
+rm -rf target-tests ci-results
+rm -f tests.tar.zst release.tar.zst
 """
 run_windows = "cargo clean --target-dir target"

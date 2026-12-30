@@ -76,6 +76,10 @@ use crate::PassCtx;
 use crate::alias::{AliasInfo, Base, Loc, loc};
 use crate::util::*;
 
+mod byte_runs;
+mod radix;
+mod tree;
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // The idioms here end in a `memset`, `memcpy` or `memmove` call, which a
     // `no_builtins` crate may define with such a loop or call into it. The bit
@@ -98,7 +102,13 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         resolve_aliases(f);
     }
     let bit = bit_loops(f);
-    changed | bit | copy_loops(f, cx)
+    changed
+        | bit
+        | copy_loops(f, cx)
+        | crate::unroll::feedback_byte(f, cx)
+        | byte_runs::run(f, cx)
+        | radix::run(f, cx)
+        | tree::run(f, cx)
 }
 
 /// Amortize the bounds check of an early-exit byte scan. Even with eight
@@ -140,7 +150,7 @@ fn unroll_zero_scan(f: &mut Function) -> bool {
         let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *f.inst(addr) else { continue };
         let base = if f.resolve(x) == idx { f.resolve(y) } else if f.resolve(y) == idx { f.resolve(x) } else { continue };
         let local = |v| f.resolve(v) == idx || f.value_inst(v).is_some_and(|i| f.block_insts(b).contains(&i));
-        if local(base) || local(end) || f.entry_block() == Some(b) || Cfg::compute(f).preds(b) != [h]
+        if local(base) || local(end) || f.entry_block() == Some(b) || crate::util::analyses(f).cfg.preds(b) != [h]
             || f.layout_insts().any(|(bb, i)| bb != b && bb != h && f.inst_args(i).iter().copied().any(local)) {
             continue;
         }
@@ -206,7 +216,8 @@ fn skip_masked_steps(f: &mut Function) -> bool {
         if f.block_params(h).contains(&n) || f.entry_block().is_some_and(|b| [h, gate, work].contains(&b)) {
             continue;
         }
-        let graph = cfg.get_or_insert_with(|| Cfg::compute(f));
+        let ana = cfg.get_or_insert_with(|| crate::util::analyses(f));
+        let graph = &ana.cfg;
         if graph.preds(gate) != [h] || graph.preds(work) != [gate] || graph.preds(h).len() != 3 {
             continue;
         }
@@ -278,20 +289,22 @@ fn copy_loops(f: &mut Function, cx: &PassCtx) -> bool {
     if !copies(f) {
         return false;
     }
-    let mut cfg = Cfg::compute(f);
+    let mut ana = crate::util::analyses(f);
     let mut changed = false;
-    for chain in crate::vectorize::chain_loops(f, &cfg) {
-        if try_copy(f, cx, &cfg, &chain) {
+    for chain in crate::vectorize::chain_loops(f, &ana.cfg) {
+        if try_copy(f, cx, &ana.cfg, &chain) {
             changed = true;
+            pipe_fast_mark_cfg_dirty();
             remove_unreachable_blocks(f);
-            cfg = Cfg::compute(f);
+            ana = crate::util::analyses(f);
         }
     }
     let selfs: Vec<Block> = crate::vectorize::self_loops(f).map(|c| c[0]).collect();
     for h in selfs {
-        if try_copy_bottom(f, &cfg, h) {
+        if try_copy_bottom(f, &ana.cfg, h) {
             changed = true;
-            cfg = Cfg::compute(f);
+            pipe_fast_mark_cfg_dirty();
+            ana = crate::util::analyses(f);
         }
     }
     changed
@@ -3351,17 +3364,38 @@ fn unreachable_default(f: &mut Function, t: Inst, table: SwitchRef) -> bool {
     // Preserve the unreachable default of a dense, multi-way dispatch.
     // The backend can omit its bounds check. Replacing it with a real
     // destination would lose that proof and require a test on every entry.
-    let mut ordered = data.cases.clone();
-    ordered.sort_by_key(|c| c.0);
-    let range = ordered.last().unwrap().0.wrapping_sub(ordered[0].0).wrapping_add(1);
-    let clusters = 1 + ordered.windows(2).filter(|w| !same(f, &w[0].1, &w[1].1)).count();
-    if clusters >= 4 && range != 0 && range <= 3 * ordered.len() as u64 && range <= 1 << 16 {
-        return false;
+    let (lo, hi) = data
+        .cases
+        .iter()
+        .fold((u64::MAX, 0), |(lo, hi), &(k, _)| (lo.min(k), hi.max(k)));
+    let span = hi - lo;
+    if span < 1 << 16 && span < 3 * data.cases.len() as u64 {
+        // Bucket by key instead of sorting. Only the first occurrence of
+        // a duplicate key can contribute a destination.
+        let mut ordered = vec![None; span as usize + 1];
+        for &(k, bc) in &data.cases {
+            ordered[(k - lo) as usize].get_or_insert(bc);
+        }
+        let mut prev = None;
+        let mut clusters = 0;
+        for bc in ordered.into_iter().flatten() {
+            if prev.is_none_or(|p| !same(f, &p, &bc)) {
+                clusters += 1;
+                if clusters == 4 {
+                    return false;
+                }
+            }
+            prev = Some(bc);
+        }
     }
-    // The destination of the most cases (the last one among equals).
+    // Count each edge once, including its argument values. Updating on
+    // ties preserves the last occurrence among equally frequent edges.
+    let mut counts = rustc_hash::FxHashMap::default();
     let mut best = (0usize, data.cases[0].1);
-    for &(_, bc) in data.cases.iter() {
-        let n = data.cases.iter().filter(|c| same(f, &c.1, &bc)).count();
+    for &(_, bc) in &data.cases {
+        let count = counts.entry((bc.block, f.list(bc.args))).or_insert(0);
+        *count += 1;
+        let n = *count;
         if n >= best.0 {
             best = (n, bc);
         }
@@ -4009,6 +4043,50 @@ fn split_switch_on_upper_bound(
     f.layout.insert(at + 1, lo_blk);
 }
 
+/// Threading can remove the last path around an equality guard after
+/// equality propagation has run. Check the original dominator tree before
+/// expanding a switch. A guard proves the selector only on its unique
+/// equality edge. The entry may also be reached without taking any edge.
+fn fold_guarded_switches(f: &mut Function) -> bool {
+    let mut analysis = None;
+    let mut edits = Vec::new();
+    for &b in &f.layout {
+        let Some(t) = f.terminator(b) else { continue };
+        let InstData::Switch { arg, table } = *f.inst(t) else { continue };
+        let arg = f.resolve(arg);
+        let a = analysis.get_or_insert_with(|| crate::util::analyses_dom(f));
+        if !a.dt().is_reachable(b) || !f.value_type(arg).is_int() {
+            continue;
+        }
+        let mut at = b;
+        for _ in 0..32 {
+            let Some(parent) = a.dt().idom(at) else { break };
+            if a.cfg.preds(at) == [parent]
+                && let Some(p) = f.terminator(parent)
+                && let InstData::Brif { cond, then_dest, else_dest } = *f.inst(p)
+                && then_dest.block != else_dest.block
+                && let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(f.resolve(cond))
+                && ((cc == IntCC::Eq && then_dest.block == at) || (cc == IntCC::Ne && else_dest.block == at))
+            {
+                let other = if f.resolve(x) == arg { Some(y) } else if f.resolve(y) == arg { Some(x) } else { None };
+                if let Some((_, k)) = other.and_then(|v| iconst_of(f, f.resolve(v))) {
+                    // Out-of-width labels never match. Preserve the first
+                    // matching edge, including its original argument list.
+                    let sw = &f.switches[table.index()];
+                    let dest = sw.cases.iter().find(|(key, _)| u128::from(*key) == k).map_or(sw.default, |(_, d)| *d);
+                    edits.push((t, dest));
+                    break;
+                }
+            }
+            at = parent;
+        }
+    }
+    for &(t, dest) in &edits {
+        f.insts[t.index()] = InstData::Jump { dest };
+    }
+    !edits.is_empty()
+}
+
 /// A `switch` whose cases form at most 3 clusters (runs of consecutive
 /// values with the same destination) becomes a chain of `brif`s: `x == k`
 /// or `(x - lo) ule (hi - lo)` per cluster, then the default. A jump table
@@ -4017,7 +4095,7 @@ fn split_switch_on_upper_bound(
 /// branch.
 pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
-    let mut dropped = false;
+    let mut dropped = fold_guarded_switches(f);
     changed |= fold_ordering_tests(f);
     let mut sparse = Vec::new();
     for b in f.layout.clone() {
@@ -5096,6 +5174,98 @@ block4(res: i32):
         for x in [0u32, 1, 2, 4, 6, 8, 12, 16, 0x8000_0000, u32::MAX] {
             let a = [Val::i32(x as i32)];
             assert_eq!(vms0.call("ctz_safe", &a).unwrap(), vms1.call("ctz_safe", &a).unwrap(), "x={x:#x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use crate::{OptLevel, PassCtx};
+    use forge_interp::{Interpreter, Val};
+    use forge_ir::{parse::parse_module, verify::verify_module, *};
+
+    const SOURCE: &str = r#"
+func @step(i32, i8) -> i32 export {
+block0(crc: i32, byte: i8):
+  input = uext.i32 byte
+  initial = bxor crc, input
+  zero = iconst.i32 0
+  jump block1(zero, initial)
+block1(n: i32, state: i32):
+  end = iconst.i32 8
+  cond = icmp slt n, end
+  brif cond, block2, block3
+block2:
+  one = iconst.i32 1
+  shr = ushr state, one
+  bit = band state, one
+  mask = ineg.i32 bit
+  poly = iconst.i32 3988292384
+  delta = band mask, poly
+  value = bxor shr, delta
+  more = iadd n, one
+  jump block1(more, value)
+block3:
+  return state
+}
+"#;
+
+    #[test]
+    fn only_full_byte_recurrences_unroll_for_crc_at_o2() {
+        for (src, expected) in [
+            (SOURCE.to_string(), true),
+            (SOURCE.replace("3988292384", "2197175160"), true),
+            (SOURCE.replace("3988292384", "1197175160"), false),
+            (
+                SOURCE.replace("end = iconst.i32 8", "end = iconst.i32 7"),
+                false,
+            ),
+            (SOURCE.replace("ushr state", "sshr state"), false),
+            (SOURCE.replace("band state, one", "bor state, one"), false),
+        ] {
+            for arm in [true, false] {
+                let original = parse_module(&src).unwrap();
+                verify_module(&original).unwrap();
+                let mut m = original.clone();
+                m.decls.aarch64 = arm;
+                m.decls.x86_64 = !arm;
+                let id = m.decls.func_by_name("step").unwrap();
+                let cx = PassCtx {
+                    decls: &m.decls,
+                    level: OptLevel::O2,
+                    attrs: None,
+                };
+                let f = m.bodies[id.index()].as_mut().unwrap();
+                crate::run_pass("loop_idiom", f, &cx);
+                let found = f.layout_insts().any(|(_, i)| {
+                    if let InstData::Binary {
+                        op: BinaryOp::Bxor,
+                        args,
+                    } = *f.inst(i)
+                    {
+                        forge_ir::crc::reflected_byte(f, args, |v| {
+                            f.iconst_value(v).map(|n| u64::from(n as u32))
+                        })
+                        .is_some_and(|(state, _)| forge_ir::crc::byte_input(f, state).is_some())
+                    } else {
+                        false
+                    }
+                });
+                assert_eq!(found, expected, "{src}\n{m}");
+                verify_module(&m).unwrap();
+                let mut before = Interpreter::new(&original);
+                let mut after = Interpreter::new(&m);
+                for i in 0..=255u32 {
+                    let args = [
+                        Val::i32(i.wrapping_mul(0x9e37_79b9) as i32),
+                        Val::i8(i as i8),
+                    ];
+                    assert_eq!(
+                        before.call(id, &args).unwrap(),
+                        after.call(id, &args).unwrap()
+                    );
+                }
+            }
         }
     }
 }

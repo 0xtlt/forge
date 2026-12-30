@@ -176,15 +176,20 @@ fn rebuild(f: &mut Function, ninsts: usize) {
 fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
     let mut g = Function::new_with_ptr(std::mem::take(&mut f.name), std::mem::take(&mut f.sig), f.ptr_32);
     g.ro_args = std::mem::take(&mut f.ro_args);
+    g.entry_deref_args = std::mem::take(&mut f.entry_deref_args);
+    g.entry_read_args = std::mem::take(&mut f.entry_read_args);
     g.noalias_args = std::mem::take(&mut f.noalias_args);
     g.deref_args = std::mem::take(&mut f.deref_args);
     g.ro_slices = std::mem::take(&mut f.ro_slices);
     g.heap_promoted = f.heap_promoted;
+    g.has_returns_twice = f.has_returns_twice;
     g.opt_cap = f.opt_cap;
     g.opt_size = f.opt_size;
+    g.opt_speed = f.opt_speed;
     g.pre_opt = f.pre_opt;
     g.aarch64_fp16 = f.aarch64_fp16;
     g.stack_protector = f.stack_protector;
+    g.eh = f.eh.take();
     g.pgo_entry_count = f.pgo_entry_count;
     let has_pgo_counts = !f.pgo_block_counts.is_empty();
     let mut new_pgo_counts = if has_pgo_counts { Vec::with_capacity(f.layout.len()) } else { Vec::new() };
@@ -298,8 +303,8 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
                 InstData::Switch { arg: mv(arg), table }
             }
             InstData::Return { args } => InstData::Return { args: list(&mut g, args) },
-            InstData::Invoke { normal, unwind, catch } => {
-                InstData::Invoke { normal: bc(&mut g, &normal), unwind: bc(&mut g, &unwind), catch }
+            InstData::Invoke { normal, unwind, action } => {
+                InstData::Invoke { normal: bc(&mut g, &normal), unwind: bc(&mut g, &unwind), action }
             }
             InstData::StackAddr { slot, offset } => {
                 if !smap[slot.index()].is_valid() {
@@ -437,6 +442,7 @@ fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         InstData::Iconst { .. }
         | InstData::Fconst { .. }
         | InstData::VariadicStart
+        | InstData::ReturnAddress
         | InstData::StackAddr { .. }
         | InstData::Lifetime { .. }
         | InstData::SymbolAddr { .. }
@@ -444,6 +450,7 @@ fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::Fence { .. }
         | InstData::Vconst { .. }
         | InstData::LandingPad
+        | InstData::EhTypeId { .. }
         | InstData::Trap { .. } => {}
         InstData::Call { .. }
         | InstData::CallIndirect { .. }
@@ -460,6 +467,14 @@ mod tests {
     use super::*;
     use forge_ir::parse::parse_module;
     use forge_ir::verify::verify_function;
+
+    #[test]
+    fn rebuilding_preserves_returns_twice() {
+        let mut f = Function::new("save", Signature::default());
+        f.has_returns_twice = true;
+        rebuild(&mut f, 0);
+        assert!(f.has_returns_twice);
+    }
 
     #[test]
     fn compaction_preserves_half_capability() {
@@ -481,6 +496,7 @@ block0(v0: i64):
 "#).unwrap();
         let f = m.bodies[0].as_mut().unwrap();
         f.locs = vec![7, 0, 42];
+        f.opt_speed = true;
         assert!(is_canonical(f));
         let mut expected = f.clone();
         rebuild(&mut expected, f.num_live_insts());

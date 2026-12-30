@@ -17,7 +17,7 @@ fn const_cost(d: InstData) -> usize {
     }
 }
 
-fn thunk(m: &mut Module, callee: FuncId, fixed: &[(u8, InstData)], cold: bool, opt_cap: u8, opt_size: OptSize) -> FuncId {
+fn thunk(m: &mut Module, callee: FuncId, fixed: &[(u8, InstData)], cold: bool, opt_meta: (u8, OptSize, bool)) -> FuncId {
     let target = m.decls.func(callee);
     let orig_sig = target.sig.clone();
     let mut fixed_mask = 0u16;
@@ -38,8 +38,7 @@ fn thunk(m: &mut Module, callee: FuncId, fixed: &[(u8, InstData)], cold: bool, o
         name.push('_');
     }
     let mut f = Function::new_with_ptr(&name, sig.clone(), m.decls.ptr_32);
-    f.opt_cap = opt_cap;
-    f.opt_size = opt_size;
+    (f.opt_cap, f.opt_size, f.opt_speed) = opt_meta;
     let entry = f.append_block();
     let dyn_params: SmallVec<[Value; 8]> = sig.params.iter().map(|p| f.append_block_param(entry, p.ty)).collect();
     let mut dyn_iter = dyn_params.into_iter();
@@ -120,7 +119,7 @@ pub fn run(m: &mut Module) {
                         consts.push((pos as u8, data));
                     }
                 }
-                if !consts.is_empty() {
+                if !consts.is_empty() && !crate::util::reads_return_address(m, callee) {
                     found.push((callee, consts, id, i));
                 }
             }
@@ -268,8 +267,8 @@ fn apply(m: &mut Module, planned: Vec<PlannedGroup>, cold: bool) {
     }
     let mut changed = vec![false; m.bodies.len()];
     for (callee, fixed, sites) in planned {
-        let (opt_cap, opt_size) = crate::util::combine_opt_meta(sites.iter().filter_map(|&(id, _)| m.body(id)));
-        let helper = thunk(m, callee, &fixed, cold, opt_cap, opt_size);
+        let opt_meta = crate::util::combine_opt_meta(sites.iter().filter_map(|&(id, _)| m.body(id)));
+        let helper = thunk(m, callee, &fixed, cold, opt_meta);
         let mut mask = 0u16;
         for &(pos, _) in &fixed {
             mask |= 1u16 << pos;
@@ -508,11 +507,12 @@ func @caller_b(i64) -> i64 export {{
             forge_ir::verify::verify_module(&m).unwrap();
             m.defined_funcs()
                 .find(|(id, _)| m.decls.func(*id).name.starts_with("forge_cold_args_"))
-                .map(|(_, f)| (f.opt_cap, f.opt_size))
+                .map(|(_, f)| (f.opt_cap, f.opt_size, f.opt_speed))
                 .expect("expected cold_args thunk")
         };
 
-        assert_eq!(make("  opt_cap 2\n  opt_size z\n"), (2, OptSize::MinSize));
-        assert_eq!(make(""), (0, OptSize::None));
+        assert_eq!(make("  opt_cap 2\n  opt_size z\n"), (2, OptSize::MinSize, false));
+        assert_eq!(make(""), (0, OptSize::None, false));
+        assert_eq!(make("  opt_speed\n"), (0, OptSize::None, true));
     }
 }

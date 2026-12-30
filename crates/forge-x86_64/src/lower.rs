@@ -93,6 +93,8 @@ impl LowerCtx {
 #[derive(Default)]
 pub struct LowerCtx {
     pub win64: bool,
+    /// A function of [`forge_ir::CallConv::Go`]: no literal pool.
+    pub go: bool,
     pub msvc: bool,
     /// Function target features enable AVX (`+avx` or higher).
     pub avx: bool,
@@ -114,14 +116,21 @@ pub struct LowerCtx {
     pub features: crate::X86Features,
     /// Any call in this function returns a `v256` value in `ymm`.
     pub has_v256_call_ret: bool,
+    /// Some call takes the object that the call before it returned
+    /// (`forge_codegen::objc`).
+    pub takes_returned_object: bool,
     /// Any call in this function returns a `v512` value in `zmm`.
     pub has_v512_call_ret: bool,
-    /// The words of each `MInst::VConst512`.
+    /// The words of each `MInst::VConst512` and `MInst::EvexEqPool`.
     pub consts512: Vec<[u64; 8]>,
+    /// Literals substituted for register operands in comparisons.
+    pool_compares: u8,
     /// The words of each `MInst::VexAluPool256` literal.
     pub consts256: Vec<[u64; 4]>,
     /// ELF thread-local options (`None` on other formats).
     pub tls: Option<forge_codegen::TlsOptions>,
+    /// Imported functions are bound at startup even on cold edges.
+    pub eager_binding: bool,
     /// Which functions keep their `rbp` frame record.
     pub frame_pointers: forge_codegen::FramePointers,
     /// Disables the System V x86-64 128-byte red zone (`-C no-redzone`).
@@ -129,6 +138,9 @@ pub struct LowerCtx {
     /// An inline asm block uses the stack or names the frame pointer: the
     /// function keeps its frame record.
     pub asm_stack: bool,
+    /// `return_address` reads the word above the saved `rbp`: the function
+    /// keeps its frame record.
+    pub reads_return_address: bool,
     /// The function omits its frame record and may allocate rbp as a
     /// callee-saved GPR.
     pub allow_rbp: bool,
@@ -179,6 +191,8 @@ pub struct LowerCtx {
     /// Logical right shifts whose consumers observe only a low truncated
     /// field. Their low bits can be produced by a non-destructive RORX.
     rotate_truncated: BitSet,
+    /// Integer results observed only through a single truncation to i32.
+    low_dword: BitSet,
     // per block
     in_edges: Vec<u32>,
     last_pred: Vec<Block>,
@@ -254,6 +268,9 @@ pub struct LowerCtx {
     pub vreg_class: Vec<RegClass>,
     pub num_mblock_ids: u32,
     pub outgoing_size: u32,
+    /// The callee-saved registers the calls of this function pass something
+    /// in (`regs::SWIFT_SELF`, `regs::SWIFT_ERROR`): the frame saves them.
+    pub swift_regs: PRegSet,
     pub outgoing_align: u32,
     pub has_calls: bool,
     /// True if any IR load or store in this function is `MemFlags::VOLATILE`.
@@ -832,6 +849,7 @@ impl<'a> Lower<'a> {
         c.slot_narrow_mask.resize(f.slots.len(), 0);
         c.rotated_payloads.clear();
         c.rotate_truncated.reset(if c.features.bmi2 && !c.fast && f.opt_size == OptSize::None { nv } else { 0 });
+        c.low_dword.reset(nv);
         c.in_edges.clear();
         c.in_edges.resize(nb, 0);
         c.last_pred.clear();
@@ -859,6 +877,7 @@ impl<'a> Lower<'a> {
         c.pgo_entry_count = f.pgo_entry_count;
         c.opt_size = f.opt_size != forge_ir::OptSize::None;
         c.min_size = f.opt_size == forge_ir::OptSize::MinSize;
+        c.go = f.sig.call_conv == forge_ir::CallConv::Go;
         c.skip_fetch_padding = c.opt_size || c.cold_padding.unwrap_or(false);
         c.pgo_block_counts.clear();
         if !f.pgo_block_counts.is_empty() {
@@ -882,13 +901,17 @@ impl<'a> Lower<'a> {
         c.vreg_class.clear();
         c.extra_slots.clear();
         c.outgoing_size = 0;
+        c.swift_regs = PRegSet::EMPTY;
         c.outgoing_align = 16;
         c.has_calls = false;
         c.has_volatile = false;
         c.asm_stack = false;
+        c.reads_return_address = false;
         c.has_v256_call_ret = false;
+        c.takes_returned_object = false;
         c.has_v512_call_ret = false;
         c.consts512.clear();
+        c.pool_compares = 0;
         c.consts256.clear();
         c.pshufb_mask = None;
         c.tail_call = None;
@@ -1206,6 +1229,12 @@ impl<'a> Lower<'a> {
         for &b in &f.layout {
             seen_uext.clear();
             for &inst in f.block_insts(b) {
+                if let InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg } = *f.inst(inst)
+                    && f.value_type(arg) == Type::I64
+                    && c.uses[f.resolve(arg).index()] == 1
+                {
+                    c.low_dword.insert(f.resolve(arg).index());
+                }
                 if c.features.bmi2 && !c.fast && !c.opt_size
                     && let InstData::Unary { op: UnaryOp::Trunc, ty, arg } = *f.inst(inst)
                     && ty.is_int()
@@ -1290,7 +1319,9 @@ impl<'a> Lower<'a> {
                 return unsupported("i128 values must be legalized before instruction selection");
             }
         }
-        if let Some(k) = f.sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn) {
+        if f.sig.call_conv != CallConv::Swift
+            && let Some(k) = f.sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn)
+        {
             let pi: usize = f.sig.params[..k].iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
             let r = match f.block_params(entry).get(pi).copied() {
                 Some(p) => self.vreg(p),
@@ -1925,6 +1956,26 @@ impl<'a> Lower<'a> {
 
     #[inline]
     fn emit(&mut self, i: MInst) {
+        if self.c.go {
+            self.emit_go(i);
+        } else {
+            self.c.cur.push(i);
+        }
+    }
+
+    /// [`Self::emit`] without literal pools: their constants go to registers,
+    /// and to the preheader of a loop if [`crate::emit`] finds room.
+    fn emit_go(&mut self, i: MInst) {
+        let i = match i {
+            MInst::VAluPool { op, rd, rn, bits, .. } => MInst::VAluPoolV { op, rd, rn, bits: [bits, 0], wide: false },
+            MInst::VexAluPool256 { op, rd, rn, idx } => {
+                let bits = self.c.consts256[idx as usize];
+                let rm = self.new_vreg(RegClass::Vector);
+                self.c.cur.push(MInst::VConst256 { rd: rm, bits });
+                MInst::VexAlu256 { op, rd, rn, rm }
+            }
+            i => i,
+        };
         self.c.cur.push(i);
     }
 
@@ -2545,6 +2596,9 @@ impl<'a> Lower<'a> {
         if self.c.loop_of.get(b.index()).is_some_and(|&l| l != NONE) && !f.blocks[b.index()].cold {
             let from = start as usize;
             let locs = if dbg { &mut self.c.inst_locs[from..] } else { &mut [][..] };
+            if self.c.avx && !self.c.opt_size {
+                schedule_lane_permutations(&mut self.c.insts[from..], locs);
+            }
             sink_vector_updates(&mut self.c.insts[from..], locs);
         }
         let end = self.c.insts.len() as u32;
@@ -2685,8 +2739,11 @@ impl<'a> Lower<'a> {
         for i in nf..8 {
             self.emit(MInst::Store { op: StoreOp::V128, rs: Reg::preg(xmm(i as u8)), mem: at(VA_XMM_OFFSET + 16 * i) });
         }
-        self.emit(MInst::StoreImm { sz: Sz::L, imm: 8 * ni, mem: at(VA_LIST_OFFSET) });
-        self.emit(MInst::StoreImm { sz: Sz::L, imm: VA_XMM_OFFSET + 16 * nf, mem: at(VA_LIST_OFFSET + 4) });
+        // In one store: the list is often copied right away, eight bytes at a
+        // time, and a load cannot take its bytes from two pending stores.
+        let offsets = self.new_int();
+        self.emit(MInst::MovImm { sz: Sz::Q, rd: offsets, value: 8 * ni as u64 + (((VA_XMM_OFFSET + 16 * nf) as u64) << 32) });
+        self.emit(MInst::Store { op: StoreOp::Q64, rs: offsets, mem: at(VA_LIST_OFFSET) });
         let overflow = self.new_int();
         self.emit(MInst::Lea { sz: Sz::Q, rd: overflow, mem: AMode::InArg { off: abi.stack_used.next_multiple_of(8) as i32 } });
         self.emit(MInst::Store { op: StoreOp::Q64, rs: overflow, mem: at(VA_LIST_OFFSET + 8) });
@@ -2761,7 +2818,7 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::Trap { code: code.0, after_noreturn });
                 Ok(none)
             }
-            InstData::Invoke { normal, unwind, catch } => {
+            InstData::Invoke { normal, unwind, action } => {
                 let b = Block::new(self.cur_block as usize);
                 let call = f.invoking_call(b).filter(|&c| match *f.inst(c) {
                     InstData::Call { callee, .. } => {
@@ -2805,7 +2862,7 @@ impl<'a> Lower<'a> {
                 // the trap that says so.
                 let to_unreachable = normal.args.is_empty() && matches!(*f.block_insts(normal.block), [t] if matches!(*f.inst(t), InstData::Trap { code } if code.0 == 1));
                 let noreturn = self.decls.no_trap_after_noreturn && self.never_returns(call, to_unreachable);
-                self.emit(MInst::Invoke { normal: id, pad, catch, noreturn });
+                self.emit(MInst::Invoke { normal: id, pad, action, noreturn });
                 Ok(none)
             }
             _ => Err(CodegenError::Invalid("block does not end in a terminator".into())),
@@ -2882,7 +2939,10 @@ impl<'a> Lower<'a> {
     /// back: so does a callee it passes the pointer on to as the callee's own.
     fn tail_call_candidate(&self, ret: Inst, ret_args: ValueList) -> Option<Inst> {
         let f = self.f;
-        if self.c.funclet || self.c.canary_slot.is_some() || crate::no_tail_calls() {
+        if f.has_returns_twice {
+            return None;
+        }
+        if self.c.funclet || self.c.canary_slot.is_some() || crate::no_tail_calls() || self.c.go {
             return None;
         }
         let block = Block::new(self.cur_block as usize);
@@ -2956,7 +3016,22 @@ impl<'a> Lower<'a> {
         if nflat != f.list(args).len() {
             return None;
         }
+        // The epilogue gives `r13` back as the function got it: the callee can
+        // only have the function's own `swiftself` there.
+        let own = |purpose| {
+            let k = f.sig.params.iter().position(|p| p.purpose == purpose)?;
+            f.block_params(f.entry_block()?).get(f.sig.flat_index(k)).copied()
+        };
+        if let Some(k) = sig.params.iter().position(|p| p.purpose == ArgPurpose::SwiftSelf)
+            && own(ArgPurpose::SwiftSelf) != Some(f.resolve(f.list(args)[sig.flat_index(k)]))
+        {
+            return None;
+        }
         if self.c.sret.is_some() {
+            // A Swift callee does not return the pointer.
+            if sig.call_conv == CallConv::Swift {
+                return None;
+            }
             let at = |sig: &Signature| {
                 let k = sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn)?;
                 Some(sig.params[..k].iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum::<usize>())
@@ -3093,6 +3168,44 @@ impl<'a> Lower<'a> {
             }
             _ => return None,
         };
+        Some(self.ptest_vector(v, user))
+    }
+
+    /// A comparison produces one boolean per lane. Testing all equality
+    /// bits (or none of the inequality bits) against a zero vector tests
+    /// every input bit. A partial mask or a change in lane shape need
+    /// not do so. Keep shared comparisons and masks for their other users.
+    fn ptest_bitmask(&mut self, mask: Value, expected: u64, user: Inst) -> Option<Cc> {
+        let d = self.fusable(mask, user)?;
+        let InstData::VBitmask { shape, arg } = *self.f.inst(d) else { return None };
+        if shape.is_float() || !(shape.bits() == 128 || (shape.bits() == 256 && self.c.avx)) {
+            return None;
+        }
+        let cmp = self.fusable(arg, d)?;
+        let InstData::VIcmp { cc, shape: lanes, args: [a, b] } = *self.f.inst(cmp) else { return None };
+        let all_zero = match cc {
+            IntCC::Eq => (1u64 << shape.lanes()) - 1,
+            IntCC::Ne => 0,
+            _ => return None,
+        };
+        if shape != lanes || expected != all_zero {
+            return None;
+        }
+        let (v, zero) = if self.zero_vector(b).is_some() {
+            (a, b)
+        } else {
+            self.zero_vector(a)?;
+            (b, a)
+        };
+        self.fuse(d);
+        self.fuse(cmp);
+        self.consume(zero);
+        Some(self.ptest_vector(v, user))
+    }
+
+    /// Set flags for an all-bits-zero test, including AND and AND-NOT.
+    fn ptest_vector(&mut self, v: Value, user: Inst) -> Cc {
+        let f = self.f;
         // The OR (or umax) of the halves of a v256 is zero when it is.
         let halves = |me: &Self, v: Value| -> Option<(Inst, Inst, Inst, Value)> {
             if !me.c.avx {
@@ -3150,7 +3263,7 @@ impl<'a> Lower<'a> {
             }
         };
         self.emit(MInst::VTest { op: sse::PTEST, wide, rn, rm });
-        Some(zero)
+        zero
     }
 
     /// A logical right shift compared to zero tests only the input's high
@@ -3570,6 +3683,47 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Compare a loaded field at its own width when the constant is in
+    /// the image of the extension. Sign extension preserves both signed
+    /// and unsigned order. Zero extension always gives unsigned order.
+    fn extended_load_cmp(&mut self, a: Value, b: Value, cc: IntCC, user: Inst, at: Inst) -> Option<Cc> {
+        let k = self.iconst(b)?;
+        let ext = self.fusable(a, user)?;
+        let InstData::Unary { op: op @ (UnaryOp::Sext | UnaryOp::Uext), arg, ty } = *self.f.inst(ext) else {
+            return None;
+        };
+        // Check the load against the actual flags consumer, which can
+        // be later than both the extension and the comparison.
+        let load = self.fusable(arg, at)?;
+        let InstData::Load { ty: field @ (Type::I8 | Type::I16 | Type::I32), addr, offset, .. } = *self.f.inst(load) else {
+            return None;
+        };
+        let imm = sext_bits(k, field.bits());
+        let wide = if op == UnaryOp::Sext { imm as u64 & ty.mask() } else { k & field.mask() };
+        if ty.bits() > 64 || wide != k {
+            return None;
+        }
+        let cc = match (op, cc) {
+            (UnaryOp::Uext, IntCC::Slt) => IntCC::Ult,
+            (UnaryOp::Uext, IntCC::Sle) => IntCC::Ule,
+            (UnaryOp::Uext, IntCC::Sgt) => IntCC::Ugt,
+            (UnaryOp::Uext, IntCC::Sge) => IntCC::Uge,
+            _ => cc,
+        };
+        self.fuse(ext);
+        self.fuse(load);
+        self.consume(b);
+        let mem = self.amode(addr, offset as i64, load);
+        self.emit(MInst::CmpMemImm { sz: nat_sz(field), mem, imm: imm as i32 });
+        Some(int_cc(cc))
+    }
+
+    /// Limit both the additional pool space and the number of linear
+    /// lookups. A literal can be larger than the instruction bytes saved.
+    fn can_compare_literal(&self) -> bool {
+        !self.c.fast && !self.c.go && !self.c.opt_size && self.c.pool_compares < 64
+    }
+
     /// Emits a flag-setting comparison for `a cc b`; returns the condition.
     fn emit_icmp(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>, at: Inst) -> Cc {
         self.emit_icmp_ex(cc, a, b, user, at, false)
@@ -3611,6 +3765,15 @@ impl<'a> Lower<'a> {
                 self.consume(b);
                 let set = self.masked_nonzero(args, Some(d), at);
                 return if cc == IntCC::Eq { set } else { set.invert() };
+            }
+            if matches!(cc, IntCC::Eq | IntCC::Ne)
+                && let Some(u) = user
+                && matches!(self.f.value_inst_data(self.f.resolve(a)), Some(InstData::VBitmask { .. }))
+                && let Some(expected) = self.iconst(b)
+                && let Some(zero) = self.ptest_bitmask(a, expected, u)
+            {
+                self.consume(b);
+                return if cc == IntCC::Eq { zero } else { zero.invert() };
             }
             // (x & y) ==/!= 0: test
             if matches!(cc, IntCC::Eq | IntCC::Ne) && self.iconst(b) == Some(0) {
@@ -3669,6 +3832,11 @@ impl<'a> Lower<'a> {
                 }
             }
             break;
+        }
+        if let Some(u) = user
+            && let Some(flags) = self.extended_load_cmp(a, b, cc, u, at)
+        {
+            return flags;
         }
         let ty = self.ty(a);
         let sz = nat_sz(ty);
@@ -3836,6 +4004,20 @@ impl<'a> Lower<'a> {
                     return int_cc(condition);
                 }
             }
+        }
+        // Keep the memory operand for a program load when possible.
+        // Otherwise a full-width bound needs a ten-byte movabs and a
+        // register, or one RIP-relative compare. Leave smaller constants
+        // to immediate forms and 32-bit register materialization.
+        if ty == Type::I64 && sz == Sz::Q && self.can_compare_literal()
+            && let Some(bits) = self.iconst(b)
+            && bits > u32::MAX as u64 && bits as i64 != bits as i32 as i64
+        {
+            self.consume(b);
+            let rn = self.reg(a);
+            self.c.pool_compares += 1;
+            self.emit(MInst::CmpPool64 { rn, bits });
+            return int_cc(cc);
         }
         let rn = self.reg(a);
         let rm = self.reg(b);
@@ -4200,6 +4382,51 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// Start cross-lane shuffles as soon as both inputs are ready. Then
+/// interleave their byte alignments with independent operations, keeping
+/// two instructions of latency between a permutation and its consumer
+/// when available. This avoids a run of dependent alignments immediately
+/// before the final reduction.
+fn schedule_lane_permutations(insts: &mut [MInst], locs: &mut [u64]) {
+    let mut has_perm = false;
+    for i in 1..insts.len() {
+        if let MInst::VexAluImm256 { op: sse::VPERM2I128 | sse::PERM2F128, rd, rn, rm, .. } = insts[i] {
+            advance_lane_op(insts, locs, i, [rd, rn, rm], 0);
+            has_perm = true;
+        }
+    }
+    if has_perm {
+        for i in 1..insts.len() {
+            if let MInst::VexAluImm256 { op: sse::PALIGNR, rd, rn, rm, .. } = insts[i] {
+                advance_lane_op(insts, locs, i, [rd, rn, rm], 2);
+            }
+        }
+    }
+}
+
+/// Only cross pure, three-register vector instructions. A write to any
+/// operand or an earlier read of the destination ends the search.
+fn advance_lane_op(insts: &mut [MInst], locs: &mut [u64], i: usize, [rd, rn, rm]: [Reg; 3], delay: usize) {
+    let mut to = i;
+    while to > i.saturating_sub(12) {
+        let (dst, a, b) = match insts[to - 1] {
+            MInst::VexAlu256 { rd, rn, rm, .. } | MInst::VexAluImm256 { rd, rn, rm, .. } => (rd, rn, rm),
+            _ => break,
+        };
+        if dst == rn || dst == rm || dst == rd || a == rd || b == rd {
+            break;
+        }
+        to -= 1;
+    }
+    to += delay;
+    if to < i {
+        insts[to..=i].rotate_right(1);
+        if !locs.is_empty() {
+            locs[to..=i].rotate_right(1);
+        }
+    }
+}
+
 /// Folding addresses into vector instructions can extend the life of a
 /// loop index past the add that advances it. Put that add after the last
 /// vector read so allocation can update the index in place. Otherwise a
@@ -4471,6 +4698,9 @@ fn sink_edge_insts(c: &mut LowerCtx) {
     let mut removed = vec![false; c.insts.len()];
     let mut prepend: Vec<Vec<usize>> = vec![Vec::new(); nb];
     let mut any_sunk = false;
+    // Each attempt to rebase a pointer can read every instruction in the
+    // function. Bound the queue as well as the number of such walks.
+    const MAX_STEPS: usize = 64;
     let mut steps: Vec<(usize, VReg, usize)> = Vec::new();
 
     for (p_li, succs) in branches {
@@ -4622,7 +4852,7 @@ fn sink_edge_insts(c: &mut LowerCtx) {
             if s_empty[t] && !s_cold[t] && let [lone] = sunk_for[t][..] {
                 removed[lone] = false;
                 sunk_for[t].clear();
-                if let Some(rd) = is_sinkable_pure(&c.insts[lone]) {
+                if steps.len() < MAX_STEPS && let Some(rd) = is_sinkable_pure(&c.insts[lone]) {
                     steps.push((p_li, rd, s_idx[1 - t]));
                 }
             }
@@ -4649,6 +4879,51 @@ fn sink_edge_insts(c: &mut LowerCtx) {
     // (Indices of the instructions change above, not the registers.)
     for (p_li, next, other) in steps {
         step_base(c, p_li, next, other, &id_to_idx, &pred_count);
+    }
+}
+
+#[test]
+fn pointer_steps_are_bounded_per_function() {
+    // Each loop passes next on an empty edge and reads [base + 1] on
+    // the other. The latter can use [next] until the budget runs out.
+    let mut c = LowerCtx::default();
+    for i in 0..65 {
+        let p = 3 * i;
+        let start = c.insts.len() as u32;
+        let base = VReg(4 * i);
+        let next = VReg(4 * i + 1);
+        let byte = VReg(4 * i + 2);
+        let other = VReg(4 * i + 3);
+        c.vreg_class.extend([RegClass::Int; 4]);
+        c.params_pool.push(base);
+        c.args_pool.extend([next, other]);
+        c.loop_of.push(i);
+        c.loop_parent.push(NONE);
+        let mem = |disp| AMode::Base { base: base.into(), disp };
+        c.insts.extend([
+            MInst::Lea { sz: Sz::Q, rd: next.into(), mem: mem(1) },
+            MInst::Load { op: LoadOp::U8, rd: byte.into(), mem: mem(0) },
+            MInst::CmpImm { sz: Sz::L, rn: byte.into(), imm: 128 },
+            MInst::CondBr { cc: Cc::B, taken: p + 1, not_taken: p + 2 },
+            MInst::Jump { target: p },
+            MInst::Load { op: LoadOp::Q64, rd: other.into(), mem: mem(1) },
+            MInst::Jump { target: p },
+        ]);
+        c.mblocks.extend([
+            MBlock { id: p, ir_block: i, start, end: start + 4, params: (i, i + 1), ..Default::default() },
+            MBlock { id: p + 1, ir_block: i, start: start + 4, end: start + 5, args: (2 * i, 2 * i + 1), ..Default::default() },
+            MBlock { id: p + 2, ir_block: i, start: start + 5, end: start + 7, args: (2 * i + 1, 2 * i + 2), ..Default::default() },
+        ]);
+    }
+    c.num_mblock_ids = c.mblocks.len() as u32;
+    sink_edge_insts(&mut c);
+    let (loops, rest) = c.insts.as_chunks::<7>();
+    assert!(rest.is_empty());
+    assert_eq!(loops.len(), 65);
+    for (i, insts) in loops.iter().enumerate() {
+        let MInst::Load { mem: AMode::Base { base, disp }, .. } = insts[5] else { panic!() };
+        let offset = u32::from(i < 64);
+        assert_eq!((base, disp), (VReg(4 * i as u32 + offset).into(), 1 - offset as i32), "loop {i}");
     }
 }
 
@@ -4806,6 +5081,7 @@ fn rebased(mi: &MInst, base: Reg, next: Reg, k: i32) -> Option<MInst> {
         | MInst::Lea { mem, .. }
         | MInst::AluMem { mem, .. }
         | MInst::CmpMem { mem, .. }
+        | MInst::CmpMemReg { mem, .. }
         | MInst::CmpMemImm { mem, .. }
         | MInst::TestMem { mem, .. }
         | MInst::TestMemImm { mem, .. } => through(mem),

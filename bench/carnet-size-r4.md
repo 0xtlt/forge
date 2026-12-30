@@ -1,14 +1,14 @@
 # Forge R4 generated binary size
 
-Baseline 5489eb7. The branch ships the baseline compiler. Commit 167dc41 tested folding equivalent function graphs after inlining. It saved 60,864 text bytes and 64,016 file bytes in carnet. Paired testing measured a +0.169% change in instructions for opening a 10,000-node design (95% paired bootstrap interval +0.111% to +0.618%). I removed the optimization under the per-scenario instruction gate. The forge-opt tests passed on the candidate (273 passed, four ignored) and after restoring R3 (272 passed, four ignored). Realworld and synbench reproduced R3 byte for byte. A separate constant-packing experiment raised typing instructions. All sizes below are bytes. Candidate columns and counter deltas describe the graph-folding experiment. The R3 columns also give the shipped sizes.
+This historical note covers the carnet application and related compiler work. See the [Forge 0.3.0 measurements](../docs/benchmarks.md) for the release comparisons.
+
+Baseline 5489eb7. The branch ships the baseline compiler. Commit 167dc41 tested folding equivalent function graphs after inlining. It saved 60,864 text bytes and 64,016 file bytes in carnet. Paired testing measured a +0.169% change in instructions for opening a 10,000-node design (95% paired bootstrap interval +0.111% to +0.618%). I removed the optimization under the per-scenario instruction gate. The forge-opt tests passed on the candidate (273 passed, four ignored) and after restoring R3 (272 passed, four ignored). A separate constant-packing experiment raised typing instructions. All sizes below are bytes. Candidate columns and counter deltas describe the graph-folding experiment. The R3 columns also give the shipped sizes.
 
 ## Executables
 
-| Workload | LLVM text | R3 text | Candidate text | Δ text vs R3 | LLVM file | R3 file | Candidate file | Δ file vs R3 |
+| Workload | LLVM text | R3 text | Candidate text | Change text vs R3 | LLVM file | R3 file | Candidate file | Change file vs R3 |
 |---|---|---|---|---|---|---|---|---|
 | carnet | 8,525,632 | 9,842,352 | 9,781,488 | -60,864 | 13,156,064 | 13,310,256 | 13,246,240 | -64,016 |
-| realworld | 780,464 | 890,864 | 890,864 | +0 | 1,564,544 | 1,676,848 | 1,676,848 | +0 |
-| synbench | 784,860 | 774,704 | 774,704 | +0 | 1,079,120 | 1,072,160 | 1,072,160 | +0 |
 
 ## Carnet function families
 
@@ -43,9 +43,9 @@ I split linked Mach-O text at LC_FUNCTION_STARTS and local symbols, counted each
 | LLVM rustc mono item observed; later pass unassigned | 3 | 112 |
 | Native machine-outliner helper | 1 | 12 |
 
-The LLVM reconstruction reproduced the supplied best binary’s __text SHA-256, c9c4048cff2683e3ba58e92291022d5445011a3c2f90e4e730a10f1fcf6a43f1. I recorded pre-link inline remarks across the dependency graph and function definitions immediately before and after LLVM module passes. The inlining row requires an inline remark or an inline-pass deletion and absence of a matching linked body. It can include a body eliminated only after further optimization. Rows are exclusive. An explicit merge takes precedence over inlining evidence. A function with both inlining and GlobalDCE evidence goes in the inlining row. For 476,184 bytes, the definitions disappeared between the first two fat-LTO GlobalDCE passes. Several optimizations run in that interval, including interprocedural inlining. Source-level correlation cannot distinguish all crate-local copies. Three Rust bodies absent from the captured IR lists still appeared in rustc’s LLVM mono-item output. I found no demonstrated never-instantiated Rust source family.
+The LLVM reconstruction reproduced the supplied best binary's __text SHA-256, c9c4048cff2683e3ba58e92291022d5445011a3c2f90e4e730a10f1fcf6a43f1. I recorded pre-link inline remarks across the dependency graph and function definitions immediately before and after LLVM module passes. The inlining row requires an inline remark or an inline-pass deletion and absence of a matching linked body. It can include a body eliminated only after further optimization. Rows are exclusive. An explicit merge takes precedence over inlining evidence. A function with both inlining and GlobalDCE evidence goes in the inlining row. For 476,184 bytes, the definitions disappeared between the first two fat-LTO GlobalDCE passes. Several optimizations run in that interval, including interprocedural inlining. Source-level correlation cannot distinguish all crate-local copies. Three Rust bodies absent from the captured IR lists still appeared in rustc's LLVM mono-item output. I found no demonstrated never-instantiated Rust source family.
 
-Across the candidate’s text, ordinary generic and trait bodies shrank by 43,388 bytes, drop glue by 6,276 and named slow paths by 2,780. The complete text reduction was 60,864 bytes.
+Across the candidate's text, ordinary generic and trait bodies shrank by 43,388 bytes, drop glue by 6,276 and named slow paths by 2,780. The complete text reduction was 60,864 bytes.
 
 ## Incoming references
 
@@ -59,7 +59,7 @@ A direct branch or tail branch reached 2,752,480 bytes. Every other unmatched in
 
 ## Carnet Mach-O sections
 
-| Section | LLVM | R3 | Candidate | Δ vs LLVM | Δ vs R3 |
+| Section | LLVM | R3 | Candidate | Change vs LLVM | Change vs R3 |
 |---|---|---|---|---|---|
 | __TEXT,__text | 8,525,632 | 9,842,352 | 9,781,488 | +1,255,856 | -60,864 |
 | __TEXT,__stubs | 2,544 | 2,556 | 2,556 | +12 | +0 |
@@ -91,7 +91,7 @@ Segment file sizes include alignment. The BSS and common rows above describe vir
 
 ## Retired instructions and cycles
 
-The carnet harness reads process-wide Darwin rusage counters at the bench executable’s original Instant::now and Instant::elapsed call sites. Each run reports the median operation in each of the seven named scenarios. The comparison interleaves binary order. It includes all threads during sync. Cycles and wall time vary with other work on the shared machine. For realworld and synbench, the input, stable compiler path and a freshly cleared target and Forge store were held constant. The small executables were timed in alternating order with /usr/bin/time -l and their stdout was checked on every run.
+The carnet harness reads process-wide Darwin rusage counters at the bench executable's original Instant::now and Instant::elapsed call sites. Each run reports the median operation in each of the seven named scenarios. The comparison interleaves binary order. It includes all threads during sync. Cycles and wall time vary with other work on the shared machine.
 
 | Workload or carnet scenario | Pairs | Retired instructions | Cycles |
 |---|---:|---:|---:|
@@ -102,13 +102,10 @@ The carnet harness reads process-wide Darwin rusage counters at the bench execut
 | Open 10,000-node design | 7 | +0.169% [+0.111%, +0.618%] | +0.302% [-2.266%, +1.611%] |
 | Import 1,000 design updates | 7 | +0.050% [-0.134%, +0.100%] | +0.022% [-0.170%, +0.302%] |
 | Local design edit, per operation | 7 | -0.529% [-0.793%, +0.783%] | -1.687% [-2.568%, +2.280%] |
-| realworld | 41 | +0.032% [-0.007%, +0.081%] | -0.420% [-1.042%, +0.996%] |
-| synbench | 13 | +0.037% [-0.056%, +0.083%] | -0.353% [-1.193%, +0.459%] |
 
 The estimate is the paired median percentage change. Brackets give the 95% percentile interval from resampling whole pairs. The page and typing comparison rotated all six orders of R3, the graph-folding build and the discarded constant-packing candidate. The probe buffered observations in memory and stopped only after both original scenarios had completed their own checks. For the other five scenarios the original binary ran to completion.
 
 The discarded candidate measured +0.231% [+0.146%, +0.385%] more typing instructions. It saved another 8,192 constant bytes and 16,512 file bytes. Both small graph-folding binaries matched the R3 reference byte for byte.
-
 
 ## Three remaining leads
 

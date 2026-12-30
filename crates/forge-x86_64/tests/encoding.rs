@@ -536,6 +536,11 @@ fn cases() -> Vec<Case> {
     t.c(MInst::CmpImm { sz: W, rn: r8, imm: 0xff80 }, "cmp r8w, -128");
     t.c(cmpmi(W, mb(rdi, 4), 0xffff), "cmp word ptr [rdi + 4], -1");
     t.c(cmpmi(W, mb(rdi, 4), 0xff80), "cmp word ptr [rdi + 4], -128");
+    let cmpl = |sz, mem, rm| MInst::CmpMemReg { sz, mem, rm };
+    t.c(cmpl(Q, mb(rsp, -128), r9), "cmp qword ptr [rsp - 128], r9");
+    t.c(cmpl(L, mb(rbp, 128), rdi), "cmp dword ptr [rbp + 128], edi");
+    t.c(cmpl(W, mx(rax, rcx, 2, 0), r8), "cmp word ptr [rax + rcx*4], r8w");
+    t.c(cmpl(B, mb(r13, 0), rsi), "cmp byte ptr [r13], sil");
 
     let test = |sz, rn, rm| MInst::Test { sz, rn, rm };
     t.c(test(Q, rax, rcx), "test rax, rcx");

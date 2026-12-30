@@ -109,6 +109,7 @@ fn slot_accesses_inner<const RESOLVED: bool>(f: &Function, decls: &ModuleDecls, 
                 | InstData::SymbolAddr { .. }
                 | InstData::TlsAddr { .. }
                 | InstData::VariadicStart
+                | InstData::ReturnAddress
                 | InstData::LandingPad
                 | InstData::Fence { .. }
                 | InstData::Trap { .. }
@@ -389,7 +390,7 @@ fn ro_piece(f: &Function, cx: &PassCtx, s: u32, flags: MemFlags, value: Value, a
     }
     let &InstData::SymbolAddr { sym: Symbol::Data(g), offset: go } = f.value_inst_data(f.resolve(la))? else { return None };
     let dd = cx.decls.datas.get(g.index())?;
-    if dd.kind != DataKind::ReadOnly || matches!(dd.linkage, Linkage::Import | Linkage::Weak) {
+    if dd.kind != DataKind::ReadOnly || (dd.linkage == Linkage::Import || dd.linkage.is_interposable()) {
         return None;
     }
     let size = i64::from(f.slots[s as usize].size);
@@ -461,6 +462,7 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
                 | InstData::SymbolAddr { .. }
                 | InstData::TlsAddr { .. }
                 | InstData::VariadicStart
+                | InstData::ReturnAddress
                 | InstData::LandingPad
                 | InstData::Fence { .. }
                 | InstData::Trap { .. } => continue,
@@ -512,7 +514,7 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
                             let from = match f.value_inst_data(src) {
                                 Some(&InstData::SymbolAddr { sym: Symbol::Data(g), offset }) if offset >= 0 => cx.decls.datas.get(g.index()).and_then(|dd| {
                                     let fits = offset as u64 + f.slots[s as usize].size as u64 <= dd.bytes.len() as u64;
-                                    (dd.kind == DataKind::ReadOnly && !matches!(dd.linkage, Linkage::Import | Linkage::Weak) && fits).then_some((g, offset))
+                                    (dd.kind == DataKind::ReadOnly && dd.linkage != Linkage::Import && !dd.linkage.is_interposable() && fits).then_some((g, offset))
                                 }),
                                 _ => None,
                             };

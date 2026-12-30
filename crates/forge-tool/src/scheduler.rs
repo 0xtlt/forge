@@ -128,7 +128,7 @@ fn is_locked(path: &Path) -> bool {
 /// the locks on it (they belong to the open file, not to the process). On
 /// purpose, rustc's linker too: it uses the slot's CPU until the link is done.
 #[cfg(unix)]
-fn share_with_children(file: &File) {
+pub(crate) fn share_with_children(file: &File) {
     use std::os::fd::AsRawFd;
     // SAFETY: a descriptor of ours. (A failure only costs the sharing.)
     unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) };
@@ -615,6 +615,11 @@ use mem::MemoryReservation;
 /// The front-end's way to find, in its session log, the jobs memory held back.
 pub(crate) use mem::SESSION_KIND as MEMORY_WAIT;
 
+/// Physical memory, capped by the effective cgroup limit where applicable.
+pub(crate) fn total_memory_bytes() -> Option<u64> {
+    mem::system_memory().map(|snapshot| snapshot.total_bytes)
+}
+
 mod mem {
     use super::*;
     use std::collections::HashMap;
@@ -899,8 +904,14 @@ mod mem {
             if live_available < self.headroom_bytes && committed > live_available.saturating_sub(self.critical_bytes()) {
                 return Some(Refusal::Low(live_available));
             }
+            // Beside an active heavy job, hold unseen small crates back past
+            // 3/4 of the budget only when host available RAM is genuinely
+            // tight; with abundant free RAM, let cold builds fill up to the
+            // hard budget cap without over-serializing.
+            let tight_headroom = live_available < self.headroom_bytes.saturating_mul(2).max(self.budget_bytes / 2);
             if committed > self.budget_bytes
-                || (active_heavy > 0
+                || (tight_headroom
+                    && active_heavy > 0
                     && committed - est_rss >= self.budget_bytes.saturating_mul(3) / 4
                     && est_rss <= DEFAULT_ESTIMATED_RSS)
             {
@@ -2714,11 +2725,16 @@ Cached:          8000000 kB
             Some(Budget(4 << 30))
         );
 
-        // Beside a heavy job, small jobs wait once 3/4 of the budget is
-        // reserved: unseen crates start at the default estimate.
+        // Beside a heavy job, small unseen crates wait past 3/4 of the budget
+        // only when live available RAM is tight; with abundant free RAM they
+        // run up to the hard budget cap.
         let unseen = mem::DEFAULT_ESTIMATED_RSS;
-        assert_eq!(refusal(&[(3 << 30) - 1], unseen, free), None);
-        assert_eq!(refusal(&[3 << 30], unseen, free), Some(Budget(4 << 30)));
+        let tight_avail = policy.headroom_bytes;
+        assert!(tight_avail < policy.headroom_bytes * 2);
+        assert_eq!(refusal(&[(3 << 30) - 1], unseen, tight_avail), None);
+        assert_eq!(refusal(&[3 << 30], unseen, tight_avail), Some(Budget(4 << 30)));
+        assert_eq!(refusal(&[3 << 30], unseen, free), None);
+        assert_eq!(refusal(&[(4 << 30) - unseen + 1], unseen, free), Some(Budget(4 << 30)));
 
         // Low memory takes precedence over both other reasons. A real budget
         // overflow likewise takes precedence over the heavy limit.

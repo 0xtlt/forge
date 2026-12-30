@@ -75,7 +75,7 @@ pub fn is_guard_call(f: &Function, inst: Inst) -> bool {
 
 /// The protected copy of `f` and its canary slot, or `None` when `f` needs
 /// no canary (see [`needs_canary`]) or never returns.
-pub fn protect(f: &Function, fail: FailHandler) -> Option<(Function, StackSlot)> {
+pub fn protect(f: &Function, decls: &ModuleDecls, fail: FailHandler) -> Option<(Function, StackSlot)> {
     if !needs_canary(f) {
         return None;
     }
@@ -120,10 +120,17 @@ pub fn protect(f: &Function, fail: FailHandler) -> Option<(Function, StackSlot)>
     let trap = g.make_inst(InstData::Trap { code: TrapCode(0) }, &[]);
     g.blocks[fail_block.index()].insts.extend([call, trap]);
 
-    // Epilogues: check before every `return`.
+    // Epilogues: check before every `return`, and before the guaranteed tail
+    // calls that take its place.
     let has_pgo = !g.pgo_block_counts.is_empty();
     for b in returns {
-        let ret = g.blocks[b.index()].insts.pop().expect("block ends in a return");
+        let insts = &mut g.blocks[b.index()].insts;
+        // (After `tail_call::settle`, nothing is between the two.)
+        let at = match insts[..] {
+            [.., call, _] if f.sig.is_swift_tail() && crate::tail_call::is_guaranteed(f, decls, call) => insts.len() - 2,
+            _ => insts.len() - 1,
+        };
+        let end = insts.split_off(at);
         let ok = g.create_block();
         g.blocks[ok.index()].cold = g.blocks[b.index()].cold;
         if has_pgo {
@@ -133,7 +140,7 @@ pub fn protect(f: &Function, fail: FailHandler) -> Option<(Function, StackSlot)>
             }
             g.pgo_block_counts[ok.index()] = cnt;
         }
-        g.blocks[ok.index()].insts.push(ret);
+        g.blocks[ok.index()].insts = end;
         let addr_inst = g.make_inst(InstData::StackAddr { slot, offset: 0 }, &[Type::I64]);
         let addr = g.first_result(addr_inst);
         let canary_inst = g.make_inst(InstData::Load { ty: Type::I64, flags, addr, offset: 0 }, &[Type::I64]);
@@ -199,14 +206,14 @@ mod tests {
         ] {
             let f = parse(&body(mode, slots));
             assert_eq!(needs_canary(&f), want, "{mode} {slots}");
-            assert_eq!(protect(&f, FailHandler::StackChkFail).is_some(), want);
+            assert_eq!(protect(&f, &ModuleDecls::default(), FailHandler::StackChkFail).is_some(), want);
         }
     }
 
     #[test]
     fn every_return_checks_the_canary() {
         let f = parse(&body("all", ""));
-        let (g, slot) = protect(&f, FailHandler::StackChkFail).unwrap();
+        let (g, slot) = protect(&f, &ModuleDecls::default(), FailHandler::StackChkFail).unwrap();
         assert_eq!(g.slots[slot.index()], StackSlotData { size: 8, align: 8 });
         // Entry: guard -> canary slot.
         let entry = g.entry_block().unwrap();
@@ -233,7 +240,7 @@ mod tests {
     #[test]
     fn windows_handler_receives_the_canary() {
         let f = parse(&body("all", ""));
-        let (g, _) = protect(&f, FailHandler::SecurityCheckCookie).unwrap();
+        let (g, _) = protect(&f, &ModuleDecls::default(), FailHandler::SecurityCheckCookie).unwrap();
         let fail = *g.layout.last().unwrap();
         assert_eq!(g.block_params(fail).len(), 1);
         let call = g.block_insts(fail)[0];
@@ -245,6 +252,6 @@ mod tests {
     #[test]
     fn functions_without_returns_are_left_alone() {
         let f = parse("func @f() export {\n  stack_protector all\nblock0:\n  trap 0\n}\n");
-        assert!(protect(&f, FailHandler::StackChkFail).is_none());
+        assert!(protect(&f, &ModuleDecls::default(), FailHandler::StackChkFail).is_none());
     }
 }

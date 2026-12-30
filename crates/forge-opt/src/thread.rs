@@ -28,6 +28,10 @@ use crate::PassCtx;
 use crate::fold;
 use crate::util::*;
 
+mod boolean_join;
+mod guarded_loads;
+mod lexicographic;
+
 #[derive(Default)]
 struct ThreadScratch {
     use_block: Vec<u32>,
@@ -50,14 +54,21 @@ fn recycle_scratch(scratch: ThreadScratch) {
     }
 }
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Every rewrite needs a distinct source and destination block.
     if f.layout.len() < 2 {
         return false;
     }
+    if cx.level >= crate::OptLevel::O2 && (cx.decls.aarch64 || cx.decls.x86_64) && lexicographic::fold(f) {
+        return true;
+    }
     let entry = f.entry_block();
     let has_params = f.layout.iter().any(|&b| Some(b) != entry && !f.blocks[b.index()].params.is_empty());
-    let a = if has_params { branch_tail_dup(f) } else { false };
+    let inverted = has_params && boolean_join::invert(f);
+    let a = inverted | (has_params && branch_tail_dup(f));
+    if inverted && crate::cfg_simplify::remove_trivial_params(f) {
+        f.resolve_all_aliases();
+    }
     // Sink single-use constants before range-check merging so a constant defined
     // in an upper-bound block (used only in the success arm) does not prevent
     // `merge_range_checks` from folding on the first pass.
@@ -105,7 +116,8 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     }
     let g = ord_switch_dup(f);
     let h = redundant_join_bounds(f);
-    a | sunk | sunk2 | m0 | b | c | d | e | f_dup | m_end | g | h
+    let loads = guarded_loads::run(f);
+    a | sunk | sunk2 | m0 | b | c | d | e | f_dup | m_end | g | h | loads
 }
 
 /// A readonly bound in a join often repeats checks already performed on each
@@ -1372,6 +1384,7 @@ fn sink_constants(f: &mut Function, use_block: &mut Vec<u32>) -> bool {
                 | InstData::Trap { .. }
                 | InstData::LandingPad
                 | InstData::VariadicStart
+                | InstData::ReturnAddress
                 | InstData::Fence { .. } => {}
                 InstData::Unary { arg, .. }
                 | InstData::Load { addr: arg, .. }
@@ -1729,7 +1742,10 @@ fn range_facts_from_brif(f: &Function, guard: Value, truth: bool) -> SmallVec<[(
             && ty.bits() <= 64
         {
             let m = mask(ty, u128::MAX);
-            let uext_ok = !norm_cc.is_signed();
+            // An i8 sign test on its nonnegative edge is also the unsigned
+            // interval [0,127]. Lift that interval, never the signed predicate.
+            let nonnegative_byte = ty == Type::I8 && matches!((norm_cc, k), (IntCC::Sge, 0) | (IntCC::Sgt, 255));
+            let uext_ok = !norm_cc.is_signed() || nonnegative_byte;
             out.push((v, ty, RangeSet::from_icmp(norm_cc, k, m), uext_ok));
             if let Some((base, lo, _)) = shifted_base(f, v)
                 && let Some(sr) = RangeSet::from_shifted_unsigned(norm_cc, lo, k, m)
@@ -2177,10 +2193,10 @@ pub fn jump_thread(f: &mut Function) -> bool {
     if !any {
         return false;
     }
-    let mut changed = false;
+    let mut incoming = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().incoming)).unwrap_or_default();
+    let mut changed = thread_closed(f, &mut incoming);
     let mut skip = BitSet::new(f.blocks.len());
     let mut analyses: Option<std::rc::Rc<crate::util::Analyses>> = None;
-    let mut incoming = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().incoming)).unwrap_or_default();
     let mut incoming_valid = false;
     for _ in 0..MAX_ROUNDS {
         match thread_one(f, &mut skip, &mut analyses, &mut incoming, &mut incoming_valid) {
@@ -2193,6 +2209,157 @@ pub fn jump_thread(f: &mut Function) -> bool {
         let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().incoming = incoming);
     }
     if changed {
+        remove_unreachable_blocks(f);
+    }
+    changed
+}
+
+/// Rounds of [`thread_closed`]: each one threads every block it can, so
+/// the count bounds how long a chain of such blocks gets, not how many
+/// there are.
+const MAX_CLOSED_ROUNDS: usize = 8;
+
+/// The easy case of [`jump_thread`], for every block of the function at
+/// once: blocks whose values nothing else uses.
+///
+/// ```text
+/// p1: jump b(7)                       p1: jump loop
+/// p2: jump b(0)               =>      p2: jump next
+/// p3: jump b(x)                       p3: jump b(x)
+/// b(d): switch d [0: next, 7: loop]   b(d): switch d [0: next, 7: loop]
+/// ```
+/// Clang leaves a scope that has cleanups through such a block, with the
+/// way out in `d` (`cleanup.dest.slot`): a `switch` for each `break`,
+/// `goto` and `return` there is. An interpreter loop in C has them by the
+/// dozen, far more than the rounds of `jump_thread`, which threads one
+/// block in each.
+///
+/// No successor needs new params. A value used below `b` is defined above
+/// it, in a block that dominates `b`'s predecessors too, so the uses stay
+/// dominated when an edge skips `b`.
+fn thread_closed(f: &mut Function, incoming: &mut IncomingEdges) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let mut changed = false;
+    for _ in 0..MAX_CLOSED_ROUNDS {
+        let candidate = |f: &Function, b: Block| {
+            let insts = f.block_insts(b);
+            b != entry
+                && !f.blocks[b.index()].params.is_empty()
+                && insts.len() <= MAX_BODY + 1
+                && insts.split_last().is_some_and(|(&t, body)| {
+                    matches!(f.inst(t), InstData::Brif { .. } | InstData::Switch { .. }) && body.iter().all(|&i| f.inst(i).is_pure())
+                })
+        };
+        let mut cands: SmallVec<[Block; 16]> = f.layout.iter().copied().filter(|&b| candidate(f, b)).collect();
+        if cands.is_empty() {
+            break;
+        }
+        // The edges of `b` whose way through it is known, with the way.
+        let threads = |f: &Function, incoming: &IncomingEdges, b: Block| {
+            let mut out: SmallVec<[(Inst, u32, usize); 4]> = SmallVec::new();
+            let (&term, body) = f.block_insts(b).split_last().unwrap();
+            let (InstData::Brif { cond, .. } | InstData::Switch { arg: cond, .. }) = *f.inst(term) else { return out };
+            for &(pt, e) in &incoming[b.index()] {
+                // Edge 1 of an `invoke` is its unwind edge, which keeps its landing block.
+                if e == 1 && matches!(f.inst(pt), InstData::Invoke { .. }) {
+                    continue;
+                }
+                let args = f.list(edge(f, pt, e as usize).args);
+                let Some(target) = thread_target(f, b, term, body, cond, args) else { continue };
+                // What the target takes must be known on this edge.
+                let ok = f.list(edge(f, term, target).args).iter().all(|&a| {
+                    let a = f.resolve(a);
+                    !matches!(f.values[a.index()].def, ValueDef::Result(i, _) if body.contains(&i))
+                        || eval(f, b, body, a, args, 0).is_some_and(|(t, c)| const_data(t, c).is_some())
+                });
+                if ok {
+                    out.push((pt, e, target));
+                }
+            }
+            out
+        };
+        incoming_edges_into(f, incoming);
+        cands.retain(|b| !threads(f, incoming, *b).is_empty());
+        if cands.is_empty() {
+            break;
+        }
+        // Drop those with a value used in another block.
+        let mut is_cand = BitSet::new(f.blocks.len());
+        for &b in &cands {
+            is_cand.insert(b.index());
+        }
+        let mut owner: Vec<Block> = Vec::new();
+        if cands.iter().any(|&b| f.block_insts(b).len() > 1) {
+            owner.resize(f.insts.len(), Block::INVALID);
+            for &b in &cands {
+                for &i in f.block_insts(b) {
+                    owner[i.index()] = b;
+                }
+            }
+        }
+        for &ub in &f.layout {
+            for &i in f.block_insts(ub) {
+                f.for_each_arg(i, |v| {
+                    let home = match f.values[f.resolve(v).index()].def {
+                        ValueDef::Param(b, _) => b,
+                        ValueDef::Result(d, _) => owner.get(d.index()).copied().unwrap_or(Block::INVALID),
+                        _ => Block::INVALID,
+                    };
+                    if home != ub && home != Block::INVALID && is_cand.contains(home.index()) {
+                        is_cand.remove(home.index());
+                    }
+                });
+            }
+        }
+        cands.retain(|b| is_cand.contains(b.index()));
+        if cands.is_empty() {
+            break;
+        }
+        // Skipping the header of a loop gives the loop a second way in.
+        let ana = crate::util::analyses_dom(f);
+        let (cfg, dt) = (&ana.cfg, ana.dt());
+        cands.retain(|&mut b| dt.is_reachable(b) && !cfg.preds(b).iter().any(|&p| dt.is_reachable(p) && dt.dominates(b, p)));
+        drop(ana);
+        let mut round = false;
+        for &b in &cands {
+            // Asked again: a candidate before this one may have changed
+            // what its block passes on, not the edges that enter it.
+            for (pt, e, target) in threads(f, incoming, b) {
+                let (&term, body) = f.block_insts(b).split_last().unwrap();
+                let body: SmallVec<[Inst; MAX_BODY]> = SmallVec::from_slice(body);
+                let args: SmallVec<[Value; 8]> = f.list(edge(f, pt, e as usize).args).iter().map(|&v| f.resolve(v)).collect();
+                let to = edge(f, term, target);
+                let passed: SmallVec<[Value; 8]> = f.list(to.args).iter().map(|&v| f.resolve(v)).collect();
+                let mut consts: SmallVec<[Inst; 2]> = SmallVec::new();
+                let mut vals: SmallVec<[Value; 8]> = SmallVec::new();
+                for a in passed {
+                    vals.push(match f.values[a.index()].def {
+                        ValueDef::Param(pb, i) if pb == b => args[i as usize],
+                        ValueDef::Result(i, _) if body.contains(&i) => {
+                            let Some((ci, cv)) = eval(f, b, &body, a, &args, 0).and_then(|(ty, c)| make_const(f, ty, c)) else {
+                                unreachable!("checked by `threads`")
+                            };
+                            consts.push(ci);
+                            cv
+                        }
+                        _ => a,
+                    });
+                }
+                let args = f.make_list(&vals);
+                *edge_mut(f, pt, e as usize) = BlockCall { block: to.block, args };
+                if !consts.is_empty() {
+                    let pb = f.layout.iter().copied().find(|&x| f.terminator(x) == Some(pt)).unwrap();
+                    let pos = f.end_insert_pos(pb);
+                    f.blocks[pb.index()].insts.splice(pos..pos, consts);
+                }
+                round = true;
+            }
+        }
+        if !round {
+            break;
+        }
+        changed = true;
+        // What is now unreachable may hold the last outside use of a value.
         remove_unreachable_blocks(f);
     }
     changed
@@ -2743,6 +2910,85 @@ fn keep_guarded<T>(f: &Function, queries: &mut Vec<T>, test: impl Fn(&T) -> (Blo
     });
 }
 
+/// A UTF-8 decoder joins the zero-extended ASCII byte and the multibyte
+/// values before a pair of upper bounds. The byte's sign fact belongs to
+/// just one incoming edge. Copy the short first test there, bypassing the
+/// second on the way back to the loop. The low arm still enters the join,
+/// preserving all uses of its parameters in the classifier.
+fn thread_byte_join(f: &mut Function, cfg: &Cfg, dt: &forge_ir::analysis::DomTree, upper: Block) -> bool {
+    let Some(&term) = f.block_insts(upper).last() else { return false };
+    let InstData::Brif { cond, then_dest: back, .. } = *f.inst(term) else { return false };
+    let Some(&InstData::Icmp { cc: IntCC::Ule, args: [x, hi] }) = f.value_inst_data(cond) else { return false };
+    let Some((ty, hi)) = iconst_of(f, hi) else { return false };
+    let ValueDef::Param(join, k) = f.value_def(x) else { return false };
+    if !(127..255).contains(&hi) || !matches!(ty, Type::I32 | Type::I64)
+        || cfg.preds(upper) != [join] || !f.block_params(upper).is_empty()
+        || !dt.dominates(back.block, join) || back.block == join
+        || !(2..=8).contains(&cfg.preds(join).len())
+    { return false; }
+    let ins = f.block_insts(upper);
+    if ins.len() > 3 || !ins[..ins.len()-1].iter().all(|&i| matches!(f.inst(i), InstData::Icmp { .. } | InstData::Iconst { .. }))
+        || f.list(back.args).iter().any(|&v| f.value_inst(v).is_some_and(|i| ins.contains(&i)))
+    { return false; }
+    let Some((&jt, body)) = f.block_insts(join).split_last() else { return false };
+    let InstData::Brif { cond: low, then_dest, else_dest } = *f.inst(jt) else { return false };
+    if else_dest.block != upper || then_dest.block == upper || body.len() > 5
+        || !body.iter().all(|&i| matches!(f.inst(i), InstData::Iconst { .. } | InstData::Icmp { .. }
+            | InstData::Unary { op: UnaryOp::NonNull, .. }
+            | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. }))
+    { return false; }
+    let Some(&InstData::Icmp { cc: IntCC::Ule, args: [y, lo] }) = f.value_inst_data(low) else { return false };
+    if x != y || !iconst_of(f, lo).is_some_and(|(_, c)| c < 127) { return false; }
+    for &p in cfg.preds(join) {
+        let [g] = cfg.preds(p) else { continue };
+        let Some(pt) = f.terminator(p) else { continue };
+        let InstData::Jump { dest } = *f.inst(pt) else { continue };
+        let Some(gt) = f.terminator(*g) else { continue };
+        let InstData::Brif { cond: guard, then_dest, else_dest } = *f.inst(gt) else { continue };
+        let arg = f.list(dest.args)[k as usize];
+        if !dt.is_reachable(p) || dt.dominates(join, p) || then_dest.block == else_dest.block
+            || f.value_type(uext_source(f, arg)) != Type::I8
+            || EdgeTest::Constant(IntCC::Ule, arg, hi).under(f, guard, then_dest.block == p) != Some(true)
+        { continue; }
+
+        let body = SmallVec::<[Inst; 5]>::from_slice(body);
+        let mut map: SmallVec<[(Value, Value); 8]> = f.block_params(join).iter().copied()
+            .zip(f.list(dest.args).iter().copied()).collect();
+        let subst = |map: &[(Value, Value)], v| map.iter().find(|&&(old, _)| old == v).map_or(v, |&(_, new)| new);
+        f.blocks[p.index()].insts.pop();
+        for i in body {
+            let old = f.first_result(i);
+            // On the single-byte arm (next - ptr) is just the stride.
+            // This runs after instcombine, so cancel the add here.
+            if let InstData::Binary { op: BinaryOp::Isub, args: [end, start] } = *f.inst(i) {
+                let start = subst(&map, start);
+                let end = subst(&map, end);
+                let end = match f.value_inst_data(end) {
+                    Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => arg,
+                    _ => end,
+                };
+                if let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) = f.value_inst_data(end)
+                    && (a == start || b == start)
+                {
+                    map.push((old, if a == start { b } else { a }));
+                    continue;
+                }
+            }
+            let (copy, new) = make1(f, *f.inst(i), f.value_type(old));
+            f.map_args(copy, |v| subst(&map, v));
+            f.append_inst(p, copy);
+            map.push((old, new));
+        }
+        let args: SmallVec<[Value; 8]> = f.list(back.args).iter().map(|&v| subst(&map, v)).collect();
+        let fast = f.block_call(back.block, &args);
+        *f.inst_mut(pt) = InstData::Brif { cond: subst(&map, low), then_dest: dest, else_dest: fast };
+        f.append_inst(p, pt);
+        crate::util::pipe_fast_mark_cfg_dirty();
+        return true;
+    }
+    false
+}
+
 /// Fold an in-place branch or select after late transforms have exposed a redundant
 /// path test. Unlike jump threading, the block may have side effects and
 /// local definitions: only the predicate user is replaced, so side effects still execute.
@@ -2778,6 +3024,7 @@ pub fn late_path_tests(f: &mut Function, cx: &PassCtx) -> bool {
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
     let mut edits = Vec::new();
+    let mut threaded = false;
     for (b, t, cond, site) in queries {
         if !dt.is_reachable(b) { continue; }
         let cond = f.resolve(cond);
@@ -2786,6 +3033,9 @@ pub fn late_path_tests(f: &mut Function, cx: &PassCtx) -> bool {
             Some(&InstData::Icmp { cc, args: [x, y] }) => EdgeTest::compare(f, cc, f.resolve(x), f.resolve(y)),
             _ => EdgeTest::Constant(IntCC::Ne, cond, 0),
         };
+        if !threaded && matches!(site, Site::Branch(..)) && matches!(query, EdgeTest::Constant(IntCC::Ule, _, 127..=254)) {
+            threaded = thread_byte_join(f, cfg, dt, b);
+        }
         let masked = mask_test(f, cond);
         let mut cur = Some(b);
         for _ in 0..48 {
@@ -2847,7 +3097,7 @@ pub fn late_path_tests(f: &mut Function, cx: &PassCtx) -> bool {
             }
         }
     }
-    if edits.is_empty() { return false; }
+    if edits.is_empty() { return threaded; }
     let mut cfg_changed = false;
     for (b, t, site, truth) in edits {
         match site {
@@ -3554,10 +3804,10 @@ fn clone_inst_with_fresh_lists(f: &mut Function, old_i: Inst, remap_blk: impl Fn
             let e = remap_bc(f, else_dest);
             InstData::Brif { cond, then_dest: t, else_dest: e }
         }
-        InstData::Invoke { normal, unwind, catch } => {
+        InstData::Invoke { normal, unwind, action } => {
             let n = remap_bc(f, normal);
             let u = remap_bc(f, unwind);
-            InstData::Invoke { normal: n, unwind: u, catch }
+            InstData::Invoke { normal: n, unwind: u, action }
         }
         InstData::Switch { arg, table } => {
             let cases: SmallVec<[(u64, BlockCall); 8]> = f.switches[table.index()].cases.iter().copied().collect();
@@ -3638,6 +3888,7 @@ fn dup_correlated_join_one(f: &mut Function, wanted: impl Fn(&Function, &Cfg, Bl
         merge_users: SmallVec<[(Block, Block); 8]>,
     }
 
+    let mut bypassed = false;
     let mut plan: Option<Plan> = None;
 
     'retest: for &retest in &dt.rpo {
@@ -3861,6 +4112,19 @@ fn dup_correlated_join_one(f: &mut Function, wanted: impl Fn(&Function, &Cfg, Bl
             let he_only = cfg.preds(he.block) == [head];
             let mut true_edges: SmallVec<[(Inst, u32); 4]> = SmallVec::new();
             let mut has_false = false;
+            // A plain retest can also be threaded when some predecessors
+            // arrive from both arms. Leave the test on the undecided paths.
+            let plain_retest = join == retest
+                && hcond == rcond
+                && incoming[join.index()].len() >= 3
+                && f.block_params(join).is_empty()
+                && rt.args.is_empty()
+                && re.args.is_empty()
+                && f.block_insts(join).len() <= 3
+                && f.block_insts(join).iter().all(|&i| i == rterm || matches!(f.inst(i), InstData::Iconst { .. }))
+                && incoming[join.index()].iter().all(|&(i, _)| matches!(f.inst(i), InstData::Jump { .. } | InstData::Brif { .. }));
+            let mut undecided = false;
+            let mut false_edges: SmallVec<[(Inst, u32); 4]> = SmallVec::new();
             let mut edges_ok = !incoming[join.index()].is_empty();
             for &(pt, e) in &incoming[join.index()] {
                 if e == 1 && matches!(f.inst(pt), InstData::Invoke { .. }) {
@@ -3883,7 +4147,13 @@ fn dup_correlated_join_one(f: &mut Function, wanted: impl Fn(&Function, &Cfg, Bl
                 };
                 match side {
                     Some(true) => true_edges.push((pt, e)),
-                    Some(false) => has_false = true,
+                    Some(false) => {
+                        has_false = true;
+                        if plain_retest {
+                            false_edges.push((pt, e));
+                        }
+                    }
+                    None if plain_retest => undecided = true,
                     None => {
                         edges_ok = false;
                         break;
@@ -3892,6 +4162,22 @@ fn dup_correlated_join_one(f: &mut Function, wanted: impl Fn(&Function, &Cfg, Bl
             }
             if !edges_ok || true_edges.is_empty() || !has_false {
                 continue;
+            }
+
+            if undecided {
+                // Both successors can use the immediates. Place their
+                // definitions once above the split, dominating every path.
+                let at = f.block_insts(head).len() - 1;
+                let n = f.block_insts(join).len() - 1;
+                let constants: SmallVec<[Inst; 2]> = f.blocks[join.index()].insts.drain(..n).collect();
+                f.blocks[head.index()].insts.splice(at..at, constants);
+                for (edges, target) in [(true_edges, rt.block), (false_edges, re.block)] {
+                    for (pt, e) in edges {
+                        edge_mut(f, pt, e as usize).block = target;
+                    }
+                }
+                bypassed = true;
+                break 'retest;
             }
 
             // Collect all values defined inside `R`.
@@ -4007,7 +4293,7 @@ fn dup_correlated_join_one(f: &mut Function, wanted: impl Fn(&Function, &Cfg, Bl
         if incoming.capacity() <= 1 << 16 {
             let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().incoming = incoming);
         }
-        return false;
+        return bypassed;
     };
 
     let home_vec = home.unwrap();
@@ -5236,7 +5522,7 @@ block5:
 
     #[test]
     fn fold_param_compares_folds_dominated_option_char_none_check_and_respects_none_edge() {
-        // Positive: zip(a.chars(), b.chars()) — param `ch` of block3 is always <= 255,
+        // Positive: zip(a.chars(), b.chars()) - param `ch` of block3 is always <= 255,
         // tested against 0xffffffff in downstream block4.
         let pos = parse_module(r#"
 func @f(i8, i8, i8) -> i32 export {
@@ -5707,6 +5993,108 @@ block5:
                     let args = [Val::new(Type::I8, flag), Val::new(Type::I8, x), Val::new(Type::I8, y)];
                     check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100)).unwrap();
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_join_threads_the_upper_bound_only_on_the_guarded_edge() {
+        let src = r#"
+func @f(i8, i32) -> i32 export {
+block0(b: i8, wide: i32):
+  zero = iconst.i32 0
+  one = iconst.i32 1
+  base = iconst.i32 16
+  jump block1(zero)
+block1(turn: i32):
+  done = icmp ne turn, zero
+  brif done, block8, block2
+block2:
+  z = iconst.i8 0
+  neg = icmp slt b, z
+  brif neg, block4, block3
+block3:
+  ascii = uext.i32 b
+  pos = iadd base, one
+  jump block5(ascii, pos)
+block4:
+  pos2 = iadd base, one
+  jump block5(wide, pos2)
+block5(x: i32, end: i32):
+  ptr = nonnull.i32 end
+  stride = isub ptr, base
+  next = iadd turn, stride
+  space = iconst.i32 32
+  low = icmp ule x, space
+  brif low, block7, block6
+block6:
+  bound = iconst.i32 132
+  small = icmp ule x, bound
+  brif small, block1(next), block7
+block7:
+  return x
+block8:
+  return turn
+}"#;
+        for (case, threads) in [
+            (src.to_owned(), true),
+            (src.replace("slt b", "sge b"), false),
+            (src.replace("i32 132", "i32 124"), false),
+        ] {
+            let before = parse_module(&case).unwrap();
+            let mut m = before.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            m.decls.x86_64 = true;
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            late_path_tests(f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
+            let term = f.terminator(f.layout[3]).unwrap();
+            assert_eq!(matches!(f.inst(term), InstData::Brif { else_dest, .. } if else_dest.block == f.layout[1]), threads, "{f}");
+            assert!(!f.block_insts(f.layout[3]).iter().any(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Isub, .. })), "{f}");
+            verify_module(&m).unwrap();
+            for b in i8::MIN..=i8::MAX {
+                let run = |module| run_outcome(module, id, &[Val::i8(b), Val::i32(160)], 100);
+                check_refines(&run(&before), &run(&m)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn byte_sign_fact_lifts_only_on_the_nonnegative_edge() {
+        let src = r#"
+func @f(i8) -> i32 export {
+block0(b: i8):
+  x = uext.i32 b
+  z = iconst.i8 0
+  neg = icmp slt b, z
+  brif neg, block4, block1
+block1:
+  space = iconst.i32 32
+  above = icmp ugt x, space
+  brif above, block2, block4
+block2:
+  bound = iconst.i32 132
+  small = icmp ule x, bound
+  brif small, block3, block4
+block3:
+  return x
+block4:
+  none = iconst.i32 0
+  return none
+}"#;
+        for (case, folds) in [
+            (src.to_owned(), true),
+            (src.replace("slt b", "sge b"), false),
+            (src.replace("i32 132", "i32 126"), false),
+        ] {
+            let before = parse_module(&case).unwrap();
+            let mut m = before.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(eq_thread(f), folds, "{f}");
+            verify_module(&m).unwrap();
+            for b in i8::MIN..=i8::MAX {
+                let run = |module| run_outcome(module, id, &[Val::i8(b)], 100);
+                check_refines(&run(&before), &run(&m)).unwrap();
             }
         }
     }

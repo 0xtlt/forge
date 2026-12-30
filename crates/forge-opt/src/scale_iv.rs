@@ -380,7 +380,22 @@ fn visit_inst_values(f: &Function, i: Inst, mut cb: impl FnMut(Value, Option<(Bl
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let is_x86 = cx.decls.x86_64;
     let is_a64 = cx.decls.aarch64 && !is_x86;
-    if (!is_x86 && !is_a64) || f.ptr_32 || f.opt_size != OptSize::None || f.layout.len() < 2 {
+    if (!is_x86 && !is_a64) || f.ptr_32 || f.opt_size != OptSize::None || f.layout.len() < 2 || !util::may_have_loops(f) {
+        return false;
+    }
+    // Fast pre-check before computing LoopInfo: require an i64 `ishl` by a
+    // constant shift count (`k > 3` on x86-64 for SIB reduction; `1..64` on AArch64).
+    let has_cand_shift = f.layout_insts().any(|(_, i)| {
+        if let InstData::Binary { op: BinaryOp::Ishl, args: [_, rhs] } = *f.inst(i)
+            && let Some((ty, k)) = iconst_of(f, rhs)
+            && ty == Type::I64
+        {
+            if is_x86 { (4..64).contains(&k) } else { (1..64).contains(&k) }
+        } else {
+            false
+        }
+    });
+    if !has_cand_shift {
         return false;
     }
 

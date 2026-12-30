@@ -652,6 +652,36 @@ fn own_switch_tables(f: &mut Function) {
     }
 }
 
+/// A copy also knows the outcome of every other test of its invariant
+/// guard. Do not substitute an integer one for the condition itself: the
+/// true edge accepts any nonzero value.
+fn specialize_tests(f: &mut Function, b: Block, guard: Value, taken: bool) -> bool {
+    let mut aliased = false;
+    for k in (0..f.block_insts(b).len()).rev() {
+        let i = f.block_insts(b)[k];
+        match *f.inst(i) {
+            InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } if f.resolve(cond) == guard => {
+                let dest = if taken { then_dest } else { else_dest };
+                f.insts[i.index()] = InstData::Jump { dest };
+            }
+            InstData::Select {
+                cond,
+                args: [yes, no],
+            } if f.resolve(cond) == guard => {
+                f.replace_uses(f.first_result(i), if taken { yes } else { no });
+                f.blocks[b.index()].insts.remove(k);
+                aliased = true;
+            }
+            _ => {}
+        }
+    }
+    aliased
+}
+
 // Wave29.unswitch_eq: dispatch once on the invariant, then follow the
 // selected edge (including its arguments) at each matching switch.
 fn unswitch(f: &mut Function, c: &Candidate) -> SmallVec<[Block; 4]> {
@@ -666,6 +696,7 @@ fn unswitch(f: &mut Function, c: &Candidate) -> SmallVec<[Block; 4]> {
     let orig = *f.inst(c.branch);
     let targets: SmallVec<[_; 4]> = c.edges.iter().map(|&e| edge(f, c.branch, e)).collect();
     let mut headers = SmallVec::<[Block; 4]>::new();
+    let mut cloned_blocks: SmallVec<[Vec<Block>; 3]> = SmallVec::new();
     headers.push(h);
     for (i, &arm) in c.edges.iter().enumerate().skip(1) {
         let blocks = c.arms.get(i).unwrap_or(&c.blocks);
@@ -677,6 +708,7 @@ fn unswitch(f: &mut Function, c: &Candidate) -> SmallVec<[Block; 4]> {
                 f.insts[t.index()] = InstData::Jump { dest: edge(f, t, arm) };
             }
         }
+        cloned_blocks.push(blocks.iter().map(|b| bmap[b]).collect());
     }
     for b in std::iter::once(&c.branch_block).chain(&c.repeats) {
         let t = f.terminator(*b).expect("original branch");
@@ -712,6 +744,28 @@ fn unswitch(f: &mut Function, c: &Candidate) -> SmallVec<[Block; 4]> {
         }
         _ => unreachable!(),
     };
+    if let InstData::Brif {
+        cond,
+        then_dest,
+        else_dest,
+    } = term
+        && then_dest.block != else_dest.block
+    {
+        let guard = f.resolve(cond);
+        let taken = then_dest.block == h;
+        let mut aliased = false;
+        for &b in &c.blocks {
+            aliased |= specialize_tests(f, b, guard, taken);
+        }
+        if let Some(copy_blocks) = cloned_blocks.first() {
+            for &b in copy_blocks {
+                aliased |= specialize_tests(f, b, guard, !taken);
+            }
+        }
+        if aliased {
+            crate::util::resolve_aliases(f);
+        }
+    }
     let j = f.make_inst(term, &[]);
     f.append_inst(ph, j);
     edge_mut(f, c.entry.0, c.entry.1).block = ph;
@@ -729,11 +783,34 @@ const MAX_EXIT_HOISTS: usize = 16;
 /// LICM of guaranteed non-slot loads or invariant exit-guard hoisting
 /// (`wave16_upstream_licm_guard_polyiv_runroll.lean` T1–T11).
 pub fn hoist_guards(f: &mut Function, cx: &PassCtx) -> bool {
-    if !may_have_loops(f) {
+    if f.opt_size != OptSize::None || f.pgo_entry_count == Some(0) || !may_have_loops(f) {
+        return false;
+    }
+    // Fast pre-check before running loop analyses: require at least one
+    // non-entry Brif block (a potential loop header or invariant exit guard)
+    // and either a non-slot Load or a second Brif with a pure prefix.
+    let Some(entry) = f.entry_block() else { return false };
+    let mut non_entry_brifs = 0u32;
+    let mut pure_brifs = 0u32;
+    let mut has_load = false;
+    for &b in &f.layout {
+        let insts = f.block_insts(b);
+        let Some((&term, body)) = insts.split_last() else { continue };
+        if !has_load && body.iter().any(|&i| matches!(*f.inst(i), InstData::Load { .. })) {
+            has_load = true;
+        }
+        if b != entry && matches!(*f.inst(term), InstData::Brif { .. }) {
+            non_entry_brifs += 1;
+            if pure_brifs < 2 && body.iter().all(|&i| f.inst(i).is_pure()) {
+                pure_brifs += 1;
+            }
+        }
+    }
+    if non_entry_brifs == 0 || (!has_load && pure_brifs == 0) {
         return false;
     }
     let mut guarded = false;
-    if cx.level >= crate::OptLevel::O2 && f.opt_size == OptSize::None {
+    if cx.level >= crate::OptLevel::O2 {
         for _ in 0..MAX_GUARD_ROUNDS {
             if !guard_one_loop_for_hoist(f, cx) {
                 break;
@@ -752,6 +829,7 @@ pub fn hoist_guards(f: &mut Function, cx: &PassCtx) -> bool {
         crate::run_pass("rotate", f, cx);
         crate::run_pass("cfg_simplify", f, cx);
         crate::run_pass("dce", f, cx);
+        crate::run_pass("licm", f, cx);
         true
     } else {
         false

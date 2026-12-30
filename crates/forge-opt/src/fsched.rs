@@ -102,6 +102,15 @@ fn widening_mul128(f: &Function, i: Inst) -> bool {
 /// pressure small and avoids spills in huge unrolled crypto blocks).
 const MAX_WIDENING_MUL_BLOCK_INSTS: usize = 48;
 
+/// Whether widening multiplies next to each other cost no extra copies. On
+/// x86-64 that takes BMI2: `mulx` writes any two registers, but `mul` always
+/// writes `rax` and `rdx`, so each product must be copied out before the next
+/// multiply (ahash without BMI2 got slower from the grouping, with it faster).
+fn groups_widening_muls(f: &Function, cx: &PassCtx) -> bool {
+    !cx.decls.x86_64
+        || cx.decls.func_by_name(&f.name).is_some_and(|id| cx.decls.func(id).target_features().iter().any(|t| t == "bmi2"))
+}
+
 /// True when `b` is a compact block containing 2..=4 widening `i128` multiplies
 /// of which at least two have no in-block dataflow dependency between them.
 fn has_independent_widening_muls(f: &Function, b: Block) -> bool {
@@ -203,18 +212,21 @@ const MAX_LOOP_INSTS: usize = 64;
 /// reorders for: two dependent floating-point operations or more.
 const MIN_RECURRENCE: i64 = 6;
 
+mod vector_updates;
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // At O1, only the reordering of the blocks that qualify: the sinking
     // walks every value of every function, for less.
     if cx.level < OptLevel::O2 {
-        return schedule_blocks(f);
+        return schedule_blocks(f, cx);
     }
     let mut sc = FSCHED_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     let mut changed = sink_constants(f, &mut sc);
     changed |= sink_increments(f, &mut sc);
     changed |= sink_slack(f);
     changed |= crate::regpress::run(f, cx);
-    changed |= schedule_blocks(f);
+    changed |= schedule_blocks(f, cx);
+    changed |= vector_updates::run(f, cx.decls);
     recycle_scratch(sc);
     changed
 }
@@ -565,7 +577,7 @@ fn sink_slack(f: &mut Function) -> bool {
 /// [`schedule`] on the blocks with divisions or square roots to start
 /// early, [`schedule_recurrence`] on the loop headers bound by a
 /// floating-point recurrence.
-fn schedule_blocks(f: &mut Function) -> bool {
+fn schedule_blocks(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
     let mut incoming: Option<(crate::util::IncomingEdges, FxHashMap<Inst, Block>)> = None;
     for bi in 0..f.layout.len() {
@@ -576,7 +588,7 @@ fn schedule_blocks(f: &mut Function) -> bool {
         }
         if insts.len() >= 8 && insts.iter().filter(|&&i| expensive(f.inst(i))).count() >= 2 {
             changed |= schedule(f, b);
-        } else if insts.len() >= 8 && has_independent_widening_muls(f, b) {
+        } else if insts.len() >= 8 && has_independent_widening_muls(f, b) && groups_widening_muls(f, cx) {
             changed |= schedule_with_heads(f, b, widening_mul128, true);
         } else if insts.len() <= MAX_LOOP_INSTS
             && !f.block_params(b).is_empty()
@@ -974,7 +986,8 @@ fn sink_increments(f: &mut Function, sc: &mut FschedScratch) -> bool {
                     | InstData::Trap { .. }
                     | InstData::LandingPad
                     | InstData::Fence { .. }
-                    | InstData::VariadicStart => {}
+                    | InstData::VariadicStart
+                    | InstData::ReturnAddress => {}
                     InstData::Unary { arg, .. }
                     | InstData::Load { addr: arg, .. }
                     | InstData::AtomicLoad { addr: arg, .. }
@@ -1228,7 +1241,8 @@ fn sink_constants(f: &mut Function, sc: &mut FschedScratch) -> bool {
                     | InstData::Trap { .. }
                     | InstData::LandingPad
                     | InstData::Fence { .. }
-                    | InstData::VariadicStart => {}
+                    | InstData::VariadicStart
+                    | InstData::ReturnAddress => {}
                     InstData::Unary { arg, .. }
                     | InstData::Load { addr: arg, .. }
                     | InstData::AtomicLoad { addr: arg, .. }
@@ -1562,10 +1576,8 @@ block2: cold
         }
     }
 
-    #[test]
-    fn wave21_widening_mul128_heads_scheduled_first() {
-        use forge_interp::{Val, check_refines, run_outcome};
-        let src = r#"
+    /// Two independent widening multiplies, each followed by a rotation.
+    const TWO_WIDENING_MULS: &str = r#"
 func @f(i64, i64, i64, i64, i64, i64) -> i64 export {
 block0(a1: i64, b1: i64, a2: i64, b2: i64, acc1: i64, acc2: i64):
   c64 = iconst.i128 64
@@ -1592,6 +1604,52 @@ block0(a1: i64, b1: i64, a2: i64, b2: i64, acc1: i64, acc2: i64):
   return res
 }
 "#;
+
+    /// `mul` writes only `rax`/`rdx`: x86-64 groups widening multiplies with
+    /// BMI2 (`mulx`) alone, at every level. Other targets always do.
+    #[test]
+    fn x86_groups_widening_muls_only_with_bmi2() {
+        use forge_interp::{Val, check_refines, run_outcome};
+        // (x86-64, features, whether the block is reordered for them)
+        for (x86, features, grouped) in [
+            (true, &[][..], false),
+            (true, &["avx2", "bmi1"][..], false),
+            (true, &["bmi2"][..], true),
+            (true, &["avx2", "bmi1", "bmi2", "fma", "lzcnt"][..], true),
+            (false, &[][..], true),
+        ] {
+            for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+                let what = format!("x86 {x86}, {features:?}, {level:?}");
+                let orig = parse_module(TWO_WIDENING_MULS).unwrap();
+                let id = orig.decls.func_by_name("f").unwrap();
+                let mut m = parse_module(TWO_WIDENING_MULS).unwrap();
+                m.decls.x86_64 = x86;
+                m.decls.funcs[id.index()].target_features = TargetFeatures::new(features.iter().map(|t| t.to_string()).collect());
+                let decls = m.decls.clone();
+                let cx = PassCtx { decls: &decls, level, attrs: None };
+                crate::run_pass("fsched", m.bodies[id.index()].as_mut().unwrap(), &cx);
+                forge_ir::verify::verify_module(&m).unwrap();
+                let f = m.body(id).unwrap();
+                let insts = f.block_insts(f.layout[0]);
+                let at = |pred: &dyn Fn(Inst) -> bool| -> Vec<usize> { (0..insts.len()).filter(|&k| pred(insts[k])).collect() };
+                let muls = at(&|i| widening_mul128(f, i));
+                let rots = at(&|i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Rotl, .. }));
+                assert_eq!((muls.len(), rots.len()), (2, 2), "{what}:\n{f}");
+                // The source has one product's work, its rotation too, between
+                // the multiplies; grouping moves the work behind both.
+                let first_rot_between = muls[0] < rots[0] && rots[0] < muls[1];
+                assert_eq!(first_rot_between, !grouped, "{what}: muls {muls:?}, rotations {rots:?}\n{f}");
+                assert_eq!(muls[1] - muls[0] < 9, grouped, "{what}: muls {muls:?}\n{f}");
+                let args: Vec<Val> = (1..7u64).map(|k| Val::new(Type::I64, u128::from(k.wrapping_mul(0x9e37_79b9_7f4a_7c15)))).collect();
+                check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn wave21_widening_mul128_heads_scheduled_first() {
+        use forge_interp::{Val, check_refines, run_outcome};
+        let src = TWO_WIDENING_MULS;
         let orig = parse_module(src).unwrap();
         let after = sched(src, OptLevel::O2);
         let id = orig.decls.func_by_name("f").unwrap();

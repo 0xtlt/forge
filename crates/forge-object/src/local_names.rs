@@ -91,27 +91,77 @@ fn shorten_item_paths<'a>(
     fcanon: &[u32],
     names: &mut LocalNames<'a>,
 ) {
-    let mut owners = FxHashMap::default();
-    for (k, (id, _)) in funcs.iter().enumerate() {
-        if fcanon[k] != k as u32 {
-            continue;
-        }
-        let d = decls.func(*id);
-        if d.linkage == Linkage::Local
-            && let Some(path) = item_path(&d.name)
-            && decls.func_by_name(path).is_none()
-            && decls.data_by_name(path).is_none()
-        {
-            // Reserve the shortened name for one definition. Keeping the
-            // longest removable suffix saves the most string-table bytes.
-            owners
-                .entry(path)
-                .and_modify(|owner| {
-                    if decls.func(*owner).name.len() < d.name.len() {
-                        *owner = *id;
+    let mut owners: FxHashMap<&'a str, FuncId> = FxHashMap::default();
+    let threads = crate::parallel_limit(funcs.len(), crate::PAR_THRESHOLD);
+    if threads > 1 {
+        const CHUNK: usize = 64;
+        let num_chunks = funcs.len().div_ceil(CHUNK);
+        let slots: Vec<std::sync::Mutex<Vec<(&'a str, FuncId)>>> =
+            (0..num_chunks).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        forge_ir::threads::run(threads.min(num_chunks), || {
+            loop {
+                let ci = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if ci >= num_chunks {
+                    break;
+                }
+                let start = ci * CHUNK;
+                let end = (start + CHUNK).min(funcs.len());
+                let mut local = Vec::new();
+                for (offset, (id, _)) in funcs[start..end].iter().enumerate() {
+                    let k = start + offset;
+                    if fcanon[k] != k as u32 {
+                        continue;
                     }
-                })
-                .or_insert(*id);
+                    let d = decls.func(*id);
+                    if d.linkage == Linkage::Local
+                        && let Some(path) = item_path(&d.name)
+                        && decls.func_by_name(path).is_none()
+                        && decls.data_by_name(path).is_none()
+                    {
+                        local.push((path, *id));
+                    }
+                }
+                if !local.is_empty() {
+                    *slots[ci].lock().unwrap() = local;
+                }
+            }
+        });
+        for slot in slots {
+            for (path, id) in slot.into_inner().unwrap() {
+                let name_len = decls.func(id).name.len();
+                owners
+                    .entry(path)
+                    .and_modify(|owner| {
+                        if decls.func(*owner).name.len() < name_len {
+                            *owner = id;
+                        }
+                    })
+                    .or_insert(id);
+            }
+        }
+    } else {
+        for (k, (id, _)) in funcs.iter().enumerate() {
+            if fcanon[k] != k as u32 {
+                continue;
+            }
+            let d = decls.func(*id);
+            if d.linkage == Linkage::Local
+                && let Some(path) = item_path(&d.name)
+                && decls.func_by_name(path).is_none()
+                && decls.data_by_name(path).is_none()
+            {
+                // Reserve the shortened name for one definition. Keeping the
+                // longest removable suffix saves the most string-table bytes.
+                owners
+                    .entry(path)
+                    .and_modify(|owner| {
+                        if decls.func(*owner).name.len() < d.name.len() {
+                            *owner = *id;
+                        }
+                    })
+                    .or_insert(*id);
+            }
         }
     }
     for (name, owner) in owners {
@@ -173,7 +223,7 @@ fn name_fragments(
         // name. A fragment has no fragments.
         let d = decls.func(*id);
         let parent =
-            d.linkage != Linkage::Weak && !is_forwarder(d) && fragment(k as usize).is_none();
+            !d.linkage.is_weak() && !is_forwarder(d) && fragment(k as usize).is_none();
         for r in &cf.relocs {
             if let RelocTarget::Func(f) = r.target
                 && slot[f.index()] != k
@@ -587,6 +637,7 @@ mod tests {
                 offset: 0,
                 target,
                 addend: 0,
+                rel32: false,
             }],
         );
         check(&with_table, &calls, None, &["a.forge_cold.0"]);

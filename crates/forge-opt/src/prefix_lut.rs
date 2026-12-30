@@ -84,7 +84,7 @@ fn evaluate(f: &Function, decls: &ModuleDecls, key: Value, input: u8, values: &m
                             return None;
                         }
                         let off = off.checked_add(offset.into())?;
-                        let devirt::Slot::Bits(n) = devirt::read_slot(decls, f.ptr_32, id, off, ty)? else { return None };
+                        let devirt::Slot::Bits(n) = devirt::DataReader::new(decls).read_slot(f.ptr_32, id, off, ty)? else { return None };
                         loads += 1;
                         Bits(n)
                     }
@@ -309,7 +309,7 @@ mod tests {
                 1 => data.linkage = Linkage::Weak,
                 2 => data.linkage = Linkage::Export,
                 3 => data.bytes.truncate(15),
-                4 => data.relocs.push(DataReloc { offset: 0, target: Symbol::Data(DataId(0)), addend: 0 }),
+                4 => data.relocs.push(DataReloc { offset: 0, target: Symbol::Data(DataId(0)), addend: 0, rel32: false }),
                 _ => {
                     let f = m.bodies[0].as_mut().unwrap();
                     for d in &mut f.insts {

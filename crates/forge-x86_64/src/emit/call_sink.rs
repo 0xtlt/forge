@@ -102,13 +102,33 @@ pub(super) fn sink(lc: &mut LowerCtx, forward: &[u32]) -> u32 {
             }
             && calls(c)
     };
+    // Rotation can put the join (the conditional latch) before the
+    // equality test. Recognize J, X, C by the actual forwarded edges.
+    // Both ends of the moved region must have explicit control flow.
+    let rotated = |j: u32, x: u32, c: u32| {
+        matches!(last(j), Some(MInst::CondBr { taken, not_taken, .. })
+            if (forward[taken as usize] == id(x)) ^ (forward[not_taken as usize] == id(x)))
+            && sinks(x, c, j)
+    };
     let mut seq = Vec::with_capacity(lc.emit_seq.len());
     let mut sunk = Vec::new();
     let mut k = 0;
     while k < live.len() {
         seq.push(live[k]);
         // (`J` is then the next `X`.)
-        if k + 2 < live.len() && sinks(live[k], live[k + 1], live[k + 2]) {
+        if k > 0 && k + 2 < live.len()
+            && lc.pgo_entry_count.is_none()
+            && last(live[k - 1]).is_some_and(super::is_terminator_inst)
+            && !fixed[id(live[k]) as usize] && !fixed[id(live[k + 1]) as usize]
+            && rotated(live[k], live[k + 1], live[k + 2])
+        {
+            // J, X, C -> X, J. The continuing arm now branches back
+            // to X and the common unequal path falls straight into J.
+            seq.pop();
+            seq.extend([live[k + 1], live[k]]);
+            sunk.push(live[k + 2]);
+            k += 3;
+        } else if k + 2 < live.len() && sinks(live[k], live[k + 1], live[k + 2]) {
             sunk.push(live[k + 1]);
             k += 2;
         } else {
@@ -200,8 +220,29 @@ mod tests {
         lc.mblocks[2].cold = true;
         assert_eq!(place(lc), kept);
         let mut lc = build(Cc::E, 2, 3, &c);
-        lc.insts.push(MInst::Invoke { normal: 4, pad: 2, noreturn: false, catch: false });
+        lc.insts.push(MInst::Invoke { normal: 4, pad: 2, noreturn: false, action: 0 });
         lc.mblocks[4].end += 1;
+        assert_eq!(place(lc), kept);
+    }
+
+    #[test]
+    fn rotated_growth_needs_the_equality_arm_and_conditional_latch() {
+        let rotated = |cc| {
+            let mut lc = build(cc, 2, 3, &[call(), MInst::Jump { target: 3 }]);
+            lc.emit_seq = vec![0, 3, 1, 2, 4];
+            lc
+        };
+        assert_eq!(place(rotated(Cc::E)), [0, 1, 3, 4, 2]);
+        let kept = [0, 3, 1, 2, 4];
+        assert_eq!(place(rotated(Cc::Ne)), kept);
+        let mut lc = rotated(Cc::E);
+        lc.insts[lc.mblocks[3].end as usize - 1] = MInst::Jump { target: 1 };
+        assert_eq!(place(lc), kept);
+        let mut lc = rotated(Cc::E);
+        lc.jt_targets.push(2);
+        assert_eq!(place(lc), kept);
+        let mut lc = rotated(Cc::E);
+        lc.insts[lc.mblocks[2].end as usize - 1] = MInst::Jump { target: 4 };
         assert_eq!(place(lc), kept);
     }
 

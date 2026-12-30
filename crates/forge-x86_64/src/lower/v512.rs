@@ -11,7 +11,8 @@
 //!
 //! Comparisons write the opmask scratch `k1`, which never outlives the
 //! machine instruction that writes it (`MInst::EvexCmpVec`,
-//! `MInst::EvexToGpr`): masks reach the IR as vectors or integers only.
+//! `MInst::EvexEqPool`, `MInst::EvexToGpr`): masks reach the IR as vectors
+//! or integers only.
 
 use super::*;
 use crate::encode::{KWidth, VecLen};
@@ -91,6 +92,9 @@ impl<'a> Lower<'a> {
                     self.consume(lo);
                     self.consume(hi);
                     self.const512_into(rd, bits);
+                    return Ok(());
+                }
+                if self.concat_widen(inst, lo, hi, rd).is_some() {
                     return Ok(());
                 }
                 let lo = self.reg(lo);
@@ -295,6 +299,50 @@ impl<'a> Lower<'a> {
     }
 
     // ------------------------------------------------------------ helpers
+
+    /// Two identical extensions of adjacent pieces of the same XMM
+    /// register can widen all lanes at once. Only the bytes read by the
+    /// high extension matter. Both shuffle inputs must be the same source.
+    fn concat_widen(&mut self, inst: Inst, lo: Value, hi: Value, rd: Reg) -> Option<()> {
+        let f = self.f;
+        let call = |v| {
+            let d = self.fusable(v, inst)?;
+            let InstData::Call { callee, args } = *f.inst(d) else { return None };
+            let &[src] = f.list(args) else { return None };
+            (self.ty(src) == Type::V128 && f.num_results(d) == 1).then_some((d, callee, src))
+        };
+        let (a, callee, src) = call(lo)?;
+        let (b, other, upper) = call(hi)?;
+        if callee != other || !self.c.avx2 {
+            return None;
+        }
+        let (spec, _) = crate::lookup_x86_intrinsic(&self.decls.func(callee).name)?;
+        let (op, bytes) = match spec.name {
+            "vpmovzxbd_256" => (&evex::VPMOVZXBD, 8),
+            "vpmovsxbd_256" => (&evex::VPMOVSXBD, 8),
+            "vpmovzxwq_256" => (&evex::VPMOVZXWQ, 8),
+            "vpmovsxwq_256" => (&evex::VPMOVSXWQ, 8),
+            "vpmovzxbq_256" => (&evex::VPMOVZXBQ, 4),
+            "vpmovsxbq_256" => (&evex::VPMOVSXBQ, 4),
+            _ => return None,
+        };
+        let sh = self.fusable(upper, b)?;
+        let InstData::Shuffle { args, idx } = *f.inst(sh) else { return None };
+        if !self.has(op)
+            || args.map(|v| f.resolve(v)) != [f.resolve(src); 2]
+            || idx[..bytes].iter().enumerate().any(|(i, &k)| k >= 32 || usize::from(k % 16) != bytes + i)
+        {
+            return None;
+        }
+        self.fuse(a);
+        self.fuse(b);
+        self.fuse(sh);
+        self.consume(args[0]);
+        self.consume(args[1]);
+        let rn = self.reg(src);
+        self.emit(MInst::Evex { op, ll: L512, rd, rn, rm: rn, imm: 0 });
+        Some(())
+    }
 
     /// Whether the function's features enable `op` at 512 bits.
     fn has(&self, op: &EvexOp) -> bool {
@@ -1056,6 +1104,36 @@ impl<'a> Lower<'a> {
             return false;
         }
         self.fuse(d);
+        // A pool reference can save a broadcast or a rematerialization
+        // even when the constant was defined outside this block. Only
+        // immutable bits qualify. Keep shared values in registers and
+        // keep the shorter splat literals when optimizing for size.
+        if matches!(self.f.inst(d), InstData::VIcmp { cc: IntCC::Eq, .. }) && self.can_compare_literal() {
+            let op = [&evex::VPCMPEQB, &evex::VPCMPEQW, &evex::VPCMPEQD, &evex::VPCMPEQQ][lane_index(shape)];
+            for (input, literal) in [(a, b), (b, a)] {
+                if self.c.uses[self.f.resolve(literal).index()] != 1 {
+                    continue;
+                }
+                // A single use in a loop can execute many times. Preserve a
+                // one-time load in its preheader, including planned hoists.
+                let literal = self.f.resolve(literal);
+                let Some(def) = self.f.value_inst(literal) else { continue };
+                let owner = |i: Inst| self.c.loop_of.get(self.c.inst_block[i.index()] as usize);
+                if self.is_hoisted(literal) || owner(def) != owner(d) {
+                    continue;
+                }
+                let Some(words) = self.const_words(literal) else { continue };
+                let Ok(bits) = <[u64; 8]>::try_from(words.as_slice()) else { continue };
+                if bits == [0; 8] || bits == [u64::MAX; 8] {
+                    continue;
+                }
+                let rn = self.reg(input);
+                let idx = self.const512_idx(bits);
+                self.c.pool_compares += 1;
+                self.emit(MInst::EvexEqPool { op, kw, rd, rn, idx });
+                return true;
+            }
+        }
         let rn = self.reg(a);
         let rm = self.reg(b);
         self.emit(MInst::EvexToGpr { op: cmp, ll: L512, kw, rd, rn, rm, imm });
@@ -1109,5 +1187,46 @@ impl<'a> Lower<'a> {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_widenings_require_the_same_source_order_and_extension() {
+        for (src, first, signed, shared, expected) in [
+            ("x", 8, false, false, true),
+            ("x", 24, false, false, true),
+            ("y", 24, false, false, false),
+            ("x", 7, false, false, false),
+            ("x", 8, true, false, false),
+            ("x", 8, false, true, false),
+        ] {
+            let op = if signed { "sx" } else { "zx" };
+            let keep = if shared { "store a, p" } else { "" };
+            let ir = format!(
+                "decl @__forge_x86_vpmovzxbd_256(v128) -> v256 import
+decl @__forge_x86_vpmovsxbd_256(v128) -> v256 import
+func @w(v128, v128, i64) -> v512 export target_features \"avx512f\" {{
+block0(x: v128, y: v128, p: i64):
+  h = shuffle x, {src}, [{first}, 9, 10, 11, 12, 13, 14, 15, 2, 1, 0, 3, 5, 6, 8, 9]
+  a = call @__forge_x86_vpmovzxbd_256(x)
+  b = call @__forge_x86_vpmov{op}bd_256(h)
+  {keep}
+  r = vconcat a, b
+  return r
+}}"
+            );
+            let m = forge_ir::parse::parse_module(&ir).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let mut c = LowerCtx::default();
+            c.set_features(crate::X86Features::of(&m.decls, f), true, true);
+            Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            let joined = c.insts.iter().any(|mi| matches!(mi, MInst::Evex { op, ll: L512, .. } if op.name == "vpmovzxbd"));
+            assert_eq!(joined, expected, "{ir}\n{:?}", c.insts);
+        }
     }
 }
