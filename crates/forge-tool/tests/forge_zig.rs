@@ -64,11 +64,14 @@ impl Scratch {
                 cmd.env_remove(&name);
             }
         }
+        let global = std::env::var_os("CI_NATIVE_CACHE")
+            .map(|dir| PathBuf::from(dir).join("zig-global"))
+            .unwrap_or_else(|| self.path("zig-global"));
         cmd.current_dir(self.path("work"))
             .env("FORGE_HOME", self.path("forge-home"))
             .env("FORGE_STORE", self.path("store"))
             .env("HOME", self.path("home"))
-            .env("ZIG_GLOBAL_CACHE_DIR", self.path("zig-global"))
+            .env("ZIG_GLOBAL_CACHE_DIR", global)
             .env("ZIG_LOCAL_CACHE_DIR", self.path("zig-local"))
             .env("LOG", self.path("log"));
         cmd

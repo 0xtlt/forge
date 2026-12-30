@@ -28,7 +28,9 @@ fn asm() -> &'static str {
 fn clang() -> Option<PathBuf> {
     let mut names = vec!["/usr/bin/cc".to_string(), "/usr/bin/clang".into()];
     names.extend((15..40).rev().map(|v| format!("/usr/bin/clang-{v}")));
-    let found = names.into_iter().map(PathBuf::from).find(|file| {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let extra = std::env::split_paths(&path).filter(|dir| dir.is_absolute()).map(|dir| dir.join("clang"));
+    let found = names.into_iter().map(PathBuf::from).chain(extra).find(|file| {
         let out = Command::new(file).arg("-v").output();
         let text = out.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()).unwrap_or_default();
         let major = text.split_once("clang version ").and_then(|t| t.1.split('.').next()?.parse::<u32>().ok());
@@ -1414,6 +1416,13 @@ fn probes_and_other_commands_are_the_compiler_s() {
     assert!(!f.all_runs().iter().any(|r| r == "rustc"));
 }
 
+// Give make and Clang distinct whole-second timestamps even on coarse
+// filesystems, without waiting for the clock or dating inputs in the future.
+fn backdate(path: PathBuf, seconds: u64) {
+    let time = std::time::SystemTime::now() - Duration::from_secs(seconds);
+    fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+}
+
 #[test]
 fn make_keeps_its_dependency_graph() {
     let Some(f) = Fixture::new("make") else { return };
@@ -1428,7 +1437,9 @@ fn make_keeps_its_dependency_graph() {
     fs::write(f.src("main.c"), "#include \"ops.h\"\nint main(void) { return add(mul(2, 3), SCALE); }\n").unwrap();
     fs::write(f.src("add.c"), "#include \"ops.h\"\nint add(int a, int b) { return a + b + SCALE - SCALE; }\n").unwrap();
     fs::write(f.src("mul.c"), "int mul(int a, int b) { return a * b; }\n").unwrap();
-    std::thread::sleep(Duration::from_millis(1100));
+    for input in ["main.c", "add.c", "mul.c", "ops.h"] {
+        backdate(f.src(input), 6);
+    }
     let make = |target: &str| {
         let cc = format!("{FORGE} cc");
         let out = f.command("make", &[]).args(["-j3", target]).arg(format!("CC={cc}")).output().unwrap();
@@ -1450,9 +1461,11 @@ fn make_keeps_its_dependency_graph() {
     assert_eq!(fs::read_to_string(f.src("main.d")).unwrap(), deps);
     assert_eq!(run(&f, "app"), (String::new(), Some(9)));
     // A header changes: what includes it, and only that.
-    std::thread::sleep(Duration::from_millis(1100));
+    for object in ["main.o", "add.o", "mul.o"] {
+        backdate(f.src(object), 4);
+    }
     fs::write(f.src("ops.h"), "#define SCALE 4\nint add(int, int);\nint mul(int, int);\n").unwrap();
-    std::thread::sleep(Duration::from_millis(1100));
+    backdate(f.src("ops.h"), 2);
     assert_eq!(make("app"), forged(&["add.c", "main.c"]));
     assert_eq!(run(&f, "app"), (String::new(), Some(10)));
     assert!(!f.all_runs().iter().any(|r| r == "rustc"));
@@ -1472,6 +1485,7 @@ fn precompiled_headers_are_the_compiler_s_and_key_forge_s_objects() {
         assert!(out.status.success() && f.src("common.hpp.pch").exists(), "{}", said(&out));
         assert!(f.log().is_empty());
     };
+    backdate(f.src("common.hpp"), 4);
     build();
     let args = ["--forge-explain", "-std=c++20", "-O2", "-include-pch", "common.hpp.pch", "main.cpp", "a.cpp", "-o", "app"];
     let compiled = |out: Output, how: &str| {
@@ -1493,13 +1507,12 @@ fn precompiled_headers_are_the_compiler_s_and_key_forge_s_objects() {
     assert!(said(&out).contains("a.cpp: compiled by Forge in "), "{}", said(&out));
     assert!(f.payload("a.o").is_some());
     // Another header, another precompiled header: other objects.
-    std::thread::sleep(Duration::from_millis(1100));
     fs::write(f.src("common.hpp"), header(4)).unwrap();
+    backdate(f.src("common.hpp"), 2);
     build();
     compiled(standalone(&f, "c++", &args, &[]), "compiled by Forge in ");
     assert_eq!(run(&f, "app"), ("4\n".into(), Some(0)));
     // One older than its header is the compiler's error.
-    std::thread::sleep(Duration::from_millis(1100));
     fs::write(f.src("common.hpp"), header(5) + "// changed\n").unwrap();
     let out = standalone(&f, "c++", &args, &[]);
     assert!(!out.status.success() && said(&out).contains("precompiled header"), "{}", said(&out));
