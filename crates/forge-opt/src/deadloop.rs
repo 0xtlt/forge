@@ -34,9 +34,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     let bypass = cx.level >= crate::OptLevel::O3 && f.opt_size == OptSize::None && f.pgo_entry_count.is_none();
+    let allow_closed_form = f.opt_size == OptSize::None && f.pgo_entry_count != Some(0);
     let mut changed = false;
     for _ in 0..8 {
-        if !remove_one(f, bypass) && !fold_closed_form_loop(f) {
+        if !remove_one(f, bypass) && !(allow_closed_form && fold_closed_form_loop(f)) {
             break;
         }
         changed = true;

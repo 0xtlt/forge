@@ -646,10 +646,9 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     // when `notrap` or no write precedes it on iteration 0
                     // (`wave16_upstream_licm_guard_polyiv_runroll.lean` T1-T6).
                     let guaranteed_load = guaranteed
-                        && !header_load_barrier
                         && !ty.is_vector()
                         && !matches!(l.base, crate::alias::Base::Slot(_))
-                        && (flags.contains(MemFlags::NOTRAP) || no_prior_write)
+                        && (flags.contains(MemFlags::NOTRAP) || (no_prior_write && !header_load_barrier))
                         && (!has_non_math_call || guaranteed_hoisted < 2);
                     let guarded_read = guarded_load && flags.contains(MemFlags::NOTRAP) && matches!(ty, Type::I32 | Type::I64);
                     let need_stack_proof = if guarded_read || in_arg || in_slot_notrap || guaranteed_load || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {

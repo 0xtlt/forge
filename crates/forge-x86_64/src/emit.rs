@@ -615,6 +615,15 @@ fn align_up(v: u32, a: u32) -> u32 {
     (v + a - 1) & !(a - 1)
 }
 
+/// Whether the profile saw the function and never entered it (most functions
+/// of a program built with one). The passes after register allocation that
+/// only save time when the code runs are not worth compile time there:
+/// without them such code is as correct, and under 0.1% larger.
+/// A function without a profile, or entered at least once, gets every pass.
+fn never_entered(lc: &LowerCtx) -> bool {
+    lc.pgo_entry_count == Some(0)
+}
+
 /// Runs register allocation on the lowered function and emits machine code.
 pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, decls: &forge_ir::ModuleDecls, darwin: bool) -> R<CompiledFunction> {
     let fast = lc.fast;
@@ -678,10 +687,19 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     if !fast {
         elide_dead_remat_defs(lc, &mut ec.remat_def, &ec.ra_out.dead_remat_defs);
         if peepholes() {
-            forward_dead_copies(lc, &mut ec.ra_out.edits, env.callee_saved);
-            forward_dead_edit_copies(lc, &mut ec.ra_out.edits, &mut ec.remat_def, env.callee_saved);
-            backward_fold_copies(lc, &mut ec.ra_out.edits);
-            elide_redundant_spill_stores(lc, &mut ec.ra_out.edits);
+            let cold = never_entered(lc);
+            if !cold {
+                forward_dead_copies(lc, &mut ec.ra_out.edits, env.callee_saved);
+            }
+            // The one of these that makes `-Oz` code smaller to speak of (and
+            // the cheapest): size-optimized functions keep it.
+            if !cold || lc.opt_size {
+                forward_dead_edit_copies(lc, &mut ec.ra_out.edits, &mut ec.remat_def, env.callee_saved);
+            }
+            if !cold {
+                backward_fold_copies(lc, &mut ec.ra_out.edits);
+                elide_redundant_spill_stores(lc, &mut ec.ra_out.edits);
+            }
         }
     }
     let frame = layout_frame(lc, ec, env, f, decls, darwin)?;
@@ -699,7 +717,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             if edge_hoist::hoist(lc, &ec.forward, &mut ec.ra_out.edits, edge_hoist::reloads(), env, &ec.remat_def) > 0 {
                 compute_forwarding(lc, ec);
             }
-            if edge_hoist::hoist_insts(lc, &ec.forward, &mut ec.ra_out.edits, &mut ec.remat_def) > 0 {
+            if !never_entered(lc) && edge_hoist::hoist_insts(lc, &ec.forward, &mut ec.ra_out.edits, &mut ec.remat_def) > 0 {
                 compute_forwarding(lc, ec);
             }
         }
@@ -717,8 +735,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         if call_sink::enabled() && lc.has_emit_order {
             call_sink::sink(lc, &ec.forward);
         }
-        // Single-predecessor innermost-loop back-edge split blocks go right
-        // before their header so they fall through with zero `jmp`.
+        // Innermost-loop back-edge split blocks go right before their header
+        // so they fall through with zero `jmp` (not under a profile, which
+        // orders the blocks itself).
         if backedge_layout::enabled() && lc.has_emit_order {
             backedge_layout::place(lc, &ec.forward, ec.tails_from);
         }
@@ -769,7 +788,10 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.entry_tests.resize(lc.num_mblock_ids as usize, NONE);
     } else {
         compute_dead_insts(lc, ec);
-        optimize_setcc_and_flags(lc, ec, shrink.as_ref());
+        // (A second global liveness fixpoint, the dearest pass here.)
+        if !never_entered(lc) {
+            optimize_setcc_and_flags(lc, ec, shrink.as_ref());
+        }
         entry_tests(lc, ec);
         // (Every copy would need a table of its own in another section.)
         if !ec.relocatable_jump_tables {
@@ -15944,16 +15966,16 @@ impl Emitter<'_> {
                     enc::vex_rr(self.code, VexMap::Of, VexPp::P66, false, wide256, 0xF6, d, a, b);
                 } else {
                     debug_assert!(!wide256, "256-bit VPsadbwZero requires AVX");
-                    let z = if let Some(z) = self.pick_zero_xmm() {
-                        z
-                    } else {
-                        let x = self.frame.xscratch;
-                        self.xscratch_mask = None;
-                        enc::rr(self.code, 0, false, 0x0F57, x, x, 0);
-                        self.zero_xmms |= 1u16 << x;
-                        x
-                    };
-                    self.two_addr_x(d, n, d == z, |me, dst| me.sse(sse::PSADBW, dst, z));
+                    // A zero of its own for each `psadbw`, even when a register
+                    // is known to hold one: two that read the same zeroed
+                    // register are slower than two `xorps` + `psadbw` pairs
+                    // (byte-sum loops). `xscratch` is never allocated, so it
+                    // is neither `d` nor `n`.
+                    let z = self.frame.xscratch;
+                    self.xscratch_mask = None;
+                    enc::rr(self.code, 0, false, 0x0F57, z, z, 0);
+                    self.zero_xmms |= 1u16 << z;
+                    self.two_addr_x(d, n, false, |me, dst| me.sse(sse::PSADBW, dst, z));
                 }
             }
             MInst::VAluImm { op, rd, rn, rm, imm } => {
@@ -24317,4 +24339,76 @@ block2(res: v128):
         }
     }
 
+    fn compile_with(src: &str, edit: impl Fn(&mut Function)) -> Vec<u8> {
+        use forge_codegen::TargetIsa as _;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        edit(f);
+        let isa = crate::X64Isa::new(forge_codegen::Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+        isa.compile_function(&m.decls, f, &mut forge_codegen::CodegenContext::new()).unwrap().code
+    }
+
+    /// Without AVX every `psadbw` against zero zeroes the scratch register
+    /// itself, right in front of it.
+    #[test]
+    fn sse_psadbw_zeroes_its_own_register_each_time() {
+        let sum = |v: &str, r: &str| {
+            format!(
+                "  {r}a = vband.i16x8 {v}, m8\n  {r}b = vushr.i16x8 {v}, s8\n  {r}c = viadd.i16x8 {r}a, {r}b\n\
+                 {r}d = vband.i32x4 {r}c, m16\n  {r}e = vushr.i32x4 {r}c, s16\n  {r}g = viadd.i32x4 {r}d, {r}e\n\
+                 {r}h = vband.i64x2 {r}g, m32\n  {r}i = vushr.i64x2 {r}g, s32\n  {r} = viadd.i64x2 {r}h, {r}i\n"
+            )
+        };
+        let src = |feat: &str| {
+            format!(
+                "func @f(v128, v128) -> v128 export {feat} {{\nblock0(a: v128, b: v128):\n\
+                 m8 = vconst 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff\n  s8 = vconst 0x0008000800080008, 0x0008000800080008\n\
+                 m16 = vconst 0x0000ffff0000ffff, 0x0000ffff0000ffff\n  s16 = vconst 0x0000001000000010, 0x0000001000000010\n\
+                 m32 = vconst 0x00000000ffffffff, 0x00000000ffffffff\n  s32 = vconst 0x0000000000000020, 0x0000000000000020\n\
+                 {}{}  r = viadd.i64x2 x, y\n  return r\n}}\n",
+                sum("a", "x"),
+                sum("b", "y"),
+            )
+        };
+        // The order of `xorps xmm15, xmm15` (0) and `psadbw r, xmm15` (1).
+        let code = compile_with(&src(""), |_| ());
+        let order: Vec<u8> = (0..code.len())
+            .filter_map(|i| match code[i..] {
+                [0x45, 0x0f, 0x57, 0xff, ..] => Some(0),
+                [0x66, 0x41 | 0x45, 0x0f, 0xf6, m, ..] if m & 0xc7 == 0xc7 => Some(1),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, [0, 1, 0, 1], "{code:02x?}");
+        // With AVX the two share one zero.
+        let avx = compile_with(&src("target_features \"avx2\""), |_| ());
+        let vxorps = avx.windows(3).filter(|w| w[0] == 0xc4 && w[2] & 3 == 0 || w[0] == 0xc5 && w[1] & 3 == 0 && w[2] == 0x57).count();
+        assert_eq!(vxorps, 1, "{avx:02x?}");
+    }
+
+    /// `c <= 25` shifted into a mask: [`optimize_setcc_and_flags`] turns the
+    /// `setbe` into `sbb`, unless the profile says the function never runs.
+    #[test]
+    fn never_entered_functions_skip_the_speed_only_passes() {
+        let src = "func @f(i8, i32) -> i32 export {\nblock0(c: i8, x: i32):\n  k = iconst.i8 25\n  t = icmp ule c, k\n\
+                     z = uext.i32 t\n  s = iconst.i32 5\n  m = ishl z, s\n  r = bor x, m\n  return r\n}\n";
+        let setbe = |code: &[u8]| code.windows(2).any(|w| w == [0x0f, 0x96]);
+        let plain = compile_with(src, |_| ());
+        assert!(!setbe(&plain), "{plain:02x?}");
+        assert_eq!(compile_with(src, |f| f.pgo_entry_count = Some(1)), plain);
+        let cold = compile_with(src, |f| f.pgo_entry_count = Some(0));
+        assert!(setbe(&cold), "{cold:02x?}");
+    }
+
+    #[test]
+    fn only_a_zero_entry_count_is_never_entered() {
+        let lc = |pgo| {
+            let mut lc = LowerCtx::default();
+            lc.pgo_entry_count = pgo;
+            never_entered(&lc)
+        };
+        assert_eq!([lc(None), lc(Some(0)), lc(Some(1)), lc(Some(u64::MAX))], [false, true, false, false]);
+    }
 }

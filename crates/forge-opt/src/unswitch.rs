@@ -776,11 +776,11 @@ const MAX_EXIT_HOISTS: usize = 16;
 /// LICM of guaranteed non-slot loads or invariant exit-guard hoisting
 /// (`wave16_upstream_licm_guard_polyiv_runroll.lean` T1–T11).
 pub fn hoist_guards(f: &mut Function, cx: &PassCtx) -> bool {
-    if !may_have_loops(f) {
+    if f.opt_size != OptSize::None || f.pgo_entry_count == Some(0) || !may_have_loops(f) {
         return false;
     }
     let mut guarded = false;
-    if cx.level >= crate::OptLevel::O2 && f.opt_size == OptSize::None {
+    if cx.level >= crate::OptLevel::O2 {
         for _ in 0..MAX_GUARD_ROUNDS {
             if !guard_one_loop_for_hoist(f, cx) {
                 break;

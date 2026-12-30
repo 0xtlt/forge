@@ -1127,7 +1127,11 @@ fn summarize_on_paths(
             ptrs |= 1 << k;
         }
     }
-    let ret_fresh = ret_fresh_of(f, me, decls, lookup, paths);
+    let ret_fresh = if f.opt_size == OptSize::None && f.pgo_entry_count != Some(0) {
+        ret_fresh_of(f, me, decls, lookup, paths)
+    } else {
+        false
+    };
     if ptrs == 0 {
         let assume = Summary { no_write: true, ret_fresh: false, nocapture: 0, readonly: 0, null_tested: 0 };
         let s = effects(f, me, decls, lookup, &|_| 0, &[], &[], assume, paths);
@@ -1651,7 +1655,11 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
     let all = (1u32 << MAX_ARGS) - 1;
     let top = |i: usize| Summary {
         no_write: true,
-        ret_fresh: returns_one_ptr(&decls.funcs[i].sig, decls.ptr_ty()),
+        ret_fresh: bodies
+            .get(i)
+            .and_then(|b| b.as_ref())
+            .is_some_and(|f| f.opt_size == OptSize::None && f.pgo_entry_count != Some(0))
+            && returns_one_ptr(&decls.funcs[i].sig, decls.ptr_ty()),
         nocapture: all,
         readonly: all,
         null_tested: 0,

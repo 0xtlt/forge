@@ -1758,12 +1758,24 @@ fn call_context(m: &Module, level: OptLevel, succ: &[Vec<FuncId>], sizes: &[usiz
 /// `after_inline` has seen the module: the late pipeline is left to
 /// whoever compiles the module the hook wrote (its bodies stay marked
 /// [`Function::pre_opt`]).
-pub fn optimize_module_staged(m: &mut Module, level: OptLevel, mut after_inline: Option<&mut dyn FnMut(&Module)>, stop_after_hook: bool, policy: InlinePolicy) {
+pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>, stop_after_hook: bool, policy: InlinePolicy) {
     let nf = m.decls.funcs.len();
     m.bodies.resize_with(nf, || None);
     // A public entry: bodies from outside get owned lists and tables before
     // any pipeline (which refuses shared ones in debug builds) sees them.
     crate::own_module_input(m);
+    optimize_module_staged_owned(m, level, after_inline, stop_after_hook, policy);
+}
+
+pub(crate) fn optimize_module_staged_owned(
+    m: &mut Module,
+    level: OptLevel,
+    mut after_inline: Option<&mut dyn FnMut(&Module)>,
+    stop_after_hook: bool,
+    policy: InlinePolicy,
+) {
+    let nf = m.decls.funcs.len();
+    m.bodies.resize_with(nf, || None);
     if m.defined_funcs().any(|(_, f)| f.has_returns_twice) {
         // Keep calls in the frame that owns the saved environment. A
         // callee inlined into it could introduce a second lifetime for

@@ -710,7 +710,6 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // On a clean CFG, and before versioning: a peeled dispatch is gone
             // from both copies of the loop, a versioned one from only one.
             "late_peel",
-            "deadloop",
             "loop_loads",
             "range_version",
             "cfg_simplify",
@@ -735,7 +734,6 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // storing to one location is stored once on exit.
             "promote",
             "hoist_guards",
-            "licm",
             "loop_guard",
             // After the loop passes, which want the counters as they were.
             "poly_iv",
@@ -761,10 +759,6 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "field_cursor",
             "pgo_switch_peel",
             "switch_branches",
-            "eqprop",
-            "jump_thread",
-            "cfg_simplify",
-            "dce",
             "call_switch",
             "repeated_fold",
             "twin_ranges",
@@ -1075,6 +1069,7 @@ pub(crate) fn options() -> &'static Options {
                     "cse" | "licm" | "deadloop" | "table_switch" | "unroll" | "runroll" | "rotate"
                         | "loop_loads" | "carry_store" | "bump" | "hoist" | "sink" | "heap2stack" | "heapfwd"
                         | "memcpyopt" | "slp" | "carry_lanes" | "tagsplit" | "peel" | "rewalk" | "layout"
+                        | "eqprop"
                 ),
                 compact_preserving: matches!(name, "layout" | "ro_args"),
                 stage_d_kind: match name {
@@ -1175,7 +1170,21 @@ pub(crate) fn pipeline_indices(level: OptLevel) -> (&'static [usize], &'static [
 /// ([`InlinePolicy::size_level`] above 0), where a smaller binary is the
 /// point (wasm32 modules most of all, whose `memcmp`/`memory.copy` are a
 /// call or one instruction).
-pub const SIZE_SKIPPED: &[&str] = &["peel", "late_peel", "tagsplit", "branch_dup", "slice_cmp", "small_copy", "loop_unswitch", "pgo_switch_peel", "tail_dup", "wide_iv"];
+pub const SIZE_SKIPPED: &[&str] = &[
+    "peel",
+    "late_peel",
+    "tagsplit",
+    "branch_dup",
+    "slice_cmp",
+    "small_copy",
+    "loop_unswitch",
+    "pgo_switch_peel",
+    "tail_dup",
+    "wide_iv",
+    "hoist_guards",
+    "range_version",
+    "incl_range",
+];
 
 /// [`pipeline_early`] or [`pipeline_late`] for a size level: without
 /// [`SIZE_SKIPPED`] when it is above 0.
@@ -1199,7 +1208,11 @@ pub(crate) fn pipeline_indices_sized(level: OptLevel, size_level: u8) -> (&'stat
     let plans = PLANS.get_or_init(|| {
         [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3].map(|level| {
             let indices = |names: &'static [&'static str]| {
-                pipeline_sized(names, 1).into_iter().filter(|n| !VECTORIZERS.contains(n)).map(pass_index).collect()
+                pipeline_sized(names, 1)
+                    .into_iter()
+                    .filter(|n| !VECTORIZERS.contains(n) && *n != "scale_iv")
+                    .map(pass_index)
+                    .collect()
             };
             (indices(pipeline_early(level)), indices(pipeline_late(level)))
         })
@@ -1222,7 +1235,7 @@ fn run_pass_at(
     owned: bool,
 ) -> bool {
     let name = PASSES[idx].name;
-    if run.is_some() {
+    if run.is_some() && pool_checks_enabled() {
         if !owned || pool_checks_strict() {
             own_pass_input(func, name, cx.decls);
         }
@@ -1283,6 +1296,9 @@ fn run_pass_at(
 /// value unchanged (`wave28_pools_no_sharing.lean`:
 /// `unshare_preserves_denote`, `unshare2_preserves_denote`).
 pub(crate) fn own_pool_entries(func: &mut Function, phase: &'static str, decls: &ModuleDecls) {
+    if !pool_checks_enabled() {
+        return;
+    }
     if pool_checks_strict() {
         if let Some(msg) = func.first_shared_pool_entry() {
             panic!(
@@ -1307,6 +1323,9 @@ pub(crate) fn own_pool_entries(func: &mut Function, phase: &'static str, decls: 
 /// pass ever rewrites a list or a table another instruction reads. Input
 /// from outside goes through [`own_external_input`] first.
 pub(crate) fn own_pass_input(func: &mut Function, what: &str, decls: &ModuleDecls) {
+    if !pool_checks_enabled() {
+        return;
+    }
     if pool_checks_strict() {
         if let Some(msg) = func.first_shared_pool_entry() {
             panic!(
@@ -1330,6 +1349,9 @@ pub(crate) fn own_pass_input(func: &mut Function, what: &str, decls: &ModuleDecl
 /// `unshare2_preserves_denote`, `unshare2_owned`). The binary and wire
 /// readers and the body cache repair what they decode the same way.
 pub(crate) fn own_external_input(func: &mut Function, phase: &str) {
+    if !pool_checks_enabled() {
+        return;
+    }
     repair_pool_entries(func, phase);
 }
 
@@ -1337,6 +1359,9 @@ pub(crate) fn own_external_input(func: &mut Function, phase: &str) {
 /// entries ([`optimize_module`] and friends, [`inline::optimize_module_staged`]
 /// and its wrappers) call it first.
 pub(crate) fn own_module_input(module: &mut Module) {
+    if !pool_checks_enabled() {
+        return;
+    }
     for f in module.bodies.iter_mut().flatten() {
         own_external_input(f, "module input");
     }
@@ -1344,6 +1369,10 @@ pub(crate) fn own_module_input(module: &mut Module) {
 
 fn pool_checks_strict() -> bool {
     cfg!(debug_assertions) || options().verify_each
+}
+
+fn pool_checks_enabled() -> bool {
+    cfg!(debug_assertions) || cfg!(test) || options().verify_each || options().pool_report.is_some()
 }
 
 #[cfg(test)]
@@ -1421,6 +1450,9 @@ fn repair_pool_entries(func: &mut Function, phase: &str) {
 
 /// [`own_pool_entries`] on every body of `module` after a module phase.
 pub(crate) fn own_module_pool_entries(module: &mut Module, phase: &'static str) {
+    if !pool_checks_enabled() {
+        return;
+    }
     let decls = &module.decls;
     for f in module.bodies.iter_mut().flatten() {
         own_pool_entries(f, phase, decls);
@@ -2024,7 +2056,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
         }
         // No outlining, splitting or interprocedural rewrites across a
         // resumable frame. Other bodies still get the local pipelines.
-        inline::optimize_module_staged(module, level, after_inline, false, policy);
+        inline::optimize_module_staged_owned(module, level, after_inline, false, policy);
         drop_available_externally(module);
         return;
     }
@@ -2050,7 +2082,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
         }
     }
     let t0 = timing.then(Instant::now);
-    inline::optimize_module_staged(module, level, after_inline, false, policy);
+    inline::optimize_module_staged_owned(module, level, after_inline, false, policy);
     record("inline+pipelines", t0);
     own_module_pool_entries(module, "inline+pipelines");
     // Inlining is over: what the copies of other objects' functions could
@@ -2247,7 +2279,7 @@ pub fn optimize_module_early_with_policy(
 ) {
     debug_assert!(level != OptLevel::O0);
     own_module_input(module);
-    inline::optimize_module_staged(module, level, Some(after_inline), true, policy);
+    inline::optimize_module_staged_owned(module, level, Some(after_inline), true, policy);
     if options().time {
         print_timings();
     }

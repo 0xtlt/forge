@@ -30,9 +30,11 @@ use crate::util::*;
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let a = niche_eq_run(f) | niche_switch_run(f) | value_eq_run(f) | eq_run(f, cx);
     let b = neq_switch_run(f);
-    let c = uge_bound_run(f);
-    let d = nowrap_add_bound_run(f);
-    let e = ule_rel_run(f);
+    let not_size_or_cold = f.opt_size == OptSize::None && f.pgo_entry_count != Some(0);
+    let hot_o3 = cx.level == crate::OptLevel::O3 && not_size_or_cold;
+    let c = if hot_o3 { uge_bound_run(f) } else { false };
+    let d = if not_size_or_cold { nowrap_add_bound_run(f) } else { false };
+    let e = if hot_o3 { ule_rel_run(f) } else { false };
     ult_run(f) | product_run(f) | a | b | c | d | e
 }
 
@@ -850,7 +852,7 @@ fn ule_rel_run(f: &mut Function) -> bool {
                 }
             }
             for u in u_list {
-                if cands.len() < 128 {
+                if cands.len() < 64 {
                     cands.push((b, pi, pv, u));
                 }
             }
@@ -982,11 +984,14 @@ fn ule_rel_run(f: &mut Function) -> bool {
     };
 
     // Greatest-fixed-point pruning for inductive header bounds (Lean `UleRelProp.inductive_upper_bound`).
+    const MAX_GFP_ROUNDS: usize = 8;
+    let mut gfp_rounds = 0usize;
     let mut facts = loop {
         let cur_facts = propagate(&cands);
         if cands.is_empty() {
             break cur_facts;
         }
+        gfp_rounds += 1;
         let before = cands.len();
         cands.retain(|&(b, pi, _, u)| {
             for &p in cfg.preds(b) {
@@ -1018,6 +1023,12 @@ fn ule_rel_run(f: &mut Function) -> bool {
         });
         if cands.len() == before {
             break cur_facts;
+        }
+        if gfp_rounds >= MAX_GFP_ROUNDS {
+            // Sound fallback: drop unverified inductive candidates and compute
+            // acyclic / dominating facts in one final pass.
+            cands.clear();
+            break propagate(&cands);
         }
     };
 

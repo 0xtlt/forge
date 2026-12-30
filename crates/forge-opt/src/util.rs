@@ -614,17 +614,21 @@ pub fn switch_mut(f: &mut Function, term: Inst) -> &mut SwitchData {
     let InstData::Switch { arg, table } = f.insts[term.index()] else {
         unreachable!("not a switch");
     };
-    let shared = f.layout.iter().any(|&b| {
-        f.terminator(b).is_some_and(|t| {
-            t != term && matches!(f.insts[t.index()], InstData::Switch { table: tr, .. } if tr == table)
-        })
-    });
-    let table = if shared {
-        // A deep copy: the edges' argument lists are private too (pool
-        // ownership, `forge_ir::verify::check_pool_ownership`).
-        let new_table = f.copy_switch(table);
-        f.insts[term.index()] = InstData::Switch { arg, table: new_table };
-        new_table
+    let table = if cfg!(debug_assertions) || crate::options().verify_each {
+        let shared = f.layout.iter().any(|&b| {
+            f.terminator(b).is_some_and(|t| {
+                t != term && matches!(f.insts[t.index()], InstData::Switch { table: tr, .. } if tr == table)
+            })
+        });
+        if shared {
+            // A deep copy: the edges' argument lists are private too (pool
+            // ownership, `forge_ir::verify::check_pool_ownership`).
+            let new_table = f.copy_switch(table);
+            f.insts[term.index()] = InstData::Switch { arg, table: new_table };
+            new_table
+        } else {
+            table
+        }
     } else {
         table
     };

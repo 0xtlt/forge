@@ -179,7 +179,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // handed to `grow_one` keeps its buffer on the heap while any grow call
     // is reachable. Prove the grow branches dead first; the header is then
     // scalarized and the buffer below becomes a constant-size allocation.
-    if fold_dead_grow(f, cx) {
+    if f.opt_size == OptSize::None && f.pgo_entry_count != Some(0) && fold_dead_grow(f, cx) {
         changed = true;
         crate::run_passes(&["instcombine", "cfg_simplify", "dce", "sroa", "instcombine", "cse", "dce", "cfg_simplify"], f, cx);
     }
@@ -265,7 +265,12 @@ type GrowSlots = SmallVec<[StackSlot; GROW_MAX_SLOTS]>;
 /// [`fold_dead_grow`], analyzing only the candidate slots that `wanted`
 /// keeps (tests compare with keeping all of them).
 fn fold_dead_grow_of(f: &mut Function, cx: &PassCtx, wanted: fn(&Function, &[StackSlot]) -> GrowSlots) -> bool {
-    if f.slots.is_empty() || f.layout.len() > GROW_MAX_BLOCKS || f.layout.len() < 2 {
+    if f.opt_size != OptSize::None
+        || f.pgo_entry_count == Some(0)
+        || f.slots.is_empty()
+        || f.layout.len() > GROW_MAX_BLOCKS
+        || f.layout.len() < 2
+    {
         return false;
     }
     // Only functions that allocate: the payoff is the buffer. Candidate

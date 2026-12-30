@@ -878,7 +878,9 @@ fn decode_wire_func(
     }
     // A payload written before pool ownership may share lists or tables;
     // the copies draw on what is left of the reader's allocation budget.
-    body.try_unshare_pool_entries(r.allocation_left()).map_err(|_| invalid())?;
+    if cfg!(debug_assertions) || cfg!(test) {
+        body.try_unshare_pool_entries(r.allocation_left()).map_err(|_| invalid())?;
+    }
     Ok(body)
 }
 
