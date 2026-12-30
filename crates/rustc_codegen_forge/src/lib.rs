@@ -1773,12 +1773,58 @@ type PartitionFn = for<'tcx> fn(TyCtxt<'tcx>, ()) -> rustc_middle::mono::MonoIte
 /// rustc's `collect_and_partition_mono_items`.
 static DEFAULT_PARTITION: std::sync::OnceLock<PartitionFn> = std::sync::OnceLock::new();
 
+/// `'static` key identifying a `MonoItem<'tcx>` inside a collapsed partition so
+/// `driver::lower_ahead` can reconstruct the original per-CGU slices for
+/// parallel MIR -> Forge IR lowering without storing `'tcx` references.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MonoItemKey {
+    Fn(Symbol),
+    Static(rustc_hir::def_id::DefId),
+    GlobalAsm(rustc_hir::ItemId),
+}
+
+pub(crate) struct CollapsedCgu {
+    pub(crate) name: Symbol,
+    pub(crate) is_primary: bool,
+    pub(crate) size_estimate: usize,
+    pub(crate) items: Vec<(MonoItemKey, rustc_middle::mono::MonoItemData)>,
+}
+
+pub(crate) struct CollapsedPartition {
+    pub(crate) merged_name: Symbol,
+    pub(crate) cgus: Vec<CollapsedCgu>,
+}
+
+static COLLAPSED_PARTITION: std::sync::Mutex<Option<CollapsedPartition>> = std::sync::Mutex::new(None);
+
+pub(crate) fn mono_item_key<'tcx>(tcx: TyCtxt<'tcx>, item: rustc_middle::mono::MonoItem<'tcx>) -> MonoItemKey {
+    match item {
+        rustc_middle::mono::MonoItem::Fn(instance) => MonoItemKey::Fn(Symbol::intern(tcx.symbol_name(instance).name)),
+        rustc_middle::mono::MonoItem::Static(def_id) => MonoItemKey::Static(def_id),
+        rustc_middle::mono::MonoItem::GlobalAsm(item_id) => MonoItemKey::GlobalAsm(item_id),
+    }
+}
+
+pub(crate) fn take_collapsed_partition(merged_name: Symbol) -> Option<CollapsedPartition> {
+    let mut slot = COLLAPSED_PARTITION.lock().unwrap();
+    if slot.as_ref().is_some_and(|p| p.merged_name == merged_name) {
+        slot.take()
+    } else {
+        None
+    }
+}
+
 /// rustc's partitioning, except for a library that writes its module for
 /// the whole-program mode (see `lto`) while rustc will not link its CGUs
 /// into one (`-C linker-plugin-lto`, or `Lto::No` such as `-C opt-level=0`):
-/// its CGUs become one, so that the module holds the whole crate.
+/// its CGUs become one for rustc so the emitted object and sidecar hold the
+/// whole crate, while the original multi-CGU slices are preserved in
+/// `COLLAPSED_PARTITION` so `driver::lower_ahead` lowers them in parallel and
+/// merges the resulting Forge IR modules in memory.
 fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItemPartitions<'_> {
+    use rustc_hash::FxHashMap;
     use rustc_middle::mono::{CodegenUnit, MonoItemPartitions};
+    *COLLAPSED_PARTITION.lock().unwrap() = None;
     let parts = DEFAULT_PARTITION.get().expect("rustc's partitioning")(tcx, ());
     let sess = tcx.sess;
     if parts.codegen_units.len() <= 1
@@ -1802,6 +1848,54 @@ fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItem
     }
     one.compute_size_estimate();
     one.make_primary();
+    if driver::frontend_threads(tcx) > 1
+        && !env_flag("FORGE_NO_LOWER_AHEAD")
+        && !tcx.dep_graph.is_fully_enabled()
+        && !sess.opts.unstable_opts.no_codegen
+        && sess.opts.output_types.should_codegen()
+    {
+        let mut seen: FxHashMap<MonoItemKey, rustc_middle::mono::MonoItem<'_>> =
+            FxHashMap::with_capacity_and_hasher(one.items().len(), Default::default());
+        let mut unique = true;
+        for &item in one.items().keys() {
+            let key = mono_item_key(tcx, item);
+            if let Some(prev) = seen.insert(key, item)
+                && prev != item
+            {
+                unique = false;
+                break;
+            }
+        }
+        if unique {
+            let mut has_primary = false;
+            let mut cgus: Vec<CollapsedCgu> = parts
+                .codegen_units
+                .iter()
+                .map(|cgu| {
+                    let is_primary = cgu.is_primary();
+                    has_primary |= is_primary;
+                    let items = cgu
+                        .items_in_deterministic_order(tcx)
+                        .into_iter()
+                        .map(|(item, data)| (mono_item_key(tcx, item), data))
+                        .collect();
+                    CollapsedCgu {
+                        name: cgu.name(),
+                        is_primary,
+                        size_estimate: cgu.size_estimate(),
+                        items,
+                    }
+                })
+                .collect();
+            if !has_primary && let Some(first) = cgus.first_mut() {
+                first.is_primary = true;
+            }
+            *COLLAPSED_PARTITION.lock().unwrap() = Some(CollapsedPartition {
+                merged_name: one.name(),
+                cgus,
+            });
+        }
+    }
     MonoItemPartitions { codegen_units: tcx.arena.alloc_from_iter([one]), all_mono_items: parts.all_mono_items }
 }
 

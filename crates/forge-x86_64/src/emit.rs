@@ -135,6 +135,14 @@ struct ShortLoop {
 }
 
 /// Per-thread emission scratch.
+#[derive(Copy, Clone)]
+enum FrameItem {
+    Spill(usize, usize),
+    SlotGroup(usize),
+    Slot(usize),
+}
+
+/// Per-thread emission scratch.
 #[derive(Default)]
 pub struct EmitCtx {
     pub(crate) relocatable_jump_tables: bool,
@@ -218,6 +226,22 @@ pub struct EmitCtx {
     /// `FORGE_RELAX_VERIFY`: per branch ordinal, the branch is short (the
     /// function is emitted again that way and compared).
     short_br: Vec<bool>,
+    /// Reusable per-function buffers for `emit_once`, `emit_body`, and `layout_frame`.
+    emit_bound: Vec<u32>,
+    seen_loop: Vec<bool>,
+    frame_ucount: Vec<u32>,
+    frame_tied: Vec<bool>,
+    frame_slots: Vec<(u32, u32)>,
+    frame_scount: Vec<u32>,
+    frame_ir_size: Vec<u32>,
+    frame_ir_align: Vec<u32>,
+    frame_gcount: Vec<u32>,
+    frame_place: Vec<u8>,
+    frame_seq: Vec<usize>,
+    frame_tmp: Vec<usize>,
+    frame_group_off: Vec<u64>,
+    frame_spill_off: Vec<u64>,
+    frame_items: Vec<(u32, u32, u32, FrameItem)>,
     /// MSVC C++ EH ([`forge_codegen::wineh`]): the function is the parent
     /// of funclets, or one of them.
     pub eh: Option<EhFrame>,
@@ -308,9 +332,9 @@ struct Frame {
     /// Distance from rbp up to the saved rbp. Zero for a frame record.
     fp_bias: i32,
     /// Callee-saved registers in push order.
-    saved: Vec<PReg>,
+    saved: smallvec::SmallVec<[PReg; 8]>,
     /// Nonvolatile XMM registers and their offsets above the final rsp.
-    saved_xmm: Vec<(u8, u32)>,
+    saved_xmm: smallvec::SmallVec<[(u8, u32); 10]>,
     /// Bytes below the callee-saved area.
     locals: u64,
     realign: u32,
@@ -430,7 +454,7 @@ struct Emitter<'a> {
     frame: &'a Frame,
     slot_off: &'a [u64],
     /// Offsets of the labels bound so far (NONE otherwise).
-    bound: Vec<u32>,
+    bound: &'a mut [u32],
     scratch_busy: bool,
     /// The flags are dead at the gap whose edits are being emitted: a
     /// rematerialized zero may be an `xor` (2-3 bytes instead of 5-6).
@@ -867,6 +891,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     } else {
         (forge_codegen::DebugFrameBase::Cfa, Vec::new())
     };
+    ec.frame_spill_off = frame.spill_off;
     Ok(CompiledFunction {
         lines: std::mem::take(&mut ec.lines),
         code: std::mem::take(&mut ec.code),
@@ -1507,6 +1532,10 @@ fn emit_once(
     for e in &mut ec.decoder_entries {
         e.copied = false;
     }
+    let mut emit_bound = std::mem::take(&mut ec.emit_bound);
+    emit_bound.clear();
+    emit_bound.resize(total_labels, NONE);
+    let mut seen_loop = std::mem::take(&mut ec.seen_loop);
     let mut em = Emitter {
         seh_record: &mut ec.seh_record,
         prologue_end: &mut ec.prologue_end,
@@ -1537,7 +1566,7 @@ fn emit_once(
         asm_pads: &mut ec.asm_pads,
         frame,
         slot_off,
-        bound: vec![NONE; total_labels],
+        bound: &mut emit_bound,
         scratch_busy: false,
         go_refused: false,
         gap_flags_live: true,
@@ -1575,7 +1604,7 @@ fn emit_once(
         last_fuse_start: NONE,
         last_fuse_end: NONE,
     };
-    emit_body(
+    let body_res = emit_body(
         &mut em,
         lc,
         &ec.ra_out,
@@ -1587,11 +1616,18 @@ fn emit_once(
         &ec.dead_inst,
         &ec.last_reload,
         &ec.dispatch,
-    )?;
-    if em.go_refused || (frame.go && !em.pool.is_empty()) {
+        &mut seen_loop,
+    );
+    let go_refused = em.go_refused || (frame.go && !em.pool.is_empty());
+    let out = (em.num_insts, std::mem::take(&mut em.call_sites), em.br_ord);
+    drop(em);
+    ec.emit_bound = emit_bound;
+    ec.seen_loop = seen_loop;
+    body_res?;
+    if go_refused {
         return err("no register for a constant in gocc");
     }
-    Ok((em.num_insts, std::mem::take(&mut em.call_sites), em.br_ord))
+    Ok(out)
 }
 
 /// Threads branches and jump-table entries past unconditional `jmp`
@@ -4196,13 +4232,13 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         15
     };
     let used = if win64 && xscratch == 15 { used.with(xmm(15)) } else { used };
-    let mut saved: Vec<PReg> = saved_gprs(win64).iter().copied().filter(|&p| !go && used.contains(p)).collect();
+    let mut saved: smallvec::SmallVec<[PReg; 8]> = saved_gprs(win64).iter().copied().filter(|&p| !go && used.contains(p)).collect();
     let rbp_allocated = lc.allow_rbp && used.contains(crate::regs::RBP);
     if rbp_allocated {
         saved.push(crate::regs::RBP);
     }
     let mut outgoing = align_up(lc.outgoing_size, 16);
-    let mut saved_xmm = Vec::new();
+    let mut saved_xmm: smallvec::SmallVec<[(u8, u32); 10]> = smallvec::SmallVec::new();
     if win64 {
         for r in 6..16 {
             if used.contains(xmm(r)) {
@@ -4214,19 +4250,21 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     let nunits = ec.ra_out.num_spill_slots as usize;
     // Spill units: accesses, and whether unit s+k+1 goes with unit s+k
     // (contiguous 16-byte or 32-byte vector spill slot).
-    let mut ucount = vec![0u32; nunits];
-    let mut tied = vec![false; nunits];
+    ec.frame_ucount.clear();
+    ec.frame_ucount.resize(nunits, 0);
+    ec.frame_tied.clear();
+    ec.frame_tied.resize(nunits, false);
     let vec_units = env.vector_units as usize;
     for e in &ec.ra_out.edits {
         for l in [e.from, e.to] {
             if let Loc::Stack(s) = l {
                 let s = s as usize;
                 if s < nunits {
-                    ucount[s] += 1;
+                    ec.frame_ucount[s] += 1;
                     if e.class == RegClass::Vector {
                         for k in 0..vec_units.saturating_sub(1) {
                             if s + k + 1 < nunits {
-                                tied[s + k] = true;
+                                ec.frame_tied[s + k] = true;
                             }
                         }
                     }
@@ -4236,25 +4274,27 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     }
     // A funclet's IR slots are the parent's: none of them is in its frame.
     let funclet = matches!(ec.eh, Some(EhFrame::Funclet { .. }));
-    let mut slots: Vec<(u32, u32)> = f
-        .slots
-        .iter()
-        .map(|s| if funclet { (0, 1) } else { (s.size, s.align) })
-        .chain(lc.extra_slots.iter().copied())
-        .collect();
+    ec.frame_slots.clear();
+    ec.frame_slots.extend(
+        f.slots
+            .iter()
+            .map(|s| if funclet { (0, 1) } else { (s.size, s.align) })
+            .chain(lc.extra_slots.iter().copied()),
+    );
     if lc.win64 {
-        for (size, align) in &mut slots {
+        for (size, align) in &mut ec.frame_slots {
             if *align > 16 {
                 *size = size.checked_add(*align - 16).ok_or_else(|| CodegenError::Abi("stack slot too large".into()))?;
                 *align = 16;
             }
         }
     }
-    let mut scount = vec![0u32; slots.len()];
+    ec.frame_scount.clear();
+    ec.frame_scount.resize(ec.frame_slots.len(), 0);
     if !fast {
         for mi in &lc.insts {
             if let Some(sl) = slot_of(mi)
-                && let Some(c) = scount.get_mut(sl as usize)
+                && let Some(c) = ec.frame_scount.get_mut(sl as usize)
             {
                 *c += 1;
             }
@@ -4262,22 +4302,17 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     }
     // An over-aligned slot or outgoing argument realigns rsp (never on Win64:
     // its slots were capped to 16 bytes above, and `finish` rejects the rest).
-    let max_align = slots.iter().map(|s| s.1.max(1)).fold(lc.outgoing_align, u32::max);
+    let max_align = ec.frame_slots.iter().map(|s| s.1.max(1)).fold(lc.outgoing_align, u32::max);
     let realign = if max_align > 16 { max_align } else { 0 };
     // Items: (accesses, size, align, spill group start or slot / slot group).
-    enum It {
-        Spill(usize, usize),
-        SlotGroup(usize),
-        Slot(usize),
-    }
-    let mut items: Vec<(u32, u32, u32, It)> = Vec::new();
+    ec.frame_items.clear();
     let mut u = 0;
     while u < nunits {
         let start = u;
-        let mut c = ucount[u];
-        while tied[u] && u + 1 < nunits {
+        let mut c = ec.frame_ucount[u];
+        while ec.frame_tied[u] && u + 1 < nunits {
             u += 1;
-            c += ucount[u];
+            c += ec.frame_ucount[u];
         }
         u += 1;
         // Vector spill slots (16B, 32B or 64B) sit on 16-byte stack alignment,
@@ -4298,60 +4333,83 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         } else {
             8
         };
-        items.push((c, 8 * (u - start) as u32, align, It::Spill(start, u)));
+        ec.frame_items.push((c, 8 * (u - start) as u32, align, FrameItem::Spill(start, u)));
     }
     // The stack-protector canary is placed above everything else (below).
     let canary = lc.canary_slot.map(|c| c as usize);
     let nir = f.slots.len();
-    let ir_size: Vec<u32> = slots[..nir].iter().map(|s| s.0).collect();
-    let ir_align: Vec<u32> = slots[..nir].iter().map(|s| s.1.max(1)).collect();
-    // For functions with MSVC funclets, the parent uses the coloring computed
-    // on the pre-outlining IR (covering parent and all cleanup/catch pads),
-    // with any post-outlining slots (demoted values, catch/selector slots,
-    // i128 helpers, canary) kept in their own groups.
-    let coloring = match &ec.eh {
-        Some(EhFrame::Parent { slot_coloring }) => {
-            let mut coloring = slot_coloring.clone();
-            debug_assert!(coloring.group_of.len() <= nir);
-            for i in coloring.group_of.len()..nir {
-                coloring.group_of.push(coloring.groups.len() as u32);
-                coloring.groups.push((ir_size[i], ir_align[i]));
-            }
-            coloring
-        }
-        Some(EhFrame::Funclet { .. }) => forge_codegen::stack_slots::SlotColoring::identity(&ir_size, &ir_align),
+    // Skip CFG stack-slot lifetime coloring at -O0 when all local slots fit
+    // comfortably in 4 KiB; keep coloring for larger frames (and for MSVC EH
+    // funclets) to avoid blowing stack limits.
+    const FAST_SLOT_COLOR_BYTES: u64 = 4096;
+    let identity_slots = match &ec.eh {
+        Some(EhFrame::Funclet { .. }) => true,
+        Some(EhFrame::Parent { .. }) => false,
         None => {
-            // Skip CFG stack-slot lifetime coloring at -O0 when all local slots fit
-            // comfortably in 4 KiB; keep coloring for larger frames (and for MSVC EH
-            // funclets above) to avoid blowing stack limits.
-            const FAST_SLOT_COLOR_BYTES: u64 = 4096;
-            let total_slot_bytes: u64 = if fast { ir_size.iter().map(|&s| u64::from(s)).sum() } else { u64::MAX };
-            // The slots of a Go function may hold pointers Go's stack maps know
-            // the place of: each has its own.
-            if fast && total_slot_bytes <= FAST_SLOT_COLOR_BYTES || lc.go {
-                forge_codegen::stack_slots::SlotColoring::identity(&ir_size, &ir_align)
-            } else {
-                forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &ir_size, &ir_align)
-            }
+            lc.go
+                || (fast
+                    && ec.frame_slots[..nir].iter().map(|&(s, _)| u64::from(s)).sum::<u64>()
+                        <= FAST_SLOT_COLOR_BYTES)
         }
     };
-    let canary_group = canary.filter(|&c| c < nir).map(|c| coloring.group_of[c] as usize);
-    let mut gcount = vec![0u32; coloring.groups.len()];
-    for i in 0..nir {
-        if Some(i) != canary {
-            gcount[coloring.group_of[i] as usize] = gcount[coloring.group_of[i] as usize].saturating_add(scount[i]);
+    let coloring = if identity_slots {
+        for i in 0..ec.frame_slots.len() {
+            if Some(i) != canary {
+                let (size, align) = ec.frame_slots[i];
+                ec.frame_items.push((ec.frame_scount[i], size, align.max(1), FrameItem::Slot(i)));
+            }
         }
-    }
-    for (g, &(size, align)) in coloring.groups.iter().enumerate() {
-        if Some(g) != canary_group {
-            items.push((gcount[g], size, align.max(1), It::SlotGroup(g)));
+        None
+    } else {
+        ec.frame_ir_size.clear();
+        ec.frame_ir_size.extend(ec.frame_slots[..nir].iter().map(|s| s.0));
+        ec.frame_ir_align.clear();
+        ec.frame_ir_align.extend(ec.frame_slots[..nir].iter().map(|s| s.1.max(1)));
+        // For functions with MSVC funclets, the parent uses the coloring computed
+        // on the pre-outlining IR (covering parent and all cleanup/catch pads),
+        // with any post-outlining slots (demoted values, catch/selector slots,
+        // i128 helpers, canary) kept in their own groups.
+        let coloring = match &ec.eh {
+            Some(EhFrame::Parent { slot_coloring }) => {
+                let mut coloring = slot_coloring.clone();
+                debug_assert!(coloring.group_of.len() <= nir);
+                for i in coloring.group_of.len()..nir {
+                    coloring.group_of.push(coloring.groups.len() as u32);
+                    coloring.groups.push((ec.frame_ir_size[i], ec.frame_ir_align[i]));
+                }
+                coloring
+            }
+            _ => forge_codegen::stack_slots::color_stack_slots(
+                f,
+                decls,
+                lc.canary_slot,
+                &ec.frame_ir_size,
+                &ec.frame_ir_align,
+            ),
+        };
+        let canary_group = canary.filter(|&c| c < nir).map(|c| coloring.group_of[c] as usize);
+        ec.frame_gcount.clear();
+        ec.frame_gcount.resize(coloring.groups.len(), 0);
+        for i in 0..nir {
+            if Some(i) != canary {
+                let g = coloring.group_of[i] as usize;
+                ec.frame_gcount[g] = ec.frame_gcount[g].saturating_add(ec.frame_scount[i]);
+            }
         }
-    }
-    for (i, &(size, align)) in slots.iter().enumerate().skip(nir) {
-        if Some(i) != canary {
-            items.push((scount[i], size, align.max(1), It::Slot(i)));
+        for (g, &(size, align)) in coloring.groups.iter().enumerate() {
+            if Some(g) != canary_group {
+                ec.frame_items.push((ec.frame_gcount[g], size, align.max(1), FrameItem::SlotGroup(g)));
+            }
         }
-    }
+        for i in nir..ec.frame_slots.len() {
+            if Some(i) != canary {
+                let (size, align) = ec.frame_slots[i];
+                ec.frame_items.push((ec.frame_scount[i], size, align.max(1), FrameItem::Slot(i)));
+            }
+        }
+        Some(coloring)
+    };
+    let items = &ec.frame_items;
     let canary_bytes = if canary.is_some() { 8 } else { 0 };
     // A function the frame-pointer policy lets go without its frame record
     // (a leaf by default, any function under rustc's `may-omit`) needs none
@@ -4401,7 +4459,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     let aligned_locals = |size: u64, skew: u64| {
         if leaf { align_up_u64(size + skew, 16) - skew } else { align_up_u64(size, 16) + skew }
     };
-    let mut place = vec![1u8; items.len()];
+    ec.frame_place.clear();
+    ec.frame_place.resize(items.len(), 1);
+    let place = &mut ec.frame_place;
     // The frame size as estimated from the sizes (alignment gaps may make
     // it larger).
     let est = align_up_u64(items.iter().fold(outgoing as u64, |o, it| align_up_u64(o, it.2 as u64) + it.1 as u64), 8) + canary_bytes as u64;
@@ -4431,7 +4491,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             }
         };
         let top = if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 - canary_bytes as i64 } else { 0 };
-        fill(top, &mut place);
+        fill(top, place);
         // Bytes beyond [rbp + disp8]: one for an rsp SIB, three for
         // disp32 from rbp, four for disp32 from rsp.
         let cost = |place: &[u8], far: u64| -> u64 {
@@ -4445,9 +4505,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             let mut leaf_place = vec![1u8; items.len()];
             fill(0, &mut leaf_place);
             let exits = lc.insts.iter().filter(|mi| matches!(mi, MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. })).count();
-            rsp_only = rbp_allocated || cost(&leaf_place, 4) <= cost(&place, 3) + 4 + exits.max(1) as u64;
+            rsp_only = rbp_allocated || cost(&leaf_place, 4) <= cost(place, 3) + 4 + exits.max(1) as u64;
             if rsp_only {
-                place = leaf_place;
+                *place = leaf_place;
             }
         }
         // Only frames already using rbp in size-optimized builds. EVEX
@@ -4458,8 +4518,8 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             if bias > 0 {
                 let mut wider = vec![1u8; items.len()];
                 fill(top + i64::from(bias), &mut wider);
-                if cost(&wider, 3) + overhead < cost(&place, 3) {
-                    place = wider;
+                if cost(&wider, 3) + overhead < cost(place, 3) {
+                    *place = wider;
                     fp_bias = bias;
                 } else {
                     bias_candidate = (bias, overhead);
@@ -4467,53 +4527,73 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             }
         }
     }
-    let mut seq: Vec<usize> = Vec::with_capacity(items.len());
-    let mut bottom: Vec<usize> = (0..items.len()).filter(|&i| place[i] == 0).collect();
-    bottom.sort_by_key(|&i| std::cmp::Reverse(items[i].0));
-    seq.extend(bottom);
-    let mut middle: Vec<usize> = (0..items.len()).filter(|&i| place[i] == 1).collect();
-    if raw_sum.is_some_and(|t| t > X86_FRAME_MAX) {
-        // Place small slots and spills before multi-gigabyte slots so every
-        // slot's base offset stays within the 2 GiB rsp-relative window.
-        middle.sort_by_key(|&i| items[i].1);
+    ec.frame_seq.clear();
+    if fast || env_flag_frame_order() {
+        ec.frame_seq.extend(0..items.len());
+        if raw_sum.is_some_and(|t| t > X86_FRAME_MAX) {
+            ec.frame_seq.sort_by_key(|&i| items[i].1);
+        }
+    } else {
+        ec.frame_tmp.clear();
+        ec.frame_tmp.extend((0..items.len()).filter(|&i| ec.frame_place[i] == 0));
+        ec.frame_tmp.sort_by_key(|&i| std::cmp::Reverse(items[i].0));
+        ec.frame_seq.extend_from_slice(&ec.frame_tmp);
+
+        ec.frame_tmp.clear();
+        ec.frame_tmp.extend((0..items.len()).filter(|&i| ec.frame_place[i] == 1));
+        if raw_sum.is_some_and(|t| t > X86_FRAME_MAX) {
+            // Place small slots and spills before multi-gigabyte slots so every
+            // slot's base offset stays within the 2 GiB rsp-relative window.
+            ec.frame_tmp.sort_by_key(|&i| items[i].1);
+        }
+        ec.frame_seq.extend_from_slice(&ec.frame_tmp);
+
+        ec.frame_tmp.clear();
+        ec.frame_tmp.extend((0..items.len()).filter(|&i| ec.frame_place[i] == 2));
+        ec.frame_tmp.sort_by_key(|&i| items[i].0);
+        ec.frame_seq.extend_from_slice(&ec.frame_tmp);
     }
-    seq.extend(middle);
-    let mut top: Vec<usize> = (0..items.len()).filter(|&i| place[i] == 2).collect();
-    top.sort_by_key(|&i| items[i].0);
-    seq.extend(top);
-    let mut spill_off = vec![0u64; nunits];
+    let mut spill_off = std::mem::take(&mut ec.frame_spill_off);
+    spill_off.clear();
+    spill_off.resize(nunits, 0);
     ec.slot_off.clear();
-    ec.slot_off.resize(slots.len(), 0);
+    ec.slot_off.resize(ec.frame_slots.len(), 0);
     // Every rsp/rbp-relative access takes an i32 displacement: reject frames
     // past `frame_max` and (for multi-gigabyte non-Win64 frames) verify every
     // accessed offset stays within an i32 displacement from rsp or rbp.
-    let total = seq.iter().try_fold(outgoing as u64, |o, &i| {
-        let (_, size, align, _) = items[i];
+    let total = ec.frame_seq.iter().try_fold(outgoing as u64, |o, &i| {
+        let (_, size, align, _) = ec.frame_items[i];
         let end = align_up_u64(o, align as u64) + size as u64;
         (end <= frame_max).then_some(end)
     });
     if total.is_none_or(|t| t + 8 + 16 + 8 * saved.len() as u64 + u64::from(realign) > frame_max) {
+        ec.frame_spill_off = spill_off;
         return Err(too_big());
     }
     let mut off = outgoing as u64;
-    let mut group_off = vec![0u64; coloring.groups.len()];
-    for i in seq {
-        let (_, size, align, ref it) = items[i];
+    if let Some(ref coloring) = coloring {
+        ec.frame_group_off.clear();
+        ec.frame_group_off.resize(coloring.groups.len(), 0);
+    }
+    for &i in &ec.frame_seq {
+        let (_, size, align, it) = ec.frame_items[i];
         off = align_up_u64(off, align as u64);
-        match *it {
-            It::Spill(a, b) => {
+        match it {
+            FrameItem::Spill(a, b) => {
                 for (k, s) in (a..b).enumerate() {
                     spill_off[s] = off + 8 * k as u64;
                 }
             }
-            It::SlotGroup(g) => group_off[g] = off,
-            It::Slot(sl) => ec.slot_off[sl] = off,
+            FrameItem::SlotGroup(g) => ec.frame_group_off[g] = off,
+            FrameItem::Slot(sl) => ec.slot_off[sl] = off,
         }
         off += size as u64;
     }
-    for i in 0..nir {
-        if Some(i) != canary {
-            ec.slot_off[i] = group_off[coloring.group_of[i] as usize];
+    if let Some(ref coloring) = coloring {
+        for i in 0..nir {
+            if Some(i) != canary {
+                ec.slot_off[i] = ec.frame_group_off[coloring.group_of[i] as usize];
+            }
         }
     }
     if let Some(c) = canary {
@@ -4626,7 +4706,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
                 3
             }
         };
-        let mut gain: u64 = spill_off.iter().zip(&ucount).map(|(&off, &n)| saving(off as i64) * u64::from(n)).sum();
+        let mut gain: u64 = spill_off.iter().zip(&ec.frame_ucount).map(|(&off, &n)| saving(off as i64) * u64::from(n)).sum();
         for mi in &lc.insts {
             if let Some((slot, off)) = slot_access_of(mi) {
                 gain += saving(ec.slot_off[slot as usize] as i64 + i64::from(off));
@@ -5403,6 +5483,7 @@ fn emit_body(
     dead_inst: &[bool],
     last_reload: &[bool],
     dispatch: &[dispatch::BlockCopy],
+    seen_loop: &mut Vec<bool>,
 ) -> R<()> {
     let edits = &ra.edits;
     if live.is_empty() && !lc.emit_seq.is_empty() {
@@ -5490,7 +5571,8 @@ fn emit_body(
     }
 
     let post_live: &[usize] = shrink.map_or(live.as_slice(), |p| p.post_blocks.as_slice());
-    let mut seen_loop = vec![false; lc.loop_parent.len()];
+    seen_loop.clear();
+    seen_loop.resize(lc.loop_parent.len(), false);
     let mut prev_fallthrough_ir_block = NONE;
     let mut prev_shared_tail = false;
     for (pos, &li) in post_live.iter().enumerate() {
@@ -10049,8 +10131,8 @@ pub fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Featur
         needs_frame: false,
         fp: false,
         fp_bias: 0,
-        saved: Vec::new(),
-        saved_xmm: Vec::new(),
+        saved: smallvec::SmallVec::new(),
+        saved_xmm: smallvec::SmallVec::new(),
         locals: 0,
         realign: 0,
         spill_off: Vec::new(),
@@ -10062,6 +10144,7 @@ pub fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Featur
     let (mut code, mut fixups, mut relocs, mut pool, mut pool_fix) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut lines = Vec::new();
     let mut prologue_end = 0;
+    let mut bound = [NONE; 4];
     let mut em = Emitter {
         seh_record: &mut Vec::new(),
         prologue_end: &mut prologue_end,
@@ -10092,7 +10175,7 @@ pub fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Featur
         asm_pads: &mut Vec::new(),
         frame: &frame,
         slot_off: &[],
-        bound: vec![NONE; 4],
+        bound: &mut bound,
         scratch_busy: false,
         go_refused: false,
         gap_flags_live: true,
