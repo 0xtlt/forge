@@ -1,6 +1,5 @@
 //! End-to-end integration tests for `forge test` / `forge test --fast`
 //! content-addressed test verdict caching.
-#![cfg(unix)]
 
 use std::fs;
 use std::path::PathBuf;
@@ -104,8 +103,20 @@ const CUSTOM_HARNESS: &str = r#"
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--list") {
+        if let Ok(mode) = std::env::var("CHANGE_ON_LIST") {
+            std::fs::write("fixture", "changed during discovery").unwrap();
+            if mode == "list" {
+                if !args.iter().any(|a| a == "--ignored") {
+                    println!("one: test");
+                }
+                return;
+            }
+        }
         eprintln!("custom harness rejects --list");
         std::process::exit(2);
+    }
+    if args.iter().any(|a| a == "--exit-three") {
+        std::process::exit(3);
     }
     if let Ok(dir) = std::env::var("COUNTER_DIR") {
         let path = std::path::Path::new(&dir).join("custom.count");
@@ -121,13 +132,14 @@ fn main() {
 "#;
 
 struct Project {
+    base: PathBuf,
     root: PathBuf,
     counter_dir: PathBuf,
 }
 
 impl Drop for Project {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.base);
     }
 }
 
@@ -143,10 +155,12 @@ impl Project {
         let dir = std::env::temp_dir().join(format!("forge-verdict-cache-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let root = dir.canonicalize().unwrap();
-        let counter_dir = root.join("counters");
+        // Keep instrumentation and the store outside the package under test.
+        let base = dir.canonicalize().unwrap();
+        let root = base.join("pkg");
+        let counter_dir = base.join("counters");
         fs::create_dir_all(&counter_dir).unwrap();
-        let proj = Self { root, counter_dir };
+        let proj = Self { base, root, counter_dir };
         proj.write(
             "Cargo.toml",
             &format!(
@@ -166,7 +180,7 @@ impl Project {
     }
 
     fn store_dir(&self) -> PathBuf {
-        self.root.join("home/store")
+        self.base.join("home/store")
     }
 
     fn verdicts_dir(&self) -> PathBuf {
@@ -178,6 +192,12 @@ impl Project {
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0)
+    }
+
+    fn cached_test(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
+        let mut settings = vec![("FORGE_EXPERIMENTAL_TEST_CACHE", "1")];
+        settings.extend_from_slice(env);
+        self.forge_test(args, &settings)
     }
 
     fn forge_test(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
@@ -202,7 +222,7 @@ impl Project {
             "FORGE_CARGO",
             std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into()),
         )
-        .env("FORGE_HOME", self.root.join("home"))
+        .env("FORGE_HOME", self.base.join("home"))
         .env("FORGE_NATIVE_CACHE", "0")
         .env("CARGO_NET_OFFLINE", "true")
         .env("NO_COLOR", "1")
@@ -276,8 +296,11 @@ fn fast_mode_caches_passes_replays_output_and_invalidates_soundly() {
         "\n[[test]]\nname = \"custom\"\nharness = false\n",
     );
     proj.write("tests/custom.rs", CUSTOM_HARNESS);
+    // Keep the profile's executable set stable when switching targets below.
+    let built = proj.forge_test(&["--no-run", "--test", "custom"], &[]);
+    assert_eq!(built.code, Some(0), "{}", built.stderr);
 
-    // Default (without `--cache-tests` / `FORGE_TEST_CACHE=1`): executes every time.
+    // Without an explicit opt-in, tests run every time.
     let r = proj.forge_test(&["--fast", "--lib", "unit_pass"], &[]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert_eq!(proj.count("unit_pass"), 1);
@@ -285,11 +308,8 @@ fn fast_mode_caches_passes_replays_output_and_invalidates_soundly() {
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert_eq!(proj.count("unit_pass"), 2, "default mode must not cache");
 
-    // Run 1 with `--cache-tests` (cold miss): executes and writes verdict.
-    let r1 = proj.forge_test(
-        &["--fast", "--cache-tests", "--lib", "--junit", "target/junit-cold.xml"],
-        &[],
-    );
+    // The first opt-in run executes and writes verdicts.
+    let r1 = proj.cached_test(&["--fast", "--lib", "--junit", "target/junit-cold.xml"], &[]);
     assert_eq!(r1.code, Some(0), "{}", r1.stderr);
     assert_eq!(proj.count("unit_pass"), 3);
     assert_eq!(proj.count("unit_other"), 1);
@@ -297,11 +317,8 @@ fn fast_mode_caches_passes_replays_output_and_invalidates_soundly() {
     assert!(!r1.stderr.contains("CACHED ["), "{}", r1.stderr);
     assert_eq!(r1.summary(), "2 tests run: 2 passed, 3 skipped", "{}", r1.stderr);
 
-    // Run 2 with `FORGE_TEST_CACHE=1` (warm hit): MUST NOT execute binary!
-    let r2 = proj.forge_test(
-        &["--fast", "--lib", "--junit", "target/junit-warm.xml"],
-        &[("FORGE_TEST_CACHE", "1")],
-    );
+    // A hit must avoid executing the binary.
+    let r2 = proj.cached_test(&["--fast", "--lib", "--junit", "target/junit-warm.xml"], &[]);
     assert_eq!(r2.code, Some(0), "{}", r2.stderr);
     assert_eq!(proj.count("unit_pass"), 3, "cached hit must not re-run unit_pass");
     assert_eq!(proj.count("unit_other"), 1, "cached hit must not re-run unit_other");
@@ -322,13 +339,13 @@ fn fast_mode_caches_passes_replays_output_and_invalidates_soundly() {
     assert!(!junit_warm.contains("CACHED"), "JUnit XML must not be polluted: {junit_warm}");
 
     // Changing `--no-capture` invalidates the key, re-runs, and next `--no-capture` hit replays exact stdout+stderr.
-    let nc1 = proj.forge_test(&["--fast", "--cache-tests", "--lib", "--no-capture", "unit_pass"], &[]);
+    let nc1 = proj.cached_test(&["--fast", "--lib", "--no-capture", "unit_pass"], &[]);
     assert_eq!(nc1.code, Some(0), "{}", nc1.stderr);
     assert_eq!(proj.count("unit_pass"), 4, "--no-capture must miss merged-capture entry");
     assert!(nc1.stdout.contains("unit stdout val=42 mode=default"), "{}", nc1.stdout);
     assert!(nc1.stderr.contains("unit stderr val=42 mode=default"), "{}", nc1.stderr);
 
-    let nc2 = proj.forge_test(&["--fast", "--cache-tests", "--lib", "--no-capture", "unit_pass"], &[]);
+    let nc2 = proj.cached_test(&["--fast", "--lib", "--no-capture", "unit_pass"], &[]);
     assert_eq!(nc2.code, Some(0), "{}", nc2.stderr);
     assert_eq!(proj.count("unit_pass"), 4, "second --no-capture run must hit cache");
     assert!(nc2.stderr.contains("CACHED ["), "{}", nc2.stderr);
@@ -336,8 +353,8 @@ fn fast_mode_caches_passes_replays_output_and_invalidates_soundly() {
     assert!(nc2.stderr.contains("unit stderr val=42 mode=default"), "replayed stderr: {}", nc2.stderr);
 
     // Changing an environment variable invalidates the key and re-runs.
-    let env_run = proj.forge_test(
-        &["--fast", "--cache-tests", "--lib", "--no-capture", "unit_pass"],
+    let env_run = proj.cached_test(
+        &["--fast", "--lib", "--no-capture", "unit_pass"],
         &[("TEST_MODE", "custom_env")],
     );
     assert_eq!(env_run.code, Some(0), "{}", env_run.stderr);
@@ -345,13 +362,13 @@ fn fast_mode_caches_passes_replays_output_and_invalidates_soundly() {
     assert!(env_run.stdout.contains("mode=custom_env"), "{}", env_run.stdout);
 
     // Whole-binary custom harness (`harness = false`): caches pass & invalidates on arg change.
-    let ch1 = proj.forge_test(&["--fast", "--cache-tests", "--test", "custom", "--no-capture"], &[]);
+    let ch1 = proj.cached_test(&["--fast", "--test", "custom", "--no-capture"], &[]);
     assert_eq!(ch1.code, Some(0), "{}", ch1.stderr);
     assert_eq!(proj.count("custom"), 1);
     assert!(ch1.stdout.contains("custom-ok args=[]"), "{}", ch1.stdout);
     assert!(ch1.stderr.contains("custom-stderr args=[]"), "{}", ch1.stderr);
 
-    let ch2 = proj.forge_test(&["--fast", "--cache-tests", "--test", "custom", "--no-capture"], &[]);
+    let ch2 = proj.cached_test(&["--fast", "--test", "custom", "--no-capture"], &[]);
     assert_eq!(ch2.code, Some(0), "{}", ch2.stderr);
     assert_eq!(proj.count("custom"), 1, "custom harness cache hit must not spawn binary");
     assert!(ch2.stderr.contains("CACHED ["), "{}", ch2.stderr);
@@ -359,32 +376,34 @@ fn fast_mode_caches_passes_replays_output_and_invalidates_soundly() {
     assert!(ch2.stderr.contains("custom-stderr args=[]"), "{}", ch2.stderr);
 
     // Changing CLI filter/arg for custom harness invalidates key.
-    let ch3 = proj.forge_test(&["--fast", "--cache-tests", "--test", "custom", "--no-capture", "--", "--flag"], &[]);
+    let ch3 = proj.cached_test(&["--fast", "--test", "custom", "--no-capture", "--", "--flag"], &[]);
     assert_eq!(ch3.code, Some(0), "{}", ch3.stderr);
     assert_eq!(proj.count("custom"), 2, "custom harness arg change must invalidate cache");
     assert!(ch3.stdout.contains("custom-ok args=[\"--flag\"]"), "{}", ch3.stdout);
 
-    // `--no-cache` and `FORGE_TEST_CACHE=0` bypass cache completely.
-    let bypass_flag = proj.forge_test(
-        &["--fast", "--no-cache", "--lib", "unit_pass"],
-        &[("FORGE_TEST_CACHE", "1")],
-    );
+    let failed = proj.cached_test(&["--test", "custom", "--", "--exit-three"], &[]);
+    assert_eq!(failed.code, Some(3), "{}", failed.stderr);
+    let all = proj.cached_test(&["--no-fail-fast", "--test", "custom", "--", "--exit-three"], &[]);
+    assert_eq!(all.code, Some(101), "{}", all.stderr);
+
+    // Disabling the store takes precedence over the opt-in.
+    let bypass_flag = proj.cached_test(&["--fast", "--no-store", "--lib", "unit_pass"], &[]);
     assert_eq!(bypass_flag.code, Some(0), "{}", bypass_flag.stderr);
-    assert_eq!(proj.count("unit_pass"), 6, "--no-cache must bypass cache");
+    assert_eq!(proj.count("unit_pass"), 6, "--no-store must bypass cache");
     assert!(!bypass_flag.stderr.contains("CACHED ["), "{}", bypass_flag.stderr);
 
     let bypass_env = proj.forge_test(
-        &["--fast", "--cache-tests", "--lib", "unit_pass"],
-        &[("FORGE_TEST_CACHE", "0")],
+        &["--fast", "--lib", "unit_pass"],
+        &[("FORGE_EXPERIMENTAL_TEST_CACHE", "0")],
     );
     assert_eq!(bypass_env.code, Some(0), "{}", bypass_env.stderr);
-    assert_eq!(proj.count("unit_pass"), 7, "FORGE_TEST_CACHE=0 must bypass cache");
+    assert_eq!(proj.count("unit_pass"), 7, "FORGE_EXPERIMENTAL_TEST_CACHE=0 must bypass cache");
     assert!(!bypass_env.stderr.contains("CACHED ["), "{}", bypass_env.stderr);
 
-    // `FORGE_TEST_CACHE_SKIP` skips only matching tests.
-    let skip_run = proj.forge_test(
-        &["--fast", "--cache-tests", "--lib"],
-        &[("FORGE_TEST_CACHE_SKIP", "unit_pass")],
+    // Exclusions force only matching tests to execute.
+    let skip_run = proj.cached_test(
+        &["--fast", "--lib"],
+        &[("FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE", "unit_pass")],
     );
     assert_eq!(skip_run.code, Some(0), "{}", skip_run.stderr);
     assert_eq!(proj.count("unit_pass"), 8, "skipped test must execute");
@@ -393,43 +412,53 @@ fn fast_mode_caches_passes_replays_output_and_invalidates_soundly() {
 
     // Recompiling after editing source code invalidates the binary hash and re-runs.
     proj.write("src/lib.rs", &LIB.replace("println!(\"other stdout\")", "println!(\"other stdout v2\")"));
-    let edited = proj.forge_test(&["--fast", "--cache-tests", "--lib"], &[]);
+    let edited = proj.cached_test(&["--fast", "--lib"], &[]);
     assert_eq!(edited.code, Some(0), "{}", edited.stderr);
     assert_eq!(proj.count("unit_pass"), 9, "recompiled binary must miss cache");
     assert_eq!(proj.count("unit_other"), 2, "recompiled binary must miss cache");
     assert!(!edited.stderr.contains("CACHED ["), "{}", edited.stderr);
+
+    // Neither form of discovery may publish a result for the old inputs.
+    for mode in ["list", "custom"] {
+        proj.write("fixture", "before");
+        let before = proj.total_verdict_dir_bytes();
+        let run = proj.cached_test(&["--fast", "--test", "custom"], &[("CHANGE_ON_LIST", mode)]);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(fs::read_to_string(proj.root.join("fixture")).unwrap(), "changed during discovery");
+        assert_eq!(proj.total_verdict_dir_bytes(), before, "{}", run.stderr);
+    }
 }
 
 #[test]
 fn plain_forge_test_caches_whole_binaries_and_tracks_cargo_bin_exe() {
     let proj = Project::new("plain-and-bin", "");
 
-    // Run 1 (plain `forge test --cache-tests --test it_bin`): executes binary.
-    let r1 = proj.forge_test(&["--cache-tests", "--test", "it_bin"], &[]);
+    // The first plain invocation executes the whole binary.
+    let r1 = proj.cached_test(&["--test", "it_bin"], &[]);
     assert_eq!(r1.code, Some(0), "stdout: {}\nstderr: {}", r1.stdout, r1.stderr);
     assert_eq!(proj.count("it_bin"), 1);
     assert!(r1.stdout.contains("test invokes_pkg_bin ... ok"), "{}", r1.stdout);
 
     // Run 2 (warm hit): does NOT spawn binary; replays exact stdout & shows Cached on stderr.
-    let r2 = proj.forge_test(&["--cache-tests", "--test", "it_bin"], &[]);
+    let r2 = proj.cached_test(&["--test", "it_bin"], &[]);
     assert_eq!(r2.code, Some(0), "stdout: {}\nstderr: {}", r2.stdout, r2.stderr);
     assert_eq!(proj.count("it_bin"), 1, "plain forge test hit must not execute binary");
     assert_eq!(r2.stdout, r1.stdout, "exact stdout must be replayed");
     assert!(r2.stderr.contains("Cached demo::it_bin"), "{}", r2.stderr);
 
     // Changing CLI filter invalidates key in plain mode.
-    let r_filt = proj.forge_test(&["--cache-tests", "--test", "it_bin", "invokes_pkg_bin"], &[]);
+    let r_filt = proj.cached_test(&["--test", "it_bin", "invokes_pkg_bin"], &[]);
     assert_eq!(r_filt.code, Some(0), "{}", r_filt.stderr);
     assert_eq!(proj.count("it_bin"), 2, "filter change must miss cache");
 
     // Changing `--nocapture` invalidates key and replays exact stdout + stderr on hit.
-    let r_nc1 = proj.forge_test(&["--cache-tests", "--test", "it_bin", "--", "--nocapture"], &[]);
+    let r_nc1 = proj.cached_test(&["--test", "it_bin", "--", "--nocapture"], &[]);
     assert_eq!(r_nc1.code, Some(0), "{}", r_nc1.stderr);
     assert_eq!(proj.count("it_bin"), 3);
     assert!(r_nc1.stdout.contains("bin said: app-bin v1"), "{}", r_nc1.stdout);
     assert!(r_nc1.stderr.contains("bin stderr marker"), "{}", r_nc1.stderr);
 
-    let r_nc2 = proj.forge_test(&["--cache-tests", "--test", "it_bin", "--", "--nocapture"], &[]);
+    let r_nc2 = proj.cached_test(&["--test", "it_bin", "--", "--nocapture"], &[]);
     assert_eq!(r_nc2.code, Some(0), "{}", r_nc2.stderr);
     assert_eq!(proj.count("it_bin"), 3, "second --nocapture plain run must hit");
     assert_eq!(r_nc2.stdout, r_nc1.stdout);
@@ -437,10 +466,10 @@ fn plain_forge_test_caches_whole_binaries_and_tracks_cargo_bin_exe() {
     assert!(r_nc2.stderr.contains("Cached demo::it_bin"), "{}", r_nc2.stderr);
 
     // `--format terse` stdout is never polluted by cache status lines.
-    let fmt1 = proj.forge_test(&["--cache-tests", "--test", "it_bin", "--", "--format", "terse"], &[]);
+    let fmt1 = proj.cached_test(&["--test", "it_bin", "--", "--format", "terse"], &[]);
     assert_eq!(fmt1.code, Some(0), "{}", fmt1.stderr);
     assert_eq!(proj.count("it_bin"), 4);
-    let fmt2 = proj.forge_test(&["--cache-tests", "--test", "it_bin", "--", "--format", "terse"], &[]);
+    let fmt2 = proj.cached_test(&["--test", "it_bin", "--", "--format", "terse"], &[]);
     assert_eq!(fmt2.code, Some(0), "{}", fmt2.stderr);
     assert_eq!(proj.count("it_bin"), 4);
     assert_eq!(fmt2.stdout, fmt1.stdout);
@@ -449,49 +478,52 @@ fn plain_forge_test_caches_whole_binaries_and_tracks_cargo_bin_exe() {
     // Modifying ONLY `src/main.rs` (`CARGO_BIN_EXE_demo`) invalidates the integration test key
     // even though `tests/it_bin.rs` itself was untouched!
     proj.write("src/main.rs", "fn main() {\n    println!(\"app-bin v2\");\n}\n");
-    let after_bin_edit = proj.forge_test(&["--cache-tests", "--test", "it_bin", "--", "--nocapture"], &[]);
+    let after_bin_edit = proj.cached_test(&["--test", "it_bin", "--", "--nocapture"], &[]);
     assert_eq!(after_bin_edit.code, Some(0), "{}", after_bin_edit.stderr);
     assert_eq!(proj.count("it_bin"), 5, "CARGO_BIN_EXE_demo change must invalidate cache");
     assert!(after_bin_edit.stdout.contains("bin said: app-bin v2"), "{}", after_bin_edit.stdout);
 
-    // Bypass in plain mode via `--no-cache` and `FORGE_TEST_CACHE=0`.
-    let nc_bypass = proj.forge_test(&["--no-cache", "--test", "it_bin"], &[("FORGE_TEST_CACHE", "1")]);
-    assert_eq!(nc_bypass.code, Some(0), "{}", nc_bypass.stderr);
-    assert_eq!(proj.count("it_bin"), 6);
-    assert!(!nc_bypass.stderr.contains("Cached demo::it_bin"), "{}", nc_bypass.stderr);
-
-    let env_bypass = proj.forge_test(&["--cache-tests", "--test", "it_bin"], &[("FORGE_TEST_CACHE", "0")]);
-    assert_eq!(env_bypass.code, Some(0), "{}", env_bypass.stderr);
-    assert_eq!(proj.count("it_bin"), 7);
-    assert!(!env_bypass.stderr.contains("Cached demo::it_bin"), "{}", env_bypass.stderr);
+    // Exercise every bypass against the same warm entry.
+    let args = ["--test", "it_bin", "--", "--nocapture"];
+    let warm = proj.cached_test(&args, &[]);
+    assert!(warm.stderr.contains("Cached demo::it_bin"), "{}", warm.stderr);
+    let excluded = proj.cached_test(&args, &[("FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE", "demo::it_*")]);
+    let disabled = proj.forge_test(&args, &[("FORGE_EXPERIMENTAL_TEST_CACHE", "0")]);
+    let default = proj.forge_test(&args, &[]);
+    let no_store = proj.cached_test(&["--no-store", "--test", "it_bin", "--", "--nocapture"], &[]);
+    for run in [excluded, disabled, default, no_store] {
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert!(!run.stderr.contains("Cached demo::it_bin"), "{}", run.stderr);
+    }
+    assert_eq!(proj.count("it_bin"), 9);
 }
 
 #[test]
-fn failures_flaky_passes_custom_runners_and_corruption_fail_closed() {
+fn failures_flaky_passes_and_corruption_fail_closed() {
     let proj = Project::new("soundness", "");
 
     // 1. Failing tests are NEVER cached.
-    let f1 = proj.forge_test(&["--fast", "--cache-tests", "--lib", "--ignored", "unit_fail"], &[]);
+    let f1 = proj.cached_test(&["--fast", "--lib", "--ignored", "unit_fail"], &[]);
     assert_eq!(f1.code, Some(100), "{}", f1.stderr);
     assert_eq!(proj.count("unit_fail"), 1);
-    let f2 = proj.forge_test(&["--fast", "--cache-tests", "--lib", "--ignored", "unit_fail"], &[]);
+    let f2 = proj.cached_test(&["--fast", "--lib", "--ignored", "unit_fail"], &[]);
     assert_eq!(f2.code, Some(100), "{}", f2.stderr);
     assert_eq!(proj.count("unit_fail"), 2, "failing test must never be cached");
     assert!(!f2.stderr.contains("CACHED ["), "{}", f2.stderr);
 
     // Plain mode also never caches failing tests.
-    let pf1 = proj.forge_test(&["--cache-tests", "--lib", "unit_fail", "--", "--ignored"], &[]);
+    let pf1 = proj.cached_test(&["--lib", "unit_fail", "--", "--ignored"], &[]);
     assert_eq!(pf1.code, Some(101), "{}", pf1.stderr);
     assert_eq!(proj.count("unit_fail"), 3);
-    let pf2 = proj.forge_test(&["--cache-tests", "--lib", "unit_fail", "--", "--ignored"], &[]);
+    let pf2 = proj.cached_test(&["--lib", "unit_fail", "--", "--ignored"], &[]);
     assert_eq!(pf2.code, Some(101), "{}", pf2.stderr);
     assert_eq!(proj.count("unit_fail"), 4, "plain mode must never cache failures");
 
     // 2. Flaky test (fails attempt 1, passes retry 2) is NEVER cached.
-    let marker = proj.root.join("flaky.marker");
+    let marker = proj.base.join("flaky.marker");
     let marker_str = marker.to_str().unwrap();
-    let fl1 = proj.forge_test(
-        &["--fast", "--cache-tests", "--lib", "--ignored", "unit_flaky", "--retries", "2"],
+    let fl1 = proj.cached_test(
+        &["--fast", "--lib", "--ignored", "unit_flaky", "--retries", "2"],
         &[("FLAKY_MARKER", marker_str)],
     );
     assert_eq!(fl1.code, Some(0), "{}", fl1.stderr);
@@ -500,8 +532,8 @@ fn failures_flaky_passes_custom_runners_and_corruption_fail_closed() {
 
     // Remove marker so next run proves it re-executes rather than hitting cache.
     fs::remove_file(&marker).unwrap();
-    let fl2 = proj.forge_test(
-        &["--fast", "--cache-tests", "--lib", "--ignored", "unit_flaky", "--retries", "2"],
+    let fl2 = proj.cached_test(
+        &["--fast", "--lib", "--ignored", "unit_flaky", "--retries", "2"],
         &[("FLAKY_MARKER", marker_str)],
     );
     assert_eq!(fl2.code, Some(0), "{}", fl2.stderr);
@@ -509,7 +541,7 @@ fn failures_flaky_passes_custom_runners_and_corruption_fail_closed() {
     assert!(!fl2.stderr.contains("CACHED ["), "{}", fl2.stderr);
 
     // 3. Corrupted / wrong-version verdict records fail closed cleanly without panicking.
-    let warm = proj.forge_test(&["--fast", "--cache-tests", "--lib", "unit_pass"], &[]);
+    let warm = proj.cached_test(&["--fast", "--lib", "unit_pass"], &[]);
     assert_eq!(warm.code, Some(0), "{}", warm.stderr);
     assert_eq!(proj.count("unit_pass"), 1);
     let verdicts = proj.verdict_files();
@@ -519,7 +551,7 @@ fn failures_flaky_passes_custom_runners_and_corruption_fail_closed() {
     for v in &verdicts {
         fs::write(v, b"not-a-valid-verdict-record").unwrap();
     }
-    let after_corrupt = proj.forge_test(&["--fast", "--cache-tests", "--lib", "unit_pass"], &[]);
+    let after_corrupt = proj.cached_test(&["--fast", "--lib", "unit_pass"], &[]);
     assert_eq!(after_corrupt.code, Some(0), "{}", after_corrupt.stderr);
     assert_eq!(proj.count("unit_pass"), 2, "corrupt record must fail closed and re-run");
     assert!(!after_corrupt.stderr.contains("CACHED ["), "{}", after_corrupt.stderr);
@@ -530,29 +562,33 @@ fn failures_flaky_passes_custom_runners_and_corruption_fail_closed() {
         bytes[8..12].copy_from_slice(&99u32.to_le_bytes());
         fs::write(&v, bytes).unwrap();
     }
-    let after_ver = proj.forge_test(&["--fast", "--cache-tests", "--lib", "unit_pass"], &[]);
+    let after_ver = proj.cached_test(&["--fast", "--lib", "unit_pass"], &[]);
     assert_eq!(after_ver.code, Some(0), "{}", after_ver.stderr);
     assert_eq!(proj.count("unit_pass"), 3, "wrong version must fail closed and re-run");
 
     // Subsequent run recovers cleanly to a cache hit.
-    let recovered = proj.forge_test(&["--fast", "--cache-tests", "--lib", "unit_pass"], &[]);
+    let recovered = proj.cached_test(&["--fast", "--lib", "unit_pass"], &[]);
     assert_eq!(recovered.code, Some(0), "{}", recovered.stderr);
     assert_eq!(proj.count("unit_pass"), 3);
     assert!(recovered.stderr.contains("CACHED ["), "{}", recovered.stderr);
+}
 
-    // 4. Custom target runner fails closed (never cached).
+#[cfg(unix)]
+#[test]
+fn custom_target_runner_is_never_cached() {
+    let proj = Project::new("custom-runner", "");
     proj.write("runner.sh", "#!/bin/sh\nexec \"$@\"\n");
     let runner_path = proj.root.join("runner.sh");
     proj.write(
         ".cargo/config.toml",
         &format!("[target.'cfg(unix)']\nrunner = [\"sh\", \"{}\"]\n", runner_path.display()),
     );
-    let cr1 = proj.forge_test(&["--fast", "--cache-tests", "--lib", "unit_pass"], &[]);
+    let cr1 = proj.cached_test(&["--fast", "--lib", "unit_pass"], &[]);
     assert_eq!(cr1.code, Some(0), "{}", cr1.stderr);
-    assert_eq!(proj.count("unit_pass"), 4);
-    let cr2 = proj.forge_test(&["--fast", "--cache-tests", "--lib", "unit_pass"], &[]);
+    assert_eq!(proj.count("unit_pass"), 1);
+    let cr2 = proj.cached_test(&["--fast", "--lib", "unit_pass"], &[]);
     assert_eq!(cr2.code, Some(0), "{}", cr2.stderr);
-    assert_eq!(proj.count("unit_pass"), 5, "custom runner must fail closed");
+    assert_eq!(proj.count("unit_pass"), 2, "custom runner must fail closed");
     assert!(!cr2.stderr.contains("CACHED ["), "{}", cr2.stderr);
 }
 
@@ -575,7 +611,7 @@ mod tests {
     // Populate several distinct verdict entries with distinct salts.
     for i in 0..4 {
         let salt = format!("s{i}");
-        let r = proj.forge_test(&["--fast", "--cache-tests", "--lib"], &[("SALT", &salt)]);
+        let r = proj.cached_test(&["--fast", "--lib"], &[("SALT", &salt)]);
         assert_eq!(r.code, Some(0), "{}", r.stderr);
     }
     let before_files = proj.verdict_files();
@@ -595,12 +631,12 @@ mod tests {
     }
     let oldest_path = before_files[0].clone();
 
-    // Run one more cached test with a tight FORGE_TEST_CACHE_MAX_BYTES cap (~half of current size).
+    // Run one more cached test with a tight FORGE_EXPERIMENTAL_TEST_CACHE_MAX_BYTES cap (~half of current size).
     let cap = (before_bytes / 2).max(500);
     let cap_str = cap.to_string();
-    let bounded = proj.forge_test(
-        &["--fast", "--cache-tests", "--lib", "t_alpha"],
-        &[("SALT", "final"), ("FORGE_TEST_CACHE_MAX_BYTES", &cap_str)],
+    let bounded = proj.cached_test(
+        &["--fast", "--lib", "t_alpha"],
+        &[("SALT", "final"), ("FORGE_EXPERIMENTAL_TEST_CACHE_MAX_BYTES", &cap_str)],
     );
     assert_eq!(bounded.code, Some(0), "{}", bounded.stderr);
     let after_bytes = proj.total_verdict_dir_bytes();
@@ -614,7 +650,7 @@ mod tests {
     let gc = Command::new(env!("CARGO_BIN_EXE_forge"))
         .args(["store", "gc", "--all"])
         .current_dir(&proj.root)
-        .env("FORGE_HOME", proj.root.join("home"))
+        .env("FORGE_HOME", proj.base.join("home"))
         .env_remove("FORGE_STORE")
         .output()
         .unwrap();
@@ -645,11 +681,11 @@ mod tests {
     let build = proj.forge_test(&["--no-run", "--lib"], &[]);
     assert_eq!(build.code, Some(0), "{}", build.stderr);
 
-    let cold = proj.forge_test(&["--fast", "--cache-tests", "-j1", "--lib"], &[]);
+    let cold = proj.cached_test(&["--fast", "-j1", "--lib"], &[]);
     assert_eq!(cold.code, Some(0), "{}", cold.stderr);
     assert!(cold.elapsed >= Duration::from_millis(450), "cold={:?}", cold.elapsed);
 
-    let warm = proj.forge_test(&["--fast", "--cache-tests", "-j1", "--lib"], &[]);
+    let warm = proj.cached_test(&["--fast", "-j1", "--lib"], &[]);
     assert_eq!(warm.code, Some(0), "{}", warm.stderr);
     assert_eq!(warm.summary(), "2 tests run: 2 passed (2 cached)", "{}", warm.stderr);
     assert!(
@@ -663,8 +699,7 @@ mod tests {
 #[test]
 fn local_shared_library_modification_invalidates_verdict_cache() {
     let proj = Project::new("dylib-invalidation", "build = \"build.rs\"\n");
-    let lib_ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
-    let lib_name = format!("liblocaldep.{lib_ext}");
+    let lib_name = format!("{}localdep{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
     proj.write(
         "dep_src.rs",
         "#[no_mangle]\npub extern \"C\" fn dep_magic() -> i32 { 7 }\n",
@@ -688,6 +723,8 @@ fn main() {{
     cmd.args(["-C", "link-arg=-Wl,-install_name,@rpath/{lib_name}"]);
     let status = cmd.status().unwrap();
     assert!(status.success(), "building cdylib failed");
+    #[cfg(target_env = "msvc")]
+    std::fs::copy(lib_path.with_extension("dll.lib"), lib_dir.join("localdep.lib")).unwrap();
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     std::fs::write(manifest_dir.join("dylib_path.txt"), lib_path.to_str().unwrap()).unwrap();
     println!("cargo:rustc-link-search=native={{}}", lib_dir.display());
@@ -727,13 +764,13 @@ mod tests {
     );
 
     // Run 1: cold miss -> runs and caches.
-    let r1 = proj.forge_test(&["--fast", "--cache-tests", "--lib", "--no-capture"], &[]);
+    let r1 = proj.cached_test(&["--fast", "--lib", "--no-capture"], &[]);
     assert_eq!(r1.code, Some(0), "stdout: {}\nstderr: {}", r1.stdout, r1.stderr);
     assert_eq!(proj.count("dylib"), 1);
     assert!(r1.stdout.contains("dep_magic=7"), "{}", r1.stdout);
 
     // Run 2: warm hit -> does NOT re-execute.
-    let r2 = proj.forge_test(&["--fast", "--cache-tests", "--lib", "--no-capture"], &[]);
+    let r2 = proj.cached_test(&["--fast", "--lib", "--no-capture"], &[]);
     assert_eq!(r2.code, Some(0), "{}", r2.stderr);
     assert_eq!(proj.count("dylib"), 1, "expected cache hit with unchanged dylib");
     assert!(r2.stderr.contains("CACHED ["), "{}", r2.stderr);
@@ -745,7 +782,7 @@ mod tests {
             .trim(),
     );
     assert!(dylib_path.is_file(), "missing {}", dylib_path.display());
-    let v2_src = proj.root.join("dep_src_v2.rs");
+    let v2_src = proj.base.join("dep_src_v2.rs");
     fs::write(&v2_src, "#[no_mangle]\npub extern \"C\" fn dep_magic() -> i32 { 9 }\n").unwrap();
     let mut rc = Command::new("rustc");
     rc.args(["--crate-type", "cdylib"])
@@ -758,11 +795,175 @@ mod tests {
 
     // Run 3: test binary itself is unchanged, ONLY the local `.so`/`.dylib` changed ->
     // verdict cache key MUST invalidate and re-execute the test!
-    let r3 = proj.forge_test(&["--fast", "--cache-tests", "--lib", "--no-capture"], &[]);
+    let r3 = proj.cached_test(&["--fast", "--lib", "--no-capture"], &[]);
     assert_eq!(r3.code, Some(0), "stdout: {}\nstderr: {}", r3.stdout, r3.stderr);
     assert_eq!(proj.count("dylib"), 2, "local shared library change must invalidate verdict cache");
     assert!(r3.stdout.contains("dep_magic=9"), "{}", r3.stdout);
     assert!(!r3.stderr.contains("CACHED ["), "{}", r3.stderr);
+}
+
+#[test]
+fn profile_executable_changes_invalidate_unit_tests_without_a_bin_env_var() {
+    let proj = Project::new("profile-helper", "");
+    proj.write("src/lib.rs", r#"
+#[test]
+fn calls_helper() {
+    let exe = format!("target/debug/tool{}", std::env::consts::EXE_SUFFIX);
+    let replacement = std::path::Path::new("target/replacement");
+    if replacement.exists() {
+        std::fs::copy(replacement, &exe).unwrap();
+        std::fs::remove_file(replacement).unwrap();
+    }
+    assert!(std::process::Command::new(exe).status().unwrap().success());
+}
+"#);
+    let profile = proj.root.join("target/debug");
+    fs::create_dir_all(&profile).unwrap();
+    let helper = profile.join(format!("tool{}", std::env::consts::EXE_SUFFIX));
+    let build = |code| {
+        let source = proj.base.join("tool.rs");
+        fs::write(&source, format!("fn main() {{ std::process::exit({code}) }}")).unwrap();
+        assert!(Command::new("rustc").arg(source).arg("-o").arg(&helper).status().unwrap().success());
+    };
+    build(0);
+    let args = ["--lib"];
+    let cold = proj.cached_test(&args, &[]);
+    assert_eq!(cold.code, Some(0), "{}", cold.stderr);
+    let hit = proj.cached_test(&args, &[]);
+    assert!(hit.stderr.contains("Cached demo"), "{}", hit.stderr);
+
+    // Prepare with a failing helper, then replace it in place after hashing.
+    // The resulting pass must never be published under the failing key.
+    let passing = proj.base.join("passing");
+    let failing = proj.base.join("failing");
+    let replacement = proj.root.join("target/replacement");
+    let before = proj.verdict_files();
+    fs::copy(&helper, &passing).unwrap();
+    build(1);
+    fs::copy(&helper, &failing).unwrap();
+    for (args, code) in [(&["--lib"][..], 101), (&["--fast", "--lib"], 100)] {
+        fs::copy(&passing, &replacement).unwrap();
+        let raced = proj.cached_test(args, &[]);
+        assert_eq!(raced.code, Some(0), "{}\n{}", raced.stdout, raced.stderr);
+        assert!(!replacement.exists(), "the test must execute after the helper changes");
+        assert_eq!(proj.verdict_files(), before);
+        fs::copy(&failing, &helper).unwrap();
+        let changed = proj.cached_test(args, &[]);
+        assert_eq!(changed.code, Some(code), "{}\n{}", changed.stdout, changed.stderr);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn incomplete_output_is_not_replayed_as_a_pass() {
+    let proj = Project::new("incomplete", "");
+    proj.write("src/lib.rs", r#"
+#[test]
+fn inherits_pipes() {
+    let _child = std::process::Command::new("sleep").arg("3").spawn().unwrap();
+}
+"#);
+    for args in [&["--lib"][..], &["--fast", "--lib"]] {
+        let run = proj.cached_test(args, &[]);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert!(proj.verdict_files().is_empty(), "{}", run.stderr);
+    }
+}
+
+#[test]
+fn unseeded_shuffle_from_cargo_configuration_bypasses_the_cache() {
+    let proj = Project::new("shuffle-env", "");
+    proj.write(".cargo/config.toml", "[env]\nRUST_TEST_SHUFFLE = { value = '1', force = true }\n");
+    for args in [&["--lib"][..], &["--fast", "--lib"]] {
+        let run = proj.cached_test(args, &[]);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(proj.total_verdict_dir_bytes(), 0, "{}", run.stderr);
+    }
+}
+
+#[test]
+fn package_fixture_edits_invalidate_plain_and_fast_verdicts() {
+    let proj = Project::new("fixture", "");
+    proj.write("fixtures/value.txt", "good");
+    proj.write(
+        "src/lib.rs",
+        r#"
+#[test]
+fn reads_fixture() {
+    assert_eq!(std::fs::read_to_string("fixtures/value.txt").unwrap(), "good");
+}
+"#,
+    );
+    let plain = &["--lib"][..];
+    let fast = &["--fast", "--lib"][..];
+    for (args, hit) in [(plain, "Cached demo"), (fast, "CACHED [")] {
+        let cold = proj.cached_test(args, &[]);
+        assert_eq!(cold.code, Some(0), "{}", cold.stderr);
+        assert!(!cold.stderr.contains(hit), "{}", cold.stderr);
+        let warm = proj.cached_test(args, &[]);
+        assert_eq!(warm.code, Some(0), "{}", warm.stderr);
+        assert!(warm.stderr.contains(hit), "{}", warm.stderr);
+    }
+
+    // Same size, read at runtime. Cargo has no reason to rebuild the binary.
+    proj.write("fixtures/value.txt", "oops");
+    for (args, code) in [(plain, 101), (fast, 100)] {
+        let changed = proj.cached_test(args, &[]);
+        assert_eq!(changed.code, Some(code), "{}\n{}", changed.stdout, changed.stderr);
+        assert!(changed.stdout.contains("oops") || changed.stderr.contains("oops"));
+    }
+}
+
+#[test]
+fn an_input_changed_during_the_test_prevents_storing_a_pass() {
+    let proj = Project::new("changed-during-test", "");
+    proj.write("src/lib.rs", r#"
+#[test]
+fn changes_input() {
+    std::fs::write("fixture", "changed while running").unwrap();
+}
+"#);
+    for args in [&["--lib"][..], &["--fast", "--lib"]] {
+        proj.write("fixture", "original");
+        let run = proj.cached_test(args, &[]);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert!(proj.verdict_files().is_empty(), "{}", run.stderr);
+    }
+}
+
+#[test]
+fn workspace_doctests_run_even_when_the_library_has_no_test_binary() {
+    let proj = Project::new("workspace-doc", "");
+    proj.write("Cargo.toml", "[workspace]\nmembers = ['a', 'b']\nresolver = '2'\n");
+    proj.write("a/Cargo.toml", "[package]\nname = 'a'\nversion = '0.1.0'\nedition = '2021'\n");
+    proj.write("a/src/main.rs", "fn main() {}\n");
+    proj.write("b/Cargo.toml", "[package]\nname = 'b'\nversion = '0.1.0'\nedition = '2021'\n[lib]\ntest = false\n");
+    proj.write("b/src/lib.rs", "/// ```\n/// panic!(\"broken doctest\");\n/// ```\npub fn b() {}\n");
+
+    for args in [&[][..], &["--workspace"], &["-pb"]] {
+        let run = proj.cached_test(args, &[]);
+        assert_eq!(run.code, Some(101), "{}\n{}", run.stdout, run.stderr);
+        assert!(run.stdout.contains("broken doctest"), "{}\n{}", run.stdout, run.stderr);
+    }
+
+    // A dependency is still compiled when only the binary package is selected.
+    proj.write("Cargo.toml", "[workspace]\nmembers = ['a', 'b']\ndefault-members = ['a']\nresolver = '2'\n");
+    proj.write("a/Cargo.toml", "[package]\nname = 'a'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\nb = { path = '../b' }\n");
+    proj.write("a/src/main.rs", "fn main() { b::b(); }\n");
+    let selected = proj.cached_test(&["--manifest-path", "b/Cargo.toml"], &[]);
+    assert_eq!(selected.code, Some(101), "{}\n{}", selected.stdout, selected.stderr);
+    assert!(selected.stdout.contains("broken doctest"), "{}", selected.stdout);
+    for args in [
+        &[][..],
+        &["-p", "a"][..],
+        &["--workspace", "--exclude=b"],
+        &["--manifest-path=a/Cargo.toml"],
+        &["--workspace", "--bins"],
+    ] {
+        let run = proj.cached_test(args, &[]);
+        assert_eq!(run.code, Some(0), "{args:?}\n{}\n{}", run.stdout, run.stderr);
+        assert!(!run.stderr.contains("Doc-tests b"), "{}", run.stderr);
+    }
 }
 
 #[test]
@@ -800,20 +1001,20 @@ mod tests {
     let _ = fs::remove_file(proj.root.join("tests/it_bin.rs"));
 
     // Run 1: executes unit binary + doctests.
-    let r1 = proj.forge_test(&["--cache-tests"], &[]);
+    let r1 = proj.cached_test(&[], &[]);
     assert_eq!(r1.code, Some(0), "stdout: {}\nstderr: {}", r1.stdout, r1.stderr);
     assert_eq!(proj.count("doc_unit"), 1);
     assert!(r1.stdout.contains("Doc-tests demo") || r1.stderr.contains("Doc-tests demo"), "stdout:\n{}\nstderr:\n{}", r1.stdout, r1.stderr);
 
     // Run 2: unit binary hits cache (counter unchanged), doctests still run uncached.
-    let r2 = proj.forge_test(&["--cache-tests"], &[]);
+    let r2 = proj.cached_test(&[], &[]);
     assert_eq!(r2.code, Some(0), "stdout: {}\nstderr: {}", r2.stdout, r2.stderr);
     assert_eq!(proj.count("doc_unit"), 1, "unit binary must hit verdict cache");
     assert!(r2.stderr.contains("Cached demo"), "{}", r2.stderr);
     assert!(r2.stdout.contains("Doc-tests demo") || r2.stderr.contains("Doc-tests demo"), "stdout:\n{}\nstderr:\n{}", r2.stdout, r2.stderr);
 
     // Explicit `--doc` bypasses verdict cache cleanly.
-    let doc_only = proj.forge_test(&["--cache-tests", "--doc"], &[]);
+    let doc_only = proj.cached_test(&["--doc"], &[]);
     assert_eq!(doc_only.code, Some(0), "{}", doc_only.stderr);
     assert!(!doc_only.stderr.contains("Cached demo"), "{}", doc_only.stderr);
 }

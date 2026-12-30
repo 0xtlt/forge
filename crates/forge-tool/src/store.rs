@@ -7602,7 +7602,7 @@ impl Store {
                     non_blob_bytes = non_blob_bytes.saturating_add(len);
                 }
             }
-            for entry in root_entries(&self.quarantine_dir()) {
+            for entry in root_entries(&self.quarantine_dir()).into_iter().chain(shard_entries(&self.root.join("test-verdicts"))) {
                 let Ok(md) = fs::symlink_metadata(entry.path()) else { continue };
                 if !md.is_file() {
                     continue;
@@ -13315,6 +13315,36 @@ mod tests {
         assert!(!bad_name.exists(), "malformed .zst name must be quarantined");
         assert!(live.quarantined >= 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_gc_counts_live_verdicts_before_stopping_compression() {
+        let dir = test_dir("cold-zstd-verdicts");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let cold = SystemTime::now() - COLD_BLOB_AGE - Duration::from_secs(120);
+        let (manifest, sha) = put_bytes_unit(&store, &"1".repeat(64), &"2".repeat(64), "lib.rlib", &[7; 128 * 1024]);
+        set_mtime(&manifest, cold);
+        set_mtime(&store.blob_path(&sha), cold);
+        let verdict = store.root.join("test-verdicts/ab").join(format!("ab{}.verdict", "0".repeat(62)));
+        fs::create_dir_all(verdict.parent().unwrap()).unwrap();
+        fs::write(&verdict, [1; 64 * 1024]).unwrap();
+
+        // An expired verdict will already be gone at the size pass.
+        let now = SystemTime::now();
+        set_mtime(&verdict, now - 3 * COLD_BLOB_AGE);
+        let opts = GcOpts { older_than: Some(2 * COLD_BLOB_AGE), max_bytes: Some(150 * 1024), all: false };
+        let mut report = GcReport::default();
+        store.compress_cold_blobs_unlocked(&opts, now, true, &mut report).unwrap();
+        assert_eq!(report.blobs_compressed, 0);
+        set_mtime(&verdict, now);
+
+        // The raw blob fits by itself. With the verdict, it must be
+        // compressed before the LRU pass to avoid dropping the older unit.
+        assert_eq!(store.auto_gc(160 * 1024).unwrap(), AutoGc::Collected);
+        assert!(store.compressed_blob_path(&sha).is_file());
+        assert!(manifest.is_file() && verdict.is_file());
+        assert!(store.status().bytes() <= auto_gc_target(160 * 1024));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -2933,10 +2933,9 @@ pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &s
     }))
 }
 
-/// The `CARGO_PKG_*` variables cargo sets when it runs a package's tests
-/// and binaries, by manifest path, for the workspace containing `manifest`.
-/// Fields a manifest leaves out are empty, as with cargo.
-pub(crate) fn package_env(args: &CargoArgs, tc: &Toolchain, manifest: &Path) -> HashMap<PathBuf, Vec<(String, String)>> {
+/// With no override, query the invocation's manifest so Cargo reports the
+/// same default workspace members as the original test command.
+pub(crate) fn test_metadata(args: &CargoArgs, tc: &Toolchain, manifest: Option<&Path>) -> Option<serde_json::Value> {
     let mut query = Command::new(&tc.cargo);
     if let Some(dir) = &args.config_args.directory {
         query.current_dir(dir);
@@ -2944,17 +2943,20 @@ pub(crate) fn package_env(args: &CargoArgs, tc: &Toolchain, manifest: &Path) -> 
     for flag in &args.config_args.unstable {
         query.arg("-Z").arg(flag);
     }
-    query.env("RUSTC", &tc.rustc).args(["metadata", "--format-version=1", "--no-deps", "--offline", "--manifest-path"]).arg(manifest);
+    query.env("RUSTC", &tc.rustc).args(["metadata", "--format-version=1", "--no-deps", "--offline"]);
+    let project = args.project.as_ref().map(|dir| dir.join("Cargo.toml"));
+    if let Some(path) = manifest.or(project.as_deref()) {
+        query.arg("--manifest-path").arg(path);
+    }
     for value in &args.config_args.overrides {
         query.arg("--config").arg(value);
     }
-    let Some(metadata) = crate::child::output(&mut query).ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok()) else {
-        return HashMap::new();
-    };
-    package_env_of(&metadata)
+    let output = crate::child::output(&mut query).ok().filter(|o| o.status.success())?;
+    serde_json::from_slice(&output.stdout).ok()
 }
 
-fn package_env_of(metadata: &serde_json::Value) -> HashMap<PathBuf, Vec<(String, String)>> {
+/// The `CARGO_PKG_*` variables Cargo sets for each workspace manifest.
+pub(crate) fn package_env_of(metadata: &serde_json::Value) -> HashMap<PathBuf, Vec<(String, String)>> {
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     metadata["packages"].as_array().into_iter().flatten().filter_map(|p| {
         let authors = p["authors"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect::<Vec<_>>().join(":");

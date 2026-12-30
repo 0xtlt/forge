@@ -3,43 +3,43 @@
 //! Passing test verdicts are stored under `<store>/v2/test-verdicts/<ab>/<key>.verdict`
 //! and cached test-list discovery records for `--fast` under `<key>.list`.
 //!
-//! Soundness invariants:
-//! - Opt-in by default (`--cache-tests` or `FORGE_TEST_CACHE=1`); bypassed
-//!   completely on `--no-cache`, `FORGE_TEST_CACHE=0`, `--no-store`, or when
-//!   matched by `FORGE_TEST_CACHE_SKIP`.
-//! - Only clean first-attempt `PASS` verdicts are cached; failures, timeouts,
-//!   and flaky retry passes are never stored.
+//! This opt-in cache assumes deterministic tests. It cannot track the
+//! network, time, external data, or libraries opened dynamically by a test.
+//! - Enabled only by `FORGE_EXPERIMENTAL_TEST_CACHE=1`. Bypassed on
+//!   `--no-store` or when matched by `FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE`.
+//! - Only a first-attempt pass with complete output and unchanged inputs
+//!   can be stored.
 //! - Cache keys are domain-separated, versioned BLAKE3 digests over the test
-//!   binary contents, transitive non-system dynamic library dependencies,
-//!   `CARGO_BIN_EXE_*` binary contents, effective child environment, execution
+//!   binary, package files, auxiliary binaries, transitive local libraries,
+//!   available system library metadata, effective child environment, execution
 //!   context (OS, arch, target triple, profile, working directory), and
-//!   normalized CLI/harness arguments.
-//! - Fails closed whenever an invocation is not provably cacheable (custom
+//!   normalized test arguments.
+//! - Bypass the cache for known sources of uncertainty (custom
 //!   target runner, unresolved non-system dynamic library, `LD_PRELOAD` /
 //!   `LD_AUDIT` / `DYLD_INSERT_LIBRARIES`, `--logfile`, unseeded `--shuffle`,
 //!   `--list`, `--no-run`, `--doc`, unreadable/unrecognized binary, or
 //!   corrupted/wrong-version cache files).
 //! - Records carry a magic header, format version, size bounds, and a full
 //!   BLAKE3 integrity checksum, written atomically via private temp-file +
-//!   rename and bounded by `FORGE_TEST_CACHE_MAX_BYTES` (default 256 MiB) with
+//!   rename and bounded by `FORGE_EXPERIMENTAL_TEST_CACHE_MAX_BYTES` (default 256 MiB) with
 //!   LRU/mtime eviction.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use object::read::elf::{Dyn as _, ElfFile32, ElfFile64, ProgramHeader as _, SectionTable};
 use object::read::macho::{MachOFile32, MachOFile64};
-use object::read::pe::{PeFile32, PeFile64};
+use object::read::pe::{ImageNtHeaders, PeFile};
 use object::{Endian, Endianness, File as ObjectFile};
 
 use crate::hash::{self, Hasher};
-use crate::store::{self, Store};
+use crate::store::{self, FileIdentity, Store};
 use crate::test_runner::Binary;
 
 /// Subdirectory inside `<store>/v2/` holding test verdict and discovery records.
@@ -64,8 +64,14 @@ const MAX_DISCOVERY_TEST_COUNT: usize = 250_000;
 /// Maximum transitive local dynamic library dependencies hashed per binary.
 const MAX_TRANSITIVE_DEPS: usize = 256;
 
+/// Bound the per-package walk, including directories and empty files.
+const MAX_PACKAGE_ENTRIES: usize = 4096;
+const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_HELPERS: usize = 128;
+const MAX_HELPER_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Version baked into cache keys so incompatible key schema changes never collide.
-const CACHE_KEY_VERSION: u32 = 1;
+const CACHE_KEY_VERSION: u32 = 2;
 
 /// Magic header and version for `.verdict` files.
 const VERDICT_MAGIC: &[u8; 8] = b"FGTV0001";
@@ -90,57 +96,16 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 // ---------------------------------------------------------------------
 // Policy & configuration
 
-/// Parses a boolean environment variable (`1`/`true`/`yes`/`on` vs
-/// `0`/`false`/`no`/`off`). Unset, empty, or unrecognized values return `None`.
-pub fn parse_env_bool(val: Option<&OsStr>) -> Option<bool> {
-    let raw = val?.to_str()?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if raw.eq_ignore_ascii_case("1")
-        || raw.eq_ignore_ascii_case("true")
-        || raw.eq_ignore_ascii_case("yes")
-        || raw.eq_ignore_ascii_case("on")
-    {
-        Some(true)
-    } else if raw.eq_ignore_ascii_case("0")
-        || raw.eq_ignore_ascii_case("false")
-        || raw.eq_ignore_ascii_case("no")
-        || raw.eq_ignore_ascii_case("off")
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
+pub const ENABLE_ENV: &str = "FORGE_EXPERIMENTAL_TEST_CACHE";
+pub const EXCLUDE_ENV: &str = "FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE";
+pub const MAX_BYTES_ENV: &str = "FORGE_EXPERIMENTAL_TEST_CACHE_MAX_BYTES";
 
-/// Whether `FORGE_TEST_CACHE` explicitly enables verdict caching.
+/// Experimental features require an explicit opt-in.
 pub fn env_cache_enabled() -> bool {
-    parse_env_bool(std::env::var_os("FORGE_TEST_CACHE").as_deref()) == Some(true)
+    std::env::var(ENABLE_ENV).as_deref() == Ok("1")
 }
 
-/// Resolves whether test verdict caching is active for an invocation.
-///
-/// Policy:
-/// - Opt-in by default (`false` when neither `--cache-tests` nor `FORGE_TEST_CACHE=1`).
-/// - `--no-store` always disables caching.
-/// - `FORGE_TEST_CACHE=0` (or `false`/`no`/`off`) always bypasses caching.
-/// - `--no-cache` (`Some(false)`) always bypasses caching.
-/// - `--cache-tests` (`Some(true)`) or `FORGE_TEST_CACHE=1` enables caching.
-pub fn resolve_enabled(cli_flag: Option<bool>, no_store: bool, env_val: Option<&OsStr>) -> bool {
-    if no_store {
-        return false;
-    }
-    if parse_env_bool(env_val) == Some(false) {
-        return false;
-    }
-    match cli_flag {
-        Some(enabled) => enabled,
-        None => parse_env_bool(env_val) == Some(true),
-    }
-}
-
-/// Parses `FORGE_TEST_CACHE_MAX_BYTES`, accepting plain bytes, decimal `K`/`M`/`G`
+/// Parses `FORGE_EXPERIMENTAL_TEST_CACHE_MAX_BYTES`, accepting plain bytes, decimal `K`/`M`/`G`
 /// (and `KB`/`MB`/`GB`), or binary `KiB`/`MiB`/`GiB`. Falls back to
 /// [`DEFAULT_MAX_BYTES`] when unset or invalid.
 pub fn parse_max_bytes(raw: Option<&str>) -> u64 {
@@ -171,12 +136,12 @@ pub fn parse_max_bytes(raw: Option<&str>) -> u64 {
     store::parse_size(candidate).unwrap_or(DEFAULT_MAX_BYTES)
 }
 
-/// Reads `FORGE_TEST_CACHE_MAX_BYTES` from the current process environment.
+/// Reads `FORGE_EXPERIMENTAL_TEST_CACHE_MAX_BYTES` from the current process environment.
 pub fn configured_max_bytes() -> u64 {
-    parse_max_bytes(std::env::var("FORGE_TEST_CACHE_MAX_BYTES").ok().as_deref())
+    parse_max_bytes(std::env::var(MAX_BYTES_ENV).ok().as_deref())
 }
 
-/// Matches tests or binaries opted out of caching via `FORGE_TEST_CACHE_SKIP`.
+/// Matches tests or binaries opted out of caching via `FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SkipMatcher {
     patterns: Vec<String>,
@@ -184,7 +149,7 @@ pub struct SkipMatcher {
 
 impl SkipMatcher {
     pub fn from_env() -> Self {
-        Self::parse(std::env::var("FORGE_TEST_CACHE_SKIP").ok().as_deref())
+        Self::parse(std::env::var(EXCLUDE_ENV).ok().as_deref())
     }
 
     pub fn parse(raw: Option<&str>) -> Self {
@@ -272,11 +237,18 @@ fn glob_match(pat: &[u8], text: &[u8]) -> bool {
     pi == pat.len()
 }
 
-/// Returns a fail-closed reason if harness arguments make caching unsound.
-pub fn harness_args_ineligible(args: &[String]) -> Option<&'static str> {
-    let mut has_shuffle = false;
-    let mut has_shuffle_seed = false;
-    for arg in args {
+/// Use the environment after Cargo configuration and build script overrides.
+fn args_ineligible(args: &[String], env: &BTreeMap<OsString, OsString>) -> Option<&'static str> {
+    let mut has_shuffle = env.get(OsStr::new("RUST_TEST_SHUFFLE")).is_some_and(|s| s != "0");
+    let mut has_shuffle_seed = env.get(OsStr::new("RUST_TEST_SHUFFLE_SEED"))
+        .and_then(|s| s.to_str()).is_some_and(|s| s.parse::<u64>().is_ok());
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if matches!(arg.as_str(), "--skip" | "--color" | "--format" | "--test-threads" | "-Z") {
+            // A filter value that looks like a seed does not seed the run.
+            args.next();
+            continue;
+        }
         if arg == "--logfile" || arg.starts_with("--logfile=") {
             return Some("test harness writes an external --logfile");
         }
@@ -286,8 +258,13 @@ pub fn harness_args_ineligible(args: &[String]) -> Option<&'static str> {
         if arg == "--shuffle" {
             has_shuffle = true;
         }
-        if arg == "--shuffle-seed" || arg.starts_with("--shuffle-seed=") {
-            has_shuffle_seed = true;
+        let seed = if arg == "--shuffle-seed" {
+            args.next().map(String::as_str)
+        } else {
+            arg.strip_prefix("--shuffle-seed=")
+        };
+        if let Some(seed) = seed {
+            has_shuffle_seed = seed.parse::<u64>().is_ok();
         }
     }
     if has_shuffle && !has_shuffle_seed {
@@ -299,12 +276,68 @@ pub fn harness_args_ineligible(args: &[String]) -> Option<&'static str> {
 // ---------------------------------------------------------------------
 // Binary & dynamic library dependency fingerprinting
 
-/// Content digest of an executable and all transitive non-system local shared
-/// libraries it dynamically loads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BinaryFingerprint {
-    pub exe_hash: String,
-    pub local_deps: Vec<(String, String)>,
+/// Keep identities for validation only. A byte-for-byte rebuild can still
+/// reuse an earlier verdict, even when the file has a new inode.
+type Inputs = BTreeMap<PathBuf, FileIdentity>;
+
+fn unchanged(inputs: &Inputs) -> bool {
+    inputs.iter().all(|(path, id)| FileIdentity::from_path(path) == Some(*id))
+}
+
+#[derive(Debug)]
+struct PackageInputs {
+    digest: String,
+    files: Inputs,
+}
+
+fn package_inputs(root: &Path) -> io::Result<PackageInputs> {
+    let mut files = Inputs::new();
+    let mut dirs = vec![root.to_path_buf()];
+    let mut entries_left = MAX_PACKAGE_ENTRIES;
+    let mut bytes_left = MAX_PACKAGE_BYTES;
+    let mut h = Hasher::derive_key("forge test package inputs v1");
+    let invalid = || io::Error::other("package input changed or has no stable identity");
+    while let Some(dir) = dirs.pop() {
+        // A directory stamp also detects a new file appearing after the walk.
+        files.insert(dir.clone(), FileIdentity::from_path(&dir).ok_or_else(invalid)?);
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if dir == root && (entry.file_name() == ".git" || entry.file_name() == "target") && entry.file_type()?.is_dir() {
+                continue;
+            }
+            entries_left = entries_left.checked_sub(1).ok_or_else(|| io::Error::other("too many package inputs"))?;
+            entries.push(entry.path());
+        }
+        entries.sort_unstable();
+        for path in entries {
+            let md = fs::symlink_metadata(&path)?;
+            h.field(path.strip_prefix(root).unwrap().as_os_str().as_encoded_bytes());
+            if md.is_dir() {
+                h.field("dir");
+                dirs.push(path);
+                continue;
+            }
+            if !md.is_file() {
+                return Err(io::Error::other("symbolic link or special file in package"));
+            }
+            let file = store::open_nonblocking(&path, true)?;
+            let id = FileIdentity::from_file(&file).ok_or_else(invalid)?;
+            bytes_left = bytes_left.checked_sub(id.len).ok_or_else(|| io::Error::other("package inputs too large"))?;
+            let mut digest = blake3::Hasher::new();
+            digest.update_reader((&file).take(id.len + 1))?;
+            if digest.count() != id.len || FileIdentity::from_file(&file) != Some(id) {
+                return Err(invalid());
+            }
+            h.field("file");
+            h.field(digest.finalize().as_bytes());
+            files.insert(path, id);
+        }
+    }
+    if !unchanged(&files) {
+        return Err(invalid());
+    }
+    Ok(PackageInputs { digest: h.hex(), files })
 }
 
 #[derive(Debug, Clone)]
@@ -328,13 +361,25 @@ enum ParsedDeps {
 struct ParsedBinary {
     hash: String,
     deps: ParsedDeps,
+    identity: FileIdentity,
+}
+
+type Memo<T> = Mutex<HashMap<PathBuf, Arc<OnceLock<Result<T, String>>>>>;
+
+/// Concurrent preparations of the same workspace share one read of a
+/// package or executable. Different paths can still be hashed in parallel.
+fn memoized<T: Clone>(memo: &Memo<T>, path: &Path, load: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let slot = memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(path.to_path_buf()).or_default().clone();
+    slot.get_or_init(load).clone()
 }
 
 /// Per-invocation cache of hashed/parsed executables and shared libraries so
 /// repeated lookups across binaries or test cases avoid re-reading files.
 #[derive(Default)]
 pub struct DepHashMemo {
-    files: Mutex<HashMap<PathBuf, Result<ParsedBinary, String>>>,
+    files: Memo<ParsedBinary>,
+    packages: Memo<Arc<PackageInputs>>,
 }
 
 impl DepHashMemo {
@@ -342,35 +387,34 @@ impl DepHashMemo {
         Self::default()
     }
 
-    fn load_and_parse(&self, path: &Path) -> Result<ParsedBinary, String> {
-        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if let Some(cached) = self
-            .files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-        {
-            return cached.clone();
+    fn package(&self, root: &Path) -> Result<Arc<PackageInputs>, String> {
+        memoized(&self.packages, root, || package_inputs(root).map(Arc::new).map_err(|e| e.to_string()))
+    }
+
+    fn load_and_parse(&self, path: &Path, inputs: &mut Inputs) -> Result<ParsedBinary, String> {
+        let parsed = memoized(&self.files, path, || read_and_parse_binary(path))?;
+        if FileIdentity::from_path(path) != Some(parsed.identity) {
+            return Err(format!("binary changed: {}", path.display()));
         }
-        let parsed = read_and_parse_binary(&key);
-        self.files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, parsed.clone());
-        parsed
+        inputs.insert(path.to_path_buf(), parsed.identity);
+        Ok(parsed)
     }
 }
 
 fn read_and_parse_binary(path: &Path) -> Result<ParsedBinary, String> {
-    let mut file = store::open_nonblocking(path, false)
+    let file = store::open_nonblocking(path, false)
         .map_err(|e| format!("cannot open binary {}: {e}", path.display()))?;
+    let identity = FileIdentity::from_file(&file).ok_or_else(|| format!("no file identity for {}", path.display()))?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    (&file).take(identity.len.saturating_add(1)).read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read binary {}: {e}", path.display()))?;
     let digest = hash::hex_of(&bytes);
+    if bytes.len() as u64 != identity.len || FileIdentity::from_file(&file) != Some(identity) {
+        return Err(format!("binary changed while hashing {}", path.display()));
+    }
     let deps = parse_dynamic_deps(&bytes)
         .map_err(|why| format!("{}: {why}", path.display()))?;
-    Ok(ParsedBinary { hash: digest, deps })
+    Ok(ParsedBinary { hash: digest, deps, identity })
 }
 
 fn parse_elf_dynamic<E: Endian, H: object::read::elf::FileHeader<Endian = E>>(
@@ -495,11 +539,9 @@ fn parse_macho_dynamic<M: object::read::macho::MachHeader<Endian = Endianness>>(
     Ok(ParsedDeps::MachO { dylibs, rpaths })
 }
 
-fn parse_pe_imports_from_table(
-    table: Option<object::read::pe::ImportTable<'_>>,
-) -> Result<ParsedDeps, String> {
+fn parse_pe_imports<Pe: ImageNtHeaders>(file: &PeFile<'_, Pe>) -> Result<ParsedDeps, String> {
     let mut imports = Vec::new();
-    if let Some(table) = table {
+    if let Some(table) = file.import_table().map_err(|e| format!("malformed PE import table: {e}"))? {
         let mut descs = table
             .descriptors()
             .map_err(|e| format!("malformed PE import descriptors: {e}"))?;
@@ -515,6 +557,23 @@ fn parse_pe_imports_from_table(
             imports.push(name.to_string());
         }
     }
+    if let Some(table) = file.data_directories()
+        .delay_load_import_table(file.data(), &file.section_table())
+        .map_err(|e| format!("malformed PE delay-load table: {e}"))?
+    {
+        let descs = table.descriptors().map_err(|e| format!("malformed PE delay-load descriptors: {e}"))?;
+        for desc in descs {
+            let desc = desc.map_err(|e| format!("malformed PE delay-load descriptor: {e}"))?;
+            // Legacy VA-based descriptors cannot be interpreted as RVAs.
+            if desc.attributes.get(object::LittleEndian) != 1 {
+                return Err("unsupported PE delay-load attributes".into());
+            }
+            let raw = table.name(desc.dll_name_rva.get(object::LittleEndian))
+                .map_err(|e| format!("malformed PE delay-load DLL name: {e}"))?;
+            let name = std::str::from_utf8(raw).map_err(|_| "non-UTF-8 PE delay-load DLL name")?;
+            imports.push(name.to_string());
+        }
+    }
     Ok(ParsedDeps::Pe { imports })
 }
 
@@ -526,8 +585,8 @@ fn parse_dynamic_deps(bytes: &[u8]) -> Result<ParsedDeps, String> {
         ObjectFile::Elf32(file) => parse_elf_32(&file, bytes),
         ObjectFile::MachO64(file) => parse_macho_64(&file),
         ObjectFile::MachO32(file) => parse_macho_32(&file),
-        ObjectFile::Pe64(file) => parse_pe_64(&file),
-        ObjectFile::Pe32(file) => parse_pe_32(&file),
+        ObjectFile::Pe64(file) => parse_pe_imports(&file),
+        ObjectFile::Pe32(file) => parse_pe_imports(&file),
         _ => Err("unsupported executable binary format for verdict caching".into()),
     }
 }
@@ -554,20 +613,6 @@ fn parse_macho_32(file: &MachOFile32<'_, Endianness>) -> Result<ParsedDeps, Stri
     parse_macho_dynamic::<object::macho::MachHeader32<Endianness>>(file.endian(), commands)
 }
 
-fn parse_pe_64(file: &PeFile64<'_>) -> Result<ParsedDeps, String> {
-    let table = file
-        .import_table()
-        .map_err(|e| format!("malformed PE64 import table: {e}"))?;
-    parse_pe_imports_from_table(table)
-}
-
-fn parse_pe_32(file: &PeFile32<'_>) -> Result<ParsedDeps, String> {
-    let table = file
-        .import_table()
-        .map_err(|e| format!("malformed PE32 import table: {e}"))?;
-    parse_pe_imports_from_table(table)
-}
-
 /// Returns true if an environment variable that injects arbitrary libraries
 /// into the child process is set and non-empty.
 fn has_loader_injection_env(env: &BTreeMap<OsString, OsString>) -> Option<&'static str> {
@@ -584,7 +629,7 @@ fn env_search_dirs(env: &BTreeMap<OsString, OsString>, key: &str, cwd: &Path) ->
         return Vec::new();
     }
     std::env::split_paths(val)
-        .map(|p| if p.as_os_str().is_empty() { cwd.to_path_buf() } else { p })
+        .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
         .collect()
 }
 
@@ -625,30 +670,10 @@ fn is_elf_system_dir(dir: &Path) -> bool {
     false
 }
 
-fn is_standard_elf_system_lib(name: &str) -> bool {
-    if name.contains('/') || name.contains('\\') || matches!(name, "" | "." | "..") {
-        return false;
+fn elf_system_library(name: &str) -> Option<PathBuf> {
+    if name.contains(['/', '\\']) || matches!(name, "" | "." | "..") {
+        return None;
     }
-    const PREFIXES: &[&str] = &[
-        "libc.so",
-        "libm.so",
-        "libpthread.so",
-        "libdl.so",
-        "librt.so",
-        "libgcc_s.so",
-        "libstdc++.so",
-        "libutil.so",
-        "libresolv.so",
-        "libnsl.so",
-        "ld-linux",
-        "ld-musl",
-        "linux-vdso.so",
-    ];
-    if PREFIXES.iter().any(|p| name.starts_with(p)) {
-        return true;
-    }
-    // Check standard OS system library directories as a fallback for system
-    // libraries like `libz.so.1`, `libcrypto.so.3`, etc.
     const SYSTEM_DIRS: &[&str] = &[
         "/lib",
         "/lib64",
@@ -663,77 +688,48 @@ fn is_standard_elf_system_lib(name: &str) -> bool {
         "/lib/aarch64-linux-musl",
         "/usr/lib/aarch64-linux-musl",
     ];
-    SYSTEM_DIRS
-        .iter()
-        .any(|dir| Path::new(dir).join(name).is_file())
+    SYSTEM_DIRS.iter().map(|dir| Path::new(dir).join(name)).find(|path| path.is_file())
 }
 
 fn is_macho_system_path(path: &str) -> bool {
     path.starts_with("/usr/lib/") || path.starts_with("/System/Library/")
 }
 
-fn is_windows_system_dll(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    const EXACT: &[&str] = &[
-        "kernel32.dll",
-        "ntdll.dll",
-        "bcrypt.dll",
-        "bcryptprimitives.dll",
-        "advapi32.dll",
-        "ws2_32.dll",
-        "userenv.dll",
-        "user32.dll",
-        "shell32.dll",
-        "ole32.dll",
-        "crypt32.dll",
-        "secur32.dll",
-        "ucrtbase.dll",
-        "msvcrt.dll",
-        "dbghelp.dll",
-        "Synchronization.dll",
-        "synchronization.dll",
-    ];
-    if EXACT.contains(&lower.as_str())
-        || lower.starts_with("api-ms-win-")
-        || lower.starts_with("ext-ms-win-")
-        || lower.starts_with("vcruntime")
-        || lower.starts_with("msvcp")
-    {
-        return true;
+/// Virtual Windows API sets and the macOS shared cache may have no
+/// individually addressable file. For system files we can locate, retain
+/// their path, length and modification time as part of the key.
+fn system_library(h: &mut Hasher, inputs: &mut Inputs, path: &Path) -> Result<(), String> {
+    let id = FileIdentity::from_path(path).ok_or_else(|| format!("cannot identify {}", path.display()))?;
+    if inputs.insert(path.to_path_buf(), id).is_some_and(|prior| prior != id) {
+        return Err(format!("system library changed: {}", path.display()));
     }
-    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
-        let sys32 = PathBuf::from(root).join("System32");
-        if sys32.join(name).is_file() {
-            return true;
-        }
-    }
-    false
+    h.field("system");
+    h.field(path.as_os_str().as_encoded_bytes());
+    h.field(id.len.to_le_bytes());
+    h.field(id.mtime.to_le_bytes());
+    h.field(id.mtime_nsec.to_le_bytes());
+    Ok(())
 }
 
 /// Computes the BLAKE3 digest of `exe` and all transitive non-system local
 /// dynamic library dependencies reachable in the child's effective environment.
 /// Fails closed if `exe` is unreadable/unrecognized, loader injection env vars
 /// are set, or any non-system dynamic library cannot be resolved.
-pub fn fingerprint_binary(
+fn fingerprint_binary(
     exe: &Path,
     env: &BTreeMap<OsString, OsString>,
     cwd: &Path,
-    memo: Option<&DepHashMemo>,
-) -> Result<BinaryFingerprint, String> {
+    memo: &DepHashMemo,
+    inputs: &mut Inputs,
+) -> Result<String, String> {
     if let Some(var) = has_loader_injection_env(env) {
         return Err(format!("loader injection variable {var} is set"));
     }
-    let local_memo;
-    let memo = match memo {
-        Some(m) => m,
-        None => {
-            local_memo = DepHashMemo::new();
-            &local_memo
-        }
-    };
-    let root_canon = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
-    let root_parsed = memo.load_and_parse(&root_canon)?;
-    let exe_hash = root_parsed.hash.clone();
+    let root_canon = fs::canonicalize(exe).map_err(|e| format!("cannot resolve {}: {e}", exe.display()))?;
+    let root_parsed = memo.load_and_parse(exe, inputs)?;
+    let mut h = Hasher::derive_key("forge test binary v2");
+    h.field(exe.as_os_str().as_encoded_bytes());
+    h.field(&root_parsed.hash);
     let exe_dir = root_canon.parent().unwrap_or(cwd).to_path_buf();
 
     let ld_dirs = env_search_dirs(env, "LD_LIBRARY_PATH", cwd);
@@ -743,13 +739,31 @@ pub fn fingerprint_binary(
 
     let mut visited: HashSet<PathBuf> = HashSet::new();
     visited.insert(root_canon.clone());
-    let mut local_deps: BTreeMap<String, String> = BTreeMap::new();
     // Queue items: `(file_path, parsed, accumulated_rpaths)`
     let mut queue: VecDeque<(PathBuf, ParsedBinary, Vec<PathBuf>)> = VecDeque::new();
     queue.push_back((root_canon, root_parsed, Vec::new()));
 
     while let Some((current_path, parsed, inherited_rpaths)) = queue.pop_front() {
         let current_dir = current_path.parent().unwrap_or(cwd);
+        let mut dependency = |name: &str, path: PathBuf, system: bool, rpaths: &[PathBuf]| -> Result<(), String> {
+            h.field(name);
+            if system {
+                return system_library(&mut h, inputs, &path);
+            }
+            // Validate the actual loader path, even if it is a symlink.
+            let canon = fs::canonicalize(&path).map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+            let dep = memo.load_and_parse(&path, inputs)?;
+            h.field("local");
+            h.field(path.as_os_str().as_encoded_bytes());
+            h.field(&dep.hash);
+            if visited.insert(canon.clone()) {
+                if visited.len() > MAX_TRANSITIVE_DEPS + 1 {
+                    return Err("exceeded maximum transitive shared library limit".into());
+                }
+                queue.push_back((canon, dep, rpaths.to_vec()));
+            }
+            Ok(())
+        };
         match parsed.deps {
             ParsedDeps::Elf {
                 needed,
@@ -788,8 +802,6 @@ pub fn fingerprint_binary(
                         let sys = p.parent().is_some_and(is_elf_system_dir);
                         if p.is_file() {
                             Some((p, sys))
-                        } else if sys {
-                            None
                         } else {
                             return Err(format!("missing linked shared library `{lib}`"));
                         }
@@ -805,30 +817,9 @@ pub fn fingerprint_binary(
                         hit
                     };
 
-                    match found {
-                        Some((_, true)) => {
-                            // Resolved inside a standard system directory.
-                        }
-                        Some((path, false)) => {
-                            let canon = fs::canonicalize(&path).unwrap_or(path);
-                            if visited.insert(canon.clone()) {
-                                if local_deps.len() >= MAX_TRANSITIVE_DEPS {
-                                    return Err("exceeded maximum transitive shared library limit".into());
-                                }
-                                let dep_parsed = memo.load_and_parse(&canon)?;
-                                local_deps.insert(
-                                    format!("{lib}::{}", canon.to_string_lossy()),
-                                    dep_parsed.hash.clone(),
-                                );
-                                queue.push_back((canon, dep_parsed, next_inherited.clone()));
-                            }
-                        }
-                        None => {
-                            if !is_standard_elf_system_lib(&lib) {
-                                return Err(format!("unresolved dynamic library `{lib}`"));
-                            }
-                        }
-                    }
+                    let (path, system) = found.or_else(|| elf_system_library(&lib).map(|p| (p, true)))
+                        .ok_or_else(|| format!("unresolved dynamic library `{lib}`"))?;
+                    dependency(&lib, path, system, &next_inherited)?;
                 }
             }
             ParsedDeps::MachO { dylibs, rpaths } => {
@@ -851,6 +842,9 @@ pub fn fingerprint_binary(
                         }
                     }
                     if hit.is_none() && is_macho_system_path(&lib) {
+                        if Path::new(&lib).is_file() {
+                            dependency(&lib, PathBuf::from(&lib), true, &[])?;
+                        }
                         continue;
                     }
                     if hit.is_none() {
@@ -886,22 +880,8 @@ pub fn fingerprint_binary(
                     }
                     match hit {
                         Some(path) => {
-                            let path_str = path.to_string_lossy();
-                            if is_macho_system_path(&path_str) {
-                                continue;
-                            }
-                            let canon = fs::canonicalize(&path).unwrap_or(path);
-                            if visited.insert(canon.clone()) {
-                                if local_deps.len() >= MAX_TRANSITIVE_DEPS {
-                                    return Err("exceeded maximum transitive dylib limit".into());
-                                }
-                                let dep_parsed = memo.load_and_parse(&canon)?;
-                                local_deps.insert(
-                                    format!("{lib}::{}", canon.to_string_lossy()),
-                                    dep_parsed.hash.clone(),
-                                );
-                                queue.push_back((canon, dep_parsed, active_rpaths.clone()));
-                            }
+                            let system = path.to_str().is_some_and(is_macho_system_path);
+                            dependency(&lib, path, system, &active_rpaths)?;
                         }
                         None if weak => {}
                         None => return Err(format!("unresolved Mach-O dynamic library `{lib}`")),
@@ -909,45 +889,26 @@ pub fn fingerprint_binary(
                 }
             }
             ParsedDeps::Pe { imports } => {
-                let win_root = std::env::var_os("SystemRoot")
-                    .or_else(|| std::env::var_os("WINDIR"))
-                    .map(|v| PathBuf::from(v).to_string_lossy().to_ascii_lowercase());
-                let is_win_sys_dir = |dir: &Path| {
-                    win_root.as_deref().is_some_and(|root| {
-                        dir.to_string_lossy().to_ascii_lowercase().starts_with(root)
-                    })
-                };
+                let root = env.get(OsStr::new("SYSTEMROOT")).or_else(|| env.get(OsStr::new("SystemRoot")))
+                    .or_else(|| env.get(OsStr::new("WINDIR"))).cloned().or_else(|| std::env::var_os("SystemRoot"));
+                let system_dirs = root.map(PathBuf::from).map(|root| [root.join("System32"), root.join("System"), root]);
                 for dll in imports {
-                    let mut hit: Option<PathBuf> = None;
-                    for dir in std::iter::once(&exe_dir).chain(path_dirs.iter()) {
-                        if is_win_sys_dir(dir) {
-                            continue;
-                        }
-                        let cand = dir.join(&dll);
-                        if cand.is_file() {
-                            hit = Some(cand);
-                            break;
-                        }
+                    if dll.is_empty() || dll.contains(['/', '\\', ':']) {
+                        return Err(format!("unsupported PE import path `{dll}`"));
                     }
-                    match hit {
-                        Some(path) => {
-                            let canon = fs::canonicalize(&path).unwrap_or(path);
-                            if visited.insert(canon.clone()) {
-                                if local_deps.len() >= MAX_TRANSITIVE_DEPS {
-                                    return Err("exceeded maximum transitive DLL limit".into());
-                                }
-                                let dep_parsed = memo.load_and_parse(&canon)?;
-                                local_deps.insert(
-                                    format!("{}::{}", dll.to_ascii_lowercase(), canon.to_string_lossy()),
-                                    dep_parsed.hash.clone(),
-                                );
-                                queue.push_back((canon, dep_parsed, Vec::new()));
-                            }
-                        }
-                        None => {
-                            if !is_windows_system_dll(&dll) {
-                                return Err(format!("unresolved PE dynamic library `{dll}`"));
-                            }
+                    // Safe DLL search order, including the test's working directory.
+                    let hit = std::iter::once((exe_dir.as_path(), false))
+                        .chain(system_dirs.iter().flatten().map(|dir| (dir.as_path(), true)))
+                        .chain(std::iter::once((cwd, false)))
+                        .chain(path_dirs.iter().map(|dir| (dir.as_path(), false)))
+                        .map(|(dir, system)| (dir.join(&dll), system))
+                        .find(|(path, _)| path.is_file());
+                    if let Some((path, system)) = hit {
+                        dependency(&dll, path, system, &[])?;
+                    } else {
+                        let name = dll.to_ascii_lowercase();
+                        if !name.starts_with("api-ms-win-") && !name.starts_with("ext-ms-win-") {
+                            return Err(format!("unresolved PE dynamic library `{dll}`"));
                         }
                     }
                 }
@@ -955,10 +916,7 @@ pub fn fingerprint_binary(
         }
     }
 
-    Ok(BinaryFingerprint {
-        exe_hash,
-        local_deps: local_deps.into_iter().collect(),
-    })
+    Ok(h.hex())
 }
 
 fn expand_macho_path(raw: &str, loader_dir: &Path, exe_dir: &Path) -> Result<PathBuf, String> {
@@ -989,11 +947,12 @@ pub fn effective_child_env<I>(inherited: I, overrides: &[(OsString, OsString)]) 
 where
     I: IntoIterator<Item = (OsString, OsString)>,
 {
-    let mut map: BTreeMap<OsString, OsString> = inherited.into_iter().collect();
-    for (k, v) in overrides {
-        map.insert(k.clone(), v.clone());
-    }
-    map
+    inherited.into_iter().chain(overrides.iter().cloned()).map(|(mut key, value)| {
+        if cfg!(windows) {
+            key.make_ascii_uppercase();
+        }
+        (key, value)
+    }).collect()
 }
 
 /// Strictly vetted environment variables excluded from the verdict cache key.
@@ -1009,9 +968,9 @@ pub fn is_excluded_volatile_env(key: &OsStr) -> bool {
     };
     matches!(
         name,
-        "FORGE_TEST_CACHE"
-            | "FORGE_TEST_CACHE_MAX_BYTES"
-            | "FORGE_TEST_CACHE_SKIP"
+        ENABLE_ENV
+            | MAX_BYTES_ENV
+            | EXCLUDE_ENV
             | "CARGO_MAKEFLAGS"
             | "MAKEFLAGS"
             | "MFLAGS"
@@ -1022,19 +981,47 @@ pub fn is_excluded_volatile_env(key: &OsStr) -> bool {
     )
 }
 
-/// Computes a deterministic digest of the child environment plus content hashes
-/// of every `CARGO_BIN_EXE_*` binary present in the environment.
-pub fn hash_effective_env_and_bin_exes(
+/// A test may run a sibling workspace executable directly, including one
+/// built by an earlier Cargo invocation with the same profile.
+fn profile_binaries(exe: &Path, inputs: &mut Inputs) -> Result<BTreeSet<PathBuf>, String> {
+    let mut paths = BTreeSet::new();
+    if let Some(dir) = crate::test_runner::profile_dir_of_exe(exe) {
+        let id = FileIdentity::from_path(&dir).ok_or("cannot identify profile directory")?;
+        inputs.insert(dir.clone(), id);
+        for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let md = fs::metadata(&path).map_err(|e| e.to_string())?;
+            if !md.is_file() || path == exe {
+                continue;
+            }
+            #[cfg(unix)]
+            let executable = std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o111 != 0;
+            #[cfg(not(unix))]
+            let executable = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+            if executable {
+                paths.insert(path);
+                if paths.len() > MAX_HELPERS {
+                    return Err("too many profile executables".into());
+                }
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// Include all test-visible variables and the contents of every helper
+/// executable, whether exposed through `CARGO_BIN_EXE_*` or run by path.
+fn hash_effective_env_and_bin_exes(
     env: &BTreeMap<OsString, OsString>,
     cwd: &Path,
-    memo: Option<&DepHashMemo>,
+    exe: &Path,
+    memo: &DepHashMemo,
+    inputs: &mut Inputs,
 ) -> Result<String, String> {
-    let mut h = Hasher::derive_key("forge test verdict env v1");
-    h.field(CACHE_KEY_VERSION.to_le_bytes());
-
-    // 1. All effective child environment variables in sorted key order.
+    let mut h = Hasher::derive_key("forge test verdict env v2");
+    let mut paths = profile_binaries(exe, inputs)?;
     let mut count = 0u64;
-    let mut bin_exes: Vec<(&OsStr, &OsStr)> = Vec::new();
     for (k, v) in env {
         if is_excluded_volatile_env(k) {
             continue;
@@ -1043,50 +1030,32 @@ pub fn hash_effective_env_and_bin_exes(
         h.field(v.as_encoded_bytes());
         count += 1;
         if k.to_str().is_some_and(|s| s.starts_with("CARGO_BIN_EXE_")) {
-            bin_exes.push((k.as_os_str(), v.as_os_str()));
+            paths.insert(cwd.join(v));
         }
     }
     h.field(count.to_le_bytes());
-
-    // 2. Content hashes (and local shared lib deps) of every `CARGO_BIN_EXE_*`.
-    h.field((bin_exes.len() as u64).to_le_bytes());
-    for (k, v) in bin_exes {
-        let raw_path = Path::new(v);
-        let bin_path = if raw_path.is_absolute() {
-            raw_path.to_path_buf()
-        } else {
-            cwd.join(raw_path)
-        };
-        let fp = fingerprint_binary(&bin_path, env, cwd, memo).map_err(|why| {
-            format!(
-                "cannot fingerprint {} ({}): {why}",
-                k.to_string_lossy(),
-                bin_path.display()
-            )
-        })?;
-        h.field(k.as_encoded_bytes());
-        h.field(&fp.exe_hash);
-        h.field((fp.local_deps.len() as u64).to_le_bytes());
-        for (dep_name, dep_hash) in &fp.local_deps {
-            h.field(dep_name);
-            h.field(dep_hash);
+    h.field((paths.len() as u64).to_le_bytes());
+    if paths.len() > MAX_HELPERS {
+        return Err("too many helper executables".into());
+    }
+    let mut remaining = MAX_HELPER_BYTES;
+    for path in paths {
+        let id = FileIdentity::from_path(&path).ok_or_else(|| format!("cannot identify {}", path.display()))?;
+        remaining = remaining.checked_sub(id.len).ok_or("helper executables too large")?;
+        h.field(fingerprint_binary(&path, env, cwd, memo, inputs)?);
+        if inputs.get(&path) != Some(&id) {
+            return Err(format!("helper changed: {}", path.display()));
         }
     }
-
     Ok(h.hex())
 }
 
 /// Precomputed per-binary inputs shared across all test cases of that binary.
 #[derive(Debug, Clone)]
 pub struct PreparedBinary {
-    pub binary_id: String,
-    pub target_triple: String,
-    pub profile: String,
-    pub cwd_bytes: Vec<u8>,
-    pub custom_harness: bool,
-    pub proc_macro: bool,
-    pub binary_fp: BinaryFingerprint,
-    pub env_digest: String,
+    common: String,
+    inputs: Inputs,
+    package: Arc<PackageInputs>,
 }
 
 /// Whether a test binary is eligible for verdict caching.
@@ -1097,23 +1066,36 @@ pub enum BinaryCacheState {
 }
 
 impl PreparedBinary {
-    fn feed_common(&self, h: &mut Hasher) {
+    pub fn unchanged(&self) -> bool {
+        unchanged(&self.inputs) && unchanged(&self.package.files)
+    }
+}
+
+impl Binary {
+    fn prepare_inputs(
+        &self,
+        target_triple: &str,
+        profile: &str,
+        env: &BTreeMap<OsString, OsString>,
+        memo: &DepHashMemo,
+    ) -> Result<PreparedBinary, String> {
+        let cwd = fs::canonicalize(&self.cwd).map_err(|e| e.to_string())?;
+        let mut inputs = Inputs::new();
+        let package = memo.package(&cwd)?;
+        let mut h = Hasher::derive_key("forge test inputs v2");
         h.field(CACHE_KEY_VERSION.to_le_bytes());
         h.field(std::env::consts::OS);
         h.field(std::env::consts::ARCH);
         h.field(std::env::consts::FAMILY);
-        h.field(&self.target_triple);
-        h.field(&self.profile);
-        h.field(&self.binary_id);
-        h.field(&self.cwd_bytes);
+        h.field(target_triple);
+        h.field(profile);
+        h.field(&self.id);
+        h.field(cwd.as_os_str().as_encoded_bytes());
         h.field([u8::from(self.custom_harness), u8::from(self.proc_macro)]);
-        h.field(&self.binary_fp.exe_hash);
-        h.field((self.binary_fp.local_deps.len() as u64).to_le_bytes());
-        for (dep_name, dep_hash) in &self.binary_fp.local_deps {
-            h.field(dep_name);
-            h.field(dep_hash);
-        }
-        h.field(&self.env_digest);
+        h.field(&package.digest);
+        h.field(fingerprint_binary(&self.exe, env, &cwd, memo, &mut inputs)?);
+        h.field(hash_effective_env_and_bin_exes(env, &cwd, &self.exe, memo, &mut inputs)?);
+        Ok(PreparedBinary { common: h.hex(), inputs, package })
     }
 }
 
@@ -1128,24 +1110,25 @@ impl BinaryCacheState {
 }
 
 /// Prepares a test binary for caching, failing closed if it uses a custom
-/// runner, is skipped by `FORGE_TEST_CACHE_SKIP`, or cannot be fingerprinted.
+/// runner, is skipped by `FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE`, or cannot be fingerprinted.
 pub fn prepare_binary(
     binary: &Binary,
     target_triple: &str,
     profile: &str,
     skip: &SkipMatcher,
     memo: &DepHashMemo,
+    args: &[String],
 ) -> BinaryCacheState {
-    prepare_binary_with_env(binary, target_triple, profile, skip, memo, std::env::vars_os())
+    prepare_binary_with_env(binary, target_triple, profile, skip, memo, args, std::env::vars_os())
 }
 
-/// Like [`prepare_binary`] with an explicit inherited environment (for tests).
-pub fn prepare_binary_with_env<I>(
+fn prepare_binary_with_env<I>(
     binary: &Binary,
     target_triple: &str,
     profile: &str,
     skip: &SkipMatcher,
     memo: &DepHashMemo,
+    args: &[String],
     inherited_env: I,
 ) -> BinaryCacheState
 where
@@ -1155,28 +1138,16 @@ where
         return BinaryCacheState::Ineligible("custom target runner configured".into());
     }
     if skip.matches_binary(&binary.id) {
-        return BinaryCacheState::Ineligible("matched FORGE_TEST_CACHE_SKIP".into());
+        return BinaryCacheState::Ineligible("matched FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE".into());
     }
-    let cwd_canon = fs::canonicalize(&binary.cwd).unwrap_or_else(|_| binary.cwd.clone());
     let env = effective_child_env(inherited_env, &binary.env);
-    let binary_fp = match fingerprint_binary(&binary.exe, &env, &cwd_canon, Some(memo)) {
-        Ok(fp) => fp,
-        Err(why) => return BinaryCacheState::Ineligible(why),
-    };
-    let env_digest = match hash_effective_env_and_bin_exes(&env, &cwd_canon, Some(memo)) {
-        Ok(d) => d,
-        Err(why) => return BinaryCacheState::Ineligible(why),
-    };
-    BinaryCacheState::Eligible(PreparedBinary {
-        binary_id: binary.id.clone(),
-        target_triple: target_triple.to_string(),
-        profile: profile.to_string(),
-        cwd_bytes: cwd_canon.as_os_str().as_encoded_bytes().to_vec(),
-        custom_harness: binary.custom_harness,
-        proc_macro: binary.proc_macro,
-        binary_fp,
-        env_digest,
-    })
+    if let Some(why) = args_ineligible(args, &env) {
+        return BinaryCacheState::Ineligible(why.into());
+    }
+    match binary.prepare_inputs(target_triple, profile, &env, memo) {
+        Ok(prepared) => BinaryCacheState::Eligible(prepared),
+        Err(why) => BinaryCacheState::Ineligible(why),
+    }
 }
 
 /// Verdict cache key for a single test case in `forge test --fast`.
@@ -1192,7 +1163,7 @@ pub fn fast_case_key(
     let mut h = Hasher::derive_key("forge test verdict cache v1");
     h.field("fast-case");
     h.field(if no_capture { "split" } else { "merged" });
-    bin.feed_common(&mut h);
+    h.field(&bin.common);
     h.field(case_name);
     h.field([
         u8::from(ignored),
@@ -1212,7 +1183,7 @@ pub fn fast_whole_key(bin: &PreparedBinary, whole_args: &[String], no_capture: b
     let mut h = Hasher::derive_key("forge test verdict cache v1");
     h.field("fast-whole");
     h.field(if no_capture { "split" } else { "merged" });
-    bin.feed_common(&mut h);
+    h.field(&bin.common);
     h.field([u8::from(no_capture)]);
     h.field((whole_args.len() as u64).to_le_bytes());
     for arg in whole_args {
@@ -1226,7 +1197,7 @@ pub fn plain_binary_key(bin: &PreparedBinary, args: &[String]) -> String {
     let mut h = Hasher::derive_key("forge test verdict cache v1");
     h.field("plain-binary");
     h.field("split");
-    bin.feed_common(&mut h);
+    h.field(&bin.common);
     h.field((args.len() as u64).to_le_bytes());
     for arg in args {
         h.field(arg);
@@ -1237,7 +1208,7 @@ pub fn plain_binary_key(bin: &PreparedBinary, args: &[String]) -> String {
 /// Cache key for test-list discovery (`<binary> --list`) in `forge test --fast`.
 pub fn discovery_key(bin: &PreparedBinary) -> String {
     let mut h = Hasher::derive_key("forge test discovery cache v1");
-    bin.feed_common(&mut h);
+    h.field(&bin.common);
     h.hex()
 }
 
@@ -1581,7 +1552,7 @@ impl VerdictStore {
     }
 
     /// Resolves Forge's configured store root (`FORGE_STORE` / config /
-    /// `$FORGE_HOME/store`) and `FORGE_TEST_CACHE_MAX_BYTES`.
+    /// `$FORGE_HOME/store`) and `FORGE_EXPERIMENTAL_TEST_CACHE_MAX_BYTES`.
     pub fn open_default(cwd: &Path) -> Self {
         let resolved = Store::resolve_root(cwd);
         Self::open(&resolved.path, configured_max_bytes())
@@ -1879,25 +1850,11 @@ mod tests {
     use crate::private_tmp::PrivateDir;
 
     #[test]
-    fn policy_resolution_is_conservative_and_respects_kill_switches() {
-        // Default off.
-        assert!(!resolve_enabled(None, false, None));
-        assert!(!resolve_enabled(None, false, Some(OsStr::new(""))));
-        assert!(!resolve_enabled(None, false, Some(OsStr::new("maybe"))));
-
-        // Opt-in via env or CLI.
-        for truthy in ["1", "true", "TRUE", "yes", "on"] {
-            assert!(resolve_enabled(None, false, Some(OsStr::new(truthy))), "{truthy}");
+    fn cache_controls_do_not_affect_compilation_or_verdict_keys() {
+        for name in [ENABLE_ENV, EXCLUDE_ENV, MAX_BYTES_ENV] {
+            assert!(crate::wrapper::FRONT_END_ONLY_ENV.contains(&name));
+            assert!(is_excluded_volatile_env(OsStr::new(name)));
         }
-        assert!(resolve_enabled(Some(true), false, None));
-
-        // Kill switches always disable caching.
-        for falsy in ["0", "false", "FALSE", "no", "off"] {
-            assert!(!resolve_enabled(Some(true), false, Some(OsStr::new(falsy))), "{falsy}");
-            assert!(!resolve_enabled(None, false, Some(OsStr::new(falsy))), "{falsy}");
-        }
-        assert!(!resolve_enabled(Some(false), false, Some(OsStr::new("1"))));
-        assert!(!resolve_enabled(Some(true), true, Some(OsStr::new("1"))));
     }
 
     #[test]
@@ -1931,14 +1888,56 @@ mod tests {
 
     #[test]
     fn harness_args_reject_non_hermetic_options() {
-        assert!(harness_args_ineligible(&[]).is_none());
-        assert!(harness_args_ineligible(&["--color".into(), "never".into()]).is_none());
-        assert!(harness_args_ineligible(&["--shuffle".into(), "--shuffle-seed=42".into()]).is_none());
-        assert!(harness_args_ineligible(&["--shuffle".into(), "--shuffle-seed".into(), "42".into()]).is_none());
-        assert!(harness_args_ineligible(&["--shuffle".into()]).is_some());
-        assert!(harness_args_ineligible(&["--logfile".into(), "out.log".into()]).is_some());
-        assert!(harness_args_ineligible(&["--logfile=out.log".into()]).is_some());
-        assert!(harness_args_ineligible(&["--list".into()]).is_some());
+        let check = |args: &[String]| args_ineligible(args, &BTreeMap::new());
+        assert!(check(&[]).is_none());
+        assert!(check(&["--color".into(), "never".into()]).is_none());
+        assert!(check(&["--shuffle".into(), "--shuffle-seed=42".into()]).is_none());
+        assert!(check(&["--shuffle".into(), "--shuffle-seed".into(), "42".into()]).is_none());
+        assert!(check(&["--shuffle".into()]).is_some());
+        assert!(check(&["--logfile".into(), "out.log".into()]).is_some());
+        assert!(check(&["--logfile=out.log".into()]).is_some());
+        assert!(check(&["--list".into()]).is_some());
+    }
+
+    #[test]
+    fn shuffle_uses_the_effective_environment_and_requires_a_seed() {
+        let inherited = [("RUST_TEST_SHUFFLE".into(), "0".into())];
+        let mut env = effective_child_env(inherited, &[("RUST_TEST_SHUFFLE".into(), "1".into())]);
+        assert!(args_ineligible(&[], &env).is_some());
+        assert!(args_ineligible(&["--shuffle-seed=".into()], &env).is_some());
+        assert!(args_ineligible(&["--skip".into(), "--shuffle-seed=42".into()], &env).is_some());
+        assert!(args_ineligible(&["--shuffle-seed".into(), "12".into()], &env).is_none());
+        env.insert("RUST_TEST_SHUFFLE_SEED".into(), "123".into());
+        assert!(args_ineligible(&[], &env).is_none());
+        let disabled = effective_child_env(env, &[("RUST_TEST_SHUFFLE".into(), "0".into()), ("RUST_TEST_SHUFFLE_SEED".into(), "".into())]);
+        assert!(args_ineligible(&[], &disabled).is_none());
+    }
+
+    #[test]
+    fn package_walk_is_bounded_and_excludes_build_and_git_directories() {
+        let dir = PrivateDir::new("verdict-package").unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("target")).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join("fixture"), b"a").unwrap();
+        let first = package_inputs(root).unwrap();
+        fs::write(root.join("target/report"), b"report").unwrap();
+        fs::write(root.join(".git/HEAD"), b"change").unwrap();
+        assert!(unchanged(&first.files));
+        assert_eq!(first.digest, package_inputs(root).unwrap().digest);
+        fs::rename(root.join("fixture"), root.join("renamed")).unwrap();
+        assert!(!unchanged(&first.files));
+        assert_ne!(first.digest, package_inputs(root).unwrap().digest);
+        fs::File::create(root.join("oversize")).unwrap().set_len(MAX_PACKAGE_BYTES + 1).unwrap();
+        assert!(package_inputs(root).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_links_are_not_followed() {
+        let dir = PrivateDir::new("verdict-package-link").unwrap();
+        std::os::unix::fs::symlink(".", dir.path().join("loop")).unwrap();
+        assert!(package_inputs(dir.path()).is_err());
     }
 
     #[test]
@@ -2062,9 +2061,11 @@ mod tests {
     #[test]
     fn key_invalidation_covers_env_args_and_bin_exes() {
         let dir = PrivateDir::new("verdict-keys").unwrap();
-        let exe = std::env::current_exe().unwrap();
-        let helper_bin = dir.path().join("helper-bin");
-        fs::copy(&exe, &helper_bin).unwrap();
+        fs::create_dir(dir.path().join("target")).unwrap();
+        let exe = dir.path().join("target/test.exe");
+        let helper_bin = dir.path().join("target/helper-bin");
+        fs::write(&exe, pe_image(true, None)).unwrap();
+        fs::write(&helper_bin, pe_image(true, None)).unwrap();
 
         let make_bin = |extra_env: Vec<(OsString, OsString)>| Binary {
             id: "demo::it".into(),
@@ -2086,20 +2087,21 @@ mod tests {
         ];
 
         let BinaryCacheState::Eligible(p1) =
-            prepare_binary_with_env(&make_bin(base_env.clone()), "x86_64-unknown-linux-gnu", "dev", &skip, &memo, vec![])
+            prepare_binary_with_env(&make_bin(base_env.clone()), "x86_64-unknown-linux-gnu", "dev", &skip, &memo, &[], vec![])
         else {
             panic!("expected eligible binary");
         };
-        // Volatile env differences (`PWD`, `FORGE_TEST_CACHE`, `CARGO_MAKEFLAGS`) do not invalidate key.
+        // Volatile env differences (`PWD`, `FORGE_EXPERIMENTAL_TEST_CACHE`, `CARGO_MAKEFLAGS`) do not invalidate key.
         let BinaryCacheState::Eligible(p1_volatile) = prepare_binary_with_env(
             &make_bin(base_env.clone()),
             "x86_64-unknown-linux-gnu",
             "dev",
             &skip,
             &memo,
+            &[],
             vec![
                 ("PWD".into(), "/elsewhere".into()),
-                ("FORGE_TEST_CACHE".into(), "1".into()),
+                ("FORGE_EXPERIMENTAL_TEST_CACHE".into(), "1".into()),
                 ("CARGO_MAKEFLAGS".into(), "--jobserver-fds=9,10".into()),
             ],
         ) else {
@@ -2114,7 +2116,7 @@ mod tests {
         let mut changed_env = base_env.clone();
         changed_env.push(("MY_FLAG".into(), "b".into()));
         let BinaryCacheState::Eligible(p2) =
-            prepare_binary_with_env(&make_bin(changed_env), "x86_64-unknown-linux-gnu", "dev", &skip, &memo, vec![])
+            prepare_binary_with_env(&make_bin(changed_env), "x86_64-unknown-linux-gnu", "dev", &skip, &memo, &[], vec![])
         else {
             panic!("expected eligible binary");
         };
@@ -2141,23 +2143,29 @@ mod tests {
             plain_binary_key(&p1, &[])
         );
 
-        // Mutating `CARGO_BIN_EXE_*` binary bytes invalidates key!
+        // A memoized digest cannot be reused or committed after replacement.
+        assert!(p1.unchanged());
         let mut bytes = fs::read(&helper_bin).unwrap();
         bytes.push(0x90);
         fs::write(&helper_bin, bytes).unwrap();
+        assert!(!p1.unchanged());
+        assert!(matches!(
+            prepare_binary_with_env(&make_bin(base_env.clone()), "x86_64-unknown-linux-gnu", "dev", &skip, &memo, &[], vec![]),
+            BinaryCacheState::Ineligible(_)
+        ));
         let fresh_memo = DepHashMemo::new();
         let BinaryCacheState::Eligible(p_bin_changed) =
-            prepare_binary_with_env(&make_bin(base_env.clone()), "x86_64-unknown-linux-gnu", "dev", &skip, &fresh_memo, vec![])
+            prepare_binary_with_env(&make_bin(base_env.clone()), "x86_64-unknown-linux-gnu", "dev", &skip, &fresh_memo, &[], vec![])
         else {
             panic!("expected eligible binary after helper edit");
         };
-        assert_ne!(p1.env_digest, p_bin_changed.env_digest);
+        assert_ne!(p1.common, p_bin_changed.common);
 
         // Missing `CARGO_BIN_EXE_*` binary fails closed.
         fs::remove_file(&helper_bin).unwrap();
         let fresh_memo2 = DepHashMemo::new();
         assert!(matches!(
-            prepare_binary_with_env(&make_bin(base_env.clone()), "x86_64-unknown-linux-gnu", "dev", &skip, &fresh_memo2, vec![]),
+            prepare_binary_with_env(&make_bin(base_env.clone()), "x86_64-unknown-linux-gnu", "dev", &skip, &fresh_memo2, &[], vec![]),
             BinaryCacheState::Ineligible(_)
         ));
 
@@ -2165,7 +2173,7 @@ mod tests {
         let mut with_runner = make_bin(vec![]);
         with_runner.runner = vec!["sh".into(), "-c".into(), "exec \"$@\"".into()];
         assert!(matches!(
-            prepare_binary_with_env(&with_runner, "x86_64-unknown-linux-gnu", "dev", &skip, &DepHashMemo::new(), vec![]),
+            prepare_binary_with_env(&with_runner, "x86_64-unknown-linux-gnu", "dev", &skip, &DepHashMemo::new(), &[], vec![]),
             BinaryCacheState::Ineligible(_)
         ));
 
@@ -2177,6 +2185,7 @@ mod tests {
                 "dev",
                 &skip,
                 &DepHashMemo::new(),
+                &[],
                 vec![],
             ),
             BinaryCacheState::Ineligible(_)
@@ -2187,8 +2196,91 @@ mod tests {
         fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
         let mut script_bin = make_bin(vec![]);
         script_bin.exe = script;
-        let state = prepare_binary_with_env(&script_bin, "x86_64-unknown-linux-gnu", "dev", &skip, &DepHashMemo::new(), vec![]);
+        let state = prepare_binary_with_env(&script_bin, "x86_64-unknown-linux-gnu", "dev", &skip, &DepHashMemo::new(), &[], vec![]);
         assert!(state.ineligible_reason().is_some_and(|r| r.contains("unrecognized executable format")));
+    }
+
+    /// Minimal PE image with one section and optionally a delay-load table.
+    fn pe_image(wide: bool, delay: Option<&str>) -> Vec<u8> {
+        let mut bytes = vec![0u8; 1024];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c] = 0x80;
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let (machine, magic, opt_size) = if wide { (0x8664u16, 0x20bu16, 240usize) } else { (0x14c, 0x10b, 224) };
+        bytes[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        bytes[0x86] = 1;
+        bytes[0x94] = opt_size as u8;
+        bytes[0x98..0x9a].copy_from_slice(&magic.to_le_bytes());
+        let section = 0x98 + opt_size;
+        let directories = section - 16 * 8;
+        bytes[directories - 4] = 16;
+        bytes[section..section + 6].copy_from_slice(b".rdata");
+        bytes[section + 8..section + 12].copy_from_slice(&512u32.to_le_bytes());
+        bytes[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[section + 16..section + 20].copy_from_slice(&512u32.to_le_bytes());
+        bytes[section + 20..section + 24].copy_from_slice(&512u32.to_le_bytes());
+        if let Some(name) = delay {
+            let entry = directories + object::pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT * 8;
+            bytes[entry..entry + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+            bytes[entry + 4] = 64;
+            bytes[512] = 1;
+            bytes[516..520].copy_from_slice(&0x1040u32.to_le_bytes());
+            bytes[576..576 + name.len()].copy_from_slice(name.as_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn delay_imports_use_the_child_cwd_and_track_dll_and_exe_replacements() {
+        for wide in [false, true] {
+            let dir = PrivateDir::new("verdict-pe").unwrap();
+            let exe = dir.path().join("test.exe");
+            let cwd = dir.path().join("package");
+            fs::create_dir(&cwd).unwrap();
+            let dll = cwd.join("forge-local-delay.dll");
+            let image = pe_image(wide, Some("forge-local-delay.dll"));
+            fs::write(&exe, &image).unwrap();
+            let fingerprint = |inputs: &mut Inputs| fingerprint_binary(&exe, &BTreeMap::new(), &cwd, &DepHashMemo::new(), inputs);
+            assert!(fingerprint(&mut Inputs::new()).unwrap_err().contains("unresolved PE dynamic library"));
+            fs::write(&dll, pe_image(wide, None)).unwrap();
+            let mut first = Inputs::new();
+            let original = fingerprint(&mut first).unwrap();
+            assert!(unchanged(&first));
+            fs::File::options().append(true).open(&dll).unwrap().write_all(b"new").unwrap();
+            assert!(!unchanged(&first));
+            let mut second = Inputs::new();
+            assert_ne!(original, fingerprint(&mut second).unwrap());
+            assert!(unchanged(&second));
+            let replacement = dir.path().join("new.exe");
+            fs::write(&replacement, image).unwrap();
+            fs::rename(replacement, &exe).unwrap();
+            assert!(!unchanged(&second));
+        }
+    }
+
+    #[test]
+    fn system_library_path_size_and_mtime_affect_the_key() {
+        let dir = PrivateDir::new("verdict-system").unwrap();
+        let path = dir.path().join("system.dll");
+        let other = dir.path().join("other.dll");
+        let digest = |file: &Path| {
+            let mut h = Hasher::derive_key("verdict system test");
+            system_library(&mut h, &mut Inputs::new(), file).unwrap();
+            h.hex()
+        };
+        let base = SystemTime::now() - Duration::from_secs(3600);
+        let write = |path: &Path, data: &[u8], time| {
+            fs::write(path, data).unwrap();
+            fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        };
+        write(&path, b"one", base);
+        let initial = digest(&path);
+        write(&other, b"one", base);
+        assert_ne!(initial, digest(&other));
+        write(&path, b"more", base);
+        assert_ne!(initial, digest(&path));
+        write(&path, b"one", base + Duration::from_secs(5));
+        assert_ne!(initial, digest(&path));
     }
 
     #[cfg(target_os = "linux")]
@@ -2249,7 +2341,7 @@ mod tests {
         write_shdr(&mut buf, 3, 18, 3, shstrtab_off, shstrtab.len(), 0, 0);
 
         fs::write(&elf_path, &buf).unwrap();
-        let err = fingerprint_binary(&elf_path, &BTreeMap::new(), dir.path(), None).unwrap_err();
+        let err = fingerprint_binary(&elf_path, &BTreeMap::new(), dir.path(), &DepHashMemo::new(), &mut Inputs::new()).unwrap_err();
         assert!(
             err.contains("unresolved dynamic library `libforge_missing_verdict_dep_999.so`"),
             "unexpected error: {err}"

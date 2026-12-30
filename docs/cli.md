@@ -246,6 +246,32 @@ forge watch -- test -p app -- --nocapture
 
 Always ignored: target directories (anything with a `CACHEDIR.TAG`), `.git`, `.hg`, `.svn`, `.jj`, `.forge`, `node_modules`, and editors' temporary files. An edit during a run stops it (SIGTERM to the process group) and starts again.
 
+## Experimental flags
+
+Forge uses `FORGE_EXPERIMENTAL_<FEATURE>` environment variables for experimental features. They are **off by default** and may change or be removed. Set the variable to `1` to opt in for a command. Unset it or set it to `0` to opt out.
+
+### Test verdict cache
+
+With `FORGE_EXPERIMENTAL_TEST_CACHE=1`, Forge builds the tests and reuses a passing result for a whole test binary when its inputs match. With `--fast`, Forge also caches test lists and can reuse individual passing tests. A hit replays the captured output and skips execution, including any side effects. Plain `forge test` still runs selected doctests through Cargo each time.
+
+```sh
+FORGE_EXPERIMENTAL_TEST_CACHE=1 forge test --workspace
+FORGE_EXPERIMENTAL_TEST_CACHE=1 FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE='network,slow::*' forge test --fast
+FORGE_EXPERIMENTAL_TEST_CACHE=0 forge test
+```
+
+| Setting | Effect |
+|---|---|
+| `FORGE_EXPERIMENTAL_TEST_CACHE=1` | Reuse tests that passed on the first attempt. `--no-store` always disables reuse and storage |
+| `FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE` | Comma- or newline-separated, case-sensitive substrings or `*` globs. Plain mode matches binary IDs and arguments, including filters. With `--fast` it matches binary IDs and individual test names. Matching tests run normally |
+| `FORGE_EXPERIMENTAL_TEST_CACHE_MAX_BYTES` | Space for verdicts and test lists in the local store, default 256 MiB. Accepts bytes or sizes such as `64MiB` |
+
+Use the **binary ID** (for example `demo::network`) to exclude a whole integration suite in plain mode. Without a filter, plain mode does not inspect individual test names. Failures, timeouts, retry passes, incomplete captures, custom target runners and unseeded shuffles bypass result caching.
+
+The key covers the executable, linked local libraries, `CARGO_BIN_EXE_*` programs, executables in the same profile directory, test arguments, working directory and effective environment. It also covers package files, including runtime fixtures, excluding the package's `target/` and `.git/` directories. Forge runs uncached if the walk exceeds 4,096 entries or 64 MiB, encounters a symlink or special file, or cannot read the inputs. The separate limit for helper executables is 128 files totaling at most 512 MiB. A change detected during execution prevents saving the result.
+
+**Only cache deterministic tests.** Forge cannot track the network, clock, random sources, external files outside the package, arbitrary files under `target/`, or libraries opened at runtime by name. For system libraries resolved to files, Forge records path, size and modification time. Virtual Windows API sets and macOS libraries available only in the system shared cache have no individual file identity. Use `FORGE_EXPERIMENTAL_TEST_CACHE=0` or `FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE` for tests that depend on those inputs or must perform a side effect every run.
+
 ## `forge test --fast`
 
 Builds the test binaries as `forge test --no-run` would, lists their tests, and runs each test in its own process, many at a time.

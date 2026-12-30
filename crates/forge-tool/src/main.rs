@@ -203,9 +203,10 @@ fn usage_text() -> &'static str {
          \x20 forge watch [-x CMD]... [-s SHELL]... [-w PATH]... [-i GLOB]... [--debounce-ms N] [--clear]\n\
          \x20             [--postpone] [--once] [--poll] [--no-vcs-ignores] [-- ARGS]   run `forge CMD` (default: check) again\n\
          \x20                  when the sources change (forge watch --help)\n\
+         \x20 forge test [cargo test options]   run tests and doctests with Cargo\n\
          \x20 forge test --fast [-j N] [--retries N] [--timeout SECS] [--no-fail-fast] [--junit PATH]\n\
          \x20             [--filter SUBSTR] [--ignored | --include-ignored] [--list] [--no-capture]\n\
-         \x20             [--cache-tests | --no-cache] [--slow SECS] [--build-jobs N]\n\
+         \x20             [--slow SECS] [--build-jobs N]\n\
          \x20                  every test in its own process, in parallel (forge test --fast --help)\n\
          \x20 forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] [--lock-timeout SECS] | verify [--dry-run] | path | s3 check\n\
          \x20                  AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)\n\
@@ -271,7 +272,12 @@ fn usage_text() -> &'static str {
          \x20 FORGE_ZIG=off|cache|forge (forge zig: zig alone, the store for build-obj, or Forge's code, the default),\n\
          \x20 FORGE_ZIG_BIN=PATH (the zig forge zig runs),\n\
          \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
-         \x20 FORGE_TEST_CACHE=1|0 (opt-in test verdict cache for passing tests; also --cache-tests / --no-cache; FORGE_TEST_CACHE_MAX_BYTES default 256M; FORGE_TEST_CACHE_SKIP=<patterns>),\n\
+         \x20 FORGE_EXPERIMENTAL_TEST_CACHE=1 (reuse first-attempt passes per binary or per test with --fast.\n\
+         \x20 Unset, 0 or --no-store disables it. Doctests always run through Cargo. Cache hits skip side effects.\n\
+         \x20 Use only for deterministic tests. Network, clock, files outside the package and some system libraries are untracked),\n\
+         \x20 FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE=<patterns> (comma-separated substrings or * globs for binary IDs\n\
+         \x20 and test filters, or individual test names with --fast),\n\
+         \x20 FORGE_EXPERIMENTAL_TEST_CACHE_MAX_BYTES (default 256 MiB),\n\
          \x20 FORGE_TURBO=true|1 (enable preview speedups: FORGE_FAST_NOOP=1, FORGE_CGU_CACHE=1, FORGE_LINKER=auto; explicit flags override),\n\
          \x20 FORGE_FAST_NOOP=1|shadow|0 (skip spawning cargo on provably clean build/check no-ops; shadow logs disagreements),\n\
          \x20 FORGE_CGU_CACHE=1|verify|0 (per-CGU function opt/codegen cache at O1+; verify checks byte parity),\n\
