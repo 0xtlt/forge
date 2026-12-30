@@ -9,7 +9,7 @@
 //! - Unit manifests: `<prefix>/v2/units/<aa>/<unit_key>.json.zst`
 //! - Content-addressed blobs: `<prefix>/v2/blobs/<aa>/<blob_blake3>.zst`
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{self, Read, Write as _};
@@ -1782,12 +1782,53 @@ pub fn strip_child_env(cmd: &mut Command) {
 // Shared Unit Upload & Non-blocking Build-Scoped Background Uploader
 // ---------------------------------------------------------------------------
 
+/// One completion per digest for the lifetime of a build. A waiter must see
+/// the result of the PUT before publishing its own manifest. A failed or
+/// skipped upload prevents all dependent manifests from being published.
+#[derive(Default)]
+pub struct BlobUploads(Mutex<HashMap<String, Arc<OnceLock<bool>>>>);
+
+impl BlobUploads {
+    fn ensure(&self, sha: &str, upload: impl FnOnce() -> Result<Option<u64>, S3Error>) -> Result<Option<u64>, S3Error> {
+        let ready = {
+            let mut blobs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(blobs.entry(sha.to_owned()).or_default())
+        };
+        // Neither the network nor waiting on another worker holds the map
+        // lock. Only the worker doing the upload counts its bytes or error.
+        let mut own_result = None;
+        let present = ready.get_or_init(|| {
+            let result = upload();
+            let success = matches!(result, Ok(Some(_)));
+            own_result = Some(result);
+            success
+        });
+        own_result.unwrap_or(Ok(present.then_some(0)))
+    }
+}
+
+fn upload_blob(client: &S3Client, store: &store::Store, sha: &str) -> Result<Option<u64>, S3Error> {
+    if client.head_blob(sha)? {
+        return Ok(Some(0));
+    }
+    // A cold blob can be uploaded directly after verifying its decompressed
+    // BLAKE3, without re-compressing it.
+    match store.read_verified_compressed_blob(sha, MAX_BLOB_DECOMPRESSED, MAX_BLOB_COMPRESSED) {
+        Ok(Some(bytes)) => return client.put_compressed_blob(sha, bytes).map(Some),
+        Ok(None) => {}
+        Err(_) => return Ok(None),
+    }
+    let Ok(raw) = store.read_blob(sha) else {
+        return Ok(None);
+    };
+    if raw.len() > MAX_BLOB_DECOMPRESSED {
+        return Ok(None);
+    }
+    client.put_blob(sha, &raw).map(Some)
+}
+
 /// Uploads a cached local L1 unit to S3 (blobs FIRST, unit manifest LAST).
-///
-/// When `known_present_blobs` is supplied (in-memory per-build deduplication
-/// inside [`BackgroundUploader`]), avoids repeating `HEAD` probes for blobs
-/// already confirmed present or uploaded within the same build while still
-/// probing S3 on first encounter so bucket lifecycle expiration is respected.
+/// Background workers share `blobs` so each digest is probed once per build.
 ///
 /// Returns `Ok(Some(wire_bytes))` on upload, `Ok(None)` when skipped
 /// (read-only, missing credentials, missing/corrupt/oversized local blob),
@@ -1798,7 +1839,7 @@ pub fn upload_unit(
     key: &str,
     k2: &str,
     m: &Manifest,
-    mut known_present_blobs: Option<&mut HashSet<String>>,
+    blobs: Option<&BlobUploads>,
 ) -> Result<Option<u64>, S3Error> {
     if client.is_read_only() || !client.has_credentials() {
         return Ok(None);
@@ -1817,41 +1858,13 @@ pub fn upload_unit(
     // Upload every missing blob BEFORE uploading the unit manifest so no
     // concurrent reader can observe a manifest referencing missing blobs.
     for (sha, _) in &referenced {
-        if known_present_blobs.as_deref().is_some_and(|seen| seen.contains(sha)) {
-            continue;
-        }
-        if client.head_blob(sha)? {
-            if let Some(seen) = known_present_blobs.as_deref_mut() {
-                seen.insert(sha.clone());
-            }
-            continue;
-        }
-        // If the blob is stored locally only as a cold `.zst` frame, verify
-        // its decompressed BLAKE3 and upload the compressed frame directly
-        // without re-compressing.
-        match store.read_verified_compressed_blob(sha, MAX_BLOB_DECOMPRESSED, MAX_BLOB_COMPRESSED) {
-            Ok(Some(zst_bytes)) => {
-                let wire_bytes = client.put_compressed_blob(sha, zst_bytes)?;
-                total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
-                if let Some(seen) = known_present_blobs.as_deref_mut() {
-                    seen.insert(sha.clone());
-                }
-                continue;
-            }
-            Ok(None) => {}
-            Err(_) => return Ok(None),
-        }
-        let Ok(raw) = store.read_blob(sha) else {
-            return Ok(None);
+        let upload = || upload_blob(client, store, sha);
+        let result = match blobs {
+            Some(blobs) => blobs.ensure(sha, upload),
+            None => upload(),
         };
-        if raw.len() > MAX_BLOB_DECOMPRESSED {
-            return Ok(None);
-        }
-        let wire_bytes = client.put_blob(sha, &raw)?;
+        let Some(wire_bytes) = result? else { return Ok(None) };
         total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
-        if let Some(seen) = known_present_blobs.as_deref_mut() {
-            seen.insert(sha.clone());
-        }
     }
 
     let manifest_wire = client.put_unit_manifest(key, k2, m)?;
@@ -1920,13 +1933,15 @@ fn append_session_event(session: &Path, kind: &str, crate_name: &str, bytes: u64
     }
 }
 
+/// Limit simultaneous unit uploads independently of Cargo's CPU budget.
+const UPLOAD_WORKERS: usize = 8;
+
 /// Build-scoped background S3 uploader owned by the `forge` front-end.
 ///
-/// Wrappers enqueue finished L1 units atomically into `queue_dir` and exit
-/// immediately; this single background worker reuses one [`S3Client`] and
-/// HTTP connection pool across the entire build, uploads units concurrently
-/// with downstream compilations, and drains cleanly before `forge` prints its
-/// summary and removes session files.
+/// Wrappers enqueue local units atomically into `queue_dir`. One dispatcher
+/// feeds a bounded pool sharing an [`S3Client`] and drains it before the
+/// build summary. Tickets belong to this session only. A hard kill can lose
+/// pending uploads. Use `FORGE_STORE_S3_SYNC_UPLOAD=1` to wait in each wrapper.
 pub struct BackgroundUploader {
     queue_dir: PathBuf,
     signal: Arc<(Mutex<UploaderSignal>, Condvar)>,
@@ -1961,7 +1976,7 @@ impl BackgroundUploader {
     }
 
     /// Signals that Cargo has exited, drains any remaining queued uploads
-    /// deterministically, and joins the worker thread.
+    /// and joins the dispatcher and its workers.
     pub fn finish(mut self) {
         {
             let (lock, cvar) = &*self.signal;
@@ -2013,64 +2028,95 @@ fn run_background_uploader(
 ) {
     let client = S3Client::new(cfg);
     let store = store::Store::new(&store_root);
-    let mut known_blobs: HashSet<String> = HashSet::new();
-    let mut saw_finish_empty = false;
-
-    loop {
-        let jobs = collect_pending_jobs(&queue_dir);
-        let mut processed_any = false;
-        for job_path in jobs {
-            if signal.0.lock().unwrap_or_else(|e| e.into_inner()).abort {
-                return;
-            }
-            let raw = fs::read(&job_path).ok();
-            let _ = fs::remove_file(&job_path);
-            processed_any = true;
-            let Some(bytes) = raw else { continue };
-            if is_breaker_tripped(Some(&session)) {
-                continue;
-            }
-            let Ok((key, k2, manifest)) = decode_upload_ticket(&bytes) else {
-                continue;
-            };
-            match upload_unit(&client, &store, &key, &k2, &manifest, Some(&mut known_blobs)) {
-                Ok(Some(wire_bytes)) => {
-                    store.log_stat("s3-put", wire_bytes, 0, store::Method::Copy);
-                    append_session_event(&session, "s3-put", &manifest.crate_name, wire_bytes, "s3");
-                }
-                Ok(None) | Err(S3Error::Integrity(_)) => {}
-                Err(err) => {
-                    store.log_stat("s3-err", 0, 0, store::Method::Copy);
-                    let detail = err.message().replace(['\t', '\r', '\n'], " ");
-                    if err.should_trip_breaker() {
-                        if trip_breaker(Some(&session), &detail) {
-                            append_session_event(&session, "s3-err", &manifest.crate_name, 0, &detail);
-                        }
-                    } else {
-                        append_session_event(&session, "s3-err", &manifest.crate_name, 0, &detail);
-                    }
-                }
-            }
-        }
-        if processed_any {
-            saw_finish_empty = false;
-            continue;
-        }
-        let (lock, cvar) = &*signal;
-        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if st.abort {
+    let blobs = BlobUploads::default();
+    let upload = |bytes: &[u8]| {
+        if signal.0.lock().unwrap_or_else(|e| e.into_inner()).abort || is_breaker_tripped(Some(&session)) {
             return;
         }
-        if st.finish {
-            if saw_finish_empty {
+        let Ok((key, k2, manifest)) = decode_upload_ticket(bytes) else {
+            return;
+        };
+        match upload_unit(&client, &store, &key, &k2, &manifest, Some(&blobs)) {
+            Ok(Some(wire_bytes)) => {
+                store.log_stat("s3-put", wire_bytes, 0, store::Method::Copy);
+                append_session_event(&session, "s3-put", &manifest.crate_name, wire_bytes, "s3");
+            }
+            Ok(None) | Err(S3Error::Integrity(_)) => {}
+            Err(err) => {
+                store.log_stat("s3-err", 0, 0, store::Method::Copy);
+                let detail = err.message().replace(['\t', '\r', '\n'], " ");
+                if trip_breaker(Some(&session), &detail) {
+                    append_session_event(&session, "s3-err", &manifest.crate_name, 0, &detail);
+                }
+            }
+        }
+    };
+
+    // Keep the backlog on disk. A rendezvous hands each ticket to exactly
+    // one worker, which releases the receiver lock before doing any I/O.
+    thread::scope(|scope| {
+        // A build consisting entirely of cache hits needs no worker threads.
+        let sender = std::cell::LazyCell::new(|| {
+            let (send, receive) = std::sync::mpsc::sync_channel::<Vec<u8>>(0);
+            let receive = Arc::new(Mutex::new(receive));
+            for _ in 0..UPLOAD_WORKERS {
+                let receive = Arc::clone(&receive);
+                let worker = thread::Builder::new().name("forge-s3-worker".into()).spawn_scoped(scope, move || loop {
+                    let ticket = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(bytes) = ticket else { break };
+                    upload(&bytes);
+                });
+                if worker.is_err() {
+                    break;
+                }
+            }
+            send
+        });
+        drain_upload_queue(&queue_dir, &signal, |bytes| {
+            if let Err(ticket) = sender.send(bytes) {
+                // Thread creation failed for every worker. Use the dispatcher.
+                upload(&ticket.0);
+            }
+        });
+        // Dropping the sender stops the workers. The scope joins them all.
+    });
+}
+
+fn drain_upload_queue(
+    queue_dir: &Path,
+    (lock, cvar): &(Mutex<UploaderSignal>, Condvar),
+    mut submit: impl FnMut(Vec<u8>),
+) {
+    loop {
+        // Only a scan started after Cargo's exit can be the final one.
+        let finishing = {
+            let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if st.abort {
                 return;
             }
-            // Perform one full re-scan strictly after observing `finish = true`
-            // so no job written just before Cargo exited can be missed.
-            saw_finish_empty = true;
+            st.finish
+        };
+        let jobs = collect_pending_jobs(queue_dir);
+        if jobs.is_empty() && !finishing {
+            let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.abort && !st.finish {
+                let _ = cvar.wait_timeout(st, Duration::from_millis(15));
+            }
             continue;
         }
-        let _ = cvar.wait_timeout(st, Duration::from_millis(15));
+        for job_path in jobs {
+            if lock.lock().unwrap_or_else(|e| e.into_inner()).abort {
+                return;
+            }
+            let raw = fs::read(&job_path);
+            let _ = fs::remove_file(&job_path);
+            if let Ok(bytes) = raw {
+                submit(bytes);
+            }
+        }
+        if finishing {
+            return;
+        }
     }
 }
 
@@ -2695,10 +2741,34 @@ timeout_secs = 45
     }
 
     #[test]
-    fn background_uploader_drains_queued_units_and_dedups_blobs() {
-        use std::sync::atomic::AtomicUsize;
+    fn background_uploader_drains_concurrently_and_dedups_in_flight_blobs() {
+        check_background_drain(false);
+    }
 
-        let dir = crate::store::test_dir("s3-bg-upload");
+    #[test]
+    fn background_uploader_never_publishes_manifests_for_a_failed_shared_blob() {
+        check_background_drain(true);
+    }
+
+    fn check_background_drain(fail_blob: bool) {
+        use std::io::{BufRead, BufReader};
+        use std::time::Instant;
+
+        const UNITS: u32 = 24;
+        const LATENCY: Duration = Duration::from_millis(200);
+        #[derive(Default)]
+        struct Requests {
+            heads: usize,
+            blobs: usize,
+            blob_ready: bool,
+            early_manifest: bool,
+            manifests: u32,
+            wire_bytes: u64,
+            active: usize,
+            peak: usize,
+        }
+
+        let dir = crate::store::test_dir(if fail_blob { "s3-bg-failed" } else { "s3-bg-upload" });
         let store_root = dir.join("store");
         let queue_dir = dir.join("queue");
         let session = dir.join("session.log");
@@ -2733,63 +2803,68 @@ timeout_secs = 45
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
-        let head_count = Arc::new(AtomicUsize::new(0));
-        let put_count = Arc::new(AtomicUsize::new(0));
-        let head_c = Arc::clone(&head_count);
-        let put_c = Arc::clone(&put_count);
         let srv = thread::spawn(move || {
-            while !stop_srv.load(Ordering::Relaxed) {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 4096];
-                let header_end = loop {
-                    match stream.read(&mut buf) {
-                        Ok(0) | Err(_) => break None,
-                        Ok(n) => {
-                            raw.extend_from_slice(&buf[..n]);
-                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                                break Some(pos + 4);
+            let requests = Mutex::new(Requests::default());
+            thread::scope(|scope| {
+                while !stop_srv.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    };
+                    let requests = &requests;
+                    scope.spawn(move || {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        let mut reader = BufReader::new(&stream);
+                        let mut request = String::new();
+                        reader.read_line(&mut request).unwrap();
+                        let mut len = 0;
+                        for line in reader.by_ref().lines() {
+                            let line = line.unwrap();
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some((name, value)) = line.split_once(':')
+                                && name.eq_ignore_ascii_case("content-length")
+                            {
+                                len = value.trim().parse().unwrap();
                             }
                         }
-                    }
-                };
-                let Some(header_end) = header_end else { continue };
-                let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-                let req_line = head.lines().next().unwrap_or_default();
-                let method = req_line.split_whitespace().next().unwrap_or("");
-                let content_len: usize = head
-                    .lines()
-                    .find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
-                    })
-                    .unwrap_or(0);
-                let mut have = raw.len() - header_end;
-                while have < content_len {
-                    match stream.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => have += n,
-                    }
+                        assert_eq!(io::copy(&mut reader.take(len), &mut io::sink()).unwrap(), len);
+                        let status = if request.starts_with("HEAD ") {
+                            requests.lock().unwrap().heads += 1;
+                            "404 Not Found"
+                        } else {
+                            assert!(request.starts_with("PUT "), "{request}");
+                            let blob = request.contains("/v2/blobs/");
+                            {
+                                let mut req = requests.lock().unwrap();
+                                req.active += 1;
+                                req.peak = req.peak.max(req.active);
+                                if blob {
+                                    req.blobs += 1;
+                                } else {
+                                    assert!(request.contains("/v2/units/"), "{request}");
+                                    req.manifests += 1;
+                                    req.early_manifest |= !req.blob_ready;
+                                }
+                            }
+                            thread::sleep(LATENCY);
+                            let mut req = requests.lock().unwrap();
+                            req.active -= 1;
+                            if blob && fail_blob {
+                                "403 Forbidden"
+                            } else {
+                                req.blob_ready |= blob;
+                                req.wire_bytes += len;
+                                "200 OK"
+                            }
+                        };
+                        write!(stream, "HTTP/1.1 {status}\r\nETag: \"ok\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    });
                 }
-                let resp = match method {
-                    "HEAD" => {
-                        head_c.fetch_add(1, Ordering::Relaxed);
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    }
-                    "PUT" => {
-                        put_c.fetch_add(1, Ordering::Relaxed);
-                        "HTTP/1.1 200 OK\r\nETag: \"ok\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    }
-                    _ => "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                };
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            }
+            });
+            requests.into_inner().unwrap()
         });
 
         let cfg = resolve_config_with_env(
@@ -2807,24 +2882,38 @@ timeout_secs = 45
         .unwrap()
         .unwrap();
 
-        let uploader = BackgroundUploader::start(cfg, store_root, queue_dir.clone(), session.clone()).unwrap();
-        let k1_a = "1".repeat(64);
-        let k2_a = "2".repeat(64);
-        let k1_b = "3".repeat(64);
-        let k2_b = "4".repeat(64);
-        enqueue_upload(uploader.queue_dir(), &k1_a, &k2_a, &make_manifest("crate_a")).unwrap();
-        enqueue_upload(uploader.queue_dir(), &k1_b, &k2_b, &make_manifest("crate_b")).unwrap();
-        uploader.finish();
-
+        // Preload the whole backlog so timing covers only startup and drain,
+        // including the race between the last ticket and the finish signal.
+        store::create_private_dir_all(&queue_dir).unwrap();
+        for i in 0..UNITS {
+            let manifest = make_manifest(&format!("crate_{i}"));
+            enqueue_upload(&queue_dir, &format!("{i:064x}"), &format!("{:064x}", i + 1), &manifest).unwrap();
+        }
+        let start = Instant::now();
+        BackgroundUploader::start(cfg, store_root, queue_dir.clone(), session.clone()).unwrap().finish();
+        let elapsed = start.elapsed();
         stop.store(true, Ordering::Relaxed);
-        let _ = srv.join();
+        let req = srv.join().unwrap();
 
-        // Both units uploaded; the shared blob was HEADed and PUT only once!
-        assert_eq!(head_count.load(Ordering::Relaxed), 1, "shared blob should only be HEADed once per build");
-        assert_eq!(put_count.load(Ordering::Relaxed), 3, "1 shared blob PUT + 2 unit manifest PUTs");
+        assert_eq!(req.heads, 1, "one HEAD per shared blob");
+        assert_eq!(req.blobs, 1, "one PUT per shared blob");
+        assert!(!req.early_manifest, "manifest sent before the shared blob was available");
         let log = fs::read_to_string(&session).unwrap();
-        assert!(log.contains("s3-put\tcrate_a\t"), "{log}");
-        assert!(log.contains("s3-put\tcrate_b\t"), "{log}");
+        if fail_blob {
+            assert_eq!(req.manifests, 0);
+            assert_eq!(log.matches("s3-err\t").count(), 1, "{log}");
+            assert!(is_breaker_tripped(Some(&session)));
+        } else {
+            assert_eq!(req.manifests, UNITS);
+            let logged: u64 = log.lines().map(|line| line.split('\t').nth(2).unwrap().parse::<u64>().unwrap()).sum();
+            assert_eq!(logged, req.wire_bytes, "only the uploader should count the shared blob");
+            assert!((2..=UPLOAD_WORKERS).contains(&req.peak), "peak concurrent PUTs: {}", req.peak);
+            let serial = LATENCY * UNITS;
+            assert!(elapsed < serial / 2, "drain took {elapsed:?}, serial manifests alone take {serial:?}");
+            for i in 0..UNITS {
+                assert!(log.contains(&format!("s3-put\tcrate_{i}\t")), "{log}");
+            }
+        }
         assert!(!queue_dir.exists(), "queue dir should be cleaned on finish");
 
         let _ = fs::remove_dir_all(&dir);

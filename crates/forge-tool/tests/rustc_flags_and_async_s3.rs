@@ -1,13 +1,14 @@
 //! End-to-end integration tests for rustc frontend/I/O flag reductions,
 //! job-bounded frontend threads, and non-blocking background S3 uploads.
-#![cfg(unix)]
 
+#[cfg(unix)]
 mod common;
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -51,9 +52,11 @@ fn write_file(path: &Path, content: &str) {
 
 fn write_trusted_config(home: &Path, toml: &str) {
     fs::create_dir_all(home).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
     let cfg = home.join("config.toml");
     fs::write(&cfg, toml).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
@@ -67,14 +70,13 @@ fn real_tool(name: &str) -> PathBuf {
     {
         return PathBuf::from(r);
     }
-    cargo.with_file_name(name)
+    cargo.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn is_nightly_rustc(rustc: &Path) -> bool {
-    Command::new(rustc)
-        .arg("-vV")
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("nightly"))
+    let output = Command::new(rustc).arg("-vV").output().unwrap();
+    assert!(output.status.success(), "{}", combined(&output));
+    String::from_utf8_lossy(&output.stdout).contains("nightly")
 }
 
 fn forge_cmd(home: &Path, cwd: &Path) -> Command {
@@ -95,6 +97,10 @@ fn forge_cmd(home: &Path, cwd: &Path) -> Command {
         .env("AWS_SHARED_CREDENTIALS_FILE", home.join("no-aws-creds"))
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("DYLD_LIBRARY_PATH");
+    // Windows debug info can embed the target directory in an rlib, making
+    // the fixture ineligible for both local reuse and S3 publication.
+    #[cfg(windows)]
+    cmd.env("CARGO_PROFILE_DEV_DEBUG", "0");
     cmd
 }
 
@@ -202,138 +208,145 @@ fn dep_info_omit_d_target_reduces_depinfo_and_respects_user_override() {
     );
 }
 
+/// The trace includes the flags Forge adds to each rustc invocation.
+fn key_trace(dir: &Path, name: &str, log: &str) -> String {
+    let prefix = format!("{name}-");
+    let trace = fs::read_dir(dir).unwrap().flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no key trace for {name}:\n{log}"));
+    fs::read_to_string(trace.path()).unwrap()
+}
+
+/// Exercise the same monomorphization in two libraries and their final link.
+/// The end-to-end job supplies the backend. A local workspace build places it
+/// alongside the CLI.
 #[test]
-fn hint_mostly_unused_defers_codegen_and_enters_store_key() {
-    let real_rustc = real_tool("rustc");
-    if !is_nightly_rustc(&real_rustc) {
+fn release_lto_shares_generics_across_crates() {
+    let backend = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).unwrap_or_else(|| {
+        Path::new(FORGE).with_file_name(format!(
+            "{}rustc_codegen_forge{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ))
+    });
+    if !backend.is_file() && std::env::var_os("FORGE_BACKEND").is_none() {
+        eprintln!("no local Forge backend, skipping release LTO test");
         return;
     }
-    let tmp = TempDir::new("hint-mostly-unused");
-    let home = tmp.path().join("home");
-    let store = tmp.path().join("store");
-    let proj = tmp.path().join("ws");
+    let tmp = TempDir::new("share-generics");
+    let proj = tmp.path().join("proj");
+    let target = tmp.path().join("target");
+    let traces = tmp.path().join("traces");
+    fs::create_dir(&traces).unwrap();
     write_file(
         &proj.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"api_lib\", \"app\"]\nresolver = \"2\"\n",
+        r#"[package]
+name = "share_app"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+share_base = { path = "base" }
+share_user = { path = "user" }
+[profile.release]
+lto = "thin"
+"#,
     );
     write_file(
-        &proj.join("api_lib/Cargo.toml"),
-        "[package]\nname = \"api_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        &proj.join("base/Cargo.toml"),
+        "[package]\nname = \"share_base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     );
     write_file(
-        &proj.join("api_lib/src/lib.rs"),
-        "pub fn used_fn(x: u64) -> u64 { x + 7 }\npub fn unused_fn(x: u64) -> u64 { x * 999 }\n",
+        &proj.join("base/src/lib.rs"),
+        "#[inline(never)] pub fn twice<T: Copy + std::ops::Add<Output = T>>(x: T) -> T { x + x }\n\
+         pub fn from_base(x: u64) -> u64 { twice(x) }\n",
     );
     write_file(
-        &proj.join("app/Cargo.toml"),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\napi_lib = { path = \"../api_lib\" }\n",
+        &proj.join("user/Cargo.toml"),
+        "[package]\nname = \"share_user\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nshare_base = { path = \"../base\" }\n",
     );
     write_file(
-        &proj.join("app/src/main.rs"),
-        "fn main() { println!(\"{}\", api_lib::used_fn(35)); }\n",
+        &proj.join("user/src/lib.rs"),
+        "pub fn combined(x: u64) -> u64 { share_base::twice(x) + share_base::from_base(x) }\n",
     );
-
-    // 1. Build with explicit crate opt-in `FORGE_HINT_MOSTLY_UNUSED=api_lib`.
-    let target1 = tmp.path().join("target1");
-    let out1 = forge_cmd(&home, &proj)
-        .args(["build", "--llvm", "--offline"])
-        .env("FORGE_STORE", &store)
+    write_file(
+        &proj.join("src/main.rs"),
+        r#"fn main() {
+    let x = std::hint::black_box(7_u64);
+    println!("{}", share_user::combined(x) + share_base::twice(x));
+}
+"#,
+    );
+    let mut cmd = forge_cmd(&tmp.path().join("home"), &proj);
+    #[cfg(windows)]
+    cmd.env("FORGE_EXPERIMENTAL_WINDOWS", "1");
+    let out = cmd
+        .args(["build", "--release", "--offline", "--no-llvm-fallback"])
+        .env("FORGE_BACKEND", backend)
+        .env("FORGE_STORE", tmp.path().join("store"))
         .env("FORGE_CARGO", real_tool("cargo"))
-        .env("FORGE_RUSTC", &real_rustc)
-        .env("CARGO_TARGET_DIR", &target1)
-        .env("FORGE_HINT_MOSTLY_UNUSED", "api_lib")
-        .env("FORGE_VERBOSE", "1")
+        .env("FORGE_RUSTC", real_tool("rustc"))
+        .env("CARGO_TARGET_DIR", &target)
+        .env("FORGE_KEY_TRACE", &traces)
+        .env("FORGE_TIME", "1")
         .output()
         .unwrap();
-    let log1 = combined(&out1);
-    assert!(out1.status.success(), "{log1}");
-    let run1 = Command::new(target1.join("debug/app")).output().unwrap();
-    assert!(run1.status.success());
-    assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "42");
-
-    // 2. Same setting on clean target hits the store.
-    let target2 = tmp.path().join("target2");
-    let out2 = forge_cmd(&home, &proj)
-        .args(["build", "--llvm", "--offline"])
-        .env("FORGE_STORE", &store)
-        .env("FORGE_CARGO", real_tool("cargo"))
-        .env("FORGE_RUSTC", &real_rustc)
-        .env("CARGO_TARGET_DIR", &target2)
-        .env("FORGE_HINT_MOSTLY_UNUSED", "api_lib")
-        .env("FORGE_VERBOSE", "1")
-        .output()
-        .unwrap();
-    let log2 = combined(&out2);
-    assert!(out2.status.success(), "{log2}");
-    assert!(log2.contains("hit api_lib "), "expected store hit for api_lib:\n{log2}");
-
-    // 3. Disabling `FORGE_HINT_MOSTLY_UNUSED=0` changes `api_lib`'s store key (miss).
-    let target3 = tmp.path().join("target3");
-    let out3 = forge_cmd(&home, &proj)
-        .args(["build", "--llvm", "--offline"])
-        .env("FORGE_STORE", &store)
-        .env("FORGE_CARGO", real_tool("cargo"))
-        .env("FORGE_RUSTC", &real_rustc)
-        .env("CARGO_TARGET_DIR", &target3)
-        .env("FORGE_HINT_MOSTLY_UNUSED", "0")
-        .env("FORGE_VERBOSE", "1")
-        .output()
-        .unwrap();
-    let log3 = combined(&out3);
-    assert!(out3.status.success(), "{log3}");
-    assert!(log3.contains("miss api_lib "), "disabling hint-mostly-unused must change K1:\n{log3}");
+    let log = combined(&out);
+    assert!(out.status.success() && log.contains(": whole program of "), "{log}");
+    // MSVC links with LIB have no key, so check both libraries.
+    for name in ["share_base", "share_user"] {
+        let flags = key_trace(&traces, name, &log);
+        assert!(flags.lines().any(|line| line == "-Zshare-generics=yes"), "{name}:\n{flags}");
+    }
+    let exe = target.join(format!("release/share_app{}", std::env::consts::EXE_SUFFIX));
+    let run = Command::new(exe).output().unwrap();
+    assert!(run.status.success(), "{}", combined(&run));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
 }
 
 #[test]
 fn job_limit_clamps_frontend_threads_without_oversubscription() {
+    let rustc = real_tool("rustc");
+    if !is_nightly_rustc(&rustc) {
+        return;
+    }
     let tmp = TempDir::new("job-clamp-threads");
     let home = tmp.path().join("home");
     let proj = tmp.path().join("proj");
-    write_file(&proj.join("Cargo.toml"), "[package]\nname = \"big\"\nversion = \"0.1.0\"\n");
+    write_file(&proj.join("Cargo.toml"), "[package]\nname = \"big\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     write_file(&proj.join("src/lib.rs"), &" ".repeat(200_000));
 
-    let fake_cargo = tmp.path().join("bin/cargo");
-    let fake_rustc = tmp.path().join("bin/rustc");
-    common::write_executable(
-        &fake_cargo,
-        "#!/bin/sh\n\
-         if [ \"$1\" = -vV ]; then echo 'cargo 1.99.0'; exit 0; fi\n\
-         \"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name big src/lib.rs --crate-type lib --emit=dep-info,metadata,link --out-dir \"$PWD/target\"\n",
-    );
-    common::write_executable(
-        &fake_rustc,
-        "#!/bin/sh\n\
-         if [ \"$1\" = -vV ]; then printf 'rustc 1.102.0-nightly (0 2026-11-12)\\nhost: x86_64-unknown-linux-gnu\\nrelease: 1.102.0-nightly\\n'; exit 0; fi\n\
-         echo \"$@\"\n",
-    );
-
-    let run = |extra: &[(&str, &str)]| -> Option<String> {
-        let mut cmd = forge_cmd(&home, &proj);
-        cmd.args(["build", "--llvm", "--no-store"])
-            .env("FORGE_CARGO", &fake_cargo)
-            .env("FORGE_RUSTC", &fake_rustc)
-            .env("FORGE_POWER", "max");
-        for &(k, v) in extra {
-            cmd.env(k, v);
-        }
-        let out = cmd.output().unwrap();
-        assert!(out.status.success(), "{}", combined(&out));
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        stdout
-            .split_whitespace()
-            .find_map(|tok| tok.strip_prefix("-Zthreads=").map(str::to_owned))
+    let run = |label: &str, extra: &[(&str, &str)]| {
+        let traces = tmp.path().join(label);
+        fs::create_dir(&traces).unwrap();
+        let out = forge_cmd(&home, &proj)
+            .args(["build", "--llvm", "--offline"])
+            .env("FORGE_CARGO", real_tool("cargo"))
+            .env("FORGE_RUSTC", &rustc)
+            .env("FORGE_POWER", "max")
+            .env("FORGE_STORE", tmp.path().join("store"))
+            .env("CARGO_TARGET_DIR", tmp.path().join(format!("target-{label}")))
+            .env("FORGE_KEY_TRACE", &traces)
+            .envs(extra.iter().copied())
+            .output()
+            .unwrap();
+        let log = combined(&out);
+        assert!(out.status.success(), "{log}");
+        key_trace(&traces, "big", &log)
     };
 
-    // `-j 1` (via FORGE_JOBS or CARGO_BUILD_JOBS) must drop parallel frontend threads.
-    assert_eq!(run(&[("FORGE_JOBS", "1")]), None);
-    assert_eq!(run(&[("CARGO_BUILD_JOBS", "1")]), None);
-    // `-j 2` must cap threads at 2 (never 4).
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    if cores >= 2 {
-        assert_eq!(run(&[("FORGE_JOBS", "2")]), Some("2".into()));
+    let one = run("one", &[("FORGE_JOBS", "1")]);
+    assert!(!one.contains("-Zthreads="), "{one}");
+    assert_eq!(one, run("cargo", &[("CARGO_BUILD_JOBS", "1")]));
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+        let two = run("two", &[("FORGE_JOBS", "2")]);
+        assert!(two.lines().any(|line| line == "-Zthreads=2"), "{two}");
+        assert_ne!(one, two);
     }
-    // Explicit `FORGE_THREADS` still overrides the job-limit clamp.
-    assert_eq!(run(&[("FORGE_JOBS", "1"), ("FORGE_THREADS", "3")]), Some("3".into()));
+    // Pinning the frontend count keeps K1 stable across different job limits.
+    let pinned = run("pinned", &[("FORGE_JOBS", "1"), ("FORGE_THREADS", "3")]);
+    assert!(pinned.lines().any(|line| line == "-Zthreads=3"), "{pinned}");
+    assert_eq!(pinned, run("other", &[("FORGE_JOBS", "2"), ("FORGE_THREADS", "3")]));
 }
 
 struct DelayedS3State {
@@ -392,6 +405,7 @@ impl DelayedS3Server {
         format!("http://{}", self.addr)
     }
 
+    #[cfg(unix)]
     fn set_delay(&self, delay: Duration) {
         self.state.lock().unwrap().put_delay = delay;
     }
@@ -400,10 +414,12 @@ impl DelayedS3Server {
         self.state.lock().unwrap().put_finished_ms.clone()
     }
 
+    #[cfg(unix)]
     fn clear_put_times(&self) {
         self.state.lock().unwrap().put_finished_ms.clear();
     }
 
+    #[cfg(unix)]
     fn clear_objects(&self) {
         self.state.lock().unwrap().objects.clear();
     }
@@ -509,6 +525,7 @@ fn handle_delayed_s3(mut stream: TcpStream, state: &Arc<Mutex<DelayedS3State>>) 
     stream.flush()
 }
 
+#[cfg(unix)]
 #[test]
 fn async_s3_upload_does_not_block_downstream_compilation_and_sync_mode_works() {
     let epoch = Instant::now();
@@ -667,116 +684,6 @@ fn async_s3_upload_does_not_block_downstream_compilation_and_sync_mode_works() {
     let _ = notify_thread.join();
 }
 
-/// Toggling `FORGE_HINT_MOSTLY_UNUSED` in a `panic = "abort"` workspace with a
-/// proc-macro depending on a host-scoped library crate must update
-/// `__FORGE_HOST_CONFIG_ID` so Cargo rebuilds the host dependency instead of
-/// leaving a stale `.rlib` in the shared target directory.
-#[test]
-fn hint_mostly_unused_rebuilds_host_scoped_deps_on_toggle() {
-    let real_rustc = real_tool("rustc");
-    let real_cargo = real_tool("cargo");
-    if !is_nightly_rustc(&real_rustc) {
-        return;
-    }
-
-    let tmp = TempDir::new("host-hint-toggle");
-    let home = tmp.path().join("home");
-    let store = tmp.path().join("store");
-    let target = tmp.path().join("target");
-    let proj = tmp.path().join("proj");
-
-    write_file(
-        &proj.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"host_dep\", \"pm\", \"app\"]\nresolver = \"2\"\n\
-         [profile.dev]\npanic = \"abort\"\n",
-    );
-    write_file(
-        &proj.join("host_dep/Cargo.toml"),
-        "[package]\nname = \"host_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    );
-    write_file(
-        &proj.join("host_dep/src/lib.rs"),
-        "pub fn label() -> &'static str { \"from_host_dep\" }\n",
-    );
-    write_file(
-        &proj.join("pm/Cargo.toml"),
-        "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
-         [lib]\nproc-macro = true\n\
-         [dependencies]\nhost_dep = { path = \"../host_dep\" }\n",
-    );
-    write_file(
-        &proj.join("pm/src/lib.rs"),
-        "extern crate proc_macro;\n\
-         use proc_macro::TokenStream;\n\
-         #[proc_macro]\n\
-         pub fn make_str(_input: TokenStream) -> TokenStream {\n\
-             format!(\"{:?}\", host_dep::label()).parse().unwrap()\n\
-         }\n",
-    );
-    write_file(
-        &proj.join("app/Cargo.toml"),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
-         [dependencies]\npm = { path = \"../pm\" }\n",
-    );
-    write_file(
-        &proj.join("app/src/lib.rs"),
-        "pub fn value() -> &'static str { pm::make_str!() }\n",
-    );
-
-    let log_file = tmp.path().join("rustc.log");
-    let spy_rustc = tmp.path().join("bin/rustc");
-    common::write_executable(
-        &spy_rustc,
-        &format!(
-            "#!/bin/sh\n\
-             crate=''\n\
-             prev=''\n\
-             for a in \"$@\"; do\n\
-               if [ \"$prev\" = --crate-name ]; then crate=\"$a\"; fi\n\
-               prev=\"$a\"\n\
-             done\n\
-             if [ -n \"$crate\" ]; then printf '%s %s\\n' \"$crate\" \"$*\" >> {log:?}; fi\n\
-             exec {real:?} \"$@\"\n",
-            log = log_file,
-            real = real_rustc,
-        ),
-    );
-
-    let run = |hint: &str| {
-        let _ = fs::remove_file(&log_file);
-        let out = forge_cmd(&home, &proj)
-            .args(["build", "--llvm", "-p", "app"])
-            .env("FORGE_STORE", &store)
-            .env("FORGE_CARGO", &real_cargo)
-            .env("FORGE_RUSTC", &spy_rustc)
-            .env("FORGE_HOST_MACROS", "0")
-            .env("FORGE_HINT_MOSTLY_UNUSED", hint)
-            .env("CARGO_TARGET_DIR", &target)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "hint={hint}: {}", combined(&out));
-        fs::read_to_string(&log_file).unwrap_or_default()
-    };
-
-    let log_on = run("host_dep");
-    let on_lines: Vec<&str> = log_on.lines().filter(|l| l.starts_with("host_dep ")).collect();
-    assert!(!on_lines.is_empty(), "expected host_dep compilation with hint on:\n{log_on}");
-    assert!(
-        on_lines.iter().any(|l| l.contains("-Zhint-mostly-unused")),
-        "expected -Zhint-mostly-unused on host_dep:\n{log_on}"
-    );
-
-    // Toggling off in the SAME target directory must invalidate Cargo's host config
-    // id and recompile `host_dep` without `-Zhint-mostly-unused`.
-    let log_off = run("0");
-    let off_lines: Vec<&str> = log_off.lines().filter(|l| l.starts_with("host_dep ")).collect();
-    assert!(!off_lines.is_empty(), "host_dep was left stale when FORGE_HINT_MOSTLY_UNUSED toggled off:\n{log_off}");
-    assert!(
-        off_lines.iter().all(|l| !l.contains("-Zhint-mostly-unused")),
-        "expected no -Zhint-mostly-unused when toggled off:\n{log_off}"
-    );
-}
-
 /// Offline environment variables (`FORGE_OFFLINE=1` and `CARGO_NET_OFFLINE=true`)
 /// must suppress starting the background S3 uploader (zero network requests).
 #[test]
@@ -802,8 +709,14 @@ fn offline_env_vars_skip_background_s3_uploader() {
     );
     write_file(&proj.join("src/lib.rs"), "pub fn ok() -> u32 { 7 }\n");
 
+    // Unix can also verify the private queue variable with a shell script.
+    #[cfg(unix)]
     let queue_log = tmp.path().join("queue-env.log");
+    #[cfg(unix)]
     let spy_cargo = tmp.path().join("spy-cargo");
+    #[cfg(not(unix))]
+    let spy_cargo = real_cargo;
+    #[cfg(unix)]
     common::write_executable(
         &spy_cargo,
         &format!(
@@ -818,6 +731,7 @@ fn offline_env_vars_skip_background_s3_uploader() {
     );
 
     for (idx, (var, val)) in [("FORGE_OFFLINE", "1"), ("CARGO_NET_OFFLINE", "true")].into_iter().enumerate() {
+        #[cfg(unix)]
         let _ = fs::remove_file(&queue_log);
         let store = tmp.path().join(format!("store-{idx}"));
         let target = tmp.path().join(format!("target-{idx}"));
@@ -833,6 +747,7 @@ fn offline_env_vars_skip_background_s3_uploader() {
             .output()
             .unwrap();
         assert!(out.status.success(), "{var}={val}: {}", combined(&out));
+        #[cfg(unix)]
         assert!(
             !queue_log.exists(),
             "{var}={val} must not start BackgroundUploader or set __FORGE_S3_UPLOAD_QUEUE: {:?}",
@@ -843,12 +758,14 @@ fn offline_env_vars_skip_background_s3_uploader() {
     }
 
     // Positive control: without offline env vars, `BackgroundUploader` starts and sets `__FORGE_S3_UPLOAD_QUEUE`.
+    #[cfg(unix)]
     let _ = fs::remove_file(&queue_log);
     let store_online = tmp.path().join("store-online");
     let target_online = tmp.path().join("target-online");
     let out_online = forge_cmd(&home, &proj)
         .args(["build", "--llvm"])
         .env("FORGE_STORE", &store_online)
+        .env("FORGE_VERBOSE", "1")
         .env("FORGE_CARGO", &spy_cargo)
         .env("FORGE_RUSTC", &real_rustc)
         .env("CARGO_TARGET_DIR", &target_online)
@@ -857,15 +774,16 @@ fn offline_env_vars_skip_background_s3_uploader() {
         .output()
         .unwrap();
     assert!(out_online.status.success(), "online: {}", combined(&out_online));
+    #[cfg(unix)]
     assert!(
         queue_log.exists() && !fs::read_to_string(&queue_log).unwrap().trim().is_empty(),
         "online build must start BackgroundUploader and pass __FORGE_S3_UPLOAD_QUEUE to cargo"
     );
-    assert_eq!(server.unit_count(), 1, "online build must upload the unit to S3");
+    assert_eq!(server.unit_count(), 1, "online build must upload the unit to S3:\n{}", combined(&out_online));
 }
 
-/// Helper invoked by `async_s3_upload_does_not_block_downstream_compilation_and_sync_mode_works`
-/// to ping the test's local TCP notifier without requiring external CLI tools.
+/// Notify the local listener when the dependent crate starts compiling.
+#[cfg(unix)]
 #[test]
 fn helper_ping_notify() {
     let Some(addr) = std::env::var("FORGE_TEST_PING").ok().filter(|s| !s.is_empty()) else {

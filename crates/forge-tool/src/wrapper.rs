@@ -389,70 +389,9 @@ pub struct Ctx {
     installation: Option<std::sync::Arc<Installation>>,
     /// Active `rustc` supports `-Zdep-info-omit-d-target` (`__FORGE_Z_DEP_INFO_OMIT`).
     pub z_dep_info_omit: bool,
-    /// Active `rustc` supports `-Zhint-mostly-unused` (`__FORGE_Z_HINT_MOSTLY_UNUSED`).
-    pub z_hint_mostly_unused: bool,
-    /// Policy governing `-Zhint-mostly-unused` deferred library codegen.
-    pub hint_mostly_unused: HintMostlyUnused,
     /// Build-scoped directory for non-blocking background S3 uploads
     /// (`__FORGE_S3_UPLOAD_QUEUE`), when configured by the front-end.
     pub s3_upload_queue: Option<PathBuf>,
-}
-
-/// Minimum `.rs` source bytes for an external dependency `rlib` to receive
-/// automatic `-Zhint-mostly-unused` deferred codegen when supported by the
-/// active `rustc`.
-const HINT_MOSTLY_UNUSED_MIN_BYTES: u64 = 1_000_000;
-
-/// Policy selecting which library crates receive `-Zhint-mostly-unused`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HintMostlyUnused {
-    Disabled,
-    /// Auto-enable for external non-primary `rlib` dependencies with at least
-    /// `min_bytes` of `.rs` source.
-    Auto(u64),
-    /// Enable for all eligible external non-primary `rlib` dependencies.
-    AllExternal,
-    /// Enable only for explicitly named crates (by crate or package name).
-    OnlyCrates(Vec<String>),
-}
-
-impl Default for HintMostlyUnused {
-    fn default() -> Self {
-        Self::Auto(HINT_MOSTLY_UNUSED_MIN_BYTES)
-    }
-}
-
-fn parse_hint_mostly_unused(raw: Option<&str>) -> HintMostlyUnused {
-    let Some(val) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
-        return HintMostlyUnused::default();
-    };
-    let lower = val.to_ascii_lowercase();
-    match lower.as_str() {
-        "0" | "false" | "no" | "off" => HintMostlyUnused::Disabled,
-        "1" | "true" | "yes" | "on" | "all" => HintMostlyUnused::AllExternal,
-        "auto" => HintMostlyUnused::Auto(HINT_MOSTLY_UNUSED_MIN_BYTES),
-        _ => {
-            if let Ok(bytes) = val.parse::<u64>() {
-                if bytes == 0 {
-                    HintMostlyUnused::Disabled
-                } else {
-                    HintMostlyUnused::Auto(bytes)
-                }
-            } else {
-                let crates: Vec<String> = val
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.replace('-', "_"))
-                    .collect();
-                if crates.is_empty() {
-                    HintMostlyUnused::Disabled
-                } else {
-                    HintMostlyUnused::OnlyCrates(crates)
-                }
-            }
-        }
-    }
 }
 
 /// How `FORGE_NO_LLD=1` controls Linux GNU linker selection in the wrapper.
@@ -758,12 +697,6 @@ impl Ctx {
             rustc_contents: var("__FORGE_RUSTC_CONTENTS").map(PathBuf::from),
             installation: None,
             z_dep_info_omit: !bootstrap_disabled && var("__FORGE_Z_DEP_INFO_OMIT").is_some(),
-            z_hint_mostly_unused: !bootstrap_disabled && var("__FORGE_Z_HINT_MOSTLY_UNUSED").is_some(),
-            hint_mostly_unused: parse_hint_mostly_unused(
-                var("__FORGE_HINT_MOSTLY_UNUSED")
-                    .or_else(|| var("FORGE_HINT_MOSTLY_UNUSED"))
-                    .as_deref(),
-            ),
             s3_upload_queue: var(crate::s3::UPLOAD_QUEUE_ENV).map(PathBuf::from),
         })
     }
@@ -1470,52 +1403,6 @@ impl<'a> Invocation<'a> {
         self.emit.contains(&"dep-info")
             && self.emit.iter().any(|e| *e != "dep-info")
             && !self.has_explicit_z_flag("dep-info-omit-d-target")
-    }
-
-    /// Whether this library crate should receive `-Zhint-mostly-unused` to
-    /// defer codegen of uncalled functions to downstream consumers.
-    fn should_hint_mostly_unused(
-        &self,
-        policy: &HintMostlyUnused,
-        has_bin_name: bool,
-        is_primary_package: bool,
-        workspace: Option<&Workspace>,
-        cargo_incr_dir: Option<&Path>,
-    ) -> bool {
-        if matches!(policy, HintMostlyUnused::Disabled)
-            || !self.plain_library(true)
-            || !self.emit.contains(&"link")
-            || self.is_build_script(has_bin_name)
-            || cargo_incr_dir.is_some()
-            || self.uncacheable == Some("incremental")
-            || self.has_prefer_dynamic()
-            || self.has_sanitizer()
-            || self.has_explicit_z_flag("hint-mostly-unused")
-        {
-            return false;
-        }
-        let Some(root) = self.hashed.iter().find_map(|&(flag, value)| (flag == "input").then_some(value)) else {
-            return false;
-        };
-        let is_workspace_crate = self.input_is_relative()
-            || workspace.is_some_and(|ws| ws.relative(root).is_some());
-        match policy {
-            HintMostlyUnused::Disabled => false,
-            HintMostlyUnused::AllExternal => !is_primary_package && !is_workspace_crate,
-            HintMostlyUnused::Auto(min_bytes) => {
-                if is_primary_package || is_workspace_crate {
-                    return false;
-                }
-                let root_path = Path::new(root);
-                root_path
-                    .parent()
-                    .is_some_and(|dir| !dir.as_os_str().is_empty() && source_bytes_at_least(dir, *min_bytes))
-            }
-            HintMostlyUnused::OnlyCrates(names) => {
-                let pkg = std::env::var("CARGO_PKG_NAME").ok().map(|p| p.replace('-', "_"));
-                names.iter().any(|name| name == self.crate_name || pkg.as_deref() == Some(name.as_str()))
-            }
-        }
     }
 
     /// The link argument that makes this wasm32 unit's link
@@ -2977,7 +2864,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 /// deps, audit, install) and never reach a compilation.
 pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", HOST_LINKER_ENV, "FORGE_DEV_DYLIB", "FORGE_ALLOCATOR", "FORGE_ALLOC_ARCHIVE", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
-    "FORGE_TURBO", "FORGE_HINT_MOSTLY_UNUSED",
+    "FORGE_TURBO",
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
     "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
     "FORGE_CC", "FORGE_CC_CLANG", "FORGE_CC_LINK_PLAN", "FORGE_CC_EMBED_IR", "FORGE_CC_ALLOW", "FORGE_CC_TIMEOUT",
@@ -11238,6 +11125,45 @@ fn prune_sidecar_clean_cache(cache_dir: &Path) {
     }
 }
 
+/// Validate an independent LZ4 block without materializing its output.
+/// Each sequence has literals followed by an optional backward match. Only
+/// the number of bytes produced so far is needed to validate a match offset.
+fn validate_sidecar_block(mut input: &[u8], size: usize) -> Option<()> {
+    fn length(input: &mut &[u8], nibble: u8) -> Option<usize> {
+        let mut len = usize::from(nibble);
+        if nibble == 15 {
+            loop {
+                let (&extra, rest) = input.split_first()?;
+                *input = rest;
+                len = len.checked_add(usize::from(extra))?;
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        Some(len)
+    }
+
+    let mut remaining = size;
+    loop {
+        let (&token, rest) = input.split_first()?;
+        input = rest;
+        let literals = length(&mut input, token >> 4)?;
+        input = input.get(literals..)?;
+        remaining = remaining.checked_sub(literals)?;
+        if input.is_empty() {
+            return (remaining == 0).then_some(());
+        }
+        let (offset, rest) = input.split_first_chunk::<2>()?;
+        let offset = usize::from(u16::from_le_bytes(*offset));
+        if offset == 0 || offset > size - remaining {
+            return None;
+        }
+        input = rest;
+        remaining = remaining.checked_sub(4)?.checked_sub(length(&mut input, token & 15)?)?;
+    }
+}
+
 /// Validates and scans an IR sidecar (`.forge-lto` / `.forge-c-ir`) for path
 /// leaks and installation references without unnecessary full decompression.
 ///
@@ -11322,17 +11248,10 @@ where
         return Some((leak, named));
     }
 
-    // Compressed sidecars (`\xffLZ4` or `\xffLZB`).
-    if max_needle_len == 0 {
-        // Still confirm the framing tag is valid without decompressing, and
-        // check `names_installation` in case an unnamed installation fails closed.
-        return (tail.starts_with(SIDECAR_LZ4) || tail.starts_with(SIDECAR_LZB))
-            .then_some((None, names_installation(header)));
-    }
-
-    // Scan uncompressed header + symbol table first: if a hard leak is already
-    // present, skip decompressing the body completely.
-    let mut leak = check_leaks(header);
+    // Without needles, validate sizes and framing but never allocate a
+    // decompression buffer or mark an unscanned payload as clean.
+    let scan = max_needle_len != 0;
+    let mut leak = if scan { check_leaks(header) } else { None };
     if is_hard(leak) {
         return Some((leak, false));
     }
@@ -11340,7 +11259,7 @@ where
 
     // If this exact `(sha, scan_policy)` was already verified clean, skip
     // decompression completely.
-    if leak.is_none() && !named && has_sidecar_clean_marker(clean_cache_dir, sha, policy_digest) {
+    if scan && leak.is_none() && !named && has_sidecar_clean_marker(clean_cache_dir, sha, policy_digest) {
         return Some((None, false));
     }
 
@@ -11357,14 +11276,28 @@ where
         if total_size > MAX_CHUNKED || total_size > blocks.len().saturating_mul(255) {
             return None;
         }
-        let mut buf = Vec::with_capacity(overlap.saturating_add(total_size.min(CHUNK)));
+        let mut buf = if scan {
+            Vec::with_capacity(overlap.saturating_add(total_size.min(CHUNK)))
+        } else {
+            Vec::new()
+        };
         buf.extend_from_slice(hdr_tail);
         let mut remaining = total_size;
         while remaining > 0 {
             let chunk = remaining.min(CHUNK);
             let packed = read_u32(&mut blocks)?;
+            if packed > chunk || chunk > packed.saturating_mul(255) {
+                return None;
+            }
             let (block, rest) = blocks.split_at_checked(packed)?;
             blocks = rest;
+            remaining -= chunk;
+            if !scan {
+                if packed != chunk {
+                    validate_sidecar_block(block, chunk)?;
+                }
+                continue;
+            }
             let keep = buf.len().min(overlap);
             if buf.len() > keep {
                 let start = buf.len() - keep;
@@ -11374,9 +11307,6 @@ where
             if packed == chunk {
                 buf.extend_from_slice(block);
             } else {
-                if packed > chunk || chunk > packed.saturating_mul(255) {
-                    return None;
-                }
                 buf.resize(keep + chunk, 0);
                 if lz4_flex::block::decompress_into(block, &mut buf[keep..]).ok()? != chunk {
                     return None;
@@ -11389,7 +11319,6 @@ where
             if !named {
                 named = names_installation(&buf);
             }
-            remaining -= chunk;
         }
         if !blocks.is_empty() {
             return None;
@@ -11399,6 +11328,10 @@ where
         let (size, body) = lz4_flex::block::uncompressed_size(block).ok()?;
         if size > MAX_BODY || size > body.len().saturating_mul(255) {
             return None;
+        }
+        if !scan {
+            validate_sidecar_block(body, size)?;
+            return Some((None, named));
         }
         let mut buf = Vec::with_capacity(hdr_tail.len().checked_add(size)?);
         buf.extend_from_slice(hdr_tail);
@@ -11416,7 +11349,7 @@ where
         }
     }
 
-    if leak.is_none() && !named {
+    if scan && leak.is_none() && !named {
         write_sidecar_clean_marker(clean_cache_dir, sha, policy_digest);
     }
     Some((leak, named))
@@ -12287,46 +12220,6 @@ fn small_standalone_target(root: &Path, limit: u64) -> bool {
     true
 }
 
-/// Do the `.rs` files under `dir` hold at least `threshold` bytes?
-/// Returns `false` on I/O errors or unreadable directories, and stops scanning
-/// immediately once `threshold` bytes are reached.
-fn source_bytes_at_least(dir: &Path, threshold: u64) -> bool {
-    fn walk(dir: &Path, seen: &mut u64, threshold: u64, entries: &mut u32) -> bool {
-        let Ok(rd) = fs::read_dir(dir) else { return false };
-        for entry in rd.flatten() {
-            if *entries == 0 {
-                return false;
-            }
-            *entries -= 1;
-            let Ok(kind) = entry.file_type() else { continue };
-            let path = entry.path();
-            if kind.is_dir() {
-                let name = entry.file_name();
-                if name == ".git" || name == "target" {
-                    continue;
-                }
-                if walk(&path, seen, threshold, entries) {
-                    return true;
-                }
-            } else if kind.is_file()
-                && path.extension().is_some_and(|e| e == "rs")
-                && let Ok(md) = entry.metadata()
-            {
-                *seen = seen.saturating_add(md.len());
-                if *seen >= threshold {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-    if threshold == 0 {
-        return true;
-    }
-    let (mut seen, mut entries) = (0u64, 8_000u32);
-    walk(dir, &mut seen, threshold, &mut entries)
-}
-
 /// Do the `.rs` files in `dir` and under it hold fewer than `limit` bytes (plus
 /// estimated derive expansion weight when `count_derives` is true)?
 /// No if it cannot tell: a directory it cannot read, or more entries than a
@@ -12689,8 +12582,6 @@ fn run_unit(
         extra.push("-Copt-level=2".to_string());
     }
     let has_bin_name = std::env::var_os("CARGO_BIN_NAME").is_some();
-    let is_primary_package = env.contains_key("CARGO_PRIMARY_PACKAGE")
-        || std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some();
     // Include unstable frontend/codegen flags in K1, before the untracked
     // diagnostic flags.
     // Eager and deferred libraries feed the same whole-program optimizer.
@@ -12723,20 +12614,6 @@ fn run_unit(
         && inv.should_omit_dep_info_d_target()
     {
         extra.push("-Zdep-info-omit-d-target".to_owned());
-    }
-    if ctx.z_hint_mostly_unused
-        && !sysroot
-        && !clippy
-        && ctx.can_use_unstable_flags(uses_forge)
-        && inv.should_hint_mostly_unused(
-            &ctx.hint_mostly_unused,
-            has_bin_name,
-            is_primary_package,
-            workspace.as_ref(),
-            cargo_incr_dir,
-        )
-    {
-        extra.push("-Zhint-mostly-unused".to_owned());
     }
     default_cross_linker(ctx, inv, &mut extra);
     let mut hashed_extra = extra.clone();
@@ -13862,8 +13739,6 @@ mod tests {
                     rustc_contents: None,
                     installation: None,
                     z_dep_info_omit: false,
-                    z_hint_mostly_unused: false,
-                    hint_mostly_unused: HintMostlyUnused::Disabled,
                     s3_upload_queue: None,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None, unmap_workspace: None },
@@ -23879,10 +23754,7 @@ mod tests {
     }
 
     #[test]
-    fn dep_info_omit_and_hint_mostly_unused_policies_and_keys() {
-        assert!(!tracks_env("FORGE_HINT_MOSTLY_UNUSED"));
-        assert!(FRONT_END_ONLY_ENV.contains(&"FORGE_HINT_MOSTLY_UNUSED"));
-
+    fn dep_info_omit_policy_and_injected_flag_keys() {
         let f = Fixture::new("zflags-policy");
         let out = &f.paths.out_dir;
 
@@ -23901,82 +23773,15 @@ mod tests {
         assert!(!parse_invocation(&explicit_no).unwrap().should_omit_dep_info_d_target());
         assert!(!parse_invocation(&explicit_under).unwrap().should_omit_dep_info_d_target());
 
-        // HintMostlyUnused parsing.
-        assert_eq!(parse_hint_mostly_unused(None), HintMostlyUnused::Auto(HINT_MOSTLY_UNUSED_MIN_BYTES));
-        assert_eq!(parse_hint_mostly_unused(Some("auto")), HintMostlyUnused::Auto(HINT_MOSTLY_UNUSED_MIN_BYTES));
-        assert_eq!(parse_hint_mostly_unused(Some("0")), HintMostlyUnused::Disabled);
-        assert_eq!(parse_hint_mostly_unused(Some("off")), HintMostlyUnused::Disabled);
-        assert_eq!(parse_hint_mostly_unused(Some("1")), HintMostlyUnused::AllExternal);
-        assert_eq!(parse_hint_mostly_unused(Some("all")), HintMostlyUnused::AllExternal);
-        assert_eq!(parse_hint_mostly_unused(Some("250000")), HintMostlyUnused::Auto(250_000));
-        assert_eq!(
-            parse_hint_mostly_unused(Some("big-api, other_crate")),
-            HintMostlyUnused::OnlyCrates(vec!["big_api".into(), "other_crate".into()])
-        );
-
-        // External large vs small crates vs local workspace crates.
-        let ext_big = f.dir.join("reg/big_api/src/lib.rs");
-        let ext_small = f.dir.join("reg/small_dep/src/lib.rs");
-        fs::create_dir_all(ext_big.parent().unwrap()).unwrap();
-        fs::create_dir_all(ext_small.parent().unwrap()).unwrap();
-        fs::write(&ext_big, vec![b' '; 64_000]).unwrap();
-        fs::write(&ext_small, b"pub fn tiny() {}\n").unwrap();
-
-        let big_cmd = format!(
-            "--crate-name big_api --crate-type rlib {} --out-dir {out} --emit=dep-info,metadata,link",
-            ext_big.display()
-        );
-        let small_cmd = format!(
-            "--crate-name small_dep --crate-type rlib {} --out-dir {out} --emit=dep-info,metadata,link",
-            ext_small.display()
-        );
-        let bin_cmd = format!(
-            "--crate-name big_api --crate-type bin {} --out-dir {out} --emit=dep-info,link",
-            ext_big.display()
-        );
-        let explicit_hint_cmd = format!(
-            "--crate-name big_api --crate-type rlib {} --out-dir {out} --emit=dep-info,metadata,link -Zhint-mostly-unused=no",
-            ext_big.display()
-        );
-        let big_inv = parse_invocation(&big_cmd).unwrap();
-        let small_inv = parse_invocation(&small_cmd).unwrap();
-        let local_inv = parse_invocation(&lib_cmd).unwrap();
-        let bin_inv = parse_invocation(&bin_cmd).unwrap();
-        let explicit_hint = parse_invocation(&explicit_hint_cmd).unwrap();
-
-        let auto_32k = HintMostlyUnused::Auto(32_000);
-        assert!(big_inv.should_hint_mostly_unused(&auto_32k, false, false, None, None));
-        assert!(!big_inv.should_hint_mostly_unused(&auto_32k, false, true, None, None));
-        assert!(!small_inv.should_hint_mostly_unused(&auto_32k, false, false, None, None));
-        assert!(!local_inv.should_hint_mostly_unused(&auto_32k, false, false, None, None));
-        assert!(!bin_inv.should_hint_mostly_unused(&auto_32k, true, false, None, None));
-        assert!(!explicit_hint.should_hint_mostly_unused(&auto_32k, false, false, None, None));
-        assert!(small_inv.should_hint_mostly_unused(&HintMostlyUnused::AllExternal, false, false, None, None));
-        assert!(!local_inv.should_hint_mostly_unused(&HintMostlyUnused::AllExternal, false, false, None, None));
-        assert!(local_inv.should_hint_mostly_unused(&HintMostlyUnused::OnlyCrates(vec!["demo".into()]), false, true, None, None));
-        assert!(!big_inv.should_hint_mostly_unused(&HintMostlyUnused::Disabled, false, false, None, None));
-
-        // `source_bytes_at_least` ignores `.rs` files under `.git/` and `target/`.
-        let crate_root_dep = f.dir.join("reg/flat_dep");
-        fs::create_dir_all(crate_root_dep.join("target/debug")).unwrap();
-        fs::create_dir_all(crate_root_dep.join(".git/hooks")).unwrap();
-        fs::write(crate_root_dep.join("lib.rs"), b"pub fn small() {}\n").unwrap();
-        fs::write(crate_root_dep.join("target/debug/generated.rs"), vec![b' '; 64_000]).unwrap();
-        fs::write(crate_root_dep.join(".git/hooks/sample.rs"), vec![b' '; 64_000]).unwrap();
-        assert!(!source_bytes_at_least(&crate_root_dep, 32_000));
-        fs::create_dir_all(crate_root_dep.join("sub")).unwrap();
-        fs::write(crate_root_dep.join("sub/real.rs"), vec![b' '; 40_000]).unwrap();
-        assert!(source_bytes_at_least(&crate_root_dep, 32_000));
-
-        // Each injected `-Z` flag changes `level1_key`.
-        let k_base = level1_key(&f.ctx, &big_inv, "/reg/big_api", &f.paths, &f.env, &[], true).0;
-        let k_omit = level1_key(&f.ctx, &big_inv, "/reg/big_api", &f.paths, &f.env, &["-Zdep-info-omit-d-target".into()], true).0;
-        let k_hint = level1_key(&f.ctx, &big_inv, "/reg/big_api", &f.paths, &f.env, &["-Zhint-mostly-unused".into()], true).0;
-        let k_share = level1_key(&f.ctx, &big_inv, "/reg/big_api", &f.paths, &f.env, &["-Zshare-generics=yes".into()], true).0;
-        assert_ne!(k_base, k_omit);
-        assert_ne!(k_base, k_hint);
-        assert_ne!(k_base, k_share);
-        assert_ne!(k_omit, k_hint);
+        // Both injected flags must participate in K1.
+        let lib = parse_invocation(&lib_cmd).unwrap();
+        let key = |extra: &[String]| level1_key(&f.ctx, &lib, "/demo", &f.paths, &f.env, extra, true).0;
+        let base = key(&[]);
+        let omit = key(&["-Zdep-info-omit-d-target".into()]);
+        let share = key(&["-Zshare-generics=yes".into()]);
+        assert_ne!(base, omit);
+        assert_ne!(base, share);
+        assert_ne!(omit, share);
     }
 
     #[test]
@@ -24015,13 +23820,27 @@ mod tests {
             Some((Some(SidecarLeak::Target), false))
         );
 
-        // 3. No active needles (`max_needle_len == 0`): skips decompression even on corrupt LZ4 payload.
-        let mut no_needles = b"forge-lto 7 0 0\n\xffLZ4".to_vec();
-        no_needles.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
-        assert_eq!(
-            scan_ir_sidecar(&no_needles, "sha-none", None, None, 0, &check_leaks, &no_inst),
-            Some((None, false))
-        );
+        // 3. Even without needles, reject malformed blocks and chunk tables.
+        let without_needles = |bytes: &[u8]| {
+            scan_ir_sidecar(bytes, "sha-none", None, None, 0, &|_| -> Option<SidecarLeak> { panic!("unexpected scan") }, &no_inst)
+        };
+        for tail in [
+            &b"\xffLZ4"[..],                                     // missing size
+            b"\xffLZ4\xff\xff\xff\xffx",                        // excessive size
+            b"\xffLZ4\x01\0\0\0\x20a",                          // short literal
+            b"\xffLZ4\x02\0\0\0\x10a",                          // wrong decoded length
+            b"\xffLZ4\x05\0\0\0\x10a\x02\0\0",                  // invalid match offset
+            b"\xffLZB\xff\xff\xff\xff",                         // excessive size
+            b"\xffLZB\x01\0\0\0",                               // missing chunk length
+            b"\xffLZB\x02\0\0\0\x02\0\0\0a",                   // truncated raw chunk
+            b"\xffLZB\x02\0\0\0\x03\0\0\0abc",                 // oversized chunk
+            b"\xffLZB\x02\0\0\0\x01\0\0\0\xff",                // malformed compressed chunk
+            b"\xffLZB\x01\0\0\0\x01\0\0\0ab",                  // trailing bytes
+        ] {
+            let frame = [b"forge-lto 7 0 0\n", tail].concat();
+            assert_eq!(without_needles(&frame), None, "{tail:?}");
+        }
+        assert_eq!(without_needles(b"forge-lto 7 0 0\n\xffLZB\x01\0\0\0\x01\0\0\0a"), Some((None, false)));
 
         // 4. Clean `\xffLZ4` sidecar records a clean marker so a subsequent scan with
         //    the same `(sha, policy)` skips decompression completely!
@@ -24029,6 +23848,7 @@ mod tests {
         let mut lz4_clean = b"forge-lto 7 0 0\n".to_vec();
         forge::ir::sidecar::write_binary_body(&mut lz4_clean, &clean_body).unwrap();
         assert!(lz4_clean.windows(4).any(|w| w == b"\xffLZ4"));
+        assert_eq!(without_needles(&lz4_clean), Some((None, false)));
         let clean_sha = hash::hex_of(&lz4_clean);
         assert_eq!(
             scan_ir_sidecar(&lz4_clean, &clean_sha, Some(&policy), Some(&clean_cache), max_len, &check_leaks, &no_inst),
@@ -24071,6 +23891,8 @@ mod tests {
             out
         };
         let boundary_lzb = build_lzb(&[&chunk1, &chunk2]);
+        assert_eq!(without_needles(&boundary_lzb), Some((None, false)));
+        assert_eq!(without_needles(&boundary_lzb[..boundary_lzb.len() - 1]), None);
         assert_eq!(
             scan_ir_sidecar(&boundary_lzb, "sha-lzb-boundary", Some(&policy), Some(&clean_cache), max_len, &check_leaks, &no_inst),
             Some((Some(SidecarLeak::Target), false))
@@ -24121,7 +23943,7 @@ mod tests {
             // Defense in depth: even with `max_needle_len == 0`, fail closed when `names_installation` is true.
             assert_eq!(
                 scan_ir_sidecar(
-                    &no_needles,
+                    &lz4_clean,
                     "sha-unnamed-inst-zero",
                     None,
                     None,

@@ -3937,37 +3937,6 @@ fn probe_parallel_frontend_in(rustc: &Path, dir: Option<&Path>, timeout: Duratio
     }
 }
 
-/// Optional `-Z` front-end/I/O flags probed once per `rustc` toolchain.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct UnstableFlagSupport {
-    dep_info_omit_d_target: bool,
-    hint_mostly_unused: bool,
-}
-
-impl UnstableFlagSupport {
-    fn encode(self) -> &'static str {
-        match (self.dep_info_omit_d_target, self.hint_mostly_unused) {
-            (true, true) => "1,1",
-            (true, false) => "1,0",
-            (false, true) => "0,1",
-            (false, false) => "0,0",
-        }
-    }
-
-    fn decode(raw: &str) -> Option<Self> {
-        let (omit, hint) = raw.trim().split_once(',')?;
-        let parse = |s: &str| match s {
-            "1" => Some(true),
-            "0" => Some(false),
-            _ => None,
-        };
-        Some(Self {
-            dep_info_omit_d_target: parse(omit)?,
-            hint_mostly_unused: parse(hint)?,
-        })
-    }
-}
-
 fn parse_z_help_flag(stdout: &str, name: &str) -> bool {
     stdout.lines().any(|line| {
         let trimmed = line.trim_start();
@@ -3978,9 +3947,9 @@ fn parse_z_help_flag(stdout: &str, name: &str) -> bool {
     })
 }
 
-fn zflags_probe_cache(rustc: &Path, version: &str, nightly: bool) -> Option<PathBuf> {
+fn dep_info_probe_cache(rustc: &Path, version: &str, nightly: bool) -> Option<PathBuf> {
     let canon = rustc.canonicalize().ok()?;
-    let mut h = Hasher::derive_key("forge store v2 rustc zflags");
+    let mut h = Hasher::derive_key("forge store v1 rustc dep-info-omit");
     h.field(version);
     h.field(if nightly { "nightly" } else { "bootstrap" });
     tool_file_identity(&canon, &mut h)?;
@@ -3989,15 +3958,15 @@ fn zflags_probe_cache(rustc: &Path, version: &str, nightly: bool) -> Option<Path
             h.field(driver);
         }
     }
-    Some(store::forge_home().join("cache").join(format!("rustc-zflags-{}", &h.hex()[..24])))
+    Some(store::forge_home().join("cache").join(format!("rustc-dep-info-omit-{}", &h.hex()[..24])))
 }
 
-fn probe_unstable_flags_in(
+fn probe_dep_info_omit_in(
     rustc: &Path,
     dir: Option<&Path>,
     nightly: bool,
     timeout: Duration,
-) -> Option<UnstableFlagSupport> {
+) -> Option<bool> {
     let mut cmd = Command::new(rustc);
     cmd.args(["-Z", "help"])
         .env_remove("MAKEFLAGS")
@@ -4048,32 +4017,26 @@ fn probe_unstable_flags_in(
     let err_bytes = err_reader.join().unwrap_or_default();
     if !status.success() {
         let err_text = String::from_utf8_lossy(&err_bytes);
-        if err_text.contains("only accepted on the nightly compiler") || err_text.contains("unknown") {
-            return Some(UnstableFlagSupport::default());
+        if err_text.contains("only accepted on the nightly compiler")
+            || err_text.contains("unknown unstable option")
+            || err_text.contains("Unrecognized option")
+        {
+            return Some(false);
         }
         return None;
     }
     let text = String::from_utf8_lossy(&out_bytes);
-    Some(UnstableFlagSupport {
-        dep_info_omit_d_target: parse_z_help_flag(&text, "dep-info-omit-d-target"),
-        hint_mostly_unused: parse_z_help_flag(&text, "hint-mostly-unused"),
-    })
+    Some(parse_z_help_flag(&text, "dep-info-omit-d-target"))
 }
 
-fn unstable_flag_support(rustc: &Path, version: &str, dir: &Path, nightly: bool) -> UnstableFlagSupport {
-    if let Some(cache) = zflags_probe_cache(rustc, version, nightly) {
-        if let Ok(raw) = fs::read_to_string(&cache)
-            && let Some(parsed) = UnstableFlagSupport::decode(&raw)
-        {
-            return parsed;
-        }
-        let Some(answer) = probe_unstable_flags_in(rustc, Some(dir), nightly, THREADS_PROBE_TIMEOUT) else {
-            return UnstableFlagSupport::default();
-        };
-        let _ = write_cache_atomic(&cache, answer.encode());
-        return answer;
+/// Check for `-Zdep-info-omit-d-target` once per compiler and bootstrap mode.
+/// Leave transient failures uncached so the next build can retry.
+fn supports_dep_info_omit(rustc: &Path, version: &str, dir: &Path, nightly: bool) -> bool {
+    let probe = || probe_dep_info_omit_in(rustc, Some(dir), nightly, THREADS_PROBE_TIMEOUT);
+    match dep_info_probe_cache(rustc, version, nightly) {
+        Some(cache) => remembered_answer(&cache, probe),
+        None => probe().unwrap_or(false),
     }
-    probe_unstable_flags_in(rustc, Some(dir), nightly, THREADS_PROBE_TIMEOUT).unwrap_or_default()
 }
 
 /// The line that says a crate is compiled with LLVM because the Forge
@@ -6050,13 +6013,13 @@ fn compilation_config<'a>(
             "forge store v2 cargo config",
             &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"],
             &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER", "__FORGE_NO_LLVM_FALLBACK", "__FORGE_DEV_DYLIB", "__FORGE_CC",
-              "__FORGE_HINT_MOSTLY_UNUSED", crate::wrapper::PGO_USE_ID_ENV, crate::wrapper::PGO_HOST_ENV],
+              crate::wrapper::PGO_USE_ID_ENV, crate::wrapper::PGO_HOST_ENV],
             true,
         ),
         ConfigScope::Host => (
             "forge store v2 cargo host config",
             &["__FORGE_UNWIND", "__FORGE_CROSS"],
-            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER", "__FORGE_CC", "__FORGE_HINT_MOSTLY_UNUSED"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER", "__FORGE_CC"],
             false,
         ),
         ConfigScope::Check => ("forge store v2 cargo check config", &[], &["__FORGE_RELOCATE"], false),
@@ -9235,6 +9198,8 @@ fn run_cargo_traced(
     // carry `--jobs-frontend` or `-Zthreads` in rustflags keep their own flag
     // (`wrapper::frontend_threads_arg`), leaving host/dep store keys intact.
     let asked = std::env::var("FORGE_THREADS").is_ok_and(|v| !v.is_empty());
+    // The resulting -Zthreads flag is in K1 because the output bytes can
+    // differ. FORGE_THREADS pins it across builds with different job limits.
     let job_cap = power::inherited_jobserver_limit(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
         .map_or(jobs.count, |limit| jobs.count.min(limit));
     let effective_budget = if asked { budget } else { budget.clamp_threads_to_jobs(job_cap) };
@@ -9265,19 +9230,11 @@ fn run_cargo_traced(
         cmd.env("__FORGE_ADAPTIVE_THREADS", power::adaptive_threads_env(effective_cores, packages, apple_release));
     }
     cmd.env_remove("__FORGE_Z_DEP_INFO_OMIT");
-    cmd.env_remove("__FORGE_Z_HINT_MOSTLY_UNUSED");
-    cmd.env_remove("__FORGE_HINT_MOSTLY_UNUSED");
-    if !crate::wrapper::rustc_bootstrap_disabled() && (tc.nightly() || stable_bootstrap) {
-        let zflags = unstable_flag_support(&tc.rustc, &tc.version, &cwd, tc.nightly());
-        if zflags.dep_info_omit_d_target {
-            cmd.env("__FORGE_Z_DEP_INFO_OMIT", "1");
-        }
-        if zflags.hint_mostly_unused {
-            cmd.env("__FORGE_Z_HINT_MOSTLY_UNUSED", "1");
-            if let Some(val) = std::env::var("FORGE_HINT_MOSTLY_UNUSED").ok().filter(|v| !v.trim().is_empty()) {
-                cmd.env("__FORGE_HINT_MOSTLY_UNUSED", val.trim());
-            }
-        }
+    if !crate::wrapper::rustc_bootstrap_disabled()
+        && (tc.nightly() || stable_bootstrap)
+        && supports_dep_info_omit(&tc.rustc, &tc.version, &cwd, tc.nightly())
+    {
+        cmd.env("__FORGE_Z_DEP_INFO_OMIT", "1");
     }
     trace.enter(FrontSpan::SchedulerStart);
     // Every build of the machine shares its cores. A number of jobs the user
@@ -9532,7 +9489,10 @@ fn run_cargo_traced(
     if let Some(copy) = time_copy {
         copy.finish();
     }
-    if let Some(uploader) = s3_uploader.take() {
+    // Cargo and all retries have exited. Uploads only need the store and
+    // session files, so release the scheduler before waiting on the network.
+    drop(scheduled);
+    if let Some(uploader) = s3_uploader {
         uploader.finish();
         log = read_log();
     }
@@ -9789,7 +9749,6 @@ fn run_cargo_traced(
         let _ = fs::remove_dir_all(crate::wrapper::memo_dir(path));
     }
     link_tools.remove();
-    drop(scheduled);
     // The store keeps what was compiled; dropping the directory removes it.
     drop(temp_target);
     trace.finish();
@@ -16317,68 +16276,21 @@ mod tests {
     }
 
     #[test]
-    fn unstable_flag_help_parsing_and_cache_codec() {
+    fn unstable_flag_help_parsing() {
         let sample = "\
     -Z                        dep-info-omit-d-target=val -- omit targets for dep-info files\n\
-    -Z                            hint-mostly-unused=val -- hint that most of this crate goes unused\n\
     -Z                                share-generics=val -- share generic instantiations\n";
         assert!(parse_z_help_flag(sample, "dep-info-omit-d-target"));
         assert!(parse_z_help_flag("    -Z dep_info_omit_d_target=val -- alt\n", "dep-info-omit-d-target"));
-        assert!(parse_z_help_flag(sample, "hint-mostly-unused"));
         assert!(parse_z_help_flag(sample, "share-generics"));
         assert!(!parse_z_help_flag(sample, "embed-metadata"));
         // Echoing `-Z help` (fake rustc scripts) never triggers a false positive.
         assert!(!parse_z_help_flag("-Z help\n", "dep-info-omit-d-target"));
-        assert!(!parse_z_help_flag("-Z help\n", "hint-mostly-unused"));
-
-        for omit in [false, true] {
-            for hint in [false, true] {
-                let s = UnstableFlagSupport { dep_info_omit_d_target: omit, hint_mostly_unused: hint };
-                assert_eq!(UnstableFlagSupport::decode(s.encode()), Some(s));
-            }
-        }
-        assert_eq!(UnstableFlagSupport::decode("bad"), None);
-        assert_eq!(UnstableFlagSupport::decode("2,0"), None);
-    }
-
-    #[test]
-    fn hint_mostly_unused_updates_target_and_host_compilation_config_only() {
-        for scope in [ConfigScope::Target, ConfigScope::Host] {
-            let base = compilation_config(scope, std::iter::empty(), std::iter::empty());
-            let raw = compilation_config(
-                scope,
-                [(OsString::from("FORGE_HINT_MOSTLY_UNUSED"), OsString::from("host_dep"))].into_iter(),
-                std::iter::empty(),
-            );
-            assert_eq!(base, raw, "{scope:?} must ignore raw FORGE_HINT_MOSTLY_UNUSED");
-
-            let with_crate = compilation_config(
-                scope,
-                [(OsString::from("__FORGE_HINT_MOSTLY_UNUSED"), OsString::from("host_dep"))].into_iter(),
-                std::iter::empty(),
-            );
-            let with_off = compilation_config(
-                scope,
-                [(OsString::from("__FORGE_HINT_MOSTLY_UNUSED"), OsString::from("0"))].into_iter(),
-                std::iter::empty(),
-            );
-            assert_ne!(base, with_crate, "{scope:?} must track __FORGE_HINT_MOSTLY_UNUSED");
-            assert_ne!(base, with_off, "{scope:?} must distinguish __FORGE_HINT_MOSTLY_UNUSED=0 from unset");
-            assert_ne!(with_crate, with_off, "{scope:?} must distinguish distinct __FORGE_HINT_MOSTLY_UNUSED values");
-        }
-
-        let check_base = compilation_config(ConfigScope::Check, std::iter::empty(), std::iter::empty());
-        let check_with = compilation_config(
-            ConfigScope::Check,
-            [(OsString::from("__FORGE_HINT_MOSTLY_UNUSED"), OsString::from("host_dep"))].into_iter(),
-            std::iter::empty(),
-        );
-        assert_eq!(check_base, check_with, "ConfigScope::Check must stay unchanged on __FORGE_HINT_MOSTLY_UNUSED");
     }
 
     #[cfg(unix)]
     #[test]
-    fn probe_unstable_flags_probes_nightly_and_bootstrap_cleanly() {
+    fn dep_info_probe_distinguishes_unsupported_flags_from_transient_errors() {
         use std::os::unix::fs::PermissionsExt;
         let dir = store::test_dir("zflags-probe");
         let make_rustc = |name: &str, body: &str| {
@@ -16389,50 +16301,36 @@ mod tests {
         };
 
         // Stable/non-nightly compiler: requires RUSTC_BOOTSTRAP=1, strips jobserver/log env.
-        let stable_both = make_rustc(
-            "stable-both",
+        let stable = make_rustc(
+            "stable",
             r#"[ "$1" = -Z ] && [ "$2" = help ] || exit 2
 [ "$RUSTC_BOOTSTRAP" = 1 ] || { echo 'error: the option `Z` is only accepted on the nightly compiler' >&2; exit 1; }
 [ -z "${MAKEFLAGS:-}${MFLAGS:-}${CARGO_MAKEFLAGS:-}${RUSTC_LOG:-}" ] || exit 3
-printf '    -Z dep-info-omit-d-target=val -- omit\n    -Z hint-mostly-unused=val -- hint\n'"#,
-        );
-        // Custom compiler that only exposes dep-info-omit-d-target (never guesses hint-mostly-unused).
-        let stable_partial = make_rustc(
-            "stable-partial",
-            r#"[ "$RUSTC_BOOTSTRAP" = 1 ] || exit 1
 printf '    -Z dep-info-omit-d-target=val -- omit\n'"#,
         );
+        let missing = make_rustc("missing", r"printf '    -Z share-generics=val -- share\n'");
         // Compiler that rejects `-Z` even with bootstrap.
         let refuses = make_rustc(
             "refuses",
             "echo 'error: the option `Z` is only accepted on the nightly compiler' >&2; exit 1",
         );
         // Transient failure / signal kill / timeout: must return None so cache is not poisoned.
-        let transient = make_rustc("transient", "echo 'disk busy' >&2; exit 1");
+        let transient = make_rustc("transient", "echo 'error: unknown error loading rustc_driver' >&2; exit 1");
+        let unknown = make_rustc("unknown", "echo 'error: unknown unstable option: `help`' >&2; exit 1");
+        let unrecognized = make_rustc("unrecognized", "echo 'error: Unrecognized option: Z' >&2; exit 1");
         let killed = make_rustc("killed", "kill -9 $$");
         let hangs = make_rustc("hangs", "exec sleep 30");
 
         let timeout = Duration::from_secs(10);
-        assert_eq!(
-            probe_unstable_flags_in(&stable_both, None, false, timeout),
-            Some(UnstableFlagSupport { dep_info_omit_d_target: true, hint_mostly_unused: true })
-        );
-        // Without `RUSTC_BOOTSTRAP=1` (nightly=true), the stable script rejects `-Z` cleanly.
-        assert_eq!(
-            probe_unstable_flags_in(&stable_both, None, true, timeout),
-            Some(UnstableFlagSupport::default())
-        );
-        assert_eq!(
-            probe_unstable_flags_in(&stable_partial, None, false, timeout),
-            Some(UnstableFlagSupport { dep_info_omit_d_target: true, hint_mostly_unused: false })
-        );
-        assert_eq!(
-            probe_unstable_flags_in(&refuses, None, false, timeout),
-            Some(UnstableFlagSupport::default())
-        );
-        assert_eq!(probe_unstable_flags_in(&transient, None, false, timeout), None);
-        assert_eq!(probe_unstable_flags_in(&killed, None, false, timeout), None);
-        assert_eq!(probe_unstable_flags_in(&hangs, None, false, Duration::from_millis(200)), None);
+        assert_eq!(probe_dep_info_omit_in(&stable, None, false, timeout), Some(true));
+        // Without bootstrap the stable script rejects `-Z` cleanly.
+        assert_eq!(probe_dep_info_omit_in(&stable, None, true, timeout), Some(false));
+        for compiler in [missing, refuses, unknown, unrecognized] {
+            assert_eq!(probe_dep_info_omit_in(&compiler, None, false, timeout), Some(false));
+        }
+        assert_eq!(probe_dep_info_omit_in(&transient, None, false, timeout), None);
+        assert_eq!(probe_dep_info_omit_in(&killed, None, false, timeout), None);
+        assert_eq!(probe_dep_info_omit_in(&hangs, None, false, Duration::from_millis(200)), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
