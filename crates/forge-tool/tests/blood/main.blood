@@ -1,0 +1,9 @@
+namespace app
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let n: u64 = if args.len() == 0 { 10 } else { std.num.parse_u64(args[0]) ?? 0 }
+    let total = calc.even_sum(n)
+    std.sys.Stdio.write_out("total=$total\n")?
+    if args.len() > 1 { 7 } else { 0 }
+}

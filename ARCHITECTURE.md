@@ -1,27 +1,32 @@
 # Forge architecture
 
-Forge is a compiler backend for Rust only. It plugs into `rustc` as a codegen
-backend (`-Zcodegen-backend`), replacing LLVM. It is not a general LLVM clone:
-the IR, passes and code generator only cover what Rust MIR needs, which keeps
-every layer small and fast.
+Forge shares an SSA IR, optimizer, machine backends and build store across
+[language drivers](docs/cli.md#language-drivers). For Rust, Forge plugs into
+`rustc` as a codegen backend (`-Zcodegen-backend`). C, C++, Objective-C,
+Objective-C++, Zig, Swift and Blood can supply textual LLVM IR to Forge's
+own parser. Go uses a compiler overlay for selected functions. [Forge Hub](docs/hub.md)
+connects modules through typed interfaces. See the [compilation pipeline](docs/architecture.md#compilation-pipeline)
+for how the drivers use the compiler core without linking libLLVM.
+
+## Rust pipeline
 
 ```
  rustc (parse, typeck, borrowck, MIR opts, monomorphization)
-   │  MIR per mono item, CGU partitioning
-   ▼
- rustc_codegen_forge        MIR → Forge IR         (rustc main thread, per CGU)
-   │  forge_ir::Module (Send)
-   ▼
+   |  MIR per mono item, CGU partitioning
+   v
+ rustc_codegen_forge        MIR -> Forge IR         (rustc main thread, per CGU)
+   |  forge_ir::Module (Send)
+   v
  forge::compile_module      per CGU, on rustc_codegen_ssa worker threads
-   ├─ forge-opt             inlining + scalar/memory/loop passes (OptLevel)
-   ├─ forge-codegen         target-independent machine layer: TargetIsa trait,
-   │                        i128 legalization, register allocator, parallel moves
-   ├─ forge-aarch64         isel, AAPCS64/Darwin ABI, frame layout, encoder
-   ├─ forge-x86_64          isel, System V and Win64 ABIs, frames, encoder
-   ├─ forge-wasm            wasm32 isel, ABI, encoding
-   └─ forge-object          object writers (Mach-O, ELF, COFF; Wasm through forge-wasm)
-   ▼
- .o files → rustc's normal linker invocation
+   +- forge-opt             inlining + scalar/memory/loop passes (OptLevel)
+   +- forge-codegen         target-independent machine layer: TargetIsa trait,
+   |                        i128 legalization, register allocator, parallel moves
+   +- forge-aarch64         isel, AAPCS64/Darwin ABI, frame layout, encoder
+   +- forge-x86_64          isel, System V and Win64 ABIs, frames, encoder
+   +- forge-wasm            wasm32 isel, ABI, encoding
+   +- forge-object          object writers (Mach-O, ELF, COFF; Wasm through forge-wasm)
+   v
+ .o files -> rustc's normal linker invocation
 ```
 
 ## Crates
@@ -36,16 +41,25 @@ every layer small and fast.
 | `forge-x86_64` | x86-64 backend for Darwin, Linux and Windows GNU. |
 | `forge-wasm` | wasm32 backend: relocatable WebAssembly objects for `wasm32-unknown-unknown`, `wasm32-wasip1`, `wasm32-wasip1-threads` and `wasm32-wasip2`. |
 | `forge-object` | Object file emission behind a format-agnostic interface: native Mach-O, ELF and COFF writers, and Wasm through `forge-wasm`. |
-| `forge` | Facade: verify → optimize → parallel codegen → object bytes. |
-| `forge-tool` | `forge` CLI: the Cargo front-end and shared store ([docs/cli.md](docs/cli.md)), plus compile/disasm/bench of IR text files (like `llc`). |
+| `forge` | Facade: verify -> optimize -> parallel codegen -> object bytes. |
+| `forge-tool` | Cargo wrapper, shared store, language drivers, Hub, Forge Std commands and IR tools. |
+| `forge-llvm-ir` | Textual LLVM IR parser and lowering to Forge IR. |
+| `forge-cc-native` | Experimental standalone C frontend for LP64 targets. |
+| `forge-iface` | [Forge Hub](docs/hub.md) contract validation, layouts and bindings. |
+| `forge-lto` | Link-time optimization for embedded Forge modules. |
+| `forge-std`, `forge-rt` | [Forge Std](docs/serialization.md) facade and shared strings. |
+| `forge-serde`, `forge-serde-derive` | Serialization traits and derive macros. |
+| `forge-json`, `forge-std-json`, `forge-yaml`, `forge-toml` | JSON, its [C ABI](docs/json.md), YAML and TOML. |
 | `rustc_codegen_forge` | The rustc plugin. |
+| `forge-allocator-core` | Memory allocator engine, `no_std` and without dependencies ([docs/forge-alloc.md](docs/forge-alloc.md)). Nothing uses it by default. |
+| `forge-allocator-os` | Its access to Linux, macOS and Windows. |
+| `forge-allocator-abi` | Its entry points: Rust global allocator, private functions for generated code, C interface. |
 
 ## Design choices that make it fast
 
-* **Rust-only IR.** No generic metadata, no debug intrinsics, no vector
-  types we don't use; unwinding is one terminator (`invoke`) after an
-  ordinary call. Every instruction is a fixed-size enum;
-  operands that vary in count live in one shared pool.
+* **Compact SSA IR.** Unwinding uses one terminator (`invoke`) after an
+  ordinary call. Every instruction is a fixed-size enum. Operands that
+  vary in count live in one shared pool.
 * **Rely on rustc's MIR optimizer.** rustc already inlines, does GVN and SROA
   at the MIR level. Forge's passes target what MIR can't do: lower-level
   CSE/GVN on address arithmetic, cross-function inlining after
@@ -58,7 +72,7 @@ every layer small and fast.
   same `#[inline]` instance are deduplicated, other private symbols are
   renamed) and one module is optimized and compiled. Inlining then crosses
   CGU boundaries, and duplicated `#[inline]` bodies are optimized once (syn
-  build: Forge backend time 0.52 s → 0.22 s). Incremental builds keep CGUs
+  build: Forge backend time 0.52 s -> 0.22 s). Incremental builds keep CGUs
   separate.
 * **Parallelism.** Each CGU is lowered on rustc's thread and compiled on a
   worker; functions inside a module are independent (`ModuleDecls` is shared

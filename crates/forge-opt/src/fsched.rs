@@ -131,6 +131,8 @@ const MAX_LOOP_INSTS: usize = 64;
 /// reorders for: two dependent floating-point operations or more.
 const MIN_RECURRENCE: i64 = 6;
 
+mod vector_updates;
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // At O1, only the reordering of the blocks that qualify: the sinking
     // walks every value of every function, for less.
@@ -143,6 +145,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     changed |= sink_slack(f);
     changed |= crate::regpress::run(f, cx);
     changed |= schedule_blocks(f);
+    changed |= vector_updates::run(f, cx.decls);
     recycle_scratch(sc);
     changed
 }
@@ -820,7 +823,8 @@ fn sink_increments(f: &mut Function, sc: &mut FschedScratch) -> bool {
                     | InstData::Trap { .. }
                     | InstData::LandingPad
                     | InstData::Fence { .. }
-                    | InstData::VariadicStart => {}
+                    | InstData::VariadicStart
+                    | InstData::ReturnAddress => {}
                     InstData::Unary { arg, .. }
                     | InstData::Load { addr: arg, .. }
                     | InstData::AtomicLoad { addr: arg, .. }
@@ -1074,7 +1078,8 @@ fn sink_constants(f: &mut Function, sc: &mut FschedScratch) -> bool {
                     | InstData::Trap { .. }
                     | InstData::LandingPad
                     | InstData::Fence { .. }
-                    | InstData::VariadicStart => {}
+                    | InstData::VariadicStart
+                    | InstData::ReturnAddress => {}
                     InstData::Unary { arg, .. }
                     | InstData::Load { addr: arg, .. }
                     | InstData::AtomicLoad { addr: arg, .. }

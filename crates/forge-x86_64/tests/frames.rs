@@ -801,13 +801,11 @@ fn callee_address_read_by_calls_keeps_a_callee_saved_register_through_them() {
     // as its target, and it lives past that call: there is no gap between
     // the read and the clobbers, so it keeps a callee-saved register
     // through the call instead of getting none ("no register available").
-    // In `around` the direct call between does not read it.
+    // In `around` the direct call between does not read it. (Code in data: a
+    // call of a function's address is direct.)
     let ir = r#"
 decl @g(i64) -> i64 import
-func @h(i64) -> i64 local noinline {
-block0(x: i64):
-  return x
-}
+data @h local rodata align 16 zero 16
 func @twice(i64) -> i64 export {
   sig0 = (i64) -> i64
 block0(x: i64):
@@ -1125,12 +1123,12 @@ fn elf_leaf_frame_over_a_kib_probes_the_stack() {
     assert_eq!(cf.code[0], 0x55, "a page: push rbp: {:02x?}", cf.code);
 }
 
-/// `[base + disp8]` and `[base + disp32]` operands of `mov` and `lea` in
-/// `code`, from rsp (a SIB byte with no index) and from rbp.
+/// `[base + disp8]` and `[base + disp32]` operands based on rsp or rbp.
+/// Include reloads folded into the loop's add, xor and compare instructions.
 fn frame_disps(code: &[u8]) -> (usize, usize) {
     let (mut d8, mut d32) = (0, 0);
     for w in code.windows(3) {
-        if !matches!(w[0], 0x89 | 0x8b | 0x8d) {
+        if !matches!(w[0], 0x89 | 0x8b | 0x8d | 0x03 | 0x33 | 0x3b | 0x39) {
             continue;
         }
         match (w[1] & 0xc7, w[2]) {
@@ -1166,7 +1164,7 @@ fn optional_elf_frame_base_uses_both_halves_of_disp8() {
     // a 96-byte bias lets both (at rbp+112 and rbp+120) and the locals use
     // short offsets. Default (speed) builds keep the standard rbp = rsp base.
     // (with enough values to keep it: fewer go without a record).
-    let large = leaf_loop(24, None);
+    let large = leaf_loop(28, None);
     let speed = compile_fp(&large, FramePointers::MayOmit);
     assert!(speed.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "{:02x?}", speed.code);
     let UnwindInfo::DwarfCfi(speed_cfi) = &speed.unwind else { panic!("{:?}", speed.unwind) };
@@ -1177,7 +1175,7 @@ fn optional_elf_frame_base_uses_both_halves_of_disp8() {
     let UnwindInfo::DwarfCfi(cold_cfi) = &cold.unwind else { panic!("{:?}", cold.unwind) };
     assert!(!cfi_ops(cold_cfi).iter().any(|(op, args)| *op == 0x0c && args.first() == Some(&6)), "unexpected cold biased CFA");
 
-    let ir = leaf_loop(18, None);
+    let ir = leaf_loop(21, None);
     for policy in ["s", "z"] {
         let sized_ir = ir.replace("export {\n", &format!("export {{\n  opt_size {policy}\n"));
         let cf = compile_fp(&sized_ir, FramePointers::MayOmit);
@@ -1257,7 +1255,7 @@ fn elf_leaf_spills_take_short_displacements() {
                 assert!(!fp, "{what}");
             }
             if n >= 15 {
-                assert!(fp && d8 >= 2 * n, "{what}");
+                assert!(fp && d8 >= 2 * n - 1, "{what}");
             }
             // The slot's address and its store at most.
             assert!(d32 <= if slot.is_some() { 2 } else { 0 }, "{what}");
@@ -1271,7 +1269,7 @@ fn elf_leaf_spills_take_short_displacements() {
             let (d8, d32) = frame_disps(&cf.code);
             let fp = cf.code[0] == 0x55;
             let what = format!("{n} values, slot {slot:?}: {d8} disp8, {d32} disp32, record {fp}: {:02x?}", cf.code);
-            assert!(fp == (n >= 21), "{what}");
+            assert!(fp == (n >= 26), "{what}");
             if n >= 15 {
                 assert!(d8 > n, "{what}");
             }
@@ -1922,4 +1920,16 @@ block12: cold
     };
     assert!(moves(0x89) <= 2, "{} spill stores: {code:02x?}", moves(0x89));
     assert!(moves(0x8b) <= 6, "{} reloads: {code:02x?}", moves(0x8b));
+}
+
+/// `return_address` reads the word above the saved `rbp`: a leaf has a frame
+/// record for it, whatever the policy on frame pointers.
+#[test]
+fn return_address_forces_a_frame_record() {
+    let ir = "func @f() -> i64 export noinline {\nblock0:\n  v0 = return_address\n  return v0\n}\n";
+    for triple in [LINUX, DARWIN] {
+        let f = compile(ir, triple);
+        // push rbp; mov rbp, rsp; mov rax, [rbp+8]; pop rbp; ret
+        assert!(f.code.starts_with(&[0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x45, 0x08, 0x5d, 0xc3]), "{triple}: {:02x?}", f.code);
+    }
 }

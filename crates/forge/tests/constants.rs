@@ -8,6 +8,181 @@ mod common;
 
 use object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget, SectionKind, elf, macho, pe};
 
+#[test]
+fn wide_byte_fills_preserve_unwritten_lanes_and_shared_inputs() {
+    if !common::test_triple().starts_with("x86_64") || !common::have_cc() {
+        return;
+    }
+    let mut ir = String::new();
+    for (lanes, features) in [(32, "avx2"), (64, "avx2,avx512f,avx512bw")] {
+        let bits = lanes * 8;
+        ir += &format!("func @fill{bits}(i64, i64, i64) export target_features \"{features}\" {{\nblock0(p: i64, q: i64, n: i64):\n");
+        ir += &format!("  x = trunc.i8 n\n  v0 = load.v{bits} p\n");
+        for i in 0..lanes {
+            ir += &format!("  v{} = insertlane.i8x{lanes} v{i}, x, {i}\n", i + 1);
+        }
+        ir += &format!("  store v{}, q\n  store v{lanes}, p\n  return\n}}\n", lanes - 1);
+    }
+    common::run_opt("wide_fills", &ir, r#"
+#include <stdint.h>
+typedef void fill(unsigned char *, unsigned char *, uint64_t);
+fill fill256, fill512;
+static int check(fill *f, int n) {
+    unsigned char buf[134];
+    for (int input = 0; input < 256; ++input) {
+        for (int alias = 0; alias <= 1; ++alias) {
+            for (int k = 0; k < 134; ++k) buf[k] = (unsigned char)(k + 19);
+            unsigned char *p = buf + 1, *q = alias ? p : buf + 67;
+            f(p, q, UINT64_C(0xff00ff0000000000) | input);
+            for (int k = 0; k < 134; ++k) {
+                int filled = (k >= 1 && k <= n) || (!alias && k >= 67 && k < 67 + n - 1);
+                int original = (!alias && k == 67 + n - 1) ? n + 19 : k + 19;
+                if (buf[k] != (filled ? input : original)) return 1;
+            }
+        }
+    }
+    return 0;
+}
+int main(void) {
+    if (__builtin_cpu_supports("avx2") && check(fill256, 32)) return 1;
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && check(fill512, 64)) return 2;
+    return 0;
+}
+"#, forge::OptLevel::O2);
+}
+
+#[test]
+fn equality_masks_read_every_literal_lane_after_aliased_stores() {
+    if !common::test_triple().starts_with("x86_64") || !common::have_cc() {
+        return;
+    }
+    let mut ir = String::new();
+    for bits in [8, 16, 32, 64] {
+        let shape = format!("i{bits}x{}", 512 / bits);
+        let args = if bits == 8 || bits == 32 { "a, k" } else { "k, a" };
+        let result = if bits == 8 { "return mask" } else { "r = uext.i64 mask\n  return r" };
+        ir += &format!(r#"func @mask{bits}(i64, i64) -> i64 export target_features "avx512f,avx512bw" {{
+block0(p: i64, q: i64):
+  a = load.v512 p
+  x = iconst.i8 42
+  store x, q
+  k0 = vconst 0x8786858483828180, 0x8f8e8d8c8b8a8988
+  k1 = vconst 0x9796959493929190, 0x9f9e9d9c9b9a9998
+  k2 = vconst 0xa7a6a5a4a3a2a1a0, 0xafaeadacabaaa9a8
+  k3 = vconst 0xb7b6b5b4b3b2b1b0, 0xbfbebdbcbbbab9b8
+  lo = vconcat k0, k1
+  hi = vconcat k2, k3
+  k = vconcat lo, hi
+  c = vicmp.{shape} eq {args}
+  mask = vbitmask.{shape} c
+  {result}
+}}
+"#);
+    }
+    ir += r#"func @loop_mask(i64, i64) -> i64 export target_features "avx512f,avx512bw" {
+block0(p: i64, n: i64):
+  value = iconst.i8 -99
+  bytes = splat.i8x64 value
+  zero = iconst.i64 0
+  jump block1(p, n, zero)
+block1(q: i64, j: i64, acc: i64):
+  a = load.v512 q
+  c = vicmp.i8x64 eq a, bytes
+  k = vbitmask.i8x64 c
+  sum = iadd acc, k
+  one = iconst.i64 1
+  next = iadd q, one
+  left = isub j, one
+  brif left, block1(next, left, sum), block2
+block2:
+  return sum
+}
+"#;
+    common::run_opt("literal_masks", &ir, r#"
+#include <stdint.h>
+typedef uint64_t cmp(unsigned char *, unsigned char *);
+cmp mask8, mask16, mask32, mask64;
+uint64_t loop_mask(unsigned char *, uint64_t);
+int main(void) {
+    if (!__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512bw")) return 0;
+    cmp *fn[] = {mask8, mask16, mask32, mask64};
+    unsigned char buf[129], *p = buf + 1;
+    for (int i = 0; i < 128; ++i) p[i] = i % 3 ? 157 : 0;
+    uint64_t expected = 0;
+    for (int i = 0; i < 64; ++i) {
+        for (int k = 0; k < 64; ++k)
+            if (p[i+k] == 157) expected += UINT64_C(1) << k;
+        if (loop_mask(p, i + 1) != expected) return 2;
+    }
+    for (int j = 0; j < 4; ++j) {
+        int size = 1 << j;
+        for (int i = 0; i <= 64; ++i) {
+            for (int k = 0; k < 64; ++k) p[k] = (unsigned char)(128 + k);
+            p[i] = 0;
+            unsigned char *q = p + (63 - i % 64);
+            uint64_t want = UINT64_MAX >> (64 - 64 / size);
+            if (i < 64) want &= ~(UINT64_C(1) << (i / size));
+            if (fn[j](p, q) != want || *q != 42) return 1;
+        }
+    }
+    return 0;
+}
+"#, forge::OptLevel::O2);
+}
+
+#[test]
+fn wide_integer_comparisons_read_the_exact_bound_after_linking() {
+    let mut ir = String::new();
+    let bounds = [0x6a01020304050607u64, 0x8123456704050607];
+    let mut c = String::from("#include <stdint.h>\n");
+    let mut checks = String::new();
+    for (j, bound) in bounds.into_iter().enumerate() {
+        for (i, (cc, op)) in [("eq", "=="), ("ne", "!="), ("ult", "<"), ("uge", ">="), ("sgt", ">"), ("sle", "<=")].into_iter().enumerate() {
+            let sign = if cc.starts_with('s') { 1u64 << 63 } else { 0 };
+            let (args, lhs, rhs) = if i % 2 == 0 { ("x, k", "x", "k") } else { ("k, x", "k", "x") };
+            let name = format!("compare{j}_{i}");
+            ir += &format!("func @{name}(i64) -> i8 export {{
+block0(x: i64):
+  k = iconst.i64 {}
+  c = icmp {cc} {args}
+  return c
+}}
+", bound as i64);
+            c += &format!("unsigned char {name}(uint64_t);\n");
+            checks += &format!("  k = UINT64_C({bound}); sign = UINT64_C({sign});\n");
+            checks += &format!("  if ({name}(x) != (({lhs} ^ sign) {op} ({rhs} ^ sign))) return 1;\n");
+        }
+    }
+    let mut triples = vec!["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"];
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() == Ok("1") {
+        triples.extend(["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"]);
+    }
+    for triple in triples {
+        let opts = forge::CompileOptions {
+            triple: triple.to_string(), opt_level: forge::OptLevel::O2, verify: true, threads: 1, ..Default::default()
+        };
+        let bytes = common::compile_ir_with(&ir, &opts);
+        let obj = object::File::parse(&*bytes).unwrap();
+        for bound in bounds {
+            assert!(obj.sections().any(|s| s.kind() == SectionKind::ReadOnlyData &&
+                s.data().unwrap().windows(8).any(|w| w == bound.to_le_bytes())), "{triple} {bound:x}");
+        }
+    }
+    if !common::test_triple().starts_with("x86_64") || !common::have_cc() {
+        return;
+    }
+    c += "static int check(uint64_t x) {\n  uint64_t k, sign;\n";
+    c += &checks;
+    c += "  return 0;\n}\nint main(void) {\n";
+    for value in [0, u64::MAX, 1 << 63, i64::MAX as u64, bounds[0], bounds[1]] {
+        for x in [value.wrapping_sub(1), value, value.wrapping_add(1)] {
+            c += &format!("  if (check(UINT64_C({x}))) return 1;\n");
+        }
+    }
+    c += "  return 0;\n}\n";
+    common::run_opt("wide_bounds", &ir, &c, forge::OptLevel::O2);
+}
+
 /// One function per way to read a constant, and values that no other bytes
 /// of the objects hold.
 const IR: &str = r#"

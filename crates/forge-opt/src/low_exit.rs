@@ -491,6 +491,8 @@ fn apply(f: &mut Function, p: Plan) {
             for i in f.blocks[b.index()].insts.clone() {
                 let new: SmallVec<[Value; 4]> = f.inst_args(i).iter().map(|&v| copy_of(f.resolve(v))).collect();
                 let mut new = new.into_iter();
+                // The far path may still read the same argument list.
+                crate::thread::clone_lists(f, i);
                 f.map_args(i, |_| new.next().unwrap());
             }
         }
@@ -826,6 +828,28 @@ block12:
                     .unwrap_or_else(|e| panic!("{text:x?} {max}: {e}\n{}", after.bodies[2].as_ref().unwrap()));
             }
         }
+    }
+
+    #[test]
+    fn rewriting_the_near_path_preserves_shared_far_arguments() {
+        // Both jumps pass x from the load that the two paths must duplicate.
+        // Share the list as well as the values, before compact separates them.
+        let src = source(&[("NEAR", "block7"), ("block9(two, p2)", "block9(x, p2)"), ("block9(four, p4)", "block9(x, p2)")]);
+        let mut m = parse_module(&src).unwrap();
+        m.decls.x86_64 = true;
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let [far, near] = [6, 7].map(|i| f.terminator(f.layout[i]).unwrap());
+        let shared = edge(f, far, 0).args;
+        let original = f.list(shared).to_vec();
+        assert_eq!(original, f.list(edge(f, near, 0).args));
+        edge_mut(f, near, 0).args = shared;
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+        crate::layout::run(f, &cx);
+        assert!(run(f, &cx));
+        assert_eq!(f.list(edge(f, far, 0).args), original);
+        assert_ne!(f.list(edge(f, near, 0).args)[0], original[0]);
+        verify_module(&m).unwrap();
     }
 
     #[test]

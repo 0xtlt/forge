@@ -9,9 +9,16 @@
 /// Prefix for backend-lowered x86-64 instruction pseudo-ops.
 pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
 
+/// Marker for a read of the current function's frame.
+pub const FRAME_ADDRESS: &str = "__forge_x86_frame_address";
+
 /// Prefix for in-place x86-64 inline `asm!` blocks (not part of the pseudo-op
 /// table; always treated as impure and position-sensitive).
 pub const X86_ASM_PREFIX: &str = "__forge_x86_asm_";
+
+/// Prefix of the [`X86IntrinsicKind::CompareMove`] pseudo-ops. The widths of
+/// what is compared and of what is moved follow, then the condition.
+pub const X86_COMPARE_MOVE_PREFIX: &str = "__forge_x86_cmpcmov_";
 
 /// Immediate suffix rule for a pseudo-op entry.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -29,6 +36,8 @@ pub enum X86ImmKind {
 pub enum X86IntrinsicKind {
     /// Raw fixed-ABI call (`cpuid`, `xgetbv`) with call clobbers.
     RawCall,
+    /// Address of the current function's saved frame pointer.
+    FrameAddress,
     /// Advisory cache prefetch hint (`prefetch`).
     Prefetch,
     /// Hardware x86-64 fence instruction (`mfence`, `lfence`, `sfence`).
@@ -56,6 +65,12 @@ pub enum X86IntrinsicKind {
     /// SSE4.2 packed string compare (`pcmp{i,e}str{m,i,z,c,s,o,a}`):
     /// `(v128, v128) -> v128|i32` (implicit) or `(v128, i32, v128, i32) -> v128|i32` (explicit).
     Pcmpstr,
+    /// An integer comparison and the conditional move that reads its flags:
+    /// `(a, b, x, y) -> a cc b ? x : y`, the immediate is the place of `cc` in
+    /// [`IntCC::ALL`](crate::IntCC::ALL). This is a `select` that no pass knows
+    /// for one, so none makes a branch of it (`merge_steps` does of a
+    /// `select`): its time does not depend on the values.
+    CompareMove,
     /// Two-operand 256-bit AVX2 integer vector op, or `vpermps`: `(v256, v256) -> v256`.
     Avx2Binary256,
     /// Two-operand 256-bit AVX2 integer vector op with an immediate byte: `(v256, v256) -> v256`.
@@ -223,6 +238,8 @@ impl X86Req {
     pub const CD: Self = Self(1 | 512);
     /// AVX512F and GFNI: the `EVEX` Galois Field instructions.
     pub const GFNI: Self = Self(1 | 1024);
+    /// AVX512F and AVX512VBMI2: compress and expand of bytes and words.
+    pub const VBMI2: Self = Self(1 | 2048);
 
     /// Both sets of features.
     #[must_use]
@@ -285,6 +302,11 @@ impl X86Req {
         self.0 & 512 != 0
     }
 
+    /// Whether this needs AVX512VBMI2.
+    pub const fn avx512vbmi2(self) -> bool {
+        self.0 & 2048 != 0
+    }
+
     /// Whether this needs GFNI.
     pub const fn gfni(self) -> bool {
         self.0 & 1024 != 0
@@ -345,6 +367,7 @@ impl X86IntrinsicSpec {
 /// purity automatically and `forge-x86_64`'s lowering tests verify coverage.
 pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     // Side-effecting / fixed-ABI instructions (not pure).
+    spec("frame_address", X86IntrinsicKind::FrameAddress, X86ImmKind::None, false),
     spec("cpuid", X86IntrinsicKind::RawCall, X86ImmKind::None, false),
     spec("xgetbv", X86IntrinsicKind::RawCall, X86ImmKind::None, false),
     // AVX2 masked gathers: suffix is log2(scale), the VSIB scale field.
@@ -491,6 +514,11 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("pcmpestrs", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
     spec("pcmpestro", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
     spec("pcmpestra", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    // `cmp` and `cmov` of assembly: (i32|i64, same, i32|i64, same) -> i32|i64.
+    spec("cmpcmov_32_32", X86IntrinsicKind::CompareMove, X86ImmKind::U8Below(10), true),
+    spec("cmpcmov_32_64", X86IntrinsicKind::CompareMove, X86ImmKind::U8Below(10), true),
+    spec("cmpcmov_64_32", X86IntrinsicKind::CompareMove, X86ImmKind::U8Below(10), true),
+    spec("cmpcmov_64_64", X86IntrinsicKind::CompareMove, X86ImmKind::U8Below(10), true),
 
     // AVX2 256-bit integer binary ops: (v256, v256) -> v256.
     spec("vpaddsb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
@@ -1017,6 +1045,18 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpexpandq_128", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vpexpandq_256", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vpexpandq_512", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F),
+    evex("vpcompressb_128", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::VBMI2.with(X86Req::VL)),
+    evex("vpcompressb_256", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::VBMI2.with(X86Req::VL)),
+    evex("vpcompressb_512", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::VBMI2),
+    evex("vpcompressw_128", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::VBMI2.with(X86Req::VL)),
+    evex("vpcompressw_256", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::VBMI2.with(X86Req::VL)),
+    evex("vpcompressw_512", X86IntrinsicKind::EvexCompress, X86ImmKind::None, X86Req::VBMI2),
+    evex("vpexpandb_128", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::VBMI2.with(X86Req::VL)),
+    evex("vpexpandb_256", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::VBMI2.with(X86Req::VL)),
+    evex("vpexpandb_512", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::VBMI2),
+    evex("vpexpandw_128", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::VBMI2.with(X86Req::VL)),
+    evex("vpexpandw_256", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::VBMI2.with(X86Req::VL)),
+    evex("vpexpandw_512", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::VBMI2),
     evex("vexpandps_128", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vexpandps_256", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vexpandps_512", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F),
@@ -1197,6 +1237,18 @@ mod tests {
     }
 
     #[test]
+    fn compare_and_move_names_every_condition() {
+        for (at, &cc) in crate::IntCC::ALL.iter().enumerate() {
+            assert_eq!(cc as usize, at);
+            let (spec, imm) = lookup_x86_intrinsic(&format!("{X86_COMPARE_MOVE_PREFIX}32_64_{at}")).unwrap();
+            assert_eq!((spec.name, spec.kind, spec.pure, imm), ("cmpcmov_32_64", X86IntrinsicKind::CompareMove, true, Some(at as u8)));
+        }
+        for bad in ["32_64", "32_64_10", "16_64_0", "32_0"] {
+            assert!(lookup_x86_intrinsic(&format!("{X86_COMPARE_MOVE_PREFIX}{bad}")).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn f16c_conversions_are_pure_and_take_any_rounding_immediate() {
         for width in ["128", "256"] {
             let extend = format!("{X86_INTRINSIC_PREFIX}vcvtph2ps_{width}");
@@ -1289,6 +1341,7 @@ mod tests {
         assert!(X86Req::VPCLMULQDQ.avx512f() && X86Req::VPCLMULQDQ.vpclmulqdq() && !X86Req::VPCLMULQDQ.avx512vl());
         assert!(X86Req::GFNI.avx512f() && X86Req::GFNI.gfni() && !X86Req::GFNI.avx512vl() && !X86Req::GFNI.vpclmulqdq());
         assert!(X86Req::VBMI.avx512f() && X86Req::VBMI.avx512vbmi() && !X86Req::VBMI.avx512ifma() && !X86Req::IFMA.avx512vbmi());
+        assert!(X86Req::VBMI2.avx512f() && X86Req::VBMI2.avx512vbmi2() && !X86Req::VBMI2.avx512vbmi() && !X86Req::VBMI.avx512vbmi2());
         for (sym, req) in [
             ("__forge_x86_vpmadd52luq_256", X86Req::IFMA.with(X86Req::VL)),
             ("__forge_x86_vpmadd52huq_512", X86Req::IFMA),
@@ -1299,6 +1352,8 @@ mod tests {
             ("__forge_x86_vpermvarb_512", X86Req::VBMI),
             ("__forge_x86_vpermi2b_256", X86Req::VBMI.with(X86Req::VL)),
             ("__forge_x86_vpmultishiftqb_128", X86Req::VBMI.with(X86Req::VL)),
+            ("__forge_x86_vpcompressb_512", X86Req::VBMI2),
+            ("__forge_x86_vpexpandw_256", X86Req::VBMI2.with(X86Req::VL)),
         ] {
             let (spec, _) = lookup_x86_intrinsic(sym).unwrap();
             assert_eq!(spec.req, req, "`{sym}`");

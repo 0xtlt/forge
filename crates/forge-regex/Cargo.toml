@@ -1,0 +1,13 @@
+[package]
+name = "forge-regex"
+version.workspace = true
+edition = "2021"
+rust-version = "1.85"
+license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
+keywords = ["regex", "regexp", "pattern", "search", "unicode"]
+categories = ["text-processing", "parsing"]
+description = "Linear-time regular expression search and captures on UTF-8 strings"
+
+[dependencies]

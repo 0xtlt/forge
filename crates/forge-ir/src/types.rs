@@ -213,8 +213,10 @@ pub enum ArgPurpose {
     /// caller had there, so a rewrite must never store over it.
     StructReturn,
     /// The first register-sized piece of an AArch64 by-value composite.
-    /// All pieces travel in consecutive registers or in one stack slot.
-    Aggregate { members: u8, stride: u8 },
+    /// All pieces travel in consecutive registers or in one stack slot, which
+    /// starts at a multiple of `align` bytes: `stride` but for what LLVM's
+    /// `alignstack` says. (A slot of 8 bytes starts at a multiple of 8.)
+    Aggregate { members: u8, stride: u8, align: u8 },
     /// Pointer to a value passed by reference under the ABI (too large for
     /// registers): the callee may read and write it during the call but
     /// keeps no usable pointer to it (rustc's `captures(address)` on
@@ -224,6 +226,21 @@ pub enum ArgPurpose {
     /// Pointer to a value copied into an aligned outgoing stack slot. The
     /// callee receives the address of that private, by-value copy.
     ByVal { size: u32, align: u32 },
+    /// Swift's context argument (`swiftself`): a pointer-sized value in a
+    /// callee-saved register of its own, x20 on AArch64 and r13 on x86-64. It
+    /// takes no register of the other arguments. The callee gives the register
+    /// back as it got it.
+    SwiftSelf,
+    /// Swift's error register (`swifterror`): x21 on AArch64 and r12 on
+    /// x86-64. As a parameter it is what the register holds at the call, as a
+    /// result (always the last one) what it holds after the return. A function
+    /// or a call has both or neither. Nothing saves the register around a
+    /// function that has them: it belongs to the caller's error check.
+    SwiftError,
+    /// The context of a Swift asynchronous function (`swiftasync`): x22 on
+    /// AArch64 and r14 on x86-64. Only [`CallConv::SwiftTail`] has it, whose
+    /// functions do not give the register back.
+    SwiftAsync,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -243,10 +260,18 @@ impl AbiParam {
     pub fn sret() -> Self {
         AbiParam { ty: Type::PTR, ext: ArgExt::None, purpose: ArgPurpose::StructReturn }
     }
+    pub fn with_purpose(ty: Type, purpose: ArgPurpose) -> Self {
+        AbiParam { ty, ext: ArgExt::None, purpose }
+    }
     pub fn sret_for(ptr_ty: Type) -> Self {
         AbiParam { ty: ptr_ty, ext: ArgExt::None, purpose: ArgPurpose::StructReturn }
     }
 }
+
+/// The functions of [`CallConv::Go`] with this prefix stand for Go's write
+/// barrier: a call of one changes no integer register but that of its result
+/// and one or two that are scratch.
+pub const GO_LIGHT_PREFIX: &str = "__forge_go_light";
 
 /// Calling convention. `Default` is the platform C convention, which is also
 /// what Rust-ABI functions use once rustc has applied its `FnAbi` adjustments.
@@ -262,6 +287,34 @@ pub enum CallConv {
     SysV64,
     /// Explicit Microsoft x64 convention, including on non-Windows hosts.
     Win64,
+    /// Swift's convention on x86-64 for a result in memory: the address
+    /// ([`ArgPurpose::StructReturn`]) goes in rax, and does not come back. The
+    /// rest is the C convention with the registers of `SwiftSelf` and
+    /// `SwiftError`, which any convention can have: a signature without such a
+    /// result is `Default`, and so is every one on AArch64.
+    Swift,
+    /// Code that runs inside the frame of a Go function (`forge go`):
+    /// arguments and results in the registers of Go's ABIInternal, no
+    /// callee-saved register, and neither the registers Go reserves nor a
+    /// prologue. Its spills are addressed from the stack pointer it is
+    /// entered with, in a frame the caller provides. It has no literal pool
+    /// and no jump table, and calls only functions of this convention: they
+    /// change every register (but see [`GO_LIGHT_PREFIX`]). Each of its stack
+    /// slots has a place of its own, which the compiled function tells.
+    Go,
+    /// The convention of Swift's asynchronous functions (`swifttailcc`), each
+    /// of which ends with a call of the next one. Such a call never comes
+    /// back: the caller's frame is gone when the callee runs, so a chain of
+    /// them of any length takes no stack. In the IR it is the last thing its
+    /// function does, before a `return` of nothing
+    /// (`forge_codegen::tail_call::settle` puts the two side by side); a back
+    /// end that cannot make it a jump refuses the function.
+    ///
+    /// The arguments are those of the C convention, with the registers of
+    /// `SwiftSelf` and `SwiftAsync`, which the callee does not give back. The
+    /// callee takes the arguments on the stack away. No result, no variadic
+    /// argument.
+    SwiftTail,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug, Default)]
@@ -285,6 +338,30 @@ impl Signature {
 
     pub fn uses_v256(&self) -> bool {
         self.params.iter().any(|p| p.ty == Type::V256) || self.returns.iter().any(|r| r.ty == Type::V256)
+    }
+
+    /// Where parameter `k` starts among the values of a call (and the entry
+    /// block's parameters) once an `i128` is two of them.
+    pub fn flat_index(&self, k: usize) -> usize {
+        self.params[..k].iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum()
+    }
+
+    /// Does a function of this signature give back an error in Swift's error
+    /// register ([`ArgPurpose::SwiftError`])?
+    pub fn has_swift_error(&self) -> bool {
+        self.params.iter().chain(&self.returns).any(|p| p.purpose == ArgPurpose::SwiftError)
+    }
+
+    /// Does it use a register of the Swift calling convention that the C one
+    /// keeps for the caller?
+    pub fn uses_swift_regs(&self) -> bool {
+        self.params.iter().chain(&self.returns).any(|p| matches!(p.purpose, ArgPurpose::SwiftSelf | ArgPurpose::SwiftError | ArgPurpose::SwiftAsync))
+    }
+
+    /// Is a call of this signature a guaranteed tail call
+    /// ([`CallConv::SwiftTail`])?
+    pub fn is_swift_tail(&self) -> bool {
+        self.call_conv == CallConv::SwiftTail
     }
 
     pub fn uses_v512(&self) -> bool {

@@ -7,17 +7,19 @@ use forge_ir::analysis::{Cfg, DomTree, LoopInfo, reverse_postorder};
 use forge_ir::*;
 use smallvec::SmallVec;
 
-/// Combines `(opt_cap, opt_size)` across source functions for a shared helper
+/// Combines `(opt_cap, opt_size, opt_speed)` across source functions for a shared helper
 /// or canonical merged body.
 ///
 /// Picks the least size-restricted `opt_size` (`None < Size < MinSize`) and
 /// the highest optimization level (`0` = uncapped, otherwise `max(opt_cap)`),
 /// so a helper shared only by `-Oz` callers stays `-Oz` while a helper shared
 /// with an `-O2`/`-O3` caller is not degraded to size optimization.
-pub(crate) fn combine_opt_meta<'a>(funcs: impl IntoIterator<Item = &'a Function>) -> (u8, OptSize) {
+pub(crate) fn combine_opt_meta<'a>(funcs: impl IntoIterator<Item = &'a Function>) -> (u8, OptSize, bool) {
+    let mut speed = false;
     let mut cap: Option<u8> = None;
     let mut size: Option<OptSize> = None;
     for f in funcs {
+        speed |= f.opt_speed;
         cap = Some(match cap {
             None => f.opt_cap,
             Some(0) => 0,
@@ -29,16 +31,24 @@ pub(crate) fn combine_opt_meta<'a>(funcs: impl IntoIterator<Item = &'a Function>
             Some(s) => s.min(f.opt_size),
         });
     }
-    (cap.unwrap_or(0), size.unwrap_or(OptSize::None))
+    (cap.unwrap_or(0), size.unwrap_or(OptSize::None), speed)
 }
 
 /// Whether `callee` is an in-place x86-64 inline assembly call
 /// (`forge_ir::x86_intrinsic::X86_ASM_PREFIX`), which can depend on its
 /// frame/`[rip]` position and requires literal `SymbolAddr` operands for `sym`
-/// relocations.
+/// relocations, or the AArch64 pseudo-op that stores the registers of its
+/// function ([`forge_ir::a64_intrinsic::A64_SAVE_REGISTERS`]).
 #[inline]
 pub(crate) fn is_inline_asm_call(decls: &ModuleDecls, callee: FuncId) -> bool {
-    decls.func(callee).name.starts_with(forge_ir::x86_intrinsic::X86_ASM_PREFIX)
+    let name = &decls.func(callee).name;
+    name.starts_with(forge_ir::x86_intrinsic::X86_ASM_PREFIX) || name == forge_ir::a64_intrinsic::A64_SAVE_REGISTERS
+}
+
+/// Whether `id` reads its return address or frame. Only a `noinline`
+/// function can do so. Keep its original caller and frame intact.
+pub(crate) fn reads_return_address(m: &Module, id: FuncId) -> bool {
+    m.decls.func(id).inline == InlineHint::Never && m.body(id).is_some_and(|f| f.reads_frame(m.decls.frame_address()))
 }
 
 /// Whether `i` is half of a guaranteed WebAssembly tail call (Rust's
@@ -49,18 +59,29 @@ pub(crate) fn is_inline_asm_call(decls: &ModuleDecls, callee: FuncId) -> bool {
 /// `return_call`, the only tail call there is between some return
 /// conventions), its result read by that one call, and the call followed by
 /// the `return` of its results.
+///
+/// A call of Swift's `swifttailcc` ([`forge_ir::CallConv::SwiftTail`]) is one
+/// on every target: the `return` follows it.
 pub(crate) fn is_musttail_call(f: &Function, decls: &ModuleDecls, i: Inst) -> bool {
     let marker = |callee: FuncId| {
         let d = decls.func(callee);
         d.linkage == Linkage::Import && d.name == forge_ir::wasm_intrinsic::MUSTTAIL
     };
     match *f.inst(i) {
-        InstData::Call { callee, .. } => marker(callee),
+        InstData::Call { callee, .. } => marker(callee) || decls.func(callee).sig.is_swift_tail(),
+        InstData::CallIndirect { sig, .. } if f.sigs[sig.index()].is_swift_tail() => true,
         InstData::CallIndirect { callee, .. } => {
             matches!(f.value_inst_data(f.resolve(callee)), Some(&InstData::Call { callee, .. }) if marker(callee))
         }
         _ => false,
     }
+}
+
+/// Whether a call of `callee` belongs to the Swift asynchronous function it is
+/// in, whose frame it ends or writes in: no other function may hold it.
+pub(crate) fn is_swift_async_call(decls: &ModuleDecls, callee: FuncId) -> bool {
+    let d = decls.func(callee);
+    d.sig.is_swift_tail() || d.name == forge_ir::SWIFT_ASYNC_CONTEXT
 }
 
 /// Whether `d` is a pure register-to-register backend instruction intrinsic
@@ -72,6 +93,30 @@ pub(crate) fn is_pure_backend_intrinsic(d: &FuncDecl) -> bool {
         && (forge_ir::x86_intrinsic::is_pure_x86_intrinsic(&d.name)
             || forge_ir::wasm_intrinsic::is_pure(&d.name)
             || forge_ir::a64_intrinsic::is_pure(&d.name))
+}
+
+/// A prefetch can stay in the instruction stream without reading, writing
+/// or capturing any memory visible to the program.
+#[inline]
+pub(crate) fn is_prefetch_hint(d: &FuncDecl) -> bool {
+    d.linkage == Linkage::Import
+        && matches!(
+            d.name.as_str(),
+            "__forge_a64_prefetch" | "__forge_x86_prefetch"
+        )
+        && d.sig.returns.is_empty()
+        && d.sig
+            .params
+            .iter()
+            .map(|p| p.ty)
+            .eq([Type::PTR, Type::I32, Type::I32, Type::I32])
+}
+
+/// A call that can leave memory and floating-point facts intact. Unlike a
+/// pure intrinsic, a hardware hint should neither move nor disappear.
+#[inline]
+pub(crate) fn preserves_memory(d: &FuncDecl) -> bool {
+    is_pure_backend_intrinsic(d) || is_prefetch_hint(d)
 }
 
 /// Whether `callee` is a standard C99/libm deterministic floating-point math
@@ -549,11 +594,12 @@ pub fn num_edges(f: &Function, term: Inst) -> usize {
 pub struct IncomingEdges {
     start: SmallVec<[u32; 10]>,
     data: SmallVec<[(Inst, u32); 8]>,
+    pending: SmallVec<[(Block, Inst, u32); 8]>,
 }
 
 impl IncomingEdges {
     pub(crate) fn capacity(&self) -> usize {
-        self.start.capacity().max(self.data.capacity())
+        self.start.capacity().max(self.data.capacity()).max(self.pending.capacity())
     }
 }
 
@@ -575,139 +621,48 @@ pub fn incoming_edges(f: &Function) -> IncomingEdges {
 
 /// Fills `edges` with the incoming edges of every block, reusing its buffers.
 pub fn incoming_edges_into(f: &Function, edges: &mut IncomingEdges) {
-    let n = f.blocks.len();
-    // Counts at `b + 2`: after the prefix sum `start[b + 1]` is the fill
-    // cursor of `b`, and ends up as the start of `b + 1`.
-    edges.start.clear();
-    edges.start.resize(n + 2, 0);
-    for &b in &f.layout {
-        if let Some(t) = f.terminator(b) {
-            f.for_each_dest(t, |bc| edges.start[bc.block.index() + 2] += 1);
-        }
-    }
-    for i in 1..n + 2 {
-        edges.start[i] += edges.start[i - 1];
-    }
-    edges.data.clear();
-    edges.data.resize(edges.start[n + 1] as usize, (Inst::INVALID, 0u32));
-    for &b in &f.layout {
-        if let Some(t) = f.terminator(b) {
-            let mut i = 0u32;
-            f.for_each_dest(t, |bc| {
-                let at = &mut edges.start[bc.block.index() + 1];
-                edges.data[*at as usize] = (t, i);
-                *at += 1;
-                i += 1;
-            });
-        }
-    }
-    edges.start.pop();
+    collect_incoming::<false>(f, edges);
 }
 
 /// Like [`incoming_edges_into`], but only records edges carrying arguments
 /// (i.e. targeting blocks with parameters), skipping the 90%+ parameterless edges.
 pub fn incoming_edges_with_args_into(f: &Function, edges: &mut IncomingEdges) {
+    collect_incoming::<true>(f, edges);
+}
+
+fn collect_incoming<const WITH_ARGS: bool>(f: &Function, edges: &mut IncomingEdges) {
     let n = f.blocks.len();
     edges.start.clear();
     edges.start.resize(n + 2, 0);
-    for &b in &f.layout {
-        let Some(t) = f.terminator(b) else { continue };
-        match *f.inst(t) {
-            InstData::Jump { dest } => {
-                if !dest.args.is_empty() {
-                    edges.start[dest.block.index() + 2] += 1;
-                }
-            }
-            InstData::Brif { then_dest, else_dest, .. } => {
-                if !then_dest.args.is_empty() {
-                    edges.start[then_dest.block.index() + 2] += 1;
-                }
-                if !else_dest.args.is_empty() {
-                    edges.start[else_dest.block.index() + 2] += 1;
-                }
-            }
-            InstData::Invoke { normal, unwind, .. } => {
-                if !normal.args.is_empty() {
-                    edges.start[normal.block.index() + 2] += 1;
-                }
-                if !unwind.args.is_empty() {
-                    edges.start[unwind.block.index() + 2] += 1;
-                }
-            }
-            InstData::Switch { table, .. } => {
-                let sw = &f.switches[table.index()];
-                for (_, bc) in &sw.cases {
-                    if !bc.args.is_empty() {
-                        edges.start[bc.block.index() + 2] += 1;
-                    }
-                }
-                if !sw.default.args.is_empty() {
-                    edges.start[sw.default.block.index() + 2] += 1;
-                }
-            }
-            _ => {}
-        }
+    // Keep each qualifying edge in source order while counting. The
+    // scatter then reads a dense list instead of the whole graph again.
+    let pending = &mut edges.pending;
+    pending.clear();
+    if !WITH_ARGS {
+        pending.reserve(f.layout.len());
     }
-    for i in 1..n + 2 {
-        edges.start[i] += edges.start[i - 1];
+    for &b in &f.layout {
+        let Some(&t) = f.block_insts(b).last() else { continue };
+        let mut i = 0u32;
+        f.for_each_dest(t, |bc| {
+            if !WITH_ARGS || !bc.args.is_empty() {
+                edges.start[bc.block.index() + 2] += 1;
+                pending.push((bc.block, t, i));
+            }
+            i += 1;
+        });
     }
     edges.data.clear();
-    let total = edges.start[n + 1] as usize;
-    if total == 0 {
-        edges.start.pop();
-        return;
-    }
-    edges.data.resize(total, (Inst::INVALID, 0u32));
-    for &b in &f.layout {
-        let Some(t) = f.terminator(b) else { continue };
-        match *f.inst(t) {
-            InstData::Jump { dest } => {
-                if !dest.args.is_empty() {
-                    let at = &mut edges.start[dest.block.index() + 1];
-                    edges.data[*at as usize] = (t, 0);
-                    *at += 1;
-                }
-            }
-            InstData::Brif { then_dest, else_dest, .. } => {
-                if !then_dest.args.is_empty() {
-                    let at = &mut edges.start[then_dest.block.index() + 1];
-                    edges.data[*at as usize] = (t, 0);
-                    *at += 1;
-                }
-                if !else_dest.args.is_empty() {
-                    let at = &mut edges.start[else_dest.block.index() + 1];
-                    edges.data[*at as usize] = (t, 1);
-                    *at += 1;
-                }
-            }
-            InstData::Invoke { normal, unwind, .. } => {
-                if !normal.args.is_empty() {
-                    let at = &mut edges.start[normal.block.index() + 1];
-                    edges.data[*at as usize] = (t, 0);
-                    *at += 1;
-                }
-                if !unwind.args.is_empty() {
-                    let at = &mut edges.start[unwind.block.index() + 1];
-                    edges.data[*at as usize] = (t, 1);
-                    *at += 1;
-                }
-            }
-            InstData::Switch { table, .. } => {
-                let sw = &f.switches[table.index()];
-                for (i, (_, bc)) in sw.cases.iter().enumerate() {
-                    if !bc.args.is_empty() {
-                        let at = &mut edges.start[bc.block.index() + 1];
-                        edges.data[*at as usize] = (t, i as u32);
-                        *at += 1;
-                    }
-                }
-                if !sw.default.args.is_empty() {
-                    let at = &mut edges.start[sw.default.block.index() + 1];
-                    edges.data[*at as usize] = (t, sw.cases.len() as u32);
-                    *at += 1;
-                }
-            }
-            _ => {}
+    if !pending.is_empty() {
+        // After the prefix sum start[b + 1] is the fill cursor of b.
+        for i in 1..n + 2 {
+            edges.start[i] += edges.start[i - 1];
+        }
+        edges.data.resize(pending.len(), (Inst::INVALID, 0));
+        for &(b, t, i) in pending.iter() {
+            let at = &mut edges.start[b.index() + 1];
+            edges.data[*at as usize] = (t, i);
+            *at += 1;
         }
     }
     edges.start.pop();
@@ -781,8 +736,10 @@ pub fn use_counts_into(f: &Function, c: &mut Vec<u32>) {
                 | InstData::TlsAddr { .. }
                 | InstData::Trap { .. }
                 | InstData::LandingPad
+                | InstData::EhTypeId { .. }
                 | InstData::Fence { .. }
-                | InstData::VariadicStart => {}
+                | InstData::VariadicStart
+                | InstData::ReturnAddress => {}
                 InstData::Unary { arg, .. }
                 | InstData::Load { addr: arg, .. }
                 | InstData::AtomicLoad { addr: arg, .. }
@@ -1199,6 +1156,7 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         InstData::Iconst { .. }
         | InstData::Fconst { .. }
         | InstData::VariadicStart
+        | InstData::ReturnAddress
         | InstData::StackAddr { .. }
         | InstData::Lifetime { .. }
         | InstData::SymbolAddr { .. }
@@ -1206,6 +1164,7 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::Fence { .. }
         | InstData::Vconst { .. }
         | InstData::LandingPad
+        | InstData::EhTypeId { .. }
         | InstData::Trap { .. } => {}
         InstData::Unary { arg, .. }
         | InstData::Splat { arg, .. }
@@ -1298,6 +1257,7 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         InstData::Iconst { .. }
         | InstData::Fconst { .. }
         | InstData::VariadicStart
+        | InstData::ReturnAddress
         | InstData::StackAddr { .. }
         | InstData::Lifetime { .. }
         | InstData::SymbolAddr { .. }
@@ -1305,6 +1265,7 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         | InstData::Fence { .. }
         | InstData::Vconst { .. }
         | InstData::LandingPad
+        | InstData::EhTypeId { .. }
         | InstData::Trap { .. } => {}
         InstData::Unary { arg, .. }
         | InstData::Splat { arg, .. }
@@ -1547,6 +1508,14 @@ pub fn drop_unreferenced_lifetimes(f: &mut Function) -> bool {
     any && drop_lifetimes_where(f, |s| !referenced[s.index()])
 }
 
+/// Deletes the [`InstData::Lifetime`] markers of the slots smaller than
+/// [`SCOPED_SLOT_MIN_BYTES`](forge_ir::SCOPED_SLOT_MIN_BYTES). Returns true if
+/// any went.
+pub fn drop_small_lifetimes(f: &mut Function) -> bool {
+    let small: Vec<bool> = f.slots.iter().map(|s| s.size < forge_ir::SCOPED_SLOT_MIN_BYTES).collect();
+    small.contains(&true) && drop_lifetimes_where(f, |s| small[s.index()])
+}
+
 /// Deletes every [`InstData::Lifetime`] marker of the slots `drop` picks:
 /// they then live as long as the frame, which is always sound (unlike
 /// dropping some of a slot's starts). Returns true if any went.
@@ -1698,6 +1667,39 @@ mod tests {
     use crate::{OptLevel, PassCtx, Requirement};
     use forge_ir::parse::parse_module;
     use forge_ir::verify::{verify_function, verify_module};
+
+    #[test]
+    fn incoming_edges_keep_arm_numbers_and_source_order_across_reuse() {
+        let mut f = Function::default();
+        let [a, b, c, d, x, y] = std::array::from_fn(|_| f.append_block());
+        let cond = f.append_block_param(a, Type::I32);
+        let empty = f.block_call(x, &[]);
+        let arg = f.block_call(y, &[cond]);
+        f.switches.push(SwitchData { cases: vec![(1, empty), (2, arg), (3, arg)], default: arg });
+        let terms = [
+            InstData::Brif { cond, then_dest: empty, else_dest: arg },
+            InstData::Switch { arg: cond, table: SwitchRef(0) },
+            InstData::Invoke { normal: empty, unwind: arg, action: ACTION_CLEANUP },
+            InstData::Jump { dest: arg },
+        ];
+        let [br, sw, inv, jump] = terms.map(|term| f.make_inst(term, &[]));
+        for (block, inst) in [(a, br), (b, sw), (c, inv), (d, jump)] {
+            f.append_inst(block, inst);
+        }
+        let mut edges = IncomingEdges::default();
+        for _ in 0..2 {
+            incoming_edges_into(&f, &mut edges);
+            assert_eq!(edges[x.index()], [(br, 0), (sw, 0), (inv, 0)]);
+            let expected = [(br, 1), (sw, 1), (sw, 2), (sw, 3), (inv, 1), (jump, 0)];
+            assert_eq!(edges[y.index()], expected);
+            incoming_edges_with_args_into(&f, &mut edges);
+            assert!(edges[x.index()].is_empty());
+            assert_eq!(edges[y.index()], expected);
+            incoming_edges_with_args_into(&Function::default(), &mut edges);
+            assert!(edges.data.is_empty());
+            assert_eq!(edges.start.as_slice(), [0]);
+        }
+    }
 
     const SHAPES: &str = r#"
 func @single(i8, i64, i64) -> i64 export {

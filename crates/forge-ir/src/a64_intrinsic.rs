@@ -6,12 +6,78 @@
 //! cost) and `forge-aarch64` (instruction selection) share one source of truth
 //! with zero drift.
 
+/// Register-only CRC updates. The first operand is the old accumulator.
+/// A write to Wd clears the high half even when its C lvalue is 64 bits.
+/// Keep inline assembly impure even for an unused result.
+pub fn crc_asm(mnemonic: &str, accumulator: crate::Type, data: crate::Type) -> Option<String> {
+    use crate::Type::{I32, I64};
+    let word: u32 = match mnemonic {
+        "crc32b" => 0x1ac0_4000,
+        "crc32h" => 0x1ac0_4400,
+        "crc32w" => 0x1ac0_4800,
+        "crc32x" => 0x9ac0_4c00,
+        "crc32cb" => 0x1ac0_5000,
+        "crc32ch" => 0x1ac0_5400,
+        "crc32cw" => 0x1ac0_5800,
+        "crc32cx" => 0x9ac0_5c00,
+        _ => return None,
+    };
+    let width = |ty| match ty {
+        I32 => Some('i'),
+        I64 => Some('l'),
+        _ => None,
+    };
+    let r = width(accumulator)?;
+    let m = width(data)?;
+    if word >> 31 != u32::from(data == I64) {
+        return None;
+    }
+    Some(format!("{A64_ASM_PREFIX}{word:08x}_Dnm_{r}{r}{m}"))
+}
+
+#[test]
+fn crc_assembly_checks_register_widths_and_names() {
+    use crate::Type::{I16, I32, I64};
+    assert_eq!(
+        crc_asm("crc32b", I64, I32).as_deref(),
+        Some("__forge_a64_asm_1ac04000_Dnm_lli")
+    );
+    assert_eq!(
+        crc_asm("crc32cx", I32, I64).as_deref(),
+        Some("__forge_a64_asm_9ac05c00_Dnm_iil")
+    );
+    assert!(crc_asm("crc32x", I32, I32).is_none());
+    assert!(crc_asm("crc32b", I16, I32).is_none());
+    assert!(crc_asm("crc32", I64, I32).is_none());
+}
+
 /// Prefix for backend-lowered AArch64 instruction pseudo-ops.
 pub const A64_INTRINSIC_PREFIX: &str = "__forge_a64_";
 
 /// Prefix for in-place AArch64 inline `asm!` blocks (not part of the
 /// pseudo-op registry; always treated as impure).
 pub const A64_ASM_PREFIX: &str = "__forge_a64_asm_";
+
+/// The pseudo-op that stores `x0` to `x30`, `sp` and the address of the code
+/// itself, in that order, from its argument on, for a stack walk that starts
+/// in the function. Like an inline `asm!` block, it must stay where it is: in
+/// another function, it would describe a frame that is gone when the walk
+/// reads it.
+pub const A64_SAVE_REGISTERS: &str = "__forge_a64_save_registers";
+
+/// The pseudo-op for a Linux system call: its number, then up to six
+/// arguments, all `i64`, and the `i64` the kernel returns. The kernel may access any
+/// memory. Conservatively clobber all SIMD registers for SVE callers.
+pub const A64_SYSCALL: &str = "__forge_a64_syscall";
+
+/// The encoding of `svc #0`.
+pub const SVC: u32 = 0xd400_0001;
+
+/// The encoding of `xpaclri`, which removes the pointer authentication code
+/// from the address in `x30` (a `nop` on a processor without them). As the
+/// instruction of a block with a result and an argument
+/// (`__forge_a64_asm_d50320ff_Dn_ll`), it does so to any register.
+pub const XPACLRI: u32 = 0xd503_20ff;
 
 /// Declarative entry in [`A64_INTRINSICS`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -28,7 +94,7 @@ const fn spec(name: &'static str) -> A64IntrinsicSpec {
     A64IntrinsicSpec { name, pure: true }
 }
 
-/// Canonical table of the pure static `__forge_a64_<mnemonic>` pseudo-ops:
+/// Static `__forge_a64_<mnemonic>` pseudo-ops cover prefetch hints,
 /// fused half-precision multiply-add, JavaScript conversion, CRC32, crypto
 /// extension, NEON dot product, and 8-bit integer matrix multiply-accumulate
 /// instructions.
@@ -36,6 +102,7 @@ const fn spec(name: &'static str) -> A64IntrinsicSpec {
 /// The remaining backend pseudo-ops are the encoded forms handled by
 /// [`is_intrinsic`]: `xar_<imm>`, `ldst_<hex8>`, and `raw_<hex8>_<fields...>`.
 pub const A64_INTRINSICS: &[A64IntrinsicSpec] = &[
+    A64IntrinsicSpec { name: "prefetch", pure: false },
     spec("fma16"),
     spec("fjcvtzs"),
     spec("crc32b"),
@@ -126,8 +193,8 @@ fn parse_hex8(s: &str) -> Option<u32> {
         .flatten()
 }
 
-/// Whether `word` — an AArch64 instruction encoding with its register fields
-/// zero — is a pure register-only instruction the frontend emits through
+/// Whether `word` - an AArch64 instruction encoding with its register fields
+/// zero - is a pure register-only instruction the frontend emits through
 /// `__forge_a64_raw_*`: AdvSIMD data processing or scalar floating-point
 /// three-source fused multiply-add. Loads/stores, inline assembly, system
 /// instructions and flag-setting integer operations are rejected.
@@ -140,6 +207,8 @@ fn is_pure_raw_word(word: u32) -> bool {
     word & 0x9F20_0400 == 0x0E20_0400 // AdvSIMD three same
         || word & 0x9F3E_0C00 == 0x0E20_0800 // AdvSIMD two-register miscellaneous
         || word & 0x9F20_0C00 == 0x0E20_0000 // AdvSIMD three different (widening)
+        || word & 0x9F3E_0C00 == 0x0E30_0800 // AdvSIMD across lanes
+        || word & 0xDF3E_0C00 == 0x5E30_0800 // AdvSIMD scalar pairwise
         || word & 0x9F80_0400 == 0x0F00_0400 // AdvSIMD vector shift/insert immediate
         || word & 0xDF80_0400 == 0x5F00_0400 // AdvSIMD scalar shift/insert immediate
         || word & 0xBF20_F400 == 0x2E00_8400 // AdvSIMD three same RDM (sqrdmlah/sqrdmlsh)
@@ -160,7 +229,7 @@ mod tests {
             assert_eq!(is_pure(&symbol), entry.pure, "`{symbol}`");
             assert!(!is_intrinsic(entry.name), "`{}` is not an intrinsic", entry.name);
         }
-        assert_eq!(A64_INTRINSICS.len(), 41);
+        assert_eq!(A64_INTRINSICS.len(), 42);
     }
 
     #[test]
@@ -206,6 +275,9 @@ mod tests {
             0x0EE0_E000, // pmull
             0x4EA0_BC00, // addp.4s
             0x6E20_C400, // fmaxnmp.4s
+            0x6E30_F800, // fmaxv.4s
+            0x7E30_F800, // fmaxp.2s (to a scalar)
+            0x4F3C_E400, // scvtf.4s #4
             0x2F08_5400, // sli.8b #0
             0x6F09_5400, // sli.16b #1
             0x0F0F_9400, // sqshrn.8b #1

@@ -11,6 +11,7 @@
 //! this module falls back to, so a default build, a `FORGE_NO_V512=1`
 //! build and LLVM agree bit for bit.
 
+use forge_ir::llvm_intrinsic::x86::{self, Avx512Form as Form};
 use forge_ir::x86_intrinsic::{X86Req, lookup_x86_intrinsic};
 
 use super::*;
@@ -30,6 +31,7 @@ struct Evex {
     bf16: bool,
     cd: bool,
     gfni: bool,
+    vbmi2: bool,
 }
 
 fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
@@ -46,6 +48,7 @@ fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
         bf16: f && has_x86_feature(fx, "avx512bf16"),
         cd: f && (has_x86_feature(fx, "avx512cd") || x86_cd_cli(fx.tcx.sess)),
         gfni: f && has_x86_feature(fx, "gfni"),
+        vbmi2: f && has_x86_feature(fx, "avx512vbmi2"),
     }
 }
 
@@ -62,6 +65,7 @@ impl Evex {
             && (!req.avx512bf16() || self.bf16)
             && (!req.avx512cd() || self.cd)
             && (!req.gfni() || self.gfni)
+            && (!req.avx512vbmi2() || self.vbmi2)
     }
 
     /// The registry name `__forge_x86_<base>_<bits>[_<imm>]` if it exists
@@ -276,138 +280,11 @@ pub(super) fn codegen_x86_avx512_f16c<'tcx>(
 
 // ------------------------------------------------------------ llvm.x86.avx512.*
 
-/// Operand layout of a tier-1 intrinsic.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-enum Form {
-    /// `(a, b) -> v`.
-    Bin,
-    /// `(a, count: v128) -> v`.
-    ShiftCount,
-    /// `vpermi2*`: `(a, idx, b) -> v`.
-    Permi2,
-    /// `vpternlog*`: `(a, b, c, imm) -> v`.
-    TernLog,
-    /// `(a, src, mask) -> v`.
-    Compress,
-    /// `(a, src, mask) -> v`.
-    Expand,
-    /// `(a, src, mask) -> v128|v256`.
-    Narrow,
-    /// `(a, b, pred, mask[, sae]) -> iN`.
-    CmpMask,
-    /// `(a, src, mask) -> v`: a one-source op on each lane the mask selects.
-    UnaryMask,
-    /// `vrndscalep{s,d}`: `(a, imm, src, mask[, sae]) -> v`, `a` rounded
-    /// as the constant `imm` says on each lane the mask selects.
-    RoundScale,
-}
-
-/// The registry base name and operand layout of a tier-1 `llvm.x86.avx512.`
-/// intrinsic (`rest` without that prefix and without the width), and its
-/// width in bits.
-fn tier1(rest: &str) -> Option<(String, Form, u32)> {
-    let (name, width) = rest.rsplit_once('.')?;
-    let bits: u32 = match width {
-        "128" => 128,
-        "256" => 256,
-        "512" => 512,
-        _ => return None,
-    };
-    let (base, form) = match name {
-        "pshuf.b" => ("vpshufb".to_string(), Form::Bin),
-        "psad.bw" => ("vpsadbw".to_string(), Form::Bin),
-        "pmaddubs.w" => ("vpmaddubsw".to_string(), Form::Bin),
-        "pmaddw.d" => ("vpmaddwd".to_string(), Form::Bin),
-        "packsswb" | "packssdw" | "packuswb" | "packusdw" => (format!("v{name}"), Form::Bin),
-        "pavg.b" => ("vpavgb".to_string(), Form::Bin),
-        "pavg.w" => ("vpavgw".to_string(), Form::Bin),
-        "pmulh.w" => ("vpmulhw".to_string(), Form::Bin),
-        "pmulhu.w" => ("vpmulhuw".to_string(), Form::Bin),
-        "pmul.hr.sw" => ("vpmulhrsw".to_string(), Form::Bin),
-        "permvar.si" => ("vpermvard".to_string(), Form::Bin),
-        "permvar.di" => ("vpermvarq".to_string(), Form::Bin),
-        "permvar.sf" => ("vpermvarps".to_string(), Form::Bin),
-        "permvar.df" => ("vpermvarpd".to_string(), Form::Bin),
-        "permvar.hi" => ("vpermvarw".to_string(), Form::Bin),
-        // AVX512-VBMI: `(a, idx)` like the wider lanes, and `(control, data)`.
-        "permvar.qi" => ("vpermvarb".to_string(), Form::Bin),
-        "pmultishift.qb" => ("vpmultishiftqb".to_string(), Form::Bin),
-        "vpermi2var.d" => ("vpermi2d".to_string(), Form::Permi2),
-        "vpermi2var.q" => ("vpermi2q".to_string(), Form::Permi2),
-        "vpermi2var.ps" => ("vpermi2ps".to_string(), Form::Permi2),
-        "vpermi2var.pd" => ("vpermi2pd".to_string(), Form::Permi2),
-        "vpermi2var.hi" => ("vpermi2w".to_string(), Form::Permi2),
-        "vpermi2var.qi" => ("vpermi2b".to_string(), Form::Permi2),
-        "pternlog.d" => ("vpternlogd".to_string(), Form::TernLog),
-        "pternlog.q" => ("vpternlogq".to_string(), Form::TernLog),
-        "mask.cmp.ps" => ("vcmpps_mask".to_string(), Form::CmpMask),
-        "mask.cmp.pd" => ("vcmppd_mask".to_string(), Form::CmpMask),
-        // `(a, b, sae)`: `sae` only suppresses exceptions.
-        "max.ps" => ("vmaxps".to_string(), Form::Bin),
-        "max.pd" => ("vmaxpd".to_string(), Form::Bin),
-        "min.ps" => ("vminps".to_string(), Form::Bin),
-        "min.pd" => ("vminpd".to_string(), Form::Bin),
-        "vpermilvar.ps" => ("vpermilvarps".to_string(), Form::Bin),
-        "vpermilvar.pd" => ("vpermilvarpd".to_string(), Form::Bin),
-        "rcp14.ps" | "rcp14.pd" | "rsqrt14.ps" | "rsqrt14.pd" => (format!("v{}", name.replace('.', "")), Form::UnaryMask),
-        // `sae` (`(a, imm, src, mask, sae)` at 512 bits) only suppresses
-        // exceptions.
-        "mask.rndscale.ps" => ("vrndscaleps".to_string(), Form::RoundScale),
-        "mask.rndscale.pd" => ("vrndscalepd".to_string(), Form::RoundScale),
-        _ => {
-            if let Some(rest) = name.strip_prefix("mask.compress.") {
-                let base = match rest {
-                    "d" | "q" => format!("vpcompress{rest}"),
-                    "ps" | "pd" => format!("vcompress{rest}"),
-                    _ => return None,
-                };
-                (base, Form::Compress)
-            } else if let Some(rest) = name.strip_prefix("mask.expand.") {
-                let base = match rest {
-                    "d" | "q" => format!("vpexpand{rest}"),
-                    "ps" | "pd" => format!("vexpand{rest}"),
-                    _ => return None,
-                };
-                (base, Form::Expand)
-            } else if let Some((kind, pair)) = name.strip_prefix("mask.").and_then(|n| n.split_once('.')) {
-                let sat = match kind {
-                    "pmov" => "",
-                    "pmovs" => "s",
-                    "pmovus" => "us",
-                    _ => return None,
-                };
-                if !matches!(pair, "qb" | "qw" | "qd" | "db" | "dw" | "wb") {
-                    return None;
-                }
-                (format!("vpmov{sat}{pair}"), Form::Narrow)
-            } else if let Some((op, elem)) = name.split_once('.') {
-                // Shifts: `psll.d`, `psllv.d`, `psrav.q`, ...
-                let elem = match elem {
-                    "w" | "d" | "q" => elem,
-                    _ => return None,
-                };
-                match op {
-                    "psll" | "psrl" | "psra" => (format!("v{op}{elem}"), Form::ShiftCount),
-                    "psllv" | "psrlv" | "psrav" => (format!("v{op}{elem}"), Form::Bin),
-                    _ => return None,
-                }
-            } else {
-                return None;
-            }
-        }
-    };
-    // Only the AVX-512 entries of the registry (their widths and features);
-    // the ones with an immediate are looked up with one.
-    let (spec, _) = lookup_x86_intrinsic(&format!("__forge_x86_{base}_{bits}"))
-        .or_else(|| lookup_x86_intrinsic(&format!("__forge_x86_{base}_{bits}_0")))?;
-    (spec.req != X86Req::NONE).then_some((base, form, bits))
-}
-
 /// Whether `llvm.x86.avx512.<rest>` is a tier-1 intrinsic of
 /// [`codegen_x86_avx512`].
 #[cfg(test)]
 pub(super) fn is_tier1(rest: &str) -> bool {
-    tier1(rest).is_some()
+    x86::avx512(rest).is_some()
 }
 
 /// Lowers a tier-1 `llvm.x86.avx512.*` intrinsic (`rest` without
@@ -422,7 +299,7 @@ pub(super) fn codegen_x86_avx512<'tcx>(
     ret: CPlace<'tcx>,
 ) -> bool {
     let Some(rest) = rest.strip_prefix("avx512.") else { return false };
-    let Some((base, form, bits)) = tier1(rest) else { return false };
+    let Some((base, form, bits)) = x86::avx512(rest) else { return false };
     let e = evex(fx);
     let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
     match form {
@@ -2541,65 +2418,4 @@ pub(super) fn try_v512_shuffle<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, args: &[
     };
     write_vec(fx, ret, r);
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Form, tier1};
-
-    /// Every tier-1 link name the audited crates reach maps onto a
-    /// registry entry of its width, and names outside tier 1 do not.
-    #[test]
-    fn tier1_names_map_onto_registry_entries() {
-        for (rest, base, form, bits) in [
-            ("pshuf.b.512", "vpshufb", Form::Bin, 512),
-            ("psad.bw.512", "vpsadbw", Form::Bin, 512),
-            ("pmaddubs.w.512", "vpmaddubsw", Form::Bin, 512),
-            ("pmaddw.d.512", "vpmaddwd", Form::Bin, 512),
-            ("packuswb.512", "vpackuswb", Form::Bin, 512),
-            ("pavg.w.512", "vpavgw", Form::Bin, 512),
-            ("pmul.hr.sw.512", "vpmulhrsw", Form::Bin, 512),
-            ("permvar.si.512", "vpermvard", Form::Bin, 512),
-            ("permvar.di.256", "vpermvarq", Form::Bin, 256),
-            ("permvar.hi.128", "vpermvarw", Form::Bin, 128),
-            ("vpermi2var.q.256", "vpermi2q", Form::Permi2, 256),
-            ("vpermi2var.hi.512", "vpermi2w", Form::Permi2, 512),
-            ("permvar.qi.512", "vpermvarb", Form::Bin, 512),
-            ("permvar.qi.128", "vpermvarb", Form::Bin, 128),
-            ("vpermi2var.qi.256", "vpermi2b", Form::Permi2, 256),
-            ("pmultishift.qb.512", "vpmultishiftqb", Form::Bin, 512),
-            ("pmultishift.qb.256", "vpmultishiftqb", Form::Bin, 256),
-            ("pternlog.q.128", "vpternlogq", Form::TernLog, 128),
-            ("psll.w.512", "vpsllw", Form::ShiftCount, 512),
-            ("psra.q.128", "vpsraq", Form::ShiftCount, 128),
-            ("psrav.q.256", "vpsravq", Form::Bin, 256),
-            ("psllv.w.128", "vpsllvw", Form::Bin, 128),
-            ("mask.compress.ps.512", "vcompressps", Form::Compress, 512),
-            ("mask.expand.q.128", "vpexpandq", Form::Expand, 128),
-            ("mask.pmov.qb.512", "vpmovqb", Form::Narrow, 512),
-            ("mask.pmovs.dw.256", "vpmovsdw", Form::Narrow, 256),
-            ("mask.pmovus.wb.128", "vpmovuswb", Form::Narrow, 128),
-            ("mask.cmp.ps.512", "vcmpps_mask", Form::CmpMask, 512),
-            ("mask.cmp.pd.128", "vcmppd_mask", Form::CmpMask, 128),
-            ("mask.rndscale.ps.512", "vrndscaleps", Form::RoundScale, 512),
-            ("mask.rndscale.ps.128", "vrndscaleps", Form::RoundScale, 128),
-            ("mask.rndscale.pd.256", "vrndscalepd", Form::RoundScale, 256),
-        ] {
-            assert_eq!(tier1(rest), Some((base.to_string(), form, bits)), "`{rest}`");
-        }
-        for other in [
-            "vpshufbitqmb.512",
-            "psllv.d.256",
-            "mask.pmov.qd.mem.512",
-            "conflict.d.512",
-            "vpdpbusd.512",
-            "pshuf.b.256",
-            "pternlog.d",
-            "mask.compress.b.512",
-            "mask.rndscale.ss",
-            "mask.rndscale.sd",
-        ] {
-            assert_eq!(tier1(other), None, "`{other}` is not tier 1");
-        }
-    }
 }

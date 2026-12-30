@@ -730,6 +730,8 @@ fn funclet_function(g: &Function, params: &[Type], keep: impl Fn(Block) -> bool)
     h.ro_args.clear();
     h.noalias_args.clear();
     h.deref_args.clear();
+    h.entry_deref_args.clear();
+    h.entry_read_args.clear();
     h.stack_protector = Default::default();
     h.layout.retain(|&b| keep(b));
     h.emit_order.clear();

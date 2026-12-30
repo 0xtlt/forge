@@ -240,7 +240,7 @@ OQAAAEClGIvjJSkuc0FbXvwxUE36LyRQarXExsu02MD/PkivkWQ2MiTPELSCExauDFyq/y
 V53cUfQz38sR8S2rs7bLoB
 -----END SSH SIGNATURE-----
 ";
-    const RELEASE_KEYS: &str = include_str!("../../../keys/allowed_signers");
+    const RELEASE_KEYS: &str = bundled_str!("keys/allowed_signers");
     const IDENTITY: &str = "releases@forge.prismsdk.dev";
 
     #[test]

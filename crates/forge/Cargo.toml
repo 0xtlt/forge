@@ -1,9 +1,11 @@
 [package]
 name = "forge"
-description = "Forge: a fast compiler backend for Rust (facade crate)"
+description = "Forge compiler facade for optimization, code generation and object emission"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
 
 [dependencies]
 forge-ir.workspace = true
@@ -13,6 +15,7 @@ forge-aarch64.workspace = true
 forge-x86_64.workspace = true
 forge-wasm.workspace = true
 forge-object.workspace = true
+forge-allocator-core.workspace = true
 
 object = { workspace = true, features = ["read_core", "archive"] }
 

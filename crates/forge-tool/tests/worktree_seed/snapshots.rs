@@ -519,7 +519,7 @@ for arg; do case $arg in incremental=*) dir=${arg#incremental=} ;; esac; done
 # The position of the footer, before the 13 bytes that end the file.
 find "$dir" -name query-cache.bin | while read -r file; do
     size=$(wc -c < "$file")
-    printf '\377\377\377\377\377\377\377\377' | dd of="$file" bs=1 seek=$((size - 21)) conv=notrunc 2>/dev/null
+    printf '\377\377\377\377\377\377\377\377' | dd of="$file" ibs=1 obs=1 seek=$((size - 21)) conv=notrunc 2>/dev/null
 done
 "#;
         let dir = f.dir.join("bin");

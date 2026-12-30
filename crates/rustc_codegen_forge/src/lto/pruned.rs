@@ -419,7 +419,7 @@ impl Packer {
             return None;
         }
         let level_tag = super::format_opt_level(level, opt_size);
-        let header = format!("{} {} {} {}\n", super::MAGIC_WIRE, private.len(), asm_syms.len(), level_tag);
+        let header = format!("{} {} {} {}\n", super::wire_magic(decls), private.len(), asm_syms.len(), level_tag);
         let names = private.iter().chain(asm_syms);
         let prefix_len = names.clone().try_fold(header.len(), |len, name| len.checked_add(name.len())?.checked_add(1))?;
         let max_payload = (MAX_PACKED - ENVELOPE - 8 - 4).checked_sub(prefix_len)?;

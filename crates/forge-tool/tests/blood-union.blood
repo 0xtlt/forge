@@ -1,0 +1,23 @@
+namespace wide
+
+@repr(C, union)
+@derive(Copy)
+pub struct Slot { tag: u8, storage: [u8; 257] }
+
+pub struct Record { prefix: u8, slot: Slot, suffix: u64 }
+
+priv fn make(tag: u8) -> Record {
+    Record { prefix: 13u8, slot: Slot { tag }, suffix: 22u64 }
+}
+
+priv fn check(v: Record) -> u64 {
+    v.prefix.to_u64() + v.slot.tag.to_u64() + v.suffix
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let n = std.num.parse_u64(std.sys.Env.arg(0) ?? "7") ?? 0u64
+    let x = make(n.to_u8())
+    let y = x
+    x.slot = Slot { tag: 42u8 }
+    if check(y) == n + 35u64 && check(x) == 77u64 { 0 } else { 1 }
+}

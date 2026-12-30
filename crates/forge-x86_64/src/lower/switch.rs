@@ -11,6 +11,12 @@ struct SwitchRange {
     dest: BlockCall,
 }
 
+enum TableBounds {
+    Guarded,
+    Exhaustive,
+    AllBytes,
+}
+
 #[derive(Clone, Copy)]
 enum SwitchTest {
     Below(u64),
@@ -228,6 +234,9 @@ impl Lower<'_> {
     pub(super) fn plan_value_switch(&mut self, inst: Inst) -> Option<ValueSwitch> {
         let f = self.f;
         let InstData::Switch { arg, table } = *f.inst(inst) else { return None };
+        if f.sig.call_conv == forge_ir::CallConv::Go {
+            return None;
+        }
         let data = &f.switches[table.index()];
         let exit = self.switch_exit(data.cases.first().filter(|_| data.cases.len() >= 3)?.1)?;
         let (join, len) = (exit.0, exit.1.len());
@@ -414,12 +423,21 @@ impl Lower<'_> {
             })
         {
             self.switch_bitmap(sel, sz, &ranges, second, default, exhaustive);
-        } else if (ranges.len() >= 4 && span < 3 * n && span < 1 << 16)
-            || (self.ty(arg) == Type::I8 && self.f.opt_size == OptSize::None && first.lo == 0 && span == 255 && n >= 24)
+        } else if self.f.sig.call_conv != forge_ir::CallConv::Go && (ranges.len() >= 4 && span < 3 * n && span < 1 << 16)
+            || (self.f.sig.call_conv != forge_ir::CallConv::Go && self.ty(arg) == Type::I8 && self.f.opt_size == OptSize::None && first.lo == 0 && span == 255 && n >= 24)
         {
-            let full_i8 = self.ty(arg) == Type::I8 && first.lo == 0 && span == 255;
+            // Cover the whole byte domain for a dense table. At most
+            // 128 extra entries remove the subtraction and bounds check,
+            // including when a loop copies the dispatch to its backedges.
+            let bounds = if exhaustive {
+                TableBounds::Exhaustive
+            } else if self.ty(arg) == Type::I8 && ((first.lo == 0 && span == 255) || (self.f.opt_size == OptSize::None && n >= 128)) {
+                TableBounds::AllBytes
+            } else {
+                TableBounds::Guarded
+            };
             let zext64 = sz == Sz::Q || pow2.is_some() || matches!(self.ty(arg), Type::I8 | Type::I16);
-            self.switch_jump_table(sel, sz, &ranges, n, default, exhaustive || full_i8, zext64);
+            self.switch_jump_table(sel, sz, &ranges, n, default, bounds, zext64);
         } else {
             self.switch_tree(sel, sz, &ranges, default);
         }
@@ -569,9 +587,13 @@ impl Lower<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn switch_jump_table(&mut self, sel: Reg, sz: Sz, ranges: &[SwitchRange], n: u64, default: BlockCall, exhaustive: bool, zext64: bool) {
-        let min = ranges[0].lo;
-        let span = ranges.last().unwrap().hi - min;
+    fn switch_jump_table(&mut self, sel: Reg, sz: Sz, ranges: &[SwitchRange], n: u64, default: BlockCall, bounds: TableBounds, zext64: bool) {
+        let (min, max) = match bounds {
+            TableBounds::AllBytes => (0, 255),
+            _ => (ranges[0].lo, ranges.last().unwrap().hi),
+        };
+        let exhaustive = !matches!(bounds, TableBounds::Guarded);
+        let span = max - min;
         let idx = self.switch_index(sel, sz, min);
         let holes = span + 1 != n;
         let guard = (!exhaustive).then(|| self.switch_guard(idx, sz, span, default, holes));
@@ -735,7 +757,9 @@ impl Lower<'_> {
             }
             return;
         }
-        if let Some((a, b)) = find_dense_cluster(ranges) {
+        if self.f.sig.call_conv != forge_ir::CallConv::Go
+            && let Some((a, b)) = find_dense_cluster(ranges)
+        {
             if a == 0 && b == ranges.len() {
                 let hi = ranges[b - 1].hi;
                 let n: u128 = ranges.iter().map(|r| u128::from(r.hi - r.lo) + 1).sum();

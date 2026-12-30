@@ -370,6 +370,14 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
             func.name
         )));
     }
+    // C++ catch clauses need the Itanium LSDA (or Wasm EH's own tags).
+    if func.personality() != forge_ir::Personality::Rust {
+        return Err(CodegenError::Unsupported(format!(
+            "{}: landing pads of the {} personality routine on wasm32",
+            func.name,
+            func.personality().name()
+        )));
+    }
     // Landing pads are `try_table`s. Without `panic=unwind` an `invoke` is
     // a jump to its normal destination, as it always was.
     let has_pads = decls.unwind && func.has_invoke();
@@ -386,7 +394,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         f
     });
     let func = split.as_ref().unwrap_or(func);
-    check_byval(&func.sig)?;
+    check_params(&func.sig)?;
     let entry = func.entry_block().ok_or_else(|| CodegenError::Invalid("function has no entry block".into()))?;
     // A local function returns its results on the operand stack
     // ([`crate::abi::multivalue_returns`]).
@@ -649,9 +657,12 @@ fn stack_frame_too_large() -> CodegenError {
     CodegenError::Unsupported("wasm32 stack frame exceeds the 32-bit address space".into())
 }
 
-fn check_byval(sig: &Signature) -> Result<(), CodegenError> {
+fn check_params(sig: &Signature) -> Result<(), CodegenError> {
     if sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. })) {
         return Err(CodegenError::Unsupported("wasm32 ByVal parameters require a caller-side copy".into()));
+    }
+    if sig.uses_swift_regs() || sig.is_swift_tail() {
+        return Err(CodegenError::Unsupported("wasm32 has no registers for Swift's self and error".into()));
     }
     Ok(())
 }
@@ -837,7 +848,7 @@ impl<'a> LowerCx<'a> {
     }
 
     fn call_scratch_need(&self, sig: &Signature, args: &[Value]) -> Result<(u32, u32), CodegenError> {
-        check_byval(sig)?;
+        check_params(sig)?;
         let wsig = lower_sig(sig)?;
         let mut sz = 0u32;
         let mut al = 1u32;
@@ -4201,6 +4212,8 @@ impl<'a> LowerCx<'a> {
                 self.emit_local_get(va);
                 self.emit_local_set(res.lo);
             }
+            // WebAssembly code cannot see its return address.
+            InstData::ReturnAddress => return Err(CodegenError::Unsupported("the return address on WebAssembly".into())),
             InstData::SymbolAddr { sym, offset } => {
                 let res = self.slot(self.func.first_result(inst));
                 self.emit_symbol_addr(sym, offset);
@@ -4322,6 +4335,9 @@ impl<'a> LowerCx<'a> {
             // What the pad reads of its exception was written where the
             // `try_table` of its invoking call landed
             // ([`LowerCx::emit_invoking_call`]).
+            InstData::EhTypeId { .. } => {
+                return Err(CodegenError::Unsupported("eh_typeid on wasm32".into()));
+            }
             InstData::LandingPad if self.has_pads => {}
             InstData::LandingPad => {
                 let res = self.slot(self.func.first_result(inst));
@@ -5754,7 +5770,7 @@ impl<'a> LowerCx<'a> {
         if sig.variadic_from.is_some() || self.wasm_sig.variadic_from.is_some() {
             return Err("a C-variadic function keeps its arguments in the frame of its caller".into());
         }
-        check_byval(sig).map_err(|e| e.to_string())?;
+        check_params(sig).map_err(|e| e.to_string())?;
         let mine = &self.func.sig.returns;
         let narrow = |ty: Type| matches!(ty, Type::I8 | Type::I16);
         if sig.returns.len() != mine.len()

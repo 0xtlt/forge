@@ -14,6 +14,10 @@ use std::process::Command;
 use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, TargetIsa, Triple, UnwindInfo};
 use forge_x86_64::X64Isa;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "common/run.rs"]
+mod run;
+
 const VZEROUPPER: [u8; 3] = [0xC5, 0xF8, 0x77];
 
 const SYSV: &str = "x86_64-unknown-linux-gnu";
@@ -24,6 +28,53 @@ const WIN64: &str = "x86_64-pc-windows-msvc";
 const F: &str = "target_features \"avx512f\"";
 /// The usual server set.
 const FULL: &str = "target_features \"avx512f,avx512vl,avx512bw,avx512dq\"";
+
+#[test]
+fn joined_widenings_extend_every_lane_with_its_own_sign() {
+    let mut funcs = Vec::new();
+    for (suffix, src, dst, opcode) in [("bd", 8, 32, 0x31), ("bq", 8, 64, 0x32), ("wq", 16, 64, 0x34)] {
+        for signed in [false, true] {
+            let name = format!("__forge_x86_vpmov{}{suffix}_256", if signed { "sx" } else { "zx" });
+            let half = 32 * src / dst;
+            let mask: Vec<_> = (0..16).map(|k| (k + half) % 16).collect();
+            for lane in 0..512 / dst {
+                let result = if dst == 32 { "z = uext.i64 t\n return z" } else { "return t" };
+                let f = ok(SYSV, &format!(
+                    "decl @{name}(v128) -> v256 import
+func @f(i64, i64) -> i64 export {F} {{
+block0(a: i64, b: i64):
+  l = splat.i64x2 a
+  v = insertlane.i64x2 l, b, 1
+  h = shuffle v, v, {mask:?}
+  x = call @{name}(v)
+  y = call @{name}(h)
+  r = vconcat x, y
+  t = extractlane.i{dst}x{} r, {lane}
+  {result}
+}}", 512 / dst));
+                let op = if signed { opcode - 0x10 } else { opcode };
+                assert!(f.code.windows(6).any(|w| w[0] == 0x62 && w[3] & 0x60 == 0x40 && w[4] == op), "{name}: {:02x?}", f.code);
+                let mut cases = Vec::new();
+                for (a, b) in [(0, u64::MAX), (0x807f_8000_ff01_02fe, 0x1234_abcd_007f_fefe), (u64::MAX, 1)] {
+                    let word = if lane * src < 64 { a } else { b };
+                    let raw = word >> ((lane * src) % 64);
+                    let value = match (src, signed) {
+                        (8, true) => raw as i8 as u64,
+                        (8, false) => raw as u8 as u64,
+                        (_, true) => raw as i16 as u64,
+                        (_, false) => raw as u16 as u64,
+                    };
+                    cases.push((a, b, if dst == 32 { value as u32 as u64 } else { value }));
+                }
+                funcs.push((f, cases));
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f") {
+        run::run("joined-widen", &funcs);
+    }
+}
 
 fn compile(triple: &str, ir: &str) -> Result<CompiledFunction, CodegenError> {
     compile_named(triple, ir, None)
@@ -793,6 +844,96 @@ block0(p: i64):
     for (m, opd) in [("vpermi2w", "ymm"), ("vprolq", "xmm"), ("vpcmpneqq", "k1, ymm"), ("kmovb", ", k1")] {
         assert!(has(&lines, m, opd), "vl: expected `{m} ..{opd}..` in:\n{}", listing(&lines));
     }
+}
+
+#[test]
+fn equality_pool_uses_one_full_literal_with_a_final_displacement() {
+    for (bits, opcode) in [(8, 0x74), (16, 0x75), (32, 0x76), (64, 0x29)] {
+        let shape = format!("i{bits}x{}", 512 / bits);
+        let result = if bits == 8 { "i64" } else { "i32" };
+        let test = |features: &str, value: i32, cc: &str, args: &str, extra: &str| {
+            let ir = format!("func @mask(i64) -> {result} export {features} {{
+block0(p: i64):
+  k = iconst.i{bits} {value}
+  literal = splat.{shape} k
+  input = load.v512 p
+  {extra}
+  cmp = vicmp.{shape} {cc} {args}
+  mask = vbitmask.{shape} cmp
+  return mask
+}}
+");
+            let cf = ok(SYSV, &ir);
+            let folded = cf.constants.iter().filter(|c| c.bytes.len() == 64).collect::<Vec<_>>();
+            if cc == "eq" && extra.is_empty() && value == -83 && (features == FULL || bits >= 32) {
+                let [c] = &folded[..] else { panic!("{ir}: {:?}", cf.constants) };
+                let lane = &(-83i64).to_le_bytes()[..bits / 8];
+                assert_eq!(c.bytes, lane.repeat(64 / lane.len()), "{ir}");
+                assert_eq!(c.align, 64);
+                let [at] = c.refs[..] else { panic!("{ir}: {:?}", c.refs) };
+                let at = at as usize;
+                assert_eq!(cf.code[at - 6], 0x62, "EVEX");
+                assert_eq!(cf.code[at - 2..at], [opcode, 0x0d], "k1 and RIP-relative memory");
+                assert!(matches!(cf.code[at + 4], 0xc4 | 0xc5), "kmov immediately follows the displacement");
+            } else {
+                assert!(folded.is_empty(), "{ir}: {:?}", cf.constants);
+            }
+        };
+        test(FULL, -83, "eq", "input, literal", "");
+        test(F, -83, "eq", "literal, input", "");
+        test(FULL, -83, "eq", "literal, input", "");
+        test(FULL, -83, "eq", "input, literal", "store literal, p+64");
+        for cc in ["ne", "slt", "ugt"] {
+            test(FULL, -83, cc, "literal, input", "");
+        }
+        for value in [0, -1] {
+            test(FULL, value, "eq", "input, literal", "");
+        }
+    }
+}
+
+#[test]
+fn equality_pool_keeps_loop_invariants_in_registers() {
+    let literal = "  value = iconst.i8 -99\n  bytes = splat.i8x64 value\n";
+    for inside in [false, true] {
+        let mut ir = format!("func @find(i64, i64) -> i64 export {FULL} {{\nblock0(p: i64, n: i64):\n");
+        if !inside {
+            ir.push_str(literal);
+        }
+        ir.push_str("  jump block1(p, n)\nblock1(q: i64, j: i64):\n");
+        if inside {
+            ir.push_str(literal);
+        }
+        ir.push_str("  a = load.v512 q
+  c = vicmp.i8x64 eq a, bytes
+  k = vbitmask.i8x64 c
+  stride = iconst.i64 64
+  next = iadd q, stride
+  one = iconst.i64 1
+  left = isub j, one
+  brif left, block1(next, left), block2
+block2:
+  return k
+}
+");
+        let cf = ok(SYSV, &ir);
+        assert!(cf.constants.iter().all(|c| c.bytes.len() != 64), "inside {inside}");
+        let Some(lines) = disasm(&format!("eq-loop-{inside}"), &cf) else { continue };
+        assert!(!loop_body(&lines).iter().any(|l| l.text.contains("[rip")), "inside {inside}:\n{}", listing(&lines));
+    }
+}
+
+#[test]
+fn pool_equality_limits_full_literals_per_function() {
+    let mut ir = format!("func @many(i64) export {F} {{\nblock0(p: i64):\n  a = load.v512 p\n");
+    for i in 1..=70 {
+        writeln!(ir, "  x{i} = iconst.i32 {i}\n  b{i} = splat.i32x16 x{i}").unwrap();
+        writeln!(ir, "  c{i} = vicmp.i32x16 eq a, b{i}\n  r{i} = vbitmask.i32x16 c{i}\n  store r{i}, p+{}", 64 + i * 4).unwrap();
+    }
+    ir.push_str("  return\n}\n");
+    let cf = ok(SYSV, &ir);
+    assert_eq!(cf.constants.iter().filter(|c| c.bytes.len() == 64).count(), 64);
+    assert_eq!(cf.constants.iter().filter(|c| c.bytes.len() == 16).count(), 6);
 }
 
 /// The bitmask of a 512-bit compare is the compare's opmask: `vpcmp` or

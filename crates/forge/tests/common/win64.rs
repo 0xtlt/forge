@@ -1,9 +1,8 @@
 //! The arithmetic fixtures use raw IR register pairs internally. At the C
 //! boundary, MinGW passes __int128 by address, returns it in xmm0, and
 //! returns the fixtures' two-field structs through a hidden result pointer.
-//! GCC also passes and returns `_Float16` like a 16-bit integer, where Clang
-//! and rustc use XMM registers, as Forge does: with GCC, f16 values cross
-//! the C boundary as `i16`.
+//! Some MinGW versions pass and return `_Float16` like a 16-bit integer.
+//! Others use XMM registers, as Forge does.
 
 use forge::ir::{
     AbiParam, Linkage, Type,
@@ -12,6 +11,51 @@ use forge::ir::{
 };
 use std::borrow::Cow;
 use std::fmt::Write;
+
+/// Returning the second argument moves it from DX to AX or from XMM1 to XMM0.
+/// Accept both AT&T and Intel operand order.
+pub fn integer_f16_move(asm: &str) -> Option<bool> {
+    for line in asm.lines() {
+        let line = line.to_ascii_lowercase();
+        let mut words = line.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty());
+        let Some(op) = words.next() else { continue };
+        if !op.starts_with("mov") && !op.starts_with("vmov") {
+            continue;
+        }
+        let (Some(a), Some(b)) = (words.next(), words.next()) else { continue };
+        for (src, dst) in [(a, b), (b, a)] {
+            if src == "xmm1" && dst == "xmm0" {
+                return Some(false);
+            }
+            if matches!(src, "dx" | "edx" | "rdx") && matches!(dst, "ax" | "eax" | "rax") {
+                return Some(true);
+            }
+        }
+    }
+    None
+}
+
+fn integer_f16_abi() -> bool {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    static INTEGER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INTEGER.get_or_init(|| {
+        let mut child = super::env_command("FORGE_TEST_CC", "cc")
+            .args(super::cc_target_args())
+            .args(["-S", "-O2", "-x", "c", "-o", "-", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the C compiler for the _Float16 ABI probe");
+        child.stdin.take().unwrap().write_all(b"_Float16 second(_Float16 x, _Float16 y) { return y; }\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "_Float16 probe failed: {}", String::from_utf8_lossy(&out.stderr));
+        let asm = String::from_utf8_lossy(&out.stdout);
+        integer_f16_move(&asm).unwrap_or_else(|| panic!("unknown _Float16 calling convention:\n{asm}"))
+    })
+}
 
 /// A function's entry block header: `block0:` when it has no parameters.
 fn entry(params: &[String]) -> String {
@@ -26,7 +70,6 @@ pub fn c_fixture(source: &str) -> Cow<'_, str> {
     if super::test_triple() != "x86_64-pc-windows-gnu" {
         return Cow::Borrowed(source);
     }
-    let gcc_f16 = super::cc_is_gcc();
     let mut module = parse_module(source).unwrap();
     let mut wrappers = String::new();
     for (decl, body) in module.decls.funcs.iter_mut().zip(&mut module.bodies) {
@@ -34,7 +77,7 @@ pub fn c_fixture(source: &str) -> Cow<'_, str> {
         let pair = raw.returns.len() == 2;
         let has = |t: Type| raw.params.iter().chain(&raw.returns).any(|p| p.ty == t);
         let i128 = has(Type::I128);
-        let f16 = gcc_f16 && has(Type::F16);
+        let f16 = has(Type::F16) && integer_f16_abi();
         if !pair && !i128 && !f16 {
             continue;
         }
@@ -44,7 +87,7 @@ pub fn c_fixture(source: &str) -> Cow<'_, str> {
         for p in &mut c.params {
             if p.ty == Type::I128 {
                 *p = AbiParam::new(Type::PTR);
-            } else if p.ty == Type::F16 && gcc_f16 {
+            } else if p.ty == Type::F16 && f16 {
                 *p = AbiParam::new(Type::I16);
             }
         }
@@ -57,7 +100,7 @@ pub fn c_fixture(source: &str) -> Cow<'_, str> {
             c.returns.clear();
         } else if ret == Some(Type::I128) {
             c.returns[0] = AbiParam::new(Type::V128);
-        } else if ret == Some(Type::F16) && gcc_f16 {
+        } else if ret == Some(Type::F16) && f16 {
             c.returns[0] = AbiParam::new(Type::I16);
         }
         let c_sig = sig_to_string(&c);
@@ -75,7 +118,7 @@ pub fn c_fixture(source: &str) -> Cow<'_, str> {
                 if p.ty == Type::I128 {
                     params.push(format!("p{i}: ptr"));
                     writeln!(loads, "  a{i} = load.i128 p{i}").unwrap();
-                } else if p.ty == Type::F16 && gcc_f16 {
+                } else if p.ty == Type::F16 && f16 {
                     params.push(format!("p{i}: i16"));
                     writeln!(loads, "  a{i} = bitcast.f16 p{i}").unwrap();
                 } else {
@@ -101,7 +144,7 @@ pub fn c_fixture(source: &str) -> Cow<'_, str> {
                 wrappers.push_str("  store x, out\n  store y, out+8\n  return\n}\n");
             } else if ret == Some(Type::I128) {
                 wrappers.push_str("  v = bitcast.v128 x\n  return v\n}\n");
-            } else if ret == Some(Type::F16) && gcc_f16 {
+            } else if ret == Some(Type::F16) && f16 {
                 wrappers.push_str("  v = bitcast.i16 x\n  return v\n}\n");
             } else if ret.is_some() {
                 wrappers.push_str("  return x\n}\n");

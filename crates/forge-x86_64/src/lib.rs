@@ -74,6 +74,7 @@ pub mod inst;
 pub mod lower;
 mod rebase;
 pub mod regs;
+mod store_addr;
 mod upper;
 
 use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, FramePointers, RegEnv, TargetIsa, TlsOptions, Triple};
@@ -94,6 +95,7 @@ pub struct X64Isa {
     upper_envs: [RegEnv; 6],
     darwin: bool,
     tls: TlsOptions,
+    eager_binding: bool,
     frame_pointers: FramePointers,
     /// See [`X64Isa::with_rbp_gpr`].
     rbp_gpr: bool,
@@ -155,6 +157,8 @@ pub struct X86Features {
     pub avx512bf16: bool,
     /// AVX-512 conflict detection and packed leading-zero count.
     pub avx512cd: bool,
+    /// AVX-512 compress and expand of bytes and words.
+    pub avx512vbmi2: bool,
 }
 
 impl X86Features {
@@ -189,10 +193,15 @@ impl X86Features {
                     f.avx512vbmi = true;
                     f.avx512bw = true;
                 }
+                // So does AVX512VBMI2.
+                "avx512vbmi2" => {
+                    f.avx512vbmi2 = true;
+                    f.avx512bw = true;
+                }
                 _ => {}
             }
         }
-        f.avx512f |= f.avx512vl | f.avx512bw | f.avx512dq | f.avx512ifma | f.avx512vbmi | f.avx512vpopcntdq | f.avx512bf16 | f.avx512cd;
+        f.avx512f |= f.avx512vl | f.avx512bw | f.avx512dq | f.avx512ifma | f.avx512vbmi | f.avx512vpopcntdq | f.avx512bf16 | f.avx512cd | f.avx512vbmi2;
         f.avx2 |= f.avx512f | f.avxvnni;
         f.fma |= f.avx512f;
         f.f16c |= f.avx512f;
@@ -262,6 +271,7 @@ impl X64Isa {
             upper_envs,
             darwin,
             tls: TlsOptions::default(),
+            eager_binding: false,
             frame_pointers: FramePointers::default(),
             rbp_gpr: false,
             ra_options: RaOptions::default(),
@@ -281,6 +291,12 @@ impl X64Isa {
             (true, _, true) => (5, &self.win64_avx512_env),
         };
         if upper { &self.upper_envs[i] } else { env }
+    }
+
+    /// The ELF linker resolves imported functions at startup (e.g. `-z now`).
+    pub fn with_eager_binding(mut self, eager: bool) -> Self {
+        self.eager_binding = eager;
+        self
     }
 
     /// What thread-local accesses may assume about the output (ELF only).
@@ -348,7 +364,7 @@ impl TargetIsa for X64Isa {
             forge_codegen::BinaryFormat::MachO => true,
             forge_codegen::BinaryFormat::Coff => decls
                 .func_by_name(&func.name)
-                .is_none_or(|id| decls.func(id).linkage != forge_ir::Linkage::Weak),
+                .is_none_or(|id| !decls.func(id).linkage.is_weak()),
             _ => false,
         };
         let cold_padding = (ctx.function_cold.unwrap_or_else(|| lower::inferred_padding_cold(decls, func))) && isolated;
@@ -360,6 +376,9 @@ impl TargetIsa for X64Isa {
             f
         });
         let func = split.as_ref().unwrap_or(func);
+        // Selectors' type numbers, `__forge_eh_resume`.
+        let prepared = forge_codegen::eh::prepare(func, decls)?;
+        let func = prepared.as_ref().unwrap_or(func);
         // MSVC C++ EH: the parent and its funclets. They are outlined before
         // `i128` is legalized (its calls no longer match `decls`), and each
         // piece is legalized on its own: the pieces keep the slots of `func`.
@@ -372,6 +391,8 @@ impl TargetIsa for X64Isa {
         }
         let legal = forge_codegen::legalize::legalize_i128(func, decls, &mut ctx.legalize)?;
         let func = legal.as_ref().unwrap_or(func);
+        let objc = self.darwin.then(|| forge_codegen::objc::takers_first(func, decls)).flatten();
+        let func = objc.as_ref().unwrap_or(func);
         // Stack protector: the canary checks are ordinary IR from here on;
         // the guard load and the canary's place in the frame are ours.
         let fail = if self.triple.is_msvc() {
@@ -379,11 +400,13 @@ impl TargetIsa for X64Isa {
         } else {
             forge_codegen::stack_protect::FailHandler::StackChkFail
         };
-        let protected = forge_codegen::stack_protect::protect(func, fail);
+        let protected = forge_codegen::stack_protect::protect(func, decls, fail);
         let canary_slot = protected.as_ref().map(|(_, slot)| slot.0);
         let func = protected.as_ref().map_or(func, |(f, _)| f);
         let rebased = (!ctx.fast).then(|| rebase::rebase(func)).flatten();
         let func = rebased.as_ref().unwrap_or(func);
+        let readdressed = (!ctx.fast).then(|| store_addr::readdress(func)).flatten();
+        let func = readdressed.as_ref().unwrap_or(func);
         let mut s = ctx.take_isa_scratch::<Scratch>();
         s.emit.regalloc.set_options(self.ra_options);
         let r = (|| {
@@ -391,6 +414,7 @@ impl TargetIsa for X64Isa {
             s.lower.msvc = self.triple.is_msvc();
             s.lower.set_features(features, vregs.ymm, vregs.zmm);
             s.lower.canary_slot = canary_slot;
+            s.lower.eager_binding = self.elf() && self.eager_binding;
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             s.lower.frame_pointers = self.frame_pointers;
             s.lower.fast = ctx.fast;
@@ -467,6 +491,7 @@ impl TargetIsa for X64Isa {
                 && (self.rbp_gpr || !s.lower.loop_parent.is_empty())
                 && s.lower.canary_slot.is_none()
                 && !s.lower.asm_stack
+                && !s.lower.reads_return_address
                 && s.emit.eh.is_none()
                 && max_stack_align <= 16
                 && stack_bound <= emit::FRAMELESS_RBP_STACK_MAX
@@ -494,7 +519,11 @@ impl TargetIsa for X64Isa {
             s.lower.rbp_on_loop_spill = rbp_ok && !allow_rbp;
             s.lower.allow_rbp = allow_rbp;
             let base_env = self.select_env(win64, vregs, upper::enabled(&features));
-            let env_owned = allow_rbp.then(|| regs::with_rbp(base_env));
+            let env_owned = if func.sig.call_conv == forge_ir::CallConv::Go {
+                Some(regs::go_reg_env(base_env.vector_units))
+            } else {
+                allow_rbp.then(|| regs::with_rbp(base_env))
+            };
             let env = env_owned.as_ref().unwrap_or(base_env);
             emit::finish(&mut s.lower, &mut s.emit, env, func, decls, self.darwin)
         })();
@@ -529,7 +558,7 @@ impl X64Isa {
         let parent = &o.funclets[0].func;
         let legal = forge_codegen::legalize::legalize_i128(parent, decls, &mut ctx.legalize)?;
         let parent = legal.as_ref().unwrap_or(parent);
-        let protected = forge_codegen::stack_protect::protect(parent, forge_codegen::stack_protect::FailHandler::SecurityCheckCookie);
+        let protected = forge_codegen::stack_protect::protect(parent, decls, forge_codegen::stack_protect::FailHandler::SecurityCheckCookie);
         let canary = protected.as_ref().map(|(_, slot)| slot.0);
         let parent = protected.as_ref().map_or(parent, |(f, _)| f);
         let features = X86Features::of(decls, func);
@@ -591,6 +620,7 @@ impl X64Isa {
             s.lower.msvc = true;
             s.lower.set_features(features, vregs.ymm, vregs.zmm);
             s.lower.canary_slot = canary_slot;
+            s.lower.eager_binding = false;
             s.lower.tls = None;
             s.lower.frame_pointers = FramePointers::Always;
             s.lower.allow_rbp = false;
@@ -741,6 +771,8 @@ mod wide_vector_tests {
         let f = features(&["avx512vbmi"]);
         assert!(f.avx512vbmi && f.avx512bw && f.avx512f && f.avx2 && !f.avx512vl && !f.avx512dq && !f.avx512ifma);
         assert!(!features(&["avx512bw", "avx512vl"]).avx512vbmi);
+        let f = features(&["avx512vbmi2"]);
+        assert!(f.avx512vbmi2 && f.avx512bw && f.avx512f && f.avx2 && !f.avx512vbmi && !f.avx512vl);
     }
 
     #[test]
@@ -804,5 +836,35 @@ mod wide_vector_tests {
         assert_eq!(of("b"), X86Features::default());
         let stray = Function::new("stray", forge_ir::Signature::new(&[], &[]));
         assert_eq!(X86Features::of(&m.decls, &stray), X86Features::default());
+    }
+}
+
+#[cfg(test)]
+mod eh_selector_tests {
+    use super::*;
+
+    /// The personality routine writes the whole of rdx (a filter's negative
+    /// selector sign-extended to 64 bits). The pad reads the i32 selector
+    /// with a 32-bit `mov r32, edx`, which clears the upper half, and never
+    /// as a 64-bit copy of rdx.
+    #[test]
+    fn landing_pad_reads_the_selector_from_edx() {
+        let src = "unwind\ndata @_ZTIi import data align 8 zero 8\ndecl @may_throw() import\nfunc @sel() -> i64 export {\n  personality cxx\n  eh_type @_ZTIi\n  eh_action catch 0\nblock0:\n  call @may_throw()\n  invoke block1, action 2 block2\nblock1:\n  v0 = iconst.i64 0\n  return v0\nblock2:\n  v1, v2 = landingpad\n  v3 = iconst.i32 1\n  v4 = icmp eq v2, v3\n  v5 = uext.i64 v4\n  return v5\n}\n";
+        let m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}"));
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}"));
+        let (_, f) = m.defined_funcs().next().unwrap();
+        for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
+            let isa = X64Isa::new(Triple::parse(triple).unwrap());
+            let cf = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap_or_else(|e| panic!("{triple}: {e:?}"));
+            let code = &cf.code;
+            let rex_w = |k: usize| k > 0 && (0x48..=0x4f).contains(&code[k - 1]);
+            // `mov r32, edx` (8B /r, r/m = edx); `mov r64, rdx` (REX.W 8B
+            // /r, r/m = rdx, or REX.W 89 /r, reg = rdx).
+            let mov32 = (0..code.len() - 1).any(|k| code[k] == 0x8b && code[k + 1] & 0xc7 == 0xc2 && !rex_w(k) && (k == 0 || code[k - 1] & 0xf1 != 0x41));
+            let mov64 = (0..code.len() - 1).any(|k| {
+                rex_w(k) && ((code[k] == 0x8b && code[k + 1] & 0xc7 == 0xc2 && code[k - 1] & 1 == 0) || (code[k] == 0x89 && code[k + 1] & 0xf8 == 0xd0 && code[k - 1] & 4 == 0))
+            });
+            assert!(mov32 && !mov64, "{triple}: {code:02x?}");
+        }
     }
 }

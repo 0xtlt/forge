@@ -17,12 +17,21 @@
 //! tests and branches out of four, and constant folding merges the pointer
 //! increments into load/store offsets. The original loop runs the rest.
 //!
+//! A masked recurrence `i = (i + step) & (2^k - 1)` can compute the
+//! unrolled indices independently from the first one. This works for
+//! unsigned range tests too. At O2 only those small loops are unrolled.
+//!
 //! On x86-64, positive unsigned range loops (`p < end`) with a pure x86-64
 //! backend intrinsic in the body are also unrolled. Their guard checks
 //! `p < end` as well as the aligned limit/distance, so `start >= end` and
 //! wrapped ranges fall through to the original loop. Pure x86-64 backend
 //! intrinsics are allowed in `!=` loops too; they lower in place without
 //! side effects or call-clobber overhead.
+//!
+//! A small scalar fold with one out-of-line call can also amortize the
+//! loop branch on x86-64. Require the results to be precisely the state
+//! carried to the next trip. Keep all calls, in order, even when the
+//! next call takes its arguments through a stack slot.
 //!
 //! A step with the sign bit set counts down (`k = -m`, reversed slice
 //! iterators): the distance left is then `p - end`, tested against `4m`.
@@ -129,12 +138,27 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let mut changed = false;
     let mut done: Vec<Block> = Vec::new();
+    let mut expanded_ring = false;
+    let only_rings = cx.level == crate::OptLevel::O2;
+    if only_rings
+        && !f.layout_insts().any(|(_, i)| {
+            matches!(
+                f.inst(i),
+                InstData::Binary {
+                    op: BinaryOp::Band,
+                    ..
+                }
+            )
+        })
+    {
+        return false;
+    }
     let mut ran_canon = false;
     for _ in 0..8 {
-        let Some(plan) = find(f, &done, cx.decls) else {
+        let Some(plan) = find(f, &done, cx, only_rings) else {
             // Canonical reductions (`c ? a + x : a` -> `a + (c ? x : 0)`) only
             // matter when a small candidate loop actually has a `select`.
-            if !ran_canon && has_small_loop_with_select(f) {
+            if !only_rings && !ran_canon && has_small_loop_with_select(f) {
                 ran_canon = true;
                 let c = crate::run_pass("instcombine", f, cx);
                 let d = crate::run_pass("dce", f, cx);
@@ -148,18 +172,23 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             ran_canon = true;
             crate::run_pass("instcombine", f, cx);
             crate::run_pass("dce", f, cx);
-            let Some(plan) = find(f, &done, cx.decls) else { break };
+            let Some(plan) = find(f, &done, cx, only_rings) else { break };
             done.push(plan.h);
-            apply(f, &plan, int_regs(cx));
+            expanded_ring |= apply(f, &plan, int_regs(cx));
             changed = true;
             continue;
         }
         done.push(plan.h);
-        apply(f, &plan, int_regs(cx));
+        expanded_ring |= apply(f, &plan, int_regs(cx));
         changed = true;
     }
     if changed {
         crate::run_pass("instcombine", f, cx);
+        if expanded_ring {
+            // Adjacent copies often touch the same element. Let the usual
+            // alias rules decide whether an intervening write matters.
+            crate::run_pass("cse", f, cx);
+        }
         crate::run_pass("dce", f, cx);
     }
     changed
@@ -226,7 +255,57 @@ fn multi_pointer_vector_loop(f: &Function, decls: &ModuleDecls, h: Block, b: Blo
     pointers > 1
 }
 
-fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
+// A cyclic index carried separately from the counted loop induction.
+// Only a contiguous low-bit mask commutes with the next wrapping addition.
+// Use the original index for the first access, even if it is out of range.
+struct Ring {
+    param: usize,
+    update: Inst,
+    delta: u128,
+    low: u128,
+}
+
+fn ring(f: &Function, params: &[Value], back: &[Value]) -> Option<Ring> {
+    let literal = |v, want| {
+        let &InstData::Binary { op, args: [a, b] } = f.value_inst_data(v)? else {
+            return None;
+        };
+        if op != want {
+            return None;
+        }
+        if let Some((_, k)) = iconst_of(f, b) {
+            Some((a, k))
+        } else {
+            Some((b, iconst_of(f, a)?.1))
+        }
+    };
+    params
+        .iter()
+        .zip(back)
+        .enumerate()
+        .find_map(|(param, (&p, &v))| {
+            if !matches!(f.value_type(p), Type::I32 | Type::I64) {
+                return None;
+            }
+            let (sum, low) = literal(v, BinaryOp::Band)?;
+            if low < FACTOR as u128 - 1 || !low.wrapping_add(1).is_power_of_two() {
+                return None;
+            }
+            let (base, delta) = literal(sum, BinaryOp::Iadd)?;
+            if f.resolve(base) != p || delta & low == 0 {
+                return None;
+            }
+            Some(Ring {
+                param,
+                update: f.value_inst(v)?,
+                delta,
+                low,
+            })
+        })
+}
+
+fn find(f: &Function, done: &[Block], cx: &PassCtx, only_rings: bool) -> Option<Plan> {
+    let decls = cx.decls;
     let ana = crate::util::analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     'l: for l in li.loops.iter().rev() {
@@ -235,7 +314,7 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
         }
         let h = l.header;
         if l.blocks.len() == 1 {
-            if let Some(p) = find_self_loop(f, cfg, decls, h) {
+            if !only_rings && let Some(p) = find_self_loop(f, cfg, decls, h) {
                 return Some(p);
             }
             continue;
@@ -260,19 +339,33 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
             continue;
         }
         let size = f.block_insts(h).len() + f.block_insts(b).len();
-        if size > MAX_BODY {
+        if size > MAX_BODY + 8 {
+            continue;
+        }
+        let cyclic = ring(f, f.block_params(h), f.list(dest.args)).is_some();
+        if (only_rings || size > MAX_BODY) && !cyclic {
             continue;
         }
         // Nothing volatile, no fdiv or sqrt (throughput-bound loops:
-        // unrolling them measured slower). Calls are rejected except pure
-        // x86-64 backend intrinsics, which lower in place without side effects
-        // or call-clobber overhead.
+        // unrolling them measured slower). In addition to pure x86-64
+        // intrinsics, consider one local call carrying a small fold.
         let mut has_intrinsic = false;
+        let mut fold = None;
         for &x in [h, b].iter() {
             for &i in f.block_insts(x) {
                 let d = f.inst(i);
                 if decls.x86_64 && is_pure_x86_intrinsic_call(decls, d) {
                     has_intrinsic = true;
+                } else if let InstData::Call { callee, .. } = *d
+                    && decls.x86_64 && cx.level == crate::OptLevel::O3
+                    && f.opt_size == OptSize::None && f.pgo_entry_count.is_none()
+                    && x == b && size <= 9 && fold.is_none()
+                    && let FuncDecl {
+                        linkage: Linkage::Local, inline: InlineHint::Never, nounwind: true,
+                        cold: false, noreturn: false, drop_glue: false, ..
+                    } = decls.func(callee)
+                {
+                    fold = Some(i);
                 } else if d.is_call()
                     || matches!(d, InstData::Load { flags, .. } | InstData::Store { flags, .. } if flags.contains(MemFlags::VOLATILE))
                     || matches!(d, InstData::Binary { op: BinaryOp::Fdiv, .. } | InstData::Unary { op: UnaryOp::Sqrt, .. })
@@ -325,12 +418,24 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
             continue;
         }
         let Some((down, _)) = guard_distance(ty, step) else { continue };
+        if let Some(call) = fold {
+            // The accumulator lives in the call's one or two integer
+            // result registers. Avoid unrelated state across calls.
+            let state = f.list(dest.args).iter().enumerate()
+                .filter_map(|(j, &v)| (j != iv).then_some(f.resolve(v)));
+            if has_intrinsic || step != 1 || cc != IntCC::Ult || !(2..=3).contains(&params.len())
+                || f.inst_results(call).any(|v| !f.value_type(v).is_int() || f.value_type(v).bits() > 64)
+                || !state.eq(f.inst_results(call))
+            {
+                continue;
+            }
+        }
         let exit = match cc {
             IntCC::Ne => Exit::NotEqual,
             IntCC::Ult if !down => {
-                // Range loops: keep to x86-64 loops with a pure intrinsic body,
-                // so scalar range loops do not grow broadly.
-                if !decls.x86_64 || !has_intrinsic {
+                // Keep scalar growth limited to loops that can compute
+                // independent masked indices or issue pure x86 intrinsics.
+                if !(cyclic || fold.is_some() || decls.x86_64 && has_intrinsic) {
                     continue;
                 }
                 Exit::Less
@@ -507,7 +612,7 @@ fn aligned_limit(f: &mut Function, p: &Plan, ty: Type, span: u128, range: bool) 
     Some(lv)
 }
 
-fn apply(f: &mut Function, p: &Plan, regs: usize) {
+fn apply(f: &mut Function, p: &Plan, regs: usize) -> bool {
     let (h, b) = (p.h, p.b);
     let ty = f.value_type(f.block_params(h)[p.iv]);
     let (down, dist) = guard_distance(ty, p.step).expect("checked by find");
@@ -529,6 +634,7 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
         }
         _ => unreachable!(),
     };
+    let cyclic = ring(f, &hparams, &back);
     let red = reductions(f, p, &body, &back, &exit_args);
     let nr = red.len();
     // Partial sums, or each trip's sum joining one accumulator (see the
@@ -649,6 +755,23 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
             vmap.insert(hparams[r], partial[k][j]);
         }
         for &i in &body {
+            if j != 0 && let Some(r) = cyclic.as_ref().filter(|r| r.update == i) {
+                // ((x + k) & m) + k, masked again, equals (x + 2*k) & m.
+                // All copies can start from the group's first index.
+                let base = dparams[r.param];
+                let ty = f.value_type(base);
+                let delta = r.delta.wrapping_mul((j + 1) as u128) & r.low;
+                let (ci, c) = make_const(f, ty, delta).unwrap();
+                let (ai, a) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [base, c] }, ty);
+                let (mi, m) = make_const(f, ty, r.low).unwrap();
+                let (ri, result) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [a, m] }, ty);
+                for new in [ci, ai, mi, ri] {
+                    f.copy_loc(i, new);
+                    f.append_inst(u, new);
+                }
+                vmap.insert(f.first_result(i), result);
+                continue;
+            }
             let dd = *f.inst(i);
             let tys: SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
             let ni = f.make_inst(dd, &tys);
@@ -785,12 +908,84 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
     let pos = f.layout.iter().position(|&x| x == h).unwrap();
     f.layout.insert(pos, u);
     f.layout.insert(pos, d);
+    cyclic.is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use forge_interp::{Interpreter, Val};
+
+    #[test]
+    fn masked_recurrences_unroll_without_assuming_the_initial_index_is_in_range() {
+        let src = r#"
+func @sum(i32, i32, i32) -> i32 export {
+block0(start: i32, end: i32, index: i32):
+  zero = iconst.i32 0
+  jump block1(start, index, zero)
+block1(i: i32, pos: i32, acc: i32):
+  more = icmp ugt end, i
+  brif more, block2, block3
+block2:
+  one = iconst.i32 1
+  step = iconst.i32 3
+  mask = iconst.i32 31
+  tmp = iadd pos, step
+  next = band tmp, mask
+  a = bxor pos, next
+  b = iadd acc, a
+  j = iadd i, one
+  jump block1(j, next, b)
+block3:
+  return acc
+}
+"#;
+        for (limit, expected) in [(31, true), (29, false)] {
+            let original = forge_ir::parse::parse_module(
+                &src.replace("iconst.i32 31", &format!("iconst.i32 {limit}")),
+            )
+            .unwrap();
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                for x86 in [true, false] {
+                    let mut m = original.clone();
+                    m.decls.x86_64 = x86;
+                    let id = m.decls.func_by_name("sum").unwrap();
+                    let cx = PassCtx {
+                        decls: &m.decls,
+                        level,
+                        attrs: None,
+                    };
+                    let changed =
+                        crate::run_pass("runroll", m.bodies[id.index()].as_mut().unwrap(), &cx);
+                    assert_eq!(changed, expected, "{limit} {level:?} x86={x86}");
+                    forge_ir::verify::verify_module(&m).unwrap();
+                    if !changed {
+                        continue;
+                    }
+                    for (start, end) in [
+                        (5, 0),
+                        (0, 0),
+                        (0, 1),
+                        (0, 3),
+                        (0, 4),
+                        (0, 5),
+                        (1, 21),
+                        (0, 67),
+                        (-20, -1),
+                        (-1, 3),
+                    ] {
+                        for i in [0, 7, 30, -1, i32::MAX, i32::MIN] {
+                            let args = [start, end, i].map(Val::i32);
+                            let eval = |module: &Module| {
+                                Interpreter::new(module).call("sum", &args).unwrap()
+                            };
+                            assert_eq!(eval(&original), eval(&m), "{start} {end} {i}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn unroll(original: &Module) -> (Module, bool) {
         forge_ir::verify::verify_module(original).unwrap();
@@ -811,6 +1006,61 @@ mod tests {
         let changed = crate::run_pass("runroll", m.bodies[id.index()].as_mut().unwrap(), &cx);
         forge_ir::verify::verify_module(&m).unwrap();
         (m, changed)
+    }
+
+    #[test]
+    fn a_local_fold_preserves_call_order_and_the_scalar_remainder() {
+        let src = r#"
+func @mix(i8, i8, i8) -> i8, i8 local noinline nounwind {
+block0(a: i8, b: i8, i: i8):
+  x = isub b, a
+  y = bxor x, i
+  return y, x
+}
+func @fold(i8, i8) -> i8, i8 export {
+block0(start: i8, end: i8):
+  one = iconst.i8 1
+  jump block1(start, start, end)
+block1(i: i8, a: i8, b: i8):
+  more = icmp ult i, end
+  brif more, block2, block3
+block2:
+  j = iadd i, one
+  x, y = call @mix(a, b, i)
+  jump block1(j, x, y)
+block3:
+  return a, b
+}
+"#;
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        let (after, changed) = unroll_named(&m, "fold", true);
+        assert!(changed);
+        let id = m.decls.func_by_name("fold").unwrap();
+        let f = after.bodies[id.index()].as_ref().unwrap();
+        assert_eq!(f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).count(), FACTOR + 1);
+        for start in [0, 1, 2, 247, 252, 255] {
+            for end in 0..=255 {
+                let args = [start, end].map(|v| forge_interp::Val::new(Type::I8, v));
+                let eval = |m| forge_interp::run_outcome(m, id, &args, 20_000);
+                let before = eval(&m);
+                assert!(before.result.is_ok());
+                forge_interp::check_refines(&before, &eval(&after)).unwrap();
+            }
+        }
+        assert!(!unroll_named(&m, "fold", false).1);
+        for excluded in [
+            src.replace("local noinline", "export noinline"),
+            src.replace("noinline ", ""),
+            src.replace(" nounwind", ""),
+            src.replace("block1(j, x, y)", "block1(j, x, b)"),
+            src.replace("  j = iadd", "  q, r = call @mix(b, a, i)\n  j = iadd"),
+            src.replace("  j = iadd", "  ptr = iconst.i64 1\n  store volatile i, ptr\n  j = iadd"),
+            src.replace("iconst.i8 1", "iconst.i8 2"),
+            src.replace("export {", "export {\n  opt_size z"),
+        ] {
+            let m = forge_ir::parse::parse_module(&excluded).unwrap();
+            assert!(!unroll_named(&m, "fold", true).1, "{excluded}");
+        }
     }
 
     #[test]
@@ -1345,5 +1595,4 @@ block2:
         let orig = forge_ir::parse::parse_module(src).unwrap();
         assert!(!unroll_named(&orig, "range", true).1, "bottom-tested ult self-loop is deferred");
     }
-
 }

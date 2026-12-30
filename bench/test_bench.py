@@ -12,6 +12,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -21,9 +22,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 if __package__:
-    from . import laravel_rust as chirper
+    from . import laravel_rust as chirper, stage2
 else:
     import laravel_rust as chirper
+    import stage2
 
 BENCH_PATH = Path(__file__).resolve().with_name("bench.py")
 _SPEC = importlib.util.spec_from_file_location("forge_bench", BENCH_PATH)
@@ -31,6 +33,172 @@ assert _SPEC and _SPEC.loader
 bench = importlib.util.module_from_spec(_SPEC)
 sys.modules["forge_bench"] = bench
 _SPEC.loader.exec_module(bench)
+
+
+class Stage2BenchmarkTests(unittest.TestCase):
+    nightly = "nightly-2026-11-13"
+
+    def test_native_build_plan_and_dispatch_inputs(self) -> None:
+        for suite in stage2.DISPATCH_SUITES:
+            expected = [self.nightly]
+            if suite in ("all", "external", "rust-apps", "poquelin"):
+                expected.append("1.101.0")
+            self.assertEqual(stage2.toolchains(stage2.LINUX, suite, self.nightly), expected)
+        self.assertEqual(stage2.toolchains(stage2.MACOS, "all", self.nightly), [self.nightly])
+        with self.assertRaises(ValueError):
+            stage2.toolchains("x86_64-pc-windows-msvc", "core", self.nightly)
+        with self.assertRaises(ValueError):
+            stage2.toolchains(stage2.LINUX, "core", "nightly")
+        wf = (bench.ROOT / ".github/workflows/benchmark.yml").read_text(encoding="utf-8")
+        self.assertNotIn("--build-only-to", wf)
+        for line in wf.splitlines():
+            if "--stable-toolchain " in line or "rustup toolchain install 1." in line:
+                self.assertIn(bench.DEFAULT_STABLE_TOOLCHAIN, line)
+        self.assertEqual(wf.count("--require-stage2-pgo"), wf.count("--baseline-bin-dir") + 1)
+
+    def test_resolve_pins_release_without_local_tags_and_deduplicates_checkouts(self) -> None:
+        head = "b" * 40
+        other = "c" * 40
+        inputs = {
+            "INPUT_HEAD_REF": "HEAD", "INPUT_BASELINE_REF": stage2.RELEASE, "INPUT_SUITES": "core",
+            "INPUT_TOP_CRATES": "500", "INPUT_MAX_REGRESSION_PCT": "5",
+        }
+        outputs = {}
+        with (
+            patch.dict(os.environ, inputs),
+            patch.object(stage2, "output", side_effect=outputs.__setitem__),
+            patch.object(stage2.bench, "resolve_git_sha", side_effect=lambda _, ref: {"HEAD": head, "other": other}[ref]),
+            redirect_stdout(io.StringIO()),
+        ):
+            stage2.resolve()
+            self.assertEqual(outputs, {"baseline_sha": stage2.RELEASE_SHA, "head_sha": head, "baseline_checkout": ""})
+            os.environ["INPUT_BASELINE_REF"] = "other"
+            stage2.resolve()
+            self.assertEqual(outputs["baseline_checkout"], other)
+            os.environ["INPUT_HEAD_REF"] = "other"
+            stage2.resolve()
+            self.assertEqual(outputs["baseline_checkout"], "")
+            os.environ["INPUT_MAX_REGRESSION_PCT"] = "nan"
+            with self.assertRaises(ValueError):
+                stage2.resolve()
+
+    def test_source_stage_checks_gates_and_exact_files(self) -> None:
+        sha = "a" * 40
+        tcs = [self.nightly, "1.100.1"]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = root / stage2.SCRIPT
+            script.parent.mkdir(parents=True)
+            script.write_text("""#!/bin/sh
+set -eu
+[ "$TARGET" = x86_64-unknown-linux-gnu ]
+[ -z "${CARGO_TARGET_DIR:-}" ]
+if [ "$BUILD_FORGE_BIN" = 1 ]; then
+    [ "$TOOLCHAIN" = nightly-2026-11-13 ]
+    [ -z "${RUSTC_BOOTSTRAP:-}" ]
+    [ "$FORGE_BUILD_SHA" = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ]
+    cat > "$OUT_DIR/forge" <<'CLI'
+#!/bin/sh
+[ "$1" = --forge-version ] || exit 1
+echo 'forge bench (aaaaaaaaaaaa, bench channel)'
+echo 'host x86_64-unknown-linux-gnu'
+CLI
+    echo 'pgo-gate: matched 15000/15000 fns (100.0%)'
+else
+    [ "$TOOLCHAIN" = 1.100.1 ]
+    [ "$RUSTC_BOOTSTRAP" = 1 ]
+fi
+echo 'pgo-gate: matched 12500/12500 fns (100.0%)'
+echo "$TOOLCHAIN" > "$OUT_DIR/librustc_codegen_forge.so"
+""", encoding="utf-8")
+            script.chmod(0o755)
+            out = root / "dist"
+            with (
+                patch.object(stage2.bench, "resolve_git_sha", return_value=sha),
+                patch.object(bench, "host_target_triple", return_value=stage2.LINUX),
+                redirect_stdout(io.StringIO()),
+            ):
+                proof = stage2.stage(root, sha, stage2.LINUX, tcs, out)
+                bundle = bench.load_prebuilt_bundle(out)
+                self.assertEqual(bench.verify_stage2_bundle(bundle, tcs), proof)
+                self.assertEqual(len(proof["pgo_matches"][self.nightly]), 2)
+                self.assertEqual(len(proof["pgo_matches"]["1.100.1"]), 1)
+                for path in (bundle["forge_bin"], *bundle["plugins"].values()):
+                    original = path.read_bytes()
+                    path.write_bytes(b"changed")
+                    with self.assertRaisesRegex(ValueError, "SHA-256"):
+                        bench.verify_stage2_bundle(bundle, tcs)
+                    path.write_bytes(original)
+                with self.assertRaisesRegex(ValueError, "manifest"):
+                    bench.verify_stage2_bundle(bundle, [self.nightly, "1.99.1"])
+                del bundle["manifest"]["stage2_pgo"]
+                with self.assertRaisesRegex(ValueError, "manifest"):
+                    bench.verify_stage2_bundle(bundle, tcs)
+                script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "gate"):
+                    stage2.stage(root, sha, stage2.LINUX, tcs, root / "missing-gate")
+
+    def test_release_stages_primary_and_versioned_backends(self) -> None:
+        stable = bench.DEFAULT_STABLE_TOOLCHAIN
+        plugin = bench.plugin_filename(stage2.LINUX)
+        manifest = {
+            "git_sha": stage2.RELEASE_SHA, "version": stage2.RELEASE, "channel": "stable",
+            "target": stage2.LINUX, "rustc_toolchain": stable, "rustc_toolchains": [stable, self.nightly],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            archive = out / "release.tar.gz"
+            paths = ["bin/forge", f"backend/{stable}/{plugin}", f"backend/{self.nightly}/{plugin}"]
+            for path in paths:
+                (out / path).parent.mkdir(parents=True)
+            with tarfile.open(archive, "w:gz") as tar:
+                for name, data in [
+                    ("manifest.json", json.dumps(manifest).encode()), ("bin/forge", b"cli"),
+                    (f"backend/{plugin}", b"stable"), (paths[2], b"nightly"),
+                ]:
+                    info = tarfile.TarInfo(f"./{name}")
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            with patch.dict(stage2.ARCHIVE_SHA256, {stage2.LINUX: bench.sha256_file(archive)}):
+                stage2.unpack_release(archive, stage2.LINUX, out, paths)
+                self.assertEqual([(out / p).read_bytes() for p in paths], [b"cli", b"stable", b"nightly"])
+                with self.assertRaisesRegex(ValueError, "lacks"):
+                    stage2.unpack_release(archive, stage2.LINUX, out, [f"backend/1.99.1/{plugin}"])
+
+    def test_release_digest_checked_before_unpacking(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            archive = Path(td) / "forge.tar.gz"
+            archive.write_bytes(b"not a Forge release")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                stage2.unpack_release(archive, stage2.MACOS, Path(td), ["bin/forge"])
+
+    def test_merge_requires_build_provenance_for_each_shard_and_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            expected, files = {}, []
+            for target, digest in ((stage2.LINUX, "a" * 64), (stage2.MACOS, "b" * 64)):
+                proof = {
+                    "sha": "c" * 40, "source": "build-stage2-pgo.sh", "sha256": {"bin/forge": digest},
+                    "pgo_matches": {self.nightly: ["15000/15000", "12500/12500"]},
+                }
+                expected[target] = {"baseline": proof, "head": proof}
+                report = {
+                    "host": {"target": target, "stage2_pgo": expected[target]},
+                    "refs": {role: {"sha": proof["sha"]} for role in ("baseline", "head")},
+                    "suites": {},
+                }
+                files.append(Path(td) / f"{target}.json")
+                files[-1].write_text(json.dumps(report), encoding="utf-8")
+            md = bench.render_markdown(bench.merge_reports(files, expected_stage2=expected))
+            self.assertEqual(md.count("## Stage 2 PGO"), 2)
+            self.assertIn("a" * 64, md)
+            self.assertIn("b" * 64, md)
+            self.assertIn("15000/15000", md)
+            bad = Path(td) / "bad-shard.json"
+            bad.write_text(files[0].read_text().replace("a" * 64, "d" * 64))
+            with self.assertRaisesRegex(ValueError, "provenance"):
+                bench.merge_reports([*files, bad], expected_stage2=expected)
+            with self.assertRaisesRegex(ValueError, "provenance"):
+                bench.merge_reports(files, expected_stage2={})
 
 
 class ShardPartitionTests(unittest.TestCase):
@@ -539,7 +707,7 @@ class CleanupAndEnvironmentTests(unittest.TestCase):
             bundle = bench.load_prebuilt_bundle(root)
             self.assertEqual(bundle["manifest"]["ref"], "v0.1.3")
             self.assertEqual(bench.resolve_plugin_for_tc(bundle, "nightly-2026-11-13"), root / "backend" / "nightly-2026-11-13" / p_name)
-            # Exact toolchain matching only — prefix must NOT match!
+            # Exact toolchain matching only - prefix must NOT match!
             self.assertIsNone(bench.resolve_plugin_for_tc(bundle, "nightly"))
             self.assertIsNone(bench.resolve_plugin_for_tc(bundle, "nightly-2026-11"))
             self.assertIsNone(bench.resolve_plugin_for_tc(bundle, "nightly-2026-11-13-extra"))
@@ -3295,7 +3463,7 @@ class PoquelinSuiteTests(unittest.TestCase):
         wf_path = bench.ROOT / ".github" / "workflows" / "benchmark.yml"
         wf_text = wf_path.read_text(encoding="utf-8")
         self.assertIn("bench-poquelin-linux:", wf_text)
-        self.assertIn('"poquelin"', wf_text)
+        self.assertIn("poquelin", stage2.DISPATCH_SUITES)
         self.assertIn("- poquelin", wf_text)
         self.assertIn("- bench-poquelin-linux", wf_text)
         self.assertIn("--only poquelin", wf_text)
@@ -4013,11 +4181,11 @@ class WorktreeStressAndRssSamplerTests(unittest.TestCase):
         # 2. macOS ps output parsing (including paths containing spaces).
         ps_text = "\n".join(
             [
-                "  100     1   100   10240 /Users/dev/.cargo/bin/cargo",
-                "  101   100   100   51200 /Users/dev/My Toolchain/bin/rustc",
-                "  102     1   100   40960 /Users/dev/.rustup/toolchains/nightly/bin/rustc",
-                "  200     1   200   20480 /Users/dev/.forge/bin/forge",
-                "  201   200   200   61440 /Users/dev/.rustup/toolchains/nightly/bin/rustc",
+                "  100     1   100   10240 /opt/dev/.cargo/bin/cargo",
+                "  101   100   100   51200 /opt/dev/My Toolchain/bin/rustc",
+                "  102     1   100   40960 /opt/dev/.rustup/toolchains/nightly/bin/rustc",
+                "  200     1   200   20480 /opt/dev/.forge/bin/forge",
+                "  201   200   200   61440 /opt/dev/.rustup/toolchains/nightly/bin/rustc",
                 "  888     1   888  999999 /usr/bin/rustc",
             ]
         )
@@ -4154,7 +4322,7 @@ class WorktreeStressAndRssSamplerTests(unittest.TestCase):
         wf_text = (bench.ROOT / ".github" / "workflows" / "benchmark.yml").read_text(encoding="utf-8")
         self.assertIn("bench-worktree-stress-linux:", wf_text)
         self.assertIn("- worktree-stress", wf_text)
-        self.assertIn('"worktree-stress"', wf_text)
+        self.assertIn("worktree-stress", stage2.DISPATCH_SUITES)
         self.assertIn("- bench-worktree-stress-linux", wf_text)
         self.assertIn("--only worktree-stress", wf_text)
 
@@ -4677,14 +4845,14 @@ class RustAppsAndBunRemovalTests(unittest.TestCase):
             tp_src = tp_doc.read_text(encoding="utf-8")
             self.assertIn("#set page(height: auto", tp_src)
 
-            # Verify main() forwards pinned refs & stable toolchain 1.100.1 for rust-apps.
+            # Verify main() forwards pinned refs & stable toolchain 1.101.0 for rust-apps.
             fake_bin = root / "forge"
             fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
             fake_bundle = {
                 "dir": root,
-                "manifest": {"ref": "v0.2.0", "label": "v0.2.0", "git_sha": "abc1234567", "toolchains": ["1.100.1"]},
+                "manifest": {"ref": "v0.2.0", "label": "v0.2.0", "git_sha": "abc1234567", "toolchains": ["1.101.0"]},
                 "forge_bin": fake_bin,
-                "plugins": {"1.100.1": root / "plugin.so"},
+                "plugins": {"1.101.0": root / "plugin.so"},
             }
             clone_calls: list[dict] = []
             cargo_calls: list[dict] = []
@@ -4741,7 +4909,7 @@ class RustAppsAndBunRemovalTests(unittest.TestCase):
                 ],
             )
             self.assertEqual([c["suite_name"] for c in cargo_calls], ["ripgrep", "typst"])
-            self.assertEqual([c["toolchain"] for c in cargo_calls], ["1.100.1", "1.100.1"])
+            self.assertEqual([c["toolchain"] for c in cargo_calls], ["1.101.0", "1.101.0"])
             self.assertEqual([c["binary_name"] for c in cargo_calls], ["rg", "typst"])
             self.assertTrue(all(c["run_binary"] for c in cargo_calls))
             self.assertIn("--format", cargo_calls[1]["run_args"])

@@ -1,0 +1,21 @@
+[package]
+name = "forge-log"
+version.workspace = true
+edition = "2021"
+rust-version = "1.85"
+license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
+keywords = ["log", "logging", "json", "structured"]
+categories = ["development-tools::debugging"]
+description = "Structured text and JSON Lines logging with module filters for Forge and Cargo"
+
+[features]
+default = []
+time = ["dep:forge-time"]
+
+[dependencies]
+forge-time = { version = "=0.3.0", path = "../forge-time", optional = true }
+
+[package.metadata.docs.rs]
+all-features = true

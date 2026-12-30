@@ -59,6 +59,9 @@ fn write_sig(s: &mut String, sig: &Signature) {
         CallConv::Cold => s.push_str(" coldcc"),
         CallConv::SysV64 => s.push_str(" sysv64"),
         CallConv::Win64 => s.push_str(" win64cc"),
+        CallConv::Swift => s.push_str(" swiftcc"),
+        CallConv::Go => s.push_str(" gocc"),
+        CallConv::SwiftTail => s.push_str(" swifttailcc"),
     }
 }
 
@@ -72,11 +75,17 @@ fn write_param(s: &mut String, p: &AbiParam) {
     match p.purpose {
         ArgPurpose::Normal => {}
         ArgPurpose::StructReturn => s.push_str(" sret"),
-        ArgPurpose::Aggregate { members, stride } => {
+        ArgPurpose::Aggregate { members, stride, align } => {
             let _ = write!(s, " aggregate {members} {stride}");
+            if align != stride {
+                let _ = write!(s, " align {align}");
+            }
         }
         ArgPurpose::ByVal { size, align } => { let _ = write!(s, " byval {size} {align}"); }
         ArgPurpose::ByRef => s.push_str(" byref"),
+        ArgPurpose::SwiftSelf => s.push_str(" swiftself"),
+        ArgPurpose::SwiftError => s.push_str(" swifterror"),
+        ArgPurpose::SwiftAsync => s.push_str(" swiftasync"),
     }
 }
 
@@ -144,7 +153,11 @@ pub fn module_to_string(m: &Module) -> String {
     out
 }
 
-fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> bool) -> fmt::Result {
+fn write_decls(
+    out: &mut String,
+    d: &ModuleDecls,
+    has_body: impl Fn(FuncId) -> bool,
+) -> fmt::Result {
     if d.ptr_32 {
         writeln!(out, "ptr32")?;
     }
@@ -160,11 +173,17 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if d.unreachable_traps {
         writeln!(out, "unreachable_traps")?;
     }
+    if d.probe_stack_4k {
+        writeln!(out, "probe_stack_4k")?;
+    }
     if d.commute_float_nans {
         writeln!(out, "commute_float_nans")?;
     }
     if d.unordered_float_zeros {
         writeln!(out, "unordered_float_zeros")?;
+    }
+    if d.join_loads {
+        writeln!(out, "join_loads")?;
     }
     if d.whole_program {
         writeln!(out, "whole_program")?;
@@ -213,13 +232,14 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     }
     for dd in &d.datas {
         write!(out, "data @{} {} {} align {}", dd.name, dd.linkage.name(), dd.kind.name(), dd.align)?;
-        if dd.kind == DataKind::Zeroed {
+        if matches!(dd.kind, DataKind::Zeroed | DataKind::Common) {
             write!(out, " zero {}", dd.bytes.len())?;
         } else {
             out.push_str(" = ");
             write_bytes(out, &dd.bytes);
             for r in &dd.relocs {
-                write!(out, " reloc {} {}", r.offset, sym_name(Some(d), r.target))?;
+                let kind = if r.rel32 { "rel32" } else { "reloc" };
+                write!(out, " {kind} {} {}", r.offset, sym_name(Some(d), r.target))?;
                 if r.addend != 0 {
                     write!(out, "{:+}", r.addend)?;
                 }
@@ -235,10 +255,23 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
             out.push_str(" section ");
             write_bytes(out, s.as_bytes());
         }
+        if let Some(key) = &dd.comdat {
+            write!(out, " comdat @{key}")?;
+        }
         writeln!(out)?;
     }
     for a in &d.data_aliases {
-        writeln!(out, "data_alias @{} {} @{}", a.name, a.linkage.name(), d.datas[a.target.index()].name)?;
+        write!(out, "data_alias @{} {} @{}", a.name, a.linkage.name(), d.datas[a.target.index()].name)?;
+        if a.offset != 0 {
+            write!(out, "+{}", a.offset)?;
+        }
+        writeln!(out)?;
+    }
+    for a in &d.func_aliases {
+        writeln!(out, "func_alias @{} {} @{}", a.name, a.linkage.name(), d.funcs[a.target.index()].name)?;
+    }
+    for name in &d.undefined {
+        writeln!(out, "undefined @{name}")?;
     }
     Ok(())
 }
@@ -271,6 +304,15 @@ fn write_func_attrs(s: &mut String, f: &FuncDecl) {
     }
     if f.align != 0 {
         let _ = write!(s, " align {}", f.align);
+    }
+    if f.addr_significant {
+        s.push_str(" addr_significant");
+    }
+    if f.used {
+        s.push_str(" used");
+    }
+    if let Some(key) = &f.comdat {
+        let _ = write!(s, " comdat @{key}");
     }
     if let Some(import) = &f.wasm_import {
         s.push_str(" wasmimport ");
@@ -314,10 +356,15 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
     if f.stack_protector != crate::StackProtector::None {
         writeln!(out, "  stack_protector {}", f.stack_protector.name())?;
     }
+    if f.has_returns_twice {
+        writeln!(out, "  has_returns_twice")?;
+    }
     if f.opt_cap != 0 {
         writeln!(out, "  opt_cap {}", f.opt_cap)?;
     }
-    if f.opt_size != crate::OptSize::None {
+    if f.opt_speed {
+        writeln!(out, "  opt_speed")?;
+    } else if f.opt_size != crate::OptSize::None {
         writeln!(out, "  opt_size {}", f.opt_size.name())?;
     }
     if f.pre_opt {
@@ -325,8 +372,41 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
     } else if f.heap_promoted != 0 {
         writeln!(out, "  heap_promoted {}", f.heap_promoted)?;
     }
+    if let Some(eh) = &f.eh {
+        if eh.personality != crate::Personality::Rust || (eh.types.is_empty() && eh.actions.is_empty()) {
+            writeln!(out, "  personality {}", eh.personality.name())?;
+        }
+        for &t in &eh.types {
+            writeln!(out, "  eh_type {}", sym_name(decls, Symbol::Data(t)))?;
+        }
+        for a in &eh.actions {
+            out.push_str("  eh_action");
+            if a.cleanup {
+                out.push_str(" cleanup");
+            }
+            for c in &a.clauses {
+                match c {
+                    crate::EhClause::Catch(t) => write!(out, " catch {t}")?,
+                    crate::EhClause::CatchAll => out.push_str(" catch_all"),
+                    crate::EhClause::Filter(l) => {
+                        out.push_str(" filter(");
+                        for (k, t) in l.iter().enumerate() {
+                            if k > 0 {
+                                out.push_str(", ");
+                            }
+                            write!(out, "{t}")?;
+                        }
+                        out.push(')');
+                    }
+                }
+            }
+            out.push('\n');
+        }
+    }
     pairs(out, "ro_args", &f.ro_args)?;
     pairs(out, "deref_args", &f.deref_args)?;
+    pairs(out, "entry_deref_args", &f.entry_deref_args)?;
+    pairs(out, "entry_read_args", &f.entry_read_args)?;
     if !f.noalias_args.is_empty() {
         out.push_str("  noalias_args");
         for a in &f.noalias_args {
@@ -488,6 +568,7 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
             write!(out, " {}, {}{}", r(value), r(addr), off(offset as i64))
         }
         InstData::VariadicStart => write!(out, "variadic_start"),
+        InstData::ReturnAddress => write!(out, "return_address"),
         InstData::StackAddr { slot, offset } => write!(out, "stack_addr {}{}", slot, off(offset as i64)),
         InstData::Lifetime { kind, slot } => write!(out, "{} {}", kind.name(), slot),
         InstData::SymbolAddr { sym, offset } => write!(out, "symbol_addr {}{}", sym_name(decls, sym), off(offset as i64)),
@@ -584,10 +665,15 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
             out.push_str("landingpad");
             Ok(())
         }
-        InstData::Invoke { ref normal, ref unwind, catch } => {
+        InstData::EhTypeId { ty } => write!(out, "eh_typeid {ty}"),
+        InstData::Invoke { ref normal, ref unwind, action } => {
             out.push_str("invoke ");
             write_bc(out, f, normal)?;
-            out.push_str(if catch { ", catch " } else { ", unwind " });
+            match action {
+                crate::ACTION_CLEANUP => out.push_str(", unwind "),
+                crate::ACTION_CATCH_ALL => out.push_str(", catch "),
+                n => write!(out, ", action {n} ")?,
+            }
             write_bc(out, f, unwind)
         }
     }

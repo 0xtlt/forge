@@ -596,6 +596,17 @@ int main(void) {
 "#;
 
 #[test]
+fn win64_f16_probe_distinguishes_register_classes() {
+    use common::win64::integer_f16_move;
+    assert_eq!(integer_f16_move("second:\n\tmovaps %xmm1, %xmm0\n\tret"), Some(false));
+    assert_eq!(integer_f16_move("vmovaps xmm0, xmm1"), Some(false));
+    assert_eq!(integer_f16_move("movw %dx, %ax"), Some(true));
+    assert_eq!(integer_f16_move("movl %edx, %eax"), Some(true));
+    assert_eq!(integer_f16_move("movzx eax, dx"), Some(true));
+    assert_eq!(integer_f16_move("movq %rdx, %xmm0"), None);
+}
+
+#[test]
 fn scalar_f16_end_to_end() {
     require_cc!();
     for opt in [OptLevel::O0, OptLevel::O2] {

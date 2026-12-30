@@ -110,7 +110,7 @@ pub struct Summaries {
 /// `_Unwind_Resume`) is not looked at: drop glue that calls itself for a
 /// boxed field invokes itself, to free the box if the inner drop unwinds.
 pub fn body_nounwind(f: &Function, me: FuncId, decls: &ModuleDecls, known: &dyn Fn(FuncId) -> bool) -> bool {
-    if decls.func(me).linkage == Linkage::Weak {
+    if decls.func(me).linkage.may_be_derefined() {
         return false;
     }
     let quiet = |callee: FuncId| callee == me || decls.func(callee).nounwind || known(callee);
@@ -219,7 +219,7 @@ pub(crate) fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, l
     let mut nu: Vec<bool> = (0..n)
         .map(|i| {
             bodies.get(i).is_some_and(|b| b.is_some())
-                && decls.funcs[i].linkage != Linkage::Weak
+                && !decls.funcs[i].linkage.may_be_derefined()
                 && (!locals_only || decls.funcs[i].linkage == Linkage::Local)
         })
         .collect();
@@ -343,7 +343,7 @@ pub(crate) fn mark_nocapture(m: &mut Module) {
     let Some(sums) = solve_module(&m.bodies, &m.decls) else { return };
     for (i, d) in m.decls.funcs.iter_mut().enumerate() {
         let abi = abi_nocapture(&d.sig);
-        d.nocapture = if d.linkage == Linkage::Weak {
+        d.nocapture = if d.linkage.may_be_derefined() {
             abi
         } else if let Some(s) = sums.get(FuncId::new(i)) {
             (s.nocapture & !s.null_tested) | abi
@@ -444,6 +444,15 @@ fn well_known(d: &FuncDecl) -> Option<Summary> {
         // not mark their inputs `nocapture`.
         return Some(Summary { no_write: true, ret_fresh: false, nocapture: 0, readonly: 0, null_tested: 0 });
     }
+    if crate::util::is_prefetch_hint(d) {
+        return Some(Summary {
+            no_write: true,
+            ret_fresh: false,
+            nocapture: 1,
+            readonly: 1,
+            null_tested: 0,
+        });
+    }
     if let Some((spec, _)) = forge_ir::x86_intrinsic::lookup_x86_intrinsic(&d.name)
         && matches!(
             spec.kind,
@@ -451,6 +460,8 @@ fn well_known(d: &FuncDecl) -> Option<Summary> {
                 | forge_ir::x86_intrinsic::X86IntrinsicKind::AvxMaskLoad
                 | forge_ir::x86_intrinsic::X86IntrinsicKind::Avx2Gather
                 | forge_ir::x86_intrinsic::X86IntrinsicKind::EvexMaskLoad
+                // (A hint: nothing the program can observe is read.)
+                | forge_ir::x86_intrinsic::X86IntrinsicKind::Prefetch
         )
     {
         let ptrs = all & 0b1;
@@ -1041,6 +1052,7 @@ fn cancel_same_root_subs(
                     | InstData::SymbolAddr { .. }
                     | InstData::TlsAddr { .. }
                     | InstData::VariadicStart
+                    | InstData::ReturnAddress
                     | InstData::LandingPad
                     | InstData::Fence { .. }
                     | InstData::Trap { .. }
@@ -1099,7 +1111,7 @@ fn summarize_on_paths(
 ) -> Option<Summary> {
     let entry = f.entry_block()?;
     let d = decls.func(me);
-    if d.linkage == Linkage::Weak {
+    if d.linkage.may_be_derefined() {
         return None;
     }
     let params = f.block_params(entry);
@@ -1175,6 +1187,7 @@ fn summarize_on_paths(
                         | InstData::SymbolAddr { .. }
                         | InstData::TlsAddr { .. }
                         | InstData::VariadicStart
+                        | InstData::ReturnAddress
                         | InstData::LandingPad
                         | InstData::Fence { .. }
                         | InstData::Trap { .. }
@@ -1308,7 +1321,10 @@ fn effects(
                 }
                 writes |= !own_slot(dst);
             }
-            InstData::AtomicLoad { .. } | InstData::Fence { .. } => writes = true,
+            // (Two calls of a function that reads its return address give two
+            // values: none may stand for the other, as one that writes
+            // nothing could.)
+            InstData::AtomicLoad { .. } | InstData::Fence { .. } | InstData::ReturnAddress => writes = true,
             InstData::AtomicStore { value, addr, .. } | InstData::AtomicRmw { value, addr, .. } => {
                 captured |= t(value);
                 written |= t(addr);
@@ -1400,7 +1416,7 @@ fn effects(
 
 /// Summaries of a whole module at once, cycles included: every function
 /// starts with the best summary and loses what its body (given the current
-/// summaries of its callees) does not support, until nothing changes — the
+/// summaries of its callees) does not support, until nothing changes - the
 /// greatest fixpoint. It is sound because each property fails at one
 /// instruction of one body (a store, a kept pointer), which the summary of
 /// that body reports whatever is assumed of its callees, and the callers'
@@ -1434,9 +1450,11 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
         _ => abi_only(fi),
     };
     // Weak definitions may be replaced by a strong override at link time, so
-    // their local bodies cannot prove any summary or nounwind property.
+    // their local bodies cannot prove any summary or nounwind property. (An
+    // ODR one is no better: the copy the linker keeps may have lost less to
+    // its own optimizer, such as a load this one found dead.)
     let analyzable = |i: usize| {
-        bodies.get(i).is_some_and(|b| b.is_some()) && decls.funcs[i].linkage != Linkage::Weak
+        bodies.get(i).is_some_and(|b| b.is_some()) && !decls.funcs[i].linkage.may_be_derefined()
     };
     let mut cur: Vec<Option<Summary>> =
         (0..n).map(|i| if analyzable(i) { Some(top) } else { well_known(&decls.funcs[i]).or(abi_only(i)) }).collect();

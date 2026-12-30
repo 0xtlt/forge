@@ -147,8 +147,10 @@ fn flags_live_in(insts: &[MInst], start: u32, end: u32) -> bool {
 /// return and of those that trap (see the module comment). `forward` is the branch forwarding of `compute_forwarding`,
 /// to compute again afterwards (new blocks, blocks left as lone jumps);
 /// `remat_def` the instruction that defines each rematerialized vreg.
+/// A hot block keeps its tail when the jump after it becomes a copy of the
+/// target (`copies`, see [`super::dispatch`]): it has no jump to share.
 /// Returns the number of tails removed.
-pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<Edit>, remat_def: &mut [u32]) -> u32 {
+pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<Edit>, remat_def: &mut [u32], copies: &[super::dispatch::BlockCopy]) -> u32 {
     let nb = lc.mblocks.len();
     if nb < 3 {
         return 0;
@@ -169,6 +171,9 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
             MInst::Trap { .. } => TRAPS,
             _ => continue,
         };
+        if super::dispatch::follow(lc, mb, None, &lc.insts[mb.end as usize - 1], NONE, forward, copies).is_some() {
+            continue;
+        }
         let falls = seq.get(pos + 1).is_some_and(|&n| lc.mblocks[n as usize].id == t);
         groups.push((t, li, falls));
     }
@@ -202,7 +207,7 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
         for &(_, b, falls) in &groups[g + 1..e] {
             let b = b as usize;
             debug_assert!(!falls, "two blocks fall into one");
-            let (bs, be, b_cold) = (lc.mblocks[b].start, lc.mblocks[b].end, lc.mblocks[b].cold);
+            let (b_start, be, b_cold) = (lc.mblocks[b].start, lc.mblocks[b].end, lc.mblocks[b].cold);
             // The longest tail shared with a kept one: (instructions with
             // the jump, host).
             let mut best: Option<(u32, usize)> = None;
@@ -214,7 +219,7 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
                     continue;
                 }
                 let (hs, he) = (hm.start, hm.end);
-                let max = (be - bs).min(he - hs).min(MAX_TAIL);
+                let max = (be - b_start).min(he - hs).min(MAX_TAIL);
                 // The jumps (same target) and the edits before them.
                 let same_gap = |i: u32, j: u32| {
                     let (x, y) = (gap(edits, i), gap(edits, j));
@@ -400,7 +405,7 @@ mod tests {
 
     fn run(lc: &mut LowerCtx, edits: &mut Vec<Edit>, remat_def: &mut [u32]) -> u32 {
         let mut forward: Vec<u32> = (0..lc.num_mblock_ids).collect();
-        merge(lc, &mut forward, edits, remat_def)
+        merge(lc, &mut forward, edits, remat_def, &[])
     }
 
     fn insts(lc: &LowerCtx, li: usize) -> &[MInst] {
@@ -579,7 +584,7 @@ mod tests {
         // One of 3 and 4 is the other.
         let kept = ec.forward[3];
         assert_eq!((ec.forward[4], kept == 3 || kept == 4), (kept, true));
-        assert_eq!(merge(&mut lc, &mut ec.forward, &mut ec.ra_out.edits, &mut ec.remat_def), 1);
+        assert_eq!(merge(&mut lc, &mut ec.forward, &mut ec.ra_out.edits, &mut ec.remat_def, &[]), 1);
         assert_eq!(lc.emit_seq, [0, 2, 3, 4, 1, 6, 5]);
         assert_eq!(insts(&lc, 1), [add(RAX, RDI)]);
         ec.tails_from = 6;

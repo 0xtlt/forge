@@ -1,0 +1,17 @@
+[package]
+name = "forge-std-json"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.85"
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
+keywords = ["json", "ffi", "c-api"]
+categories = ["encoding", "api-bindings"]
+license = "MIT OR Apache-2.0"
+description = "C ABI for Forge strings and JSON"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+forge-json = { version = "=0.3.0", path = "../forge-json", default-features = false }

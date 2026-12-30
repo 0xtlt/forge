@@ -9,7 +9,11 @@ OUT=${OUT:-$ROOT/target-tests/sysv64}
 TARGET=${TARGET:-x86_64-apple-darwin}
 OPTS=${OPTS:-0 1 2 3}
 mkdir -p "$OUT"
-cc -target "$TARGET" -c "$ROOT/tests/interop/sysv64.c" -o "$OUT/helper.o"
+case "$TARGET" in
+    *-apple-*) set -- -target "$TARGET" ;;
+    *) set -- ;;
+esac
+${CC:-cc} "$@" -c "$ROOT/tests/interop/sysv64.c" -o "$OUT/helper.o"
 for opt in $OPTS; do
     for backend in llvm forge; do
         set --

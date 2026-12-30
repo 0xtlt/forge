@@ -1077,7 +1077,7 @@ fn emit_pgo_runtime(
                 ctor_id,
                 8,
                 vec![0u8; 8],
-                vec![DataReloc { offset: 0, target: Symbol::Func(init_id), addend: 0 }],
+                vec![DataReloc { offset: 0, target: Symbol::Func(init_id), addend: 0, rel32: false }],
             );
             module.decls.datas[ctor_id.index()].used = true;
         }
@@ -1088,7 +1088,7 @@ fn emit_pgo_runtime(
                 dtor_id,
                 8,
                 vec![0u8; 8],
-                vec![DataReloc { offset: 0, target: Symbol::Func(flush_id), addend: 0 }],
+                vec![DataReloc { offset: 0, target: Symbol::Func(flush_id), addend: 0, rel32: false }],
             );
             let dd = &mut module.decls.datas[dtor_id.index()];
             dd.used = true;
@@ -1127,7 +1127,7 @@ fn emit_pgo_runtime(
                 ctor_id,
                 8,
                 vec![0u8; 8],
-                vec![DataReloc { offset: 0, target: Symbol::Func(init_id), addend: 0 }],
+                vec![DataReloc { offset: 0, target: Symbol::Func(init_id), addend: 0, rel32: false }],
             );
             let dd = &mut module.decls.datas[ctor_id.index()];
             dd.used = true;

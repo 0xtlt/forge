@@ -184,10 +184,10 @@ int main(void) {
     int clz = 0; while (clz < 128 && !((a << clz) >> 127)) clz++;
     int ctz = 0; while (ctz < 128 && !((a >> ctz) & 1)) ctz++;
     int pop = 0; for (int k = 0; k < 128; k++) pop += (a >> k) & 1;
-    U bs = 0, br = 0; for (int k = 0; k < 16; k++) bs |= ((a >> (8 * k)) & 0xff) << (8 * (15 - k));
+    U swapped = 0, br = 0; for (int k = 0; k < 16; k++) swapped |= ((a >> (8 * k)) & 0xff) << (8 * (15 - k));
     for (int k = 0; k < 128; k++) br |= ((a >> k) & 1) << (127 - k);
     chk("clz", i, 0, unops(a, 0), clz); chk("ctz", i, 0, unops(a, 1), ctz); chk("popcnt", i, 0, unops(a, 2), pop);
-    chk("bswap", i, 0, unops(a, 3), bs); chk("bitrev", i, 0, unops(a, 4), br); chk("neg", i, 0, unops(a, 5), -a);
+    chk("bswap", i, 0, unops(a, 3), swapped); chk("bitrev", i, 0, unops(a, 4), br); chk("neg", i, 0, unops(a, 5), -a);
     chk("not", i, 0, unops(a, 6), ~a); chk("passthrough", i, 0, unops(a, 9), a);
     T2 t = truncs(a); chk("trunc64", i, 0, (uint64_t)t.a, (uint64_t)a); chk("trunc8", i, 0, (U)(I)t.b, (U)(I)(int8_t)a);
     double d = (double)(I)a; float f = (float)a;

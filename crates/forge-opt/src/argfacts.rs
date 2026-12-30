@@ -40,9 +40,17 @@ pub fn run(m: &mut Module) -> usize {
     let mut eligible: Vec<bool> = (0..nf)
         .map(|i| {
             let d = &m.decls.funcs[i];
-            let Some(b) = m.bodies[i].as_ref() else { return false };
-            let Some(entry) = b.entry_block() else { return false };
-            d.linkage == Linkage::Local && b.sig == d.sig && d.sig.variadic_from.is_none() && b.block_params(entry).len() == d.sig.params.len()
+            let Some(b) = m.bodies[i].as_ref() else {
+                return false;
+            };
+            let Some(entry) = b.entry_block() else {
+                return false;
+            };
+            d.linkage == Linkage::Local
+                && !d.used
+                && b.sig == d.sig
+                && d.sig.variadic_from.is_none()
+                && b.block_params(entry).len() == d.sig.params.len()
         })
         .collect();
     for d in &m.decls.datas {

@@ -236,6 +236,8 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vpcompressq" => sel(&VPCOMPRESSQ, 64),
             "vcompressps" => sel(&VCOMPRESSPS, 32),
             "vcompresspd" => sel(&VCOMPRESSPD, 64),
+            "vpcompressb" => sel(&VPCOMPRESSB, 8),
+            "vpcompressw" => sel(&VPCOMPRESSW, 16),
             _ => None,
         },
         K::EvexExpand => match base {
@@ -243,6 +245,8 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vpexpandq" => sel(&VPEXPANDQ, 64),
             "vexpandps" => sel(&VEXPANDPS, 32),
             "vexpandpd" => sel(&VEXPANDPD, 64),
+            "vpexpandb" => sel(&VPEXPANDB, 8),
+            "vpexpandw" => sel(&VPEXPANDW, 16),
             _ => None,
         },
         K::EvexPermuteZero => match base {
@@ -367,6 +371,7 @@ impl<'a> Lower<'a> {
             && (!req.avx512bf16() || f.avx512bf16)
             && (!req.avx512cd() || f.avx512cd)
             && (!req.gfni() || f.gfni)
+            && (!req.avx512vbmi2() || f.avx512vbmi2)
     }
 
     /// `a ^ b ^ c`: an `xor` of `bits`-bit vectors one of whose operands is
@@ -889,6 +894,7 @@ mod tests {
             avx512bf16: req.avx512bf16(),
             avx512cd: req.avx512cd(),
             gfni: req.gfni(),
+            avx512vbmi2: req.avx512vbmi2(),
             ..Default::default()
         }
     }
@@ -991,6 +997,9 @@ mod tests {
             }
             if spec.req.gfni() {
                 missing.push(crate::X86Features { gfni: false, ..all });
+            }
+            if spec.req.avx512vbmi2() {
+                missing.push(crate::X86Features { avx512vbmi2: false, ..all });
             }
             for feat in missing {
                 let err = lower_with(&f, &decls, feat).map(|_| ()).expect_err(&sym);

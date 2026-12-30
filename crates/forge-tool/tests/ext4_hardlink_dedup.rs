@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
@@ -146,6 +147,14 @@ impl Sandbox {
             }
         }
         cmd.env_remove("CI");
+        // The assertions for writable Cargo outputs assume a 0022 umask.
+        // SAFETY: umask is async-signal-safe and only changes the child.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::umask(0o022);
+                Ok(())
+            });
+        }
     }
 
     fn forge(&self, cwd: &Path, args: &[&str], force_hardlink: bool) -> Output {

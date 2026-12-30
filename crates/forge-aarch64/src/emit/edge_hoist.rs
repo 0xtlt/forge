@@ -849,7 +849,7 @@ mod tests {
     fn a_register_live_into_a_landing_pad_of_the_other_side_stays() {
         // S calls (invoke): x19 is callee-saved, read by the landing pad 4.
         let call = MInst::CallInd { rn: xr(9), info: 1 };
-        let invoke = MInst::Invoke { normal: 5, pad: 4, catch: false, noreturn: false };
+        let invoke = MInst::Invoke { normal: 5, pad: 4, action: 0, noreturn: false };
         let blocks: [&[MInst]; 6] = [
             &[cmp(0, 1), br(3, 1)],
             &[call, invoke],
@@ -999,7 +999,7 @@ mod tests {
         // edge's edit x19 = x20; the landing pad 4 reads x19 (callee-saved:
         // the call leaves it alone).
         let call = MInst::CallInd { rn: xr(9), info: 1 };
-        let invoke = MInst::Invoke { normal: 5, pad: 4, catch: false, noreturn: false };
+        let invoke = MInst::Invoke { normal: 5, pad: 4, action: 0, noreturn: false };
         let blocks: [&[MInst]; 6] = [
             &[cmp(0, 1), br(3, 1)],
             &[call, invoke],

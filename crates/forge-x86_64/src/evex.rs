@@ -39,6 +39,8 @@ pub enum Feature {
     Cd,
     /// GFNI, with AVX512F for the EVEX form.
     Gfni,
+    /// AVX512VBMI2: compress and expand of bytes and words.
+    Vbmi2,
 }
 
 /// Register class of one operand.
@@ -241,6 +243,7 @@ impl EvexOp {
             Feature::Bf16 => features.avx512bf16,
             Feature::Cd => features.avx512cd,
             Feature::Gfni => features.gfni,
+            Feature::Vbmi2 => features.avx512vbmi2,
         };
         features.avx512f && own && (matches!(ll, VecLen::L512) || features.avx512vl) && self.has_len(ll)
     }
@@ -346,6 +349,8 @@ const RMI: Form = form(V, None, Opd::Vl, RmKind::Any, Dst::Reg, true);
 const STORE: Form = form(V, None, Opd::Vl, RmKind::Mem, Dst::Rm, false);
 /// `op dst/m, src`.
 const MR: Form = form(V, None, Opd::Vl, RmKind::Any, Dst::Rm, false);
+/// `op k, src1, src2/m` with an implicit equality predicate.
+const KVM: Form = form(K, Some(Opd::Vl), Opd::Vl, RmKind::Any, Dst::Reg, false);
 /// `op k, src1, src2/m, imm8`: a compare into an opmask register.
 const KVMI: Form = form(K, Some(Opd::Vl), Opd::Vl, RmKind::Any, Dst::Reg, true);
 /// `op k, src`: the sign bits of the lanes into an opmask register.
@@ -388,7 +393,7 @@ const ANY: u8 = L128 | L256 | L512;
 /// 256 and 512 bits: the forms that move whole 128-bit lanes.
 const WIDE: u8 = L256 | L512;
 
-use Feature::{Bf16, Bw, Cd, Dq, F, Gfni, Ifma, Vbmi, Vpclmulqdq, Vpopcntdq};
+use Feature::{Bf16, Bw, Cd, Dq, F, Gfni, Ifma, Vbmi, Vbmi2, Vpclmulqdq, Vpopcntdq};
 use Masking::{Merge as MK, None as M0, Zero as MZ};
 use Tuple::{EighthMem, Full, FullMem, Half, HalfMem, Mem128, QuarterMem, Scalar, Tuple2, Tuple4, Tuple8};
 use VexMap::{Of, Of3a, Of38};
@@ -585,6 +590,12 @@ evex_ops! {
     VCVTDQ2PD = "vcvtdq2pd", Of, PF3, W0, 0xE6, rm_from(Opd::Half, RmKind::Any), Half, F, ANY, MZ, BC;
     VCVTUDQ2PD = "vcvtudq2pd", Of, PF3, W0, 0x7A, rm_from(Opd::Half, RmKind::Any), Half, F, ANY, MZ, BC;
 
+    // ---- equality compares into an opmask register
+    VPCMPEQB = "vpcmpeqb", Of, P66, W0, 0x74, KVM, FullMem, Bw, ANY, MK, NB;
+    VPCMPEQW = "vpcmpeqw", Of, P66, W0, 0x75, KVM, FullMem, Bw, ANY, MK, NB;
+    VPCMPEQD = "vpcmpeqd", Of, P66, W0, 0x76, KVM, Full, F, ANY, MK, BC;
+    VPCMPEQQ = "vpcmpeqq", Of38, P66, W1, 0x29, KVM, Full, F, ANY, MK, BC;
+
     // ---- compares into an opmask register; the immediate is the predicate
     VPCMPB = "vpcmpb", Of3a, P66, W0, 0x3F, KVMI, FullMem, Bw, ANY, MK, NB;
     VPCMPUB = "vpcmpub", Of3a, P66, W0, 0x3E, KVMI, FullMem, Bw, ANY, MK, NB;
@@ -693,6 +704,10 @@ evex_ops! {
     VPEXPANDQ = "vpexpandq", Of38, P66, W1, 0x89, RM, Scalar(8), F, ANY, MZ, NB;
     VEXPANDPS = "vexpandps", Of38, P66, W0, 0x88, RM, Scalar(4), F, ANY, MZ, NB;
     VEXPANDPD = "vexpandpd", Of38, P66, W1, 0x88, RM, Scalar(8), F, ANY, MZ, NB;
+    VPCOMPRESSB = "vpcompressb", Of38, P66, W0, 0x63, MR, Scalar(1), Vbmi2, ANY, MZ, NB;
+    VPCOMPRESSW = "vpcompressw", Of38, P66, W1, 0x63, MR, Scalar(2), Vbmi2, ANY, MZ, NB;
+    VPEXPANDB = "vpexpandb", Of38, P66, W0, 0x62, RM, Scalar(1), Vbmi2, ANY, MZ, NB;
+    VPEXPANDW = "vpexpandw", Of38, P66, W1, 0x62, RM, Scalar(2), Vbmi2, ANY, MZ, NB;
 
     // ---- narrowing moves: truncating, signed saturating, unsigned saturating
     VPMOVQB = "vpmovqb", Of38, PF3, W0, 0x32, mr_to(Opd::Xmm), EighthMem, F, ANY, MZ, NB;
@@ -799,6 +814,11 @@ mod tests {
         assert_eq!(bytes(&VPERMI2B, rr(L256, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x28, 0x75, 0xC2]);
         assert_eq!(bytes(&VPERMT2B, rr(L256, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x28, 0x7D, 0xC2]);
         assert_eq!(bytes(&VPMULTISHIFTQB, rr(L512, 0, 1, 2)), [0x62, 0xF2, 0xF5, 0x48, 0x83, 0xC2]);
+        // `vpcompressb zmm2 {k1}, zmm0`: the destination is the `rm` operand.
+        assert_eq!(bytes(&VPCOMPRESSB, EvexArgs { mask: Mask::merge(1), ..rr(L512, 0, 0, 2) }), [0x62, 0xF2, 0x7D, 0x49, 0x63, 0xC2]);
+        assert_eq!(bytes(&VPCOMPRESSW, EvexArgs { mask: Mask::zero(1), ..rr(L256, 0, 0, 2) }), [0x62, 0xF2, 0xFD, 0xA9, 0x63, 0xC2]);
+        assert_eq!(bytes(&VPEXPANDB, EvexArgs { mask: Mask::zero(1), ..rr(L512, 0, 0, 2) }), [0x62, 0xF2, 0x7D, 0xC9, 0x62, 0xC2]);
+        assert_eq!(bytes(&VPEXPANDW, EvexArgs { mask: Mask::merge(1), ..rr(VecLen::L128, 0, 0, 2) }), [0x62, 0xF2, 0xFD, 0x09, 0x62, 0xC2]);
         assert_eq!(
             bytes(&VPMULTISHIFTQB, EvexArgs { rm: RegMem::Mem(Mem::base(0, 0)), bcst: true, ..rr(L512, 0, 1, 0) }),
             [0x62, 0xF2, 0xF5, 0x58, 0x83, 0x00]
@@ -952,6 +972,9 @@ mod tests {
         assert!(!VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512bw"])), "byte permutes need avx512vbmi");
         assert!(VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512vbmi"])));
         assert!(!VPMULTISHIFTQB.enabled(VecLen::L128, &X86Features::from_names(["avx512vbmi"])));
+        assert!(!VPCOMPRESSB.enabled(VecLen::L512, &X86Features::from_names(["avx512vbmi"])), "byte compress needs avx512vbmi2");
+        assert!(VPCOMPRESSB.enabled(VecLen::L512, &X86Features::from_names(["avx512vbmi2"])));
+        assert!(!VPEXPANDW.enabled(VecLen::L256, &X86Features::from_names(["avx512vbmi2"])));
         assert!(!VPOPCNTD.enabled(VecLen::L512, &f), "packed popcount needs avx512vpopcntdq");
         let popcntdq = X86Features::from_names(["avx512vpopcntdq"]);
         assert!(VPOPCNTQ.enabled(VecLen::L512, &popcntdq));
@@ -974,7 +997,7 @@ mod tests {
             assert!(!op.enabled(VecLen::L256, &X86Features::from_names(["gfni", "avx2"])), "{}", op.name);
         }
         let all = X86Features::from_names([
-            "avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi", "avx512vpopcntdq", "avx512bf16", "avx512cd", "gfni",
+            "avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi", "avx512vpopcntdq", "avx512bf16", "avx512cd", "gfni", "avx512vbmi2",
         ]);
         for op in ALL {
             for ll in VecLen::ALL {

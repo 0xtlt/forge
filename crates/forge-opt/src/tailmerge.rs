@@ -134,7 +134,7 @@ enum Dest {
 /// How an `invoke` ends its block.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 struct InvokeEnd {
-    catch: bool,
+    action: u32,
     normal: Dest,
     unwind: Dest,
 }
@@ -176,13 +176,17 @@ fn trap_only(f: &Function, b: Block) -> Option<TrapCode> {
 fn pad_jump(f: &Function, pad: Block) -> Option<(Value, BlockCall)> {
     let &[lp, j] = f.block_insts(pad) else { return None };
     let (InstData::LandingPad, InstData::Jump { dest }) = (*f.inst(lp), *f.inst(j)) else { return None };
+    // (A selector is a value the pad passes on: such pads stay apart.)
+    if f.num_results(lp) != 1 {
+        return None;
+    }
     let e = f.first_result(lp);
     (f.block_params(pad).is_empty() && dest.block != pad && dest.args.len <= 64 && f.resolve(e) == e).then_some((e, dest))
 }
 
 /// How the `invoke` `t` ends its block (`None`: `t` is not one).
 fn invoke_end(f: &Function, t: Inst) -> Option<InvokeEnd> {
-    let InstData::Invoke { normal, unwind, catch } = *f.inst(t) else { return None };
+    let InstData::Invoke { normal, unwind, action } = *f.inst(t) else { return None };
     let normal = match trap_only(f, normal.block) {
         Some(code) if normal.args.is_empty() => Dest::Trap(code),
         _ => Dest::Block(normal.block),
@@ -195,7 +199,7 @@ fn invoke_end(f: &Function, t: Inst) -> Option<InvokeEnd> {
         }
         None => Dest::Block(unwind.block),
     };
-    Some(InvokeEnd { catch, normal, unwind })
+    Some(InvokeEnd { action, normal, unwind })
 }
 
 /// The operands of `i` as tails compare them: those of an `invoke` whose
@@ -593,6 +597,7 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
                     | InstData::Trap { .. }
                     | InstData::LandingPad
                     | InstData::VariadicStart
+                    | InstData::ReturnAddress
                     | InstData::Fence { .. } => {}
                     InstData::Unary { arg, .. }
                     | InstData::Load { addr: arg, .. }
@@ -924,6 +929,7 @@ fn merge_const_blocks(f: &mut Function) -> bool {
                     | InstData::Trap { .. }
                     | InstData::LandingPad
                     | InstData::VariadicStart
+                    | InstData::ReturnAddress
                     | InstData::Fence { .. } => {}
                     InstData::Unary { arg, .. }
                     | InstData::Load { addr: arg, .. }
@@ -1353,6 +1359,7 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
     let mut dom_ana: Option<std::rc::Rc<crate::util::Analyses>> = None;
     let mut blocks_of = None;
     let mut changed = false;
+    let mut diamonds = None;
     for j in joins_in_layout {
         let preds = cfg_ana.cfg.preds(j);
         let jumps = |f: &Function, p: Block| p != j && matches!(f.terminator(p).map(|t| *f.inst(t)), Some(InstData::Jump { dest }) if dest.block == j);
@@ -1377,7 +1384,22 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
 
         // Step A: sink stores made by EVERY predecessor directly into `j`.
         if all_plain_jumps {
-            let tails: Vec<_> = preds.iter().map(|&p| tail_stores(f, p)).collect();
+            let mut tails: Vec<_> = preds.iter().map(|&p| tail_stores(f, p)).collect();
+            // Stores to the same fields can carry different path-local
+            // alignment and dereferenceability proofs. A common write may
+            // rely only on facts from both paths. Keep the original flags
+            // in the instructions until the legality checks succeed.
+            if let [a, b] = &mut tails[..] {
+                for ((_, x, _), (_, y, _)) in a.iter_mut().zip(b.iter_mut()) {
+                    let facts = MemFlags::ALIGNED.0 | MemFlags::ALIGN16.0 | MemFlags::NOTRAP.0;
+                    if x.base == y.base && x.offset == y.offset && x.ty == y.ty
+                        && (x.flags.0 ^ y.flags.0) & !facts == 0
+                    {
+                        x.flags.0 &= y.flags.0;
+                        y.flags = x.flags;
+                    }
+                }
+            }
             let tail_refs: Vec<&[(Inst, StoreKey, Value)]> = tails.iter().map(|t| t.as_slice()).collect();
             let keep: Vec<StoreKey> = tails[0]
                 .iter()
@@ -1386,7 +1408,29 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
                 .collect();
             if !keep.is_empty() {
                 let (keep, srcs, tuples) = plan_store_sink(f, &tail_refs, keep, &|v| above(f, v), &[], MAX_SINK_PARAMS);
-                if (preds.len() - 1) * keep.len() > tuples.len()
+                // Two adjacent field writes can pay for two new parameters
+                // when a short diamond can now select the tag and payload.
+                let pair_head = if let [a, b] = preds
+                    && let [head] = cfg_ana.cfg.preds(*a)
+                    && cfg_ana.cfg.preds(*b) == [*head]
+                    && keep.len() == 2
+                    && keep[0].base == keep[1].base
+                    && keep[0].ty == keep[1].ty
+                    && matches!(keep[0].ty, Type::I32 | Type::I64)
+                    && keep[0].offset.abs_diff(keep[1].offset) == keep[0].ty.bytes()
+                    && f.block_params(j).len() <= 1
+                    && preds.iter().all(|&b| {
+                        let insts = f.block_insts(b);
+                        insts.len() <= 9 && insts[..insts.len() - 1].iter().all(|&i| {
+                            matches!(f.inst(i), InstData::Store { .. }) || f.inst(i).is_pure()
+                        })
+                    })
+                {
+                    Some(*head)
+                } else {
+                    None
+                };
+                if (pair_head.is_some() || (preds.len() - 1) * keep.len() > tuples.len())
                     && f.block_params(j).len().saturating_add(tuples.len()) <= u16::MAX as usize
                 {
                     let preds_vec: SmallVec<[Block; 8]> = preds.iter().copied().collect();
@@ -1412,6 +1456,9 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
                         args.extend(tuples.iter().map(|tu| tu[m]));
                         let dest = f.block_call(j, &args);
                         *f.inst_mut(t) = InstData::Jump { dest };
+                    }
+                    if let Some(head) = pair_head {
+                        diamonds.get_or_insert_with(|| BitSet::new(f.blocks.len())).insert(head.index());
                     }
                     changed = true;
                 }
@@ -1563,7 +1610,51 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
             changed = true;
         }
     }
+    if let Some(heads) = diamonds {
+        crate::util::pipe_fast_mark_cfg_dirty();
+        if crate::ifconv::run_in(f, &heads) {
+            crate::cfg_simplify::simplify(f);
+        }
+    }
     changed
+}
+
+/// Merging two complete arms after if-conversion can leave a branch
+/// choosing only the input to the shared tail. Both operands are
+/// already available here. Keep the memory operations in the tail.
+fn select_input(
+    f: &mut Function,
+    block: Block,
+    term: Inst,
+    cond: Value,
+    yes: BlockCall,
+    no: BlockCall,
+) {
+    let a = f.list(yes.args);
+    let b = f.list(no.args);
+    if a.len() > MAX_PARAMS {
+        return;
+    }
+    let mut differences = a
+        .iter()
+        .zip(b)
+        .enumerate()
+        .filter(|&(_, (&x, &y))| f.resolve(x) != f.resolve(y));
+    let Some((idx, (&x, &y))) = differences.next() else {
+        f.insts[term.index()] = InstData::Jump { dest: yes };
+        return;
+    };
+    let ty = f.value_type(x);
+    if differences.next().is_some() || !matches!(ty, Type::I32 | Type::I64) {
+        return;
+    }
+    let mut args = SmallVec::<[Value; MAX_PARAMS]>::from_slice(a);
+    let select = f.make_inst(InstData::Select { cond, args: [x, y] }, &[ty]);
+    args[idx] = f.first_result(select);
+    let dest = f.block_call(yes.block, &args);
+    let insts = &mut f.blocks[block.index()].insts;
+    insts.insert(insts.len() - 1, select);
+    f.insts[term.index()] = InstData::Jump { dest };
 }
 
 /// Bypass blocks left with a single jump. A parameterless block's
@@ -1640,6 +1731,12 @@ fn forward(f: &mut Function) -> bool {
             *bc = new[k];
             k += 1;
         });
+        if let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
+            && then_dest.block == else_dest.block
+            && dests[0].block != dests[1].block
+        {
+            select_input(f, b, t, cond, then_dest, else_dest);
+        }
     }
     if any {
         f.layout.retain(|b| !fwd.contains_key(b) || refs.get(b).copied().unwrap_or(0) > 0);
@@ -1872,6 +1969,7 @@ fn round(f: &mut Function, decls: &ModuleDecls, preserve_extracts: bool) -> bool
                 | InstData::Trap { .. }
                 | InstData::LandingPad
                 | InstData::VariadicStart
+                | InstData::ReturnAddress
                 | InstData::Fence { .. } => {}
                 InstData::Unary { arg, .. }
                 | InstData::Load { addr: arg, .. }
@@ -2572,7 +2670,7 @@ block9(a9: i64):
         assert!(!forge_ir::unwind::needs_unwind_split(orig.body(id).unwrap()));
         assert!(!forge_ir::unwind::needs_unwind_split(f), "{opt}");
         assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Switch { .. })).count(), 1, "{opt}");
-        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Invoke { catch: true, .. })).count(), 2, "{opt}");
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Invoke { action: forge_ir::ACTION_CATCH_ALL, .. })).count(), 2, "{opt}");
         for tag in [0, 1] {
             for mode in [0, 5, 8] {
                 for x in [2, 3] {

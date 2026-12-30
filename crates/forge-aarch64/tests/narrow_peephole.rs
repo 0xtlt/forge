@@ -773,3 +773,26 @@ block0(v0: i64, v1: i64):
         ],
     );
 }
+
+#[test]
+fn swapped_bytes_of_a_zero_extended_halfword_are_not_extended_again() {
+    let ir = |mask: u64| format!(
+        "func @f(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  m = iconst.i64 {mask}
+  a0 = band v0, m
+  a = trunc.i16 a0
+  b = bswap.i16 a
+  r = uext.i64 b
+  return r
+}}"
+    );
+    // The bits above the halfword are clear before `rev16` and after it.
+    let w = compile(&ir(0xffff));
+    assert_eq!(count(&w, is_uxth), 0, "{w:08x?}");
+    run(&w, [([0x1234, 0, 0, 0], 0x3412), ([0xabcd_ef01, 0, 0, 0], 0x01ef)]);
+    // Here they are not.
+    let w = compile(&ir(0xff_ffff));
+    assert_eq!(count(&w, is_uxth), 1, "{w:08x?}");
+    run(&w, [([0x1234, 0, 0, 0], 0x3412), ([0xabcd_ef01, 0, 0, 0], 0x01ef)]);
+}

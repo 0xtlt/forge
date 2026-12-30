@@ -462,10 +462,30 @@ pub(crate) fn emit<'a>(
     line.extend_from_slice(&[0; 4]); // header_length
     line.extend_from_slice(&[1, 1, 1, LINE_BASE as u8, LINE_RANGE as u8, OPCODE_BASE as u8]);
     line.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
-    line.push(0); // no include directories: names are relative to comp_dir
+    // A name is relative to comp_dir (directory 0). An absolute one has its
+    // directory in the table: zig's stack traces put comp_dir before any name
+    // of directory 0.
+    let mut dirs: FxHashMap<&str, u64> = FxHashMap::default();
+    let mut files = Vec::with_capacity(dbg.files.len());
     for f in &dbg.files {
-        cstr(&mut line, f);
-        line.extend_from_slice(&[0, 0, 0]);
+        let absolute = f.rsplit_once('/').filter(|(dir, name)| dir.starts_with('/') && !name.is_empty());
+        files.push(match absolute {
+            Some((dir, name)) => {
+                let next = dirs.len() as u64 + 1;
+                let dir = *dirs.entry(dir).or_insert_with(|| {
+                    cstr(&mut line, dir);
+                    next
+                });
+                (name, dir)
+            }
+            None => (f.as_str(), 0),
+        });
+    }
+    line.push(0);
+    for (name, dir) in files {
+        cstr(&mut line, name);
+        uleb(&mut line, dir);
+        line.extend_from_slice(&[0, 0]); // no time, no length
     }
     line.push(0);
     let header_len = (line.len() - 10) as u32;

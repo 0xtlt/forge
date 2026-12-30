@@ -23,12 +23,26 @@ impl<'a> Lower<'a> {
         let f = self.f;
         match *f.inst(inst) {
             InstData::LandingPad => {
-                // The unwinder enters the block with the exception pointer in rax.
-                let r = f.first_result(inst);
-                if self.c.uses[r.index()] > 0 {
-                    let rd = self.vreg(r);
-                    self.emit(MInst::Mov { rd, rm: rr(RAX) });
+                // The unwinder enters the block with the exception pointer
+                // in rax and the selector in rdx (live in until read here:
+                // the allocator gives a register read before any write a
+                // fixed range from the block's start).
+                for (k, r) in f.inst_results(inst).enumerate() {
+                    if self.c.uses[r.index()] > 0 {
+                        let rd = self.vreg(r);
+                        if k == 0 {
+                            self.emit(MInst::Mov { rd, rm: rr(RAX) });
+                        } else {
+                            // The personality routine writes rdx whole (a
+                            // filter's selector sign-extended): `mov r32,
+                            // edx` keeps the i32 with a clear upper half.
+                            self.emit(MInst::Ext { signed: false, from: Sz::L, to: Sz::L, rd, rn: rr(RDX) });
+                        }
+                    }
                 }
+            }
+            InstData::EhTypeId { .. } => {
+                return Err(CodegenError::Invalid("eh_typeid reached lowering (see forge_codegen::eh::prepare)".into()));
             }
             InstData::Iconst { ty, imm } => {
                 let rd = self.vreg(f.first_result(inst));
@@ -161,6 +175,16 @@ impl<'a> Lower<'a> {
                 let rd = self.vreg(f.first_result(inst));
                 self.emit(MInst::StackAddr { rd, slot, off: crate::abi::VA_LIST_OFFSET });
             }
+            // `[rbp + 8]`: the return address is the word below the incoming
+            // stack arguments, above the saved rbp of the frame record.
+            InstData::ReturnAddress => {
+                if self.c.funclet {
+                    return Err(CodegenError::Unsupported("the return address in a funclet".into()));
+                }
+                let rd = self.vreg(f.first_result(inst));
+                self.c.reads_return_address = true;
+                self.emit(MInst::Load { op: LoadOp::Q64, rd, mem: AMode::InArg { off: -8 } });
+            }
             InstData::StackAddr { slot, offset } => {
                 let rd = self.vreg(f.first_result(inst));
                 self.stack_addr(rd, slot, offset);
@@ -224,7 +248,14 @@ impl<'a> Lower<'a> {
             InstData::CallIndirect { sig, callee, args } => {
                 let sig = &f.sigs[sig.index()];
                 let args: SmallVec<[Value; 8]> = f.list(args).iter().copied().collect();
-                self.lower_call(inst, sig, Err(callee), &args)?;
+                let target = match forge_codegen::legalize::called_symbol(f, self.decls, callee) {
+                    Some(id) => {
+                        self.consume(callee);
+                        Ok(RelocTarget::Func(id))
+                    }
+                    None => Err(callee),
+                };
+                self.lower_call(inst, sig, target, &args)?;
             }
             InstData::MemOp { kind, args } => self.lower_memop(inst, kind, args)?,
             InstData::AtomicLoad { ty, addr, .. } => {
@@ -309,7 +340,7 @@ impl<'a> Lower<'a> {
             InstData::Fence { order, singlethread } => {
                 if !singlethread && order == AtomicOrdering::SeqCst {
                     self.emit(MInst::SeqCstFence);
-                } else if singlethread || order != AtomicOrdering::Relaxed {
+                } else {
                     self.emit(MInst::CompilerBarrier);
                 }
             }
@@ -583,7 +614,10 @@ impl<'a> Lower<'a> {
     /// relaxes the load to a `lea` when the symbol binds locally).
     fn through_got(&self, l: Linkage) -> bool {
         if self.c.win64 { return false; }
-        matches!(l, Linkage::Import | Linkage::Weak) || (!self.darwin && matches!(l, Linkage::Export | Linkage::WeakImport))
+        match self.darwin {
+            true => matches!(l, Linkage::Import | Linkage::WeakImport) || (l.is_weak() && !l.is_hidden()),
+            false => !l.binds_locally(),
+        }
     }
 
     /// Whether an imported ELF symbol name belongs to a statically linked Rust
@@ -598,8 +632,7 @@ impl<'a> Lower<'a> {
     /// linkers resolve it directly when non-preemptible and through a PLT stub
     /// if the symbol happens to be dynamically linked.
     fn is_rust_local_symbol(name: &str) -> bool {
-        name.starts_with("_R")
-            || name.starts_with("_ZN")
+        forge_ir::is_rust_mangled(name)
             || name.starts_with("__rust_")
             || name.starts_with("__rdl_")
             || name.starts_with("__rg_")
@@ -610,25 +643,27 @@ impl<'a> Lower<'a> {
     }
 
     /// Is a direct call of `t` made through its GOT entry (see
-    /// [`CallInfo::got`])? On ELF, only for hot calls to external C/FFI
-    /// imports and libc memory routines that are likely resolved through a
-    /// dynamic shared library.
+    /// [`CallInfo::got`])? A lazy PLT saves a lookup for a cold path.
+    /// With eager binding it cannot do so, and mixing GOT and PLT calls
+    /// can give the same symbol two dynamic relocations and a PLT stub.
     fn call_via_got(&self, t: RelocTarget) -> bool {
         if self.c.win64 || self.darwin || self.c.opt_size {
             return false;
         }
-        if self.f.blocks.get(self.cur_block as usize).is_some_and(|b| b.cold) {
-            return false;
-        }
-        if self.decls.func_by_name(&self.f.name).is_some_and(|id| self.decls.func(id).cold) {
+        if !self.c.eager_binding
+            && (self.f.blocks.get(self.cur_block as usize).is_some_and(|b| b.cold)
+                || self.decls.func_by_name(&self.f.name).is_some_and(|id| self.decls.func(id).cold))
+        {
             return false;
         }
         match t {
             RelocTarget::Func(id) => {
                 let d = self.decls.func(id);
+                // Fast calls stay inside the program even across object
+                // boundaries. A GOT call would relax to a padded rel32.
                 d.linkage == Linkage::Import
-                    && !d.cold
-                    && !d.noreturn
+                    && d.sig.call_conv != forge_ir::CallConv::Fast
+                    && (self.c.eager_binding || !d.cold && !d.noreturn)
                     && !d.drop_glue
                     && !d.name.starts_with(crate::X86_INTRINSIC_PREFIX)
                     && !Self::is_rust_local_symbol(&d.name)
@@ -1381,6 +1416,15 @@ impl<'a> Lower<'a> {
         if let Some(mem) = self.scaled_add(d, x, y, disp) {
             return mem;
         }
+        // A byte index has scale one. Fold its constant adjustment like
+        // a wider element's, keeping the complete displacement in range.
+        for (base, index) in [(x, y), (y, x)] {
+            if let Some((v, off)) = self.scaled_bias(index, d, 0, disp) {
+                self.consume(index);
+                self.c.uses[v.index()] += 1;
+                return self.indexed_amode(base, v, 0, off);
+            }
+        }
         self.indexed_amode(x, y, 0, disp)
     }
 
@@ -1606,6 +1650,18 @@ impl<'a> Lower<'a> {
         // Normalize to the predicate true on this edge, with arg on the
         // left. In particular, falling through `x < 128` proves x != 0.
         let cc = if else_dest.block == b { cc.inverse() } else { cc };
+        // A strict comparison proves the two words differ. Their xor and
+        // their wrapping difference are therefore nonzero in either order.
+        // Match SSA values, not registers: a truncation can lose the bit
+        // that made the words different.
+        if matches!(cc, IntCC::Ne | IntCC::Ult | IntCC::Ugt | IntCC::Slt | IntCC::Sgt)
+            && let Some(&InstData::Binary { op: BinaryOp::Bxor | BinaryOp::Isub, args: [a, b] }) = f.value_inst_data(arg)
+        {
+            let pair = [f.resolve(a), f.resolve(b)];
+            if pair == [f.resolve(x), f.resolve(y)] || pair == [f.resolve(y), f.resolve(x)] {
+                return true;
+            }
+        }
         let (cc, bound) = if f.resolve(x) == arg {
             (cc, y)
         } else if f.resolve(y) == arg {
@@ -1630,6 +1686,11 @@ impl<'a> Lower<'a> {
         // nonzero scalar input has the same value in both cases. Do not
         // change raw CtzNonZero in the emitter: power-of-two switch
         // dispatch explicitly consumes BSF's zero-input ZF semantics.
+        // Go checks instruction encodings against GOAMD64. Below v3
+        // only plain BSF is admissible, even for a known nonzero input.
+        if self.c.go && nonzero && !self.c.features.bmi1 {
+            return BitOp::CtzNonZero;
+        }
         if self.c.features.bmi1 || nonzero { BitOp::Tzcnt } else { BitOp::Ctz }
     }
 
@@ -2168,6 +2229,10 @@ impl<'a> Lower<'a> {
                 }
                 let rn = self.reg(a);
                 let rm = self.reg(b);
+                // A dword ALU operation computes the same low bits, even on
+                // wraparound, and leaves a zero-extended register. Only do
+                // this for register operands and with no live flag result.
+                let sz = if self.c.low_dword.contains(f.first_result(inst).index()) { Sz::L } else { sz };
                 self.emit(MInst::Alu { op: aop, sz, flags: false, rd, rn, rm });
             }
             BinaryOp::Imul => {
@@ -2637,7 +2702,14 @@ impl<'a> Lower<'a> {
                 let count = self.reg(n);
                 self.emit(MInst::Mov { rd: rr(RCX), rm: count });
             }
-            self.emit(MInst::DoubleShift { left: op == BinaryOp::Ishl, sz: op_sz(self.ty(a)), rd, rn, rm, amt });
+            let (left, sz) = (op == BinaryOp::Ishl, op_sz(self.ty(a)));
+            // A rotation the optimizer left as two shifts (`bit_rotate`): `rol`
+            // is one micro-operation where `shld` is several on AMD cores.
+            if let Some(amt) = amt && f.resolve(x) == f.resolve(y) {
+                self.emit(MInst::ShiftImm { op: if left { ShOp::Rol } else { ShOp::Ror }, sz, rd, rn, amt });
+            } else {
+                self.emit(MInst::DoubleShift { left, sz, rd, rn, rm, amt });
+            }
             return true;
         }
         false
@@ -2744,26 +2816,6 @@ impl<'a> Lower<'a> {
                         self.emit(MInst::Bit { op: BitOp::Blsi, sz, rd, rn });
                         return true;
                     }
-                    InstData::Binary { op: BinaryOp::Isub, args: [arg, k] }
-                        if f.resolve(arg) == f.resolve(x) && self.iconst(k) == Some(1) =>
-                    {
-                        self.fuse(d);
-                        self.consume(k);
-                        self.consume(x);
-                        let rn = self.reg(x);
-                        self.emit(MInst::Bit { op: BitOp::Blsr, sz, rd, rn });
-                        return true;
-                    }
-                    InstData::Binary { op: BinaryOp::Iadd, args: [arg, k] }
-                        if f.resolve(arg) == f.resolve(x) && self.iconst(k) == Some(self.ty(x).mask()) =>
-                    {
-                        self.fuse(d);
-                        self.consume(k);
-                        self.consume(x);
-                        let rn = self.reg(x);
-                        self.emit(MInst::Bit { op: BitOp::Blsr, sz, rd, rn });
-                        return true;
-                    }
                     InstData::Unary { op: UnaryOp::Bnot, arg, .. } if self.iconst(x).is_none() => {
                         self.fuse(d);
                         let rn = self.reg(arg);
@@ -2774,10 +2826,32 @@ impl<'a> Lower<'a> {
                     _ => {}
                 }
             }
+            // Both BLSR and BZHI use a decrement. Only the addition of
+            // the all-ones value can also have the constant on the left.
+            let (base, k) = match data {
+                InstData::Binary { op: BinaryOp::Isub, args: [v, k] } if self.iconst(k) == Some(1) => (v, k),
+                InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } => {
+                    let ones = Some(self.ty(y).mask());
+                    if self.iconst(b) == ones {
+                        (a, b)
+                    } else if self.iconst(a) == ones {
+                        (b, a)
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            if self.c.features.bmi1 && f.resolve(base) == f.resolve(x) {
+                self.fuse(d);
+                self.consume(k);
+                self.consume(x);
+                let rn = self.reg(x);
+                self.emit(MInst::Bit { op: BitOp::Blsr, sz, rd, rn });
+                return true;
+            }
             if self.c.features.bmi2
-                && let InstData::Binary { op: op @ (BinaryOp::Isub | BinaryOp::Iadd), args: [shift, k] } = data
-                && self.iconst(k) == Some(if op == BinaryOp::Isub { 1 } else { self.ty(y).mask() })
-                && let Some(ds) = self.fusable(shift, d)
+                && let Some(ds) = self.fusable(base, d)
                 && let InstData::Binary { op: BinaryOp::Ishl, args: [one, count] } = *f.inst(ds)
                 && self.iconst(one) == Some(1)
                 && self.iconst(count).is_none()
@@ -3146,6 +3220,61 @@ impl<'a> Lower<'a> {
         Some(())
     }
 
+    /// `x >= c ? x - c : x` (unsigned): the step of an index around the end
+    /// of a ring of any capacity. The subtraction borrows exactly where
+    /// `x < c`, so the select reads the flags it leaves and nothing compares
+    /// `x` with `c` again (`sub; cmovb`). `x` itself outlives the `sub`.
+    ///
+    /// Both the comparison and the difference have this one use: they move
+    /// to where the select is emitted, also when that is a later jump.
+    fn select_on_borrow(&mut self, inst: Inst, cond: Value, a: Value, b: Value, rd: Reg) -> Option<()> {
+        let f = self.f;
+        let ty = self.ty(a);
+        if !matches!(ty, Type::I32 | Type::I64) {
+            return None;
+        }
+        // `d` as `x - c`. A `nonnull` of the difference is another value.
+        let less = |d: Value, x: Value| {
+            let sub = self.fusable(d, inst).filter(|&i| f.value_inst(d) == Some(i))?;
+            match *f.inst(sub) {
+                InstData::Binary { op: BinaryOp::Isub, args: [p, c] } if f.resolve(p) == f.resolve(x) => Some((sub, c)),
+                _ => None,
+            }
+        };
+        let (sub, x, c, on_true) = match less(a, b) {
+            Some((sub, c)) => (sub, b, c, true),
+            None => less(b, a).map(|(sub, c)| (sub, a, c, false))?,
+        };
+        let test = self.fusable(cond, inst)?;
+        let InstData::Icmp { cc, args: [p, q] } = *f.inst(test) else { return None };
+        // `p >= q` where the difference is taken. With equal operands the
+        // two arms differ, so the strict orders are other selects.
+        let (p, q) = match if on_true { cc } else { cc.inverse() } {
+            IntCC::Uge => (p, q),
+            IntCC::Ule => (q, p),
+            _ => return None,
+        };
+        if f.resolve(p) != f.resolve(x) || f.resolve(q) != f.resolve(c) || self.iconst(x).is_some() {
+            return None;
+        }
+        self.fuse(test);
+        self.fuse(sub);
+        self.consume(x);
+        self.consume(c);
+        let rn = self.reg(x);
+        let left = self.new_int();
+        let sz = op_sz(ty);
+        if let Some(imm) = self.imm(c) {
+            self.consume(c);
+            self.emit(MInst::AluImm { op: AluOp::Sub, sz, flags: true, rd: left, rn, imm });
+        } else {
+            let rm = self.reg(c);
+            self.emit(MInst::Alu { op: AluOp::Sub, sz, flags: true, rd: left, rn, rm });
+        }
+        self.emit(MInst::Cmov { sz, cc: Cc::B, rd, rn, rm: left });
+        Some(())
+    }
+
     fn lower_select(&mut self, inst: Inst, cond: Value, a: Value, b: Value) -> R<()> {
         let f = self.f;
         let ty = self.ty(a);
@@ -3182,6 +3311,9 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if ty == Type::I8 && self.lexicographic_cmp(inst, cond, a, b, rd).is_some() {
+            return Ok(());
+        }
+        if self.select_on_borrow(inst, cond, a, b, rd).is_some() {
             return Ok(());
         }
         match (self.iconst(a), self.iconst(b)) {
@@ -3316,7 +3448,10 @@ impl<'a> Lower<'a> {
         let abi = crate::abi::classify_prefix(sig, nparams, &extra, self.c.win64)?;
         let win64 = crate::abi::uses_win64(sig, self.c.win64);
         let tail = self.c.tail_call == Some(inst);
-        self.c.has_calls |= !tail;
+        // A call between two Go functions needs no more than the frame that is
+        // there already.
+        let go = self.c.go && sig.call_conv == forge_ir::CallConv::Go;
+        self.c.has_calls |= !tail && !go;
         if !tail {
             self.c.outgoing_size = self.c.outgoing_size.max(abi.stack_size);
             self.c.outgoing_align = self.c.outgoing_align.max(abi.stack_align);
@@ -3451,6 +3586,15 @@ impl<'a> Lower<'a> {
         let mut uses = PRegSet::EMPTY;
         for &(loc, a, k) in &locs {
             let ArgLoc::Reg(p) = loc else { continue };
+            let own = k < nparams && matches!(sig.params[k].purpose, ArgPurpose::SwiftSelf | ArgPurpose::SwiftError);
+            if own {
+                // (A tail call has the function's own `swiftself`, which the
+                // epilogue puts back: `tail_call_candidate`.)
+                if tail && p == SWIFT_SELF {
+                    continue;
+                }
+                self.c.swift_regs.insert(p);
+            }
             let ty = self.ty(a);
             let r = arg_reg(self, a, k);
             if win64 && sig.variadic_from.is_some() && ty.is_float() {
@@ -3502,17 +3646,27 @@ impl<'a> Lower<'a> {
         }
         let vararg_xmm = sig.variadic_from.filter(|_| !win64).map(|_| abi.num_xmm);
         let nounwind = matches!(target, Ok(RelocTarget::Func(id)) if self.decls.func(id).nounwind);
+        // Nothing may come between it and the call before, which left the
+        // upper halves clean.
+        let takes_object =
+            matches!(target, Ok(RelocTarget::Func(id)) if forge_codegen::objc::takes_returned_object(&self.decls.func(id).name));
+        self.c.takes_returned_object |= takes_object;
         // On ELF/Mach-O, an unwinding `invoke` passes through the SysV unwinder
         // (libgcc / libunwind), which clobbers SysV-volatile registers (`rsi`,
         // `rdi`, `xmm6..15`) even when the invoked callee itself uses Win64.
         let unwinder_is_sysv = !self.c.win64 && self.c.invoke_call == Some(inst);
+        let clobbers = match target {
+            Ok(RelocTarget::Func(id)) if go && self.decls.func(id).name.starts_with(forge_ir::GO_LIGHT_PREFIX) => crate::regs::go_light_clobbers(),
+            _ if go => crate::regs::go_clobbers(),
+            _ => call_clobbers(win64 && !unwinder_is_sysv),
+        };
         let info = self.add_info(CallInfo {
             uses,
             defs,
-            clobbers: call_clobbers(win64 && !unwinder_is_sysv),
+            clobbers,
             vararg_xmm,
             nounwind,
-            keeps_ymm,
+            keeps_ymm: keeps_ymm || takes_object,
             got,
         });
         match (target, callee) {
@@ -3554,6 +3708,16 @@ impl<'a> Lower<'a> {
         use crate::X86IntrinsicKind as K;
         match spec.kind {
             K::RawCall => return Ok(false),
+            K::FrameAddress => {
+                if self.c.funclet || !args.is_empty() || !sig.params.is_empty() || sig.returns.len() != 1 || sig.returns[0].ty != Type::I64 {
+                    return unsupported("frame address outside a regular function or with invalid signature");
+                }
+                // Use the same frame and addressing rule as ReturnAddress, one
+                // word below it. InArg accounts for any frame pointer bias.
+                self.c.reads_return_address = true;
+                let rd = self.vreg(self.f.first_result(inst));
+                self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::InArg { off: -16 } });
+            }
             K::AvxVnni => {
                 if !self.c.features.avxvnni {
                     return unsupported(format!("AVX-VNNI intrinsic `{}` requires the `avxvnni` target feature", spec.name));
@@ -4088,8 +4252,8 @@ impl<'a> Lower<'a> {
                 if instruction_cache {
                     self.consume(args[0]);
                 } else {
-                    let base = self.reg(args[0]);
-                    self.emit(MInst::Prefetch { hint: [0, 3, 2, 1][locality], mem: AMode::Base { base, disp: 0 } });
+                    let mem = self.amode(args[0], 0, inst);
+                    self.emit(MInst::Prefetch { hint: [0, 3, 2, 1][locality], mem });
                 }
             }
             K::SseBinaryImm => {
@@ -4401,6 +4565,34 @@ impl<'a> Lower<'a> {
                     b'a' => self.emit(MInst::Setcc { cc: Cc::A, rd }),
                     _ => return unsupported(format!("SSE4.2 pcmpstr intrinsic {}", spec.name)),
                 }
+            }
+            K::CompareMove => {
+                let (compared, moved) = match spec.name {
+                    "cmpcmov_32_32" => (Type::I32, Type::I32),
+                    "cmpcmov_32_64" => (Type::I32, Type::I64),
+                    "cmpcmov_64_32" => (Type::I64, Type::I32),
+                    "cmpcmov_64_64" => (Type::I64, Type::I64),
+                    _ => return unsupported(format!("compare and move intrinsic {}", spec.name)),
+                };
+                if args.len() != 4
+                    || !sig.params.iter().map(|p| p.ty).eq([compared, compared, moved, moved])
+                    || !sig.returns.iter().map(|r| r.ty).eq([moved])
+                {
+                    return unsupported("compare and move intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                // (All before the comparison: a constant may change the flags.)
+                let [left, rn, rm] = [args[0], args[2], args[3]].map(|v| self.reg(v));
+                let sz = op_sz(compared);
+                if let Some(imm) = self.imm(args[1]) {
+                    self.consume(args[1]);
+                    self.emit(MInst::CmpImm { sz, rn: left, imm });
+                } else {
+                    let right = self.reg(args[1]);
+                    self.emit(MInst::Cmp { sz, rn: left, rm: right });
+                }
+                let cc = int_cc(IntCC::ALL[usize::from(imm.unwrap())]);
+                self.emit(MInst::Cmov { sz: op_sz(moved), cc, rd, rn, rm });
             }
             K::Fma => {
                 if !self.c.fma {
@@ -5424,6 +5616,74 @@ block0(x: i32, y: i32, u: i16, v: i16):
         }
     }
 
+    /// `x >= c ? x - c : x`, from each side and with each order of the arms.
+    #[test]
+    fn a_select_of_a_difference_reads_its_borrow() {
+        let lower = |body: &str| {
+            lower_defs_first(&format!("func @f(i64, i64, i32, i32) -> i64 export {{\nblock0(x: i64, c: i64, u: i32, v: i32):\n{body}\n}}\n")).insts
+        };
+        let compares = |code: &[MInst]| code.iter().filter(|i| matches!(i, MInst::Cmp { .. } | MInst::CmpImm { .. })).count();
+        let borrows = |code: &[MInst]| {
+            code.windows(2).any(|w| match w {
+                [MInst::Alu { op: AluOp::Sub, sz, flags: true, rd, rn, .. } | MInst::AluImm { op: AluOp::Sub, sz, flags: true, rd, rn, .. },
+                 MInst::Cmov { sz: to, cc: Cc::B, rn: kept, rm: less, .. }] => sz == to && rd == less && rn == kept,
+                _ => false,
+            })
+        };
+        for (test, arms) in [("uge x, c", "d, x"), ("ule c, x", "d, x"), ("ult x, c", "x, d"), ("ugt c, x", "x, d")] {
+            let words = format!("  d = isub x, c\n  t = icmp {test}\n  r = select t, {arms}\n  return r");
+            let code = lower(&words);
+            assert!(borrows(&code) && compares(&code) == 0, "{test}: {code:?}");
+            // The test first, and a constant for `c`.
+            let (first, second) = words.split_once("\n  t = ").unwrap();
+            let (t, rest) = second.split_once('\n').unwrap();
+            let code = lower(&format!("  t = {t}\n{first}\n{rest}"));
+            assert!(borrows(&code) && compares(&code) == 0, "{test}: {code:?}");
+            let code = lower(&format!("  k = iconst.i64 100\n{words}").replace(", c", ", k").replace("c, ", "k, "));
+            assert!(borrows(&code) && compares(&code) == 0, "{test}: {code:?}");
+            // 32 bits.
+            let half = words.replace("x, c", "u, v").replace("c, x", "v, u").replace("d, x", "d, u").replace("x, d", "u, d");
+            let code = lower(&half.replace("return r", "w = uext.i64 r\n  return w"));
+            assert!(borrows(&code) && compares(&code) == 0, "{test}: {code:?}");
+            // Moved to a jump, which takes the kept value too.
+            let code = lower(&words.replace("return r", "jump block1(r, x)\nblock1(p: i64, q: i64):\n  s = bxor p, q\n  return s"));
+            assert!(borrows(&code) && compares(&code) == 0, "{test}: {code:?}");
+        }
+        for body in [
+            // Arms the other way around, and orders that differ at `x == c`.
+            "  d = isub x, c\n  t = icmp uge x, c\n  r = select t, x, d\n  return r",
+            "  d = isub x, c\n  t = icmp ult x, c\n  r = select t, d, x\n  return r",
+            "  d = isub x, c\n  t = icmp ugt x, c\n  r = select t, d, x\n  return r",
+            "  d = isub x, c\n  t = icmp ule x, c\n  r = select t, x, d\n  return r",
+            "  d = isub x, c\n  t = icmp ult c, x\n  r = select t, d, x\n  return r",
+            // Signed, and equality.
+            "  d = isub x, c\n  t = icmp sge x, c\n  r = select t, d, x\n  return r",
+            "  d = isub x, c\n  t = icmp slt x, c\n  r = select t, x, d\n  return r",
+            "  d = isub x, c\n  t = icmp ne x, c\n  r = select t, d, x\n  return r",
+            // `c - x`, another bound, and another arm.
+            "  d = isub c, x\n  t = icmp uge x, c\n  r = select t, d, x\n  return r",
+            "  k = iconst.i64 7\n  e = bxor c, k\n  d = isub x, c\n  t = icmp uge x, e\n  r = select t, d, x\n  return r",
+            "  k = iconst.i64 0\n  d = isub x, c\n  t = icmp uge x, c\n  r = select t, d, k\n  return r",
+            "  d = isub x, c\n  t = icmp uge x, c\n  r = select t, d, c\n  return r",
+            // The low halves are compared, the whole words subtracted.
+            "  d = isub x, c\n  p = trunc.i32 x\n  q = trunc.i32 c\n  t = icmp uge p, q\n  r = select t, d, x\n  return r",
+            "  p = uext.i64 u\n  q = uext.i64 v\n  d = isub p, q\n  t = icmp uge u, v\n  r = select t, d, p\n  return r",
+            // The comparison or the difference is read again.
+            "  d = isub x, c\n  t = icmp uge x, c\n  r = select t, d, x\n  w = uext.i64 t\n  s = imul r, w\n  return s",
+            "  d = isub x, c\n  t = icmp uge x, c\n  r = select t, d, x\n  s = imul r, d\n  return s",
+            // One of them is in another block.
+            "  d = isub x, c\n  jump block1\nblock1:\n  t = icmp uge x, c\n  r = select t, d, x\n  return r",
+            "  t = icmp uge x, c\n  jump block1\nblock1:\n  d = isub x, c\n  r = select t, d, x\n  return r",
+        ] {
+            assert!(!borrows(&lower(body)), "{body}");
+        }
+        // Narrower words keep their own comparison.
+        let code = lower_defs_first(
+            "func @f(i16, i16) -> i16 export {\nblock0(x: i16, c: i16):\n  d = isub x, c\n  t = icmp uge x, c\n  r = select t, d, x\n  return r\n}\n",
+        );
+        assert!(!borrows(&code.insts) && compares(&code.insts) == 1, "{:?}", code.insts);
+    }
+
     /// `x.saturating_add(1)` passed to a jump: the select is sunk to the
     /// jump, and the add moves there with it to set the carry it reads
     /// (`add; cmovb`, no `setb`), its sum read by the jump after it.
@@ -5602,6 +5862,41 @@ block1(v6: i64, v7: i64):
             let hints: Vec<_> = c.insts.iter().filter(|i| matches!(i, MInst::Prefetch { hint, .. } if *hint == expected)).collect();
             assert_eq!(hints.len(), 1);
             assert!(hints[0].keeps_flags());
+        }
+    }
+
+    #[test]
+    fn prefetch_folds_the_index_and_only_signed_displacements() {
+        for shift in 0..=3 {
+            for disp in [i64::from(i32::MIN) - 1, i64::from(i32::MIN), -17, 0, 127, i64::from(i32::MAX), i64::from(i32::MAX) + 1] {
+                let index = if shift == 0 { "i" } else { "scaled" };
+                let c = lower_defs_first(&format!(
+                    "decl @__forge_x86_prefetch(i64, i32, i32, i32) import
+func @hint(i64, i64) export {{
+block0(p: i64, i: i64):
+  k = iconst.i64 {shift}
+  scaled = ishl i, k
+  ptr = iadd p, {index}
+  off = iconst.i64 {disp}
+  addr = iadd ptr, off
+  read = iconst.i32 0
+  near = iconst.i32 3
+  data = iconst.i32 1
+  call @__forge_x86_prefetch(addr, read, near, data)
+  return
+}}"
+                ));
+                let hints: Vec<_> = c.insts.iter().filter_map(|mi| match mi {
+                    MInst::Prefetch { hint: 1, mem } => Some(*mem),
+                    _ => None,
+                }).collect();
+                if let Ok(off) = i32::try_from(disp) {
+                    assert!(matches!(hints[..], [AMode::Index { shift: s, disp: d, .. }] if s == shift && d == off), "{:?}", c.insts);
+                } else {
+                    assert_eq!(hints.len(), 1);
+                    assert!(c.insts.iter().any(|mi| matches!(mi, MInst::MovImm { value, .. } if *value == disp as u64)), "{:?}", c.insts);
+                }
+            }
         }
     }
 
@@ -6176,6 +6471,64 @@ block1(v6: i64, v7: i64):
     }
 
     #[test]
+    fn bit_scan_on_the_unequal_edge_needs_no_zero_fixup() {
+        for (ty, scan, fast, full) in [
+            ("i64", "ctz", BitOp::Tzcnt, BitOp::Ctz),
+            ("i32", "clz", BitOp::ClzNonZero, BitOp::Clz),
+        ] {
+            for op in ["bxor x, y", "isub y, x"] {
+                for &cc in IntCC::ALL {
+                    for taken in [true, false] {
+                        let dests = if taken { "block1, block2" } else { "block2, block1" };
+                        let ir = format!("func @scan({ty}, {ty}) -> {ty} export {{
+block0(x: {ty}, y: {ty}):
+  p = icmp {} x, y
+  brif p, {dests}
+block1:
+  d = {op}
+  r = {scan}.{ty} d
+  return r
+block2:
+  return x
+}}", cc.name());
+                        let c = lower_ir(&ir);
+                        let edge = if taken { cc } else { cc.inverse() };
+                        let may_equal = matches!(edge, IntCC::Eq | IntCC::Uge | IntCC::Ule | IntCC::Sge | IntCC::Sle);
+                        let want = if may_equal { full } else { fast };
+                        assert!(c.insts.iter().any(|i| matches!(i, MInst::Bit { op, .. } if *op == want)), "{ir}: {:?}", c.insts);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bit_scan_keeps_zero_fixup_without_an_exact_edge_proof() {
+        let ir = "func @scan(i64, i64, i64) -> i32 export {
+block0(x: i64, y: i64, z: i64):
+  p = icmp ne x, y
+  brif p, block1, block2
+block1:
+  d = bxor x, y
+  r = ctz.i64 d
+  t = trunc.i32 r
+  return t
+block2:
+  k = iconst.i32 0
+  return k
+}";
+        for src in [
+            ir.replace("bxor x, y", "bxor x, z"),
+            ir.replace("bxor x, y", "band x, y"),
+            ir.replace("return k", "jump block1"),
+            ir.replace("r = ctz.i64 d\n  t = trunc.i32 r", "n = trunc.i32 d\n  t = ctz.i32 n"),
+        ] {
+            let c = lower_ir(&src);
+            assert!(c.insts.iter().any(|i| matches!(i, MInst::Bit { op: BitOp::Ctz, .. })), "{src}: {:?}", c.insts);
+        }
+    }
+
+    #[test]
     fn scalar_bmi_ordinary_ir_and_feature_isolation() {
         for ty in ["i32", "i64"] {
             for (instr, bmi, bit, feature) in [
@@ -6185,7 +6538,13 @@ block1(v6: i64, v7: i64):
                 ("t = bnot.T x\n  r = band t, y", Some(BmiOp::Andn), None, "bmi1"),
                 ("t = ineg.T x\n  r = band x, t", None, Some(BitOp::Blsi), "bmi1"),
                 ("t = isub x, one\n  r = band t, x", None, Some(BitOp::Blsr), "bmi1"),
+                ("k = iconst.T -1\n  t = iadd k, x\n  r = band x, t", None, Some(BitOp::Blsr), "bmi1"),
+                ("t = isub one, x\n  r = band x, t", None, Some(BitOp::Blsr), "never"),
+                ("t = iadd one, x\n  r = band t, x", None, Some(BitOp::Blsr), "never"),
                 ("t = ishl one, y\n  m = isub t, one\n  r = band x, m", Some(BmiOp::Bzhi), None, "bmi2"),
+                ("k = iconst.T -1\n  t = ishl one, y\n  m = iadd k, t\n  r = band m, x", Some(BmiOp::Bzhi), None, "bmi2"),
+                ("t = ishl one, y\n  m = isub one, t\n  r = band m, x", Some(BmiOp::Bzhi), None, "never"),
+                ("t = ishl one, y\n  m = iadd one, t\n  r = band x, m", Some(BmiOp::Bzhi), None, "never"),
                 ("r = clz.T x", None, Some(BitOp::Lzcnt), "lzcnt"),
                 ("r = ctz.T x", None, Some(BitOp::Tzcnt), "bmi1"),
             ] {
@@ -6207,6 +6566,39 @@ block1(v6: i64, v7: i64):
                 }
             }
         }
+    }
+
+    #[test]
+    fn dword_alu_requires_the_truncation_to_be_the_only_user() {
+        for op in ["iadd", "isub", "band", "bor", "bxor"] {
+            for (tail, sz) in [
+                ("return z", Sz::L),
+                ("jump block1(w, z)\nblock1(p: i64, q: i64):\n  r = iadd p, q\n  return r", Sz::Q),
+                ("store w, a\n  return z", Sz::Q),
+            ] {
+                let c = lower_ir(&format!("func @f(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+  w = {op} a, b
+  t = trunc.i32 w
+  z = uext.i64 t
+  {tail}
+}}"));
+                let first = c.insts.iter().find_map(|i| match i {
+                    MInst::Alu { sz, .. } => Some(*sz),
+                    _ => None,
+                });
+                assert_eq!(first, Some(sz), "{op} {tail}: {:?}", c.insts);
+            }
+        }
+        let c = lower_ir("func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  m = load.i64 b
+  w = isub a, m
+  t = trunc.i32 w
+  z = uext.i64 t
+  return z
+}");
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::AluMem { sz: Sz::Q, .. })), "{:?}", c.insts);
     }
 
     #[test]
@@ -6554,6 +6946,30 @@ block0(p: i64, i: i64):
             assert!(c.insts.iter().any(|mi| matches!(mi,
                 MInst::Load { mem: AMode::Index { shift: 3, disp, .. }, .. } if *disp == expected
             )), "{expr} {k} {off}: {:?}", c.insts);
+        }
+    }
+
+    #[test]
+    fn sib_folds_a_byte_index_only_when_the_displacement_fits() {
+        for (address, expr, k, expected) in [
+            ("iadd p, j", "iadd i, k", 1, 5),
+            ("iadd j, p", "iadd k, i", -5, -1),
+            ("iadd p, j", "isub i, k", 7, -3),
+            ("iadd j, p", "isub k, i", 7, 4),
+            ("iadd p, j", "iadd i, k", i32::MAX, 4),
+            ("iadd p, j", "isub i, k", i32::MIN, 4),
+        ] {
+            let c = lower_ir(&format!("func @f(i64, i64) -> i8 export {{
+block0(p: i64, i: i64):
+  k = iconst.i64 {k}
+  j = {expr}
+  a = {address}
+  v = load.i8 a+4
+  return v
+}}"));
+            assert!(c.insts.iter().any(|mi| matches!(mi,
+                MInst::Load { mem: AMode::Index { shift: 0, disp, .. }, .. } if *disp == expected
+            )), "{expr} {k} {address}: {:?}", c.insts);
         }
     }
 
@@ -7058,6 +7474,7 @@ block0(x: {ty}):
             let (params, returns): (Vec<Type>, Vec<Type>) = match spec.kind {
                 K::RawCall if spec.name == "cpuid" => (vec![Type::I32, Type::I32], vec![Type::I64, Type::I64]),
                 K::RawCall => (vec![Type::I32], vec![Type::I64]),
+                K::FrameAddress => (vec![], vec![Type::I64]),
                 K::Prefetch => (vec![Type::PTR, Type::I32, Type::I32, Type::I32], vec![]),
                 K::Fence => (vec![], vec![]),
                 K::SseBinary | K::SseBinaryImm => (vec![Type::V128, Type::V128], vec![Type::V128]),
@@ -7086,6 +7503,11 @@ block0(x: {ty}):
                     };
                     let ret = if spec.name.ends_with('m') { Type::V128 } else { Type::I32 };
                     (params, vec![ret])
+                }
+                K::CompareMove => {
+                    let width = |t: &str| if t == "64" { Type::I64 } else { Type::I32 };
+                    let (compared, moved) = spec.name.strip_prefix("cmpcmov_").unwrap().split_once('_').unwrap();
+                    (vec![width(compared), width(compared), width(moved), width(moved)], vec![width(moved)])
                 }
                 K::Avx2Binary256 | K::Avx2BinaryImm256 | K::Vpclmulqdq256 => (vec![Type::V256, Type::V256], vec![Type::V256]),
                 K::Avx2ShiftCount256 | K::Avx2Insert128 => (vec![Type::V256, Type::V128], vec![Type::V256]),
@@ -7330,7 +7752,10 @@ block0(x: {ty}):
                         | MInst::VexMaskStore { .. }
                 )
             });
-            if spec.pure {
+            if spec.kind == K::FrameAddress {
+                assert!(!spec.pure && c.reads_return_address && !has_call_or_mem);
+                assert!(c.insts.iter().any(|i| matches!(i, MInst::Lea { mem: AMode::InArg { off: -16 }, .. })));
+            } else if spec.pure {
                 assert!(!c.has_calls, "pure intrinsic `{sym}` must not mark has_calls");
                 assert!(!has_call_or_mem, "pure intrinsic `{sym}` lowered to call/mem: {:?}", c.insts);
                 if !c.win64 {
@@ -7568,6 +7993,70 @@ block2:
     }
 
     #[test]
+    fn comparisons_with_full_width_literals_preserve_operand_order() {
+        let ir = |bound: i64, cc: IntCC, reverse: bool| {
+            let args = if reverse { "k, x" } else { "x, k" };
+            format!("func @f(i64) -> i8 export {{
+block0(x: i64):
+  k = iconst.i64 {bound}
+  c = icmp {} {args}
+  return c
+}}", cc.name())
+        };
+        for bound in [1i64 << 32, -2147483649, 0x7abc0123456789ab, -0x61234056789abcde] {
+            for &cc in IntCC::ALL {
+                for reverse in [false, true] {
+                    let c = lower_ir(&ir(bound, cc, reverse));
+                    let expected = int_cc(if reverse { cc.swap() } else { cc });
+                    assert!(c.insts.iter().any(|mi| matches!(mi, MInst::CmpPool64 { bits, .. } if *bits == bound as u64)), "{:?}", c.insts);
+                    assert!(c.insts.iter().any(|mi| matches!(mi, MInst::Setcc { cc, .. } if *cc == expected)), "{:?}", c.insts);
+                }
+            }
+        }
+        for small in [i32::MIN as i64, -1, 0, 1, i32::MAX as i64, u32::MAX as i64] {
+            let c = lower_ir(&ir(small, IntCC::Eq, false));
+            assert!(!c.insts.iter().any(|mi| matches!(mi, MInst::CmpPool64 { .. })), "{small}");
+        }
+        let src = ir(1 << 40, IntCC::Slt, false).replace("block0(x: i64):", "block0(p: i64):\n  x = load.i64 p");
+        let c = lower_ir(&src);
+        assert!(c.insts.iter().any(|mi| matches!(mi, MInst::CmpMem { sz: Sz::Q, .. })), "{:?}", c.insts);
+        assert!(!c.insts.iter().any(|mi| matches!(mi, MInst::CmpPool64 { .. })));
+    }
+
+    #[test]
+    fn extended_field_compare_requires_exact_constants_and_an_unchanged_load() {
+        let ir = "func @f(i64, i64) -> i8 export {
+block0(p: i64, other: i64):
+  x = load.i8 p+4
+  wide = uext.i64 x
+  k = iconst.i64 128
+  c = icmp slt wide, k
+  return c
+}";
+        for (field, sz, k) in [("i8", Sz::B, 128i64), ("i16", Sz::W, 32768), ("i32", Sz::L, 1 << 31)] {
+            let src = ir.replace("load.i8", &format!("load.{field}"));
+            for (ext, imm, cc) in [("uext", k, Cc::B), ("sext", -k, Cc::L)] {
+                let src = src.replace("uext", ext).replace("128", &imm.to_string());
+                let lowered = lower_ir(&src);
+                assert!(lowered.insts.iter().any(|i| matches!(i,
+                    MInst::CmpMemImm { sz: s, imm: k2, mem: AMode::Base { disp: 4, .. } }
+                    if *s == sz && *k2 == -k as i32)), "{:?}", lowered.insts);
+                assert!(lowered.insts.iter().any(|i| matches!(i, MInst::Setcc { cc: got, .. } if *got == cc)));
+                assert!(!lowered.insts.iter().any(|i| matches!(i, MInst::Load { .. })));
+                for bad in [
+                    src.replace(" p+4", " volatile p+4"),
+                    src.replace("  c =", "  store other, p\n  c ="),
+                    src.replace("  return c", "  store wide, other\n  return c"),
+                    src.replace(&format!("i64 {imm}"), &format!("i64 {}", if ext == "uext" { 2 * k } else { k })),
+                ] {
+                    let c = lower_ir(&bad);
+                    assert!(!c.insts.iter().any(|i| matches!(i, MInst::CmpMemImm { .. })), "{bad}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cond_flags_folds_single_use_load_into_cmp_mem_imm() {
         let c = lower_ir(
             "func @f(i64) -> i64 export {
@@ -7798,6 +8287,37 @@ block2:
     }
 
     #[test]
+    fn only_dense_byte_tables_pad_to_omit_the_guard() {
+        for (bits, count, size, pad) in [
+            (8, 128, OptSize::None, true),
+            (8, 127, OptSize::None, false),
+            (8, 128, OptSize::Size, false),
+            (16, 128, OptSize::None, false),
+        ] {
+            let cases = (0..count).map(|i| format!("{}: block{}", i + 31, 1 + i % 4)).collect::<Vec<_>>().join(", ");
+            let mut ir = format!("func @f(i{bits}, i64) export {{\nblock0(x: i{bits}, p: i64):\n switch x, block5 [{cases}]\n");
+            for b in 1..=5 {
+                ir.push_str(&format!("block{b}:\n store x, p+{b}\n return\n"));
+            }
+            ir.push('}');
+            let mut m = forge_ir::parse::parse_module(&ir).unwrap();
+            m.bodies.iter_mut().flatten().next().unwrap().opt_size = size;
+            forge_ir::verify::verify_module(&m).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert_eq!(c.jt_targets.len(), if pad { 256 } else { count });
+            assert_eq!(c.insts.iter().any(|mi| matches!(mi, MInst::CondBr { .. })), !pad);
+            if pad {
+                let miss = c.jt_targets[0];
+                for (i, &dest) in c.jt_targets.iter().enumerate() {
+                    assert_eq!(dest == miss, !(31..31 + count).contains(&i));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn full_domain_i8_switch_uses_exhaustive_out_of_line_jump_table() {
         let mut cases = Vec::new();
         for k in 0u8..=255 {
@@ -7846,6 +8366,36 @@ block2:
             "full-domain i8 switch must omit bounds-check ja: {:?}",
             c.insts
         );
+    }
+
+    #[test]
+    fn eager_elf_imports_share_one_call_encoding_across_hot_and_cold_edges() {
+        use forge_codegen::{CodegenContext, RelocKind, TargetIsa, Triple};
+        let ir = r#"
+decl @service(i64) -> i64 import
+decl @diagnose(i64) -> i64 import cold
+func @caller(i64, i64) -> i64 export {
+block0(flag: i64, n: i64):
+  a = call @service(n)
+  brif flag, block1, block2
+block1: cold
+  b = call @service(a)
+  c = call @diagnose(b)
+  return c
+block2:
+  return a
+}
+"#;
+        for (size, eager, got) in [(false, true, 3), (false, false, 1), (true, true, 0)] {
+            let ir = if size { ir.replace("export {", "export {\n  opt_size s") } else { ir.to_owned() };
+            let m = forge_ir::parse::parse_module(&ir).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("caller").unwrap();
+            let isa = crate::X64Isa::new(Triple::parse("x86_64-unknown-linux-gnu").unwrap()).with_eager_binding(eager);
+            let f = isa.compile_function(&m.decls, m.body(id).unwrap(), &mut CodegenContext::default()).unwrap();
+            assert_eq!(f.relocs.len(), 3);
+            assert_eq!(f.relocs.iter().filter(|r| r.kind == RelocKind::X86GotPcRel32).count(), got);
+        }
     }
 
     #[test]
@@ -7940,6 +8490,22 @@ block2:
         );
         assert_eq!(cf.relocs.len(), 12);
         assert_rel32(&decls, &cf, "rust/local/cold/noreturn calls");
+
+        // The fast calling convention is private to the program. Other
+        // translation units can declare its functions as imports.
+        let (decls, cf) = compile_elf(
+            r#"
+decl @worker(i64) -> i64 fastcc import
+func @caller(i64) -> i64 export {
+block0(x: i64):
+  value = call @worker(x)
+  next = iadd value, x
+  return next
+}
+"#,
+        );
+        assert_eq!(cf.relocs.len(), 1);
+        assert_rel32(&decls, &cf, "fast import");
 
         // 2. Hot C import called from a cold block stays 5-byte `call rel32`.
         let (decls, cf) = compile_elf(

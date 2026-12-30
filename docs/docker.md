@@ -78,7 +78,7 @@ forge docker cook    [--recipe-path recipe.json] [--release] [--profile P] [--ta
 
 The stages split the build the way `cargo-chef` does:
 
-1. **`forge-src` → `forge-toolchain` → `forge-build` → `forge`**: install `FORGE_TOOLCHAIN` (the nightly the backend links against) in `RUST_IMAGE` (default `rust:1-bookworm`). Then build `forge` and `librustc_codegen_forge.so` with its `rustc-dev` component and run `forge setup --backend`. `forge doctor` fails the build if rustc cannot load the backend. Forge's checkout and its `target/` (a cache mount) never enter the image.
+1. **`forge-src` -> `forge-toolchain` -> `forge-build` -> `forge`**: install `FORGE_TOOLCHAIN` (the nightly the backend links against) in `RUST_IMAGE` (default `rust:1-bookworm`). Then build `forge` and `librustc_codegen_forge.so` with its `rustc-dev` component and run `forge setup --backend`. `forge doctor` fails the build if rustc cannot load the backend. Forge's checkout and its `target/` (a cache mount) never enter the image.
 2. **`planner`**: `forge docker prepare` writes `recipe.json`, which contains the manifests, `Cargo.lock`, `.cargo/config.toml`, `rust-toolchain.toml` and the path of every target. It contains no source file contents, so editing `src/main.rs` produces the same bytes and Docker keeps the next layer.
 3. **`builder`**: `rustup target add` installs the target's standard library. `forge docker cook --release` builds the dependencies. Then `COPY . .` and `forge build --release` compile only your workspace crates.
 4. **`runtime`**: the stripped executable and CA certificates on the chosen base, as a non-root user.

@@ -63,3 +63,53 @@ fn shift_and_narrow_selects_rshrn_only_for_the_matching_bias() {
         assert!(!lower(&bad).iter().any(|i| matches!(i, MInst::VecShiftImm { op: VecShiftOp::Rshrn, .. })));
     }
 }
+
+#[test]
+fn shift_then_truncate_packs_signed_and_unsigned_lanes_without_a_table() {
+    for (size, shape, spacing, enc) in [
+        (0, "i16x8", 1, 0x0f0c_8420),
+        (1, "i32x4", 2, 0x0f1c_8420),
+        (2, "i64x2", 4, 0x0f3c_8420),
+    ] {
+        let splat = |n: u64| {
+            (0..4 / spacing)
+                .map(|i| n << (16 * spacing * i))
+                .sum::<u64>()
+        };
+        for src in [0, 1] {
+            let idx = (0..8)
+                .map(|i| 16 * src + 2 * (i / spacing) * spacing + i % spacing)
+                .chain([16 * (1 - src); 8])
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let inputs = if src == 0 { "y, z" } else { "z, y" };
+            for op in ["vushr", "vsshr"] {
+                let body = |a, b| {
+                    format!(
+                        " z = vconst 0, 0\n k = vconst {a}, {b}\n y = {op}.{shape} a, k\n r = shuffle {inputs}, [{idx}]"
+                    )
+                };
+                let ir = body(splat(4), splat(4));
+                let shrn = |ir: &str| {
+                    lower(ir).iter().any(|i| matches!(i,
+                    MInst::VecShiftImm { op, size: s, amt: 4, .. } if *s == size && enc_vec_shift_imm(*op, *s, 0, 1, 4) == enc
+                ))
+                };
+                assert!(shrn(&ir), "{ir}");
+                let high = splat((spacing * 8 + 1) as u64);
+                for bad in [
+                    body(splat(4), splat(5)),
+                    body(high, high),
+                    ir.replace("vconst 0, 0", "vconst 1, 1"),
+                    ir.replace(
+                        &format!("[{idx}]"),
+                        &format!("[{}, {}]", 1 + 16 * src, idx.split_once(", ").unwrap().1),
+                    ),
+                ] {
+                    assert!(!shrn(&bad), "{bad}");
+                }
+            }
+        }
+    }
+}

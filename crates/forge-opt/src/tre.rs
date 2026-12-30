@@ -165,15 +165,25 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut me = None;
     for (_, i) in f.layout_insts() {
         match *f.inst(i) {
-            InstData::Call { callee, .. } if me.is_none() && cx.decls.func(callee).name == f.name => me = Some(callee),
-            InstData::VariadicStart => return false,
+            InstData::Call { callee, .. } => {
+                // Check the referenced declaration. Looking up an unrelated
+                // symbol by name would escape the per-function cache key.
+                let name = &cx.decls.func(callee).name;
+                if name == forge_ir::x86_intrinsic::FRAME_ADDRESS {
+                    return false;
+                }
+                if me.is_none() && name == &f.name {
+                    me = Some(callee);
+                }
+            }
+            InstData::VariadicStart | InstData::ReturnAddress => return false,
             _ => {}
         }
     }
     let Some(me) = me else { return false };
     // A weak definition may not be the one its own calls reach.
     let d = cx.decls.func(me);
-    if !d.linkage.is_definition() || d.linkage == Linkage::Weak || d.sig != f.sig {
+    if !d.linkage.has_known_body() || d.sig != f.sig {
         return false;
     }
     let uses = f.use_counts();

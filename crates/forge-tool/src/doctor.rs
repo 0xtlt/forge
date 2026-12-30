@@ -134,6 +134,26 @@ pub fn ccache() -> Option<Check> {
     })
 }
 
+/// The C and C++ front ends (see `forge_cc.rs`).
+#[cfg(not(unix))]
+fn forge_cc() -> Vec<Check> {
+    Vec::new()
+}
+
+#[cfg(unix)]
+fn forge_cc() -> Vec<Check> {
+    use crate::native_objects::forge_cc::{Lang, doctor};
+    let check = |(name, lang)| {
+        let (wrong, found, fix) = doctor(lang);
+        let check = Check::new(if wrong { Level::Warn } else { Level::Pass }, name, found);
+        match fix {
+            Some(fix) => check.fix(fix),
+            None => check,
+        }
+    };
+    [("forge cc", Lang::C), ("forge c++", Lang::Cxx)].map(check).into()
+}
+
 fn first_line(version: &str) -> &str {
     version.lines().next().unwrap_or("?")
 }
@@ -630,6 +650,7 @@ pub fn run_with_toolchain(explicit: Option<&str>, args: &[String]) -> i32 {
         checks.extend(wasip2(tc.name().as_deref(), &wasm_stds(tc.sysroot()), on_path("wasmtime").as_deref()));
     }
     checks.extend(ccache());
+    checks.extend(forge_cc());
     let cwd = std::env::current_dir().unwrap_or_default();
     let resolved = Store::resolve_root(&cwd);
     let target = front::project_target_dir(&cwd);

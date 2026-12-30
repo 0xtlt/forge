@@ -2,7 +2,7 @@
 
 This is Forge's detailed design and measurement log. It was the project README before the documentation moved to [`docs/`](../README.md#documentation). It records how each part works, what was measured, and what was tried and not kept, with dates where they matter. For task-oriented guides, start with the [README](../README.md) and the [CLI reference](cli.md).
 
-Forge is a compiler backend for Rust, written in Rust, that replaces LLVM inside `rustc`. It only compiles Rust (through rustc's MIR), which keeps every layer small. See [ARCHITECTURE.md](../ARCHITECTURE.md) and [Architecture](architecture.md). The supported targets are listed in [Cross-compilation](cross-compilation.md).
+The Rust backend lowers `rustc` MIR into Forge IR. The [compilation pipeline](architecture.md#compilation-pipeline) shows how the other language drivers share the optimizer and code generators. See [ARCHITECTURE.md](../ARCHITECTURE.md) for design choices and [Cross-compilation](cross-compilation.md) for Rust targets.
 
 ## Use it
 
@@ -45,6 +45,12 @@ function with a loop pointer; empty or `0` is the default, see
 every predecessor of a join makes to the same address right before jumping
 to it into that join; empty or `0` keeps it on, see `sink_stores` in
 `crates/forge-opt/src/tailmerge.rs`),
+`FORGE_NO_DEAD_BUFFERS=1` (a growable buffer nobody reads is built all the
+same, also when the caller of the function that returns it only wants the
+length, see `crates/forge-opt/src/sret_partial.rs`;
+`FORGE_PRINT_DEAD_BUFFERS=1` prints what the pass decides),
+`FORGE_NO_BOUNDED_SLOTS=1` (an allocation of a size known at run time always
+goes to the heap, see `run_bounded` in `crates/forge-opt/src/heap2stack.rs`),
 `FORGE_NO_THREEWAY_FOLD=1` (instcombine no longer moves the constant
 tests of a block param that only receives three-way comparisons, the
 `Ordering`s of lexicographic `cmp` chains, to its incoming edges as compares
@@ -56,6 +62,9 @@ see `crates/forge-opt/README.md`),
 `FORGE_NO_ARGFACTS=1` (a pointer parameter of a local function that every
 caller hands a private stack slot is no longer made `noalias` and
 dereferenceable, see `crates/forge-opt/src/argfacts.rs`),
+`FORGE_NO_SPECIALIZE=1` (no copies of a large function for the constants its
+callers pass, see `crates/forge-opt/src/specialize.rs`;
+`FORGE_PRINT_SPECIALIZE=1` prints what the pass decides),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
 object writer, as with `-Z merge-functions=disabled`; unlike that option it
 also stops the merging of duplicate function bodies in the IR, see
@@ -117,6 +126,10 @@ is entered from the branch only; empty or `0` leaves it on; see
 instructions and allocator moves before a jump to the same block, a return
 or a trap each keep their copy, instead of jumping to one; empty or `0`
 leaves it on; see `crates/forge-x86_64/src/emit/tail_merge.rs`),
+`FORGE_X86_NO_DISPATCH_COPIES=1` (x86-64: the jumps back to a short block
+that ends in a jump table stay jumps to one block, instead of being copies
+of it; empty or `0` leaves it on; see
+`crates/forge-x86_64/src/emit/dispatch.rs`),
 `FORGE_NO_INT_SCHED=1` (AArch64:
 loads and multiplies of hot loop blocks are no longer moved up ahead of
 the instructions they do not depend on before register allocation, see
@@ -267,7 +280,6 @@ native cache, CPU use and an estimated critical path. `--html PATH` writes
 a self-contained timeline; `--json` the data. The events go through
 `FORGE_TIMINGS_LOG`, which is not part of any store key: a timed build
 shares the store with the others.
-
 
 `forge watch` (in place of cargo-watch) runs `forge check`, or each `-x CMD`
 in order, when a file of the workspace changes: FSEvents on macOS, inotify
@@ -481,7 +493,7 @@ the machine a build uses:
 
 | mode | cargo's `-j` | `-Zthreads` | macOS quality of service |
 |---|---|---|---|
-| `auto` (default) on AC power (`build`/`test`, desktop or WSL) | cores − min(4, cores / 4) (all cores if ≤ 4) | 2, 1 for units LLVM generates code for | default |
+| `auto` (default) on AC power (`build`/`test`, desktop or WSL) | cores - min(4, cores / 4) (all cores if <= 4) | 2, 1 for units LLVM generates code for | default |
 | `auto` (default) on AC power (`check`/`clippy`/`doc`, desktop or WSL) | every core | min(4, cores), 1 for units LLVM generates code for | default |
 | `auto` on battery, `eco` | half the performance cores, at least 1 | 1 | utility |
 | `max`, or `auto` in CI / headless Linux (incl. containers) on AC | every core | 4 | default |
@@ -555,16 +567,9 @@ stable `rustc` binary, the front-end compiles an empty library with
 `$FORGE_HOME/cache` (`rustc-threads-*`): a `rustc` that fails or prints
 anything, such as one built without the parallel frontend, builds with one
 thread. A probe still running after 30 s counts as a no for that build and
-is asked again by the next one. Measured on `rustc 1.100.1`, cold builds
-with an empty store, with and without it, interleaved: on the Ryzen 7 PRO
-8700GE (headless, `max`, 4 threads; median of 5) dev and release builds took
-17-35% less wall time (realworld 19% / 17%, synbench 34% / 29%, `clap` 24% /
-20%, `tokio` 34% / 35%) for 10-34% more CPU, and the first dev build after an
-edit of `clap_builder` or `tokio` 33-40% less; later edits, and edits of
-small crates, are unchanged. On an M4 Pro (`auto` on AC, 2 threads; median of
-11) cold builds took 3-28% less wall time for 0-14% more CPU. No build failed,
-and no build of `serde`, `syn`, `tokio`, `clap`, `regex` or Forge itself with
-4 or 8 threads did either.
+is asked again by the next one. Parallel frontends can reduce elapsed
+time while spending more CPU. Compare both on a cold build and on a
+typical edit before increasing the number of threads.
 
 **One budget for the machine.** Builds in several worktrees at once share
 the machine's slots, one per thread of work, instead of using every core
@@ -656,6 +661,11 @@ no C file. This covers compiler calls that resolve `cc`, `c++`, `clang`,
   header, or one that appears, is a miss. The key also covers the compiler
   (and the SDK), the options and, with debug information, the working
   directory and the contents of every file read.
+* With `FORGE_CC=forge` or `FORGE_CXX=forge`, Clang writes the LLVM IR while the source is
+  preprocessed for the key, if the jobserver has a thread to spare. The LLVM
+  IR only counts when every file that either run read had stopped changing
+  before both started. Otherwise, and without a thread to spare, Clang writes
+  it after the key is known. A hit stops it.
 * For cached `-c` compilations, when the compiler supports `-ffile-prefix-map`
   and the caller did not pass a prefix-map or coverage/profile flag, Forge
   adds `-ffile-prefix-map=<target_dir>/=/forge-target/` so generated headers
@@ -748,13 +758,10 @@ puts the target directory elsewhere.
 with Forge (`cargo -Zbuild-std`; needs the `rust-src` component), with the
 profile of the build. The store keeps it like any dependency: it is built
 once per toolchain, target and set of flags (about 8 s), and the binary goes
-to `target/<triple>/<profile>`. It is opt-in because it does not pay yet:
-measured on synbench and realworld, the binaries are 2.3% larger (Forge's
-code for std's cold paths, the backtrace symbolizer above all, is 1.4x
-LLVM's, more than the unwind tables a `panic = "abort"` std saves) and take
-about 3% more cycles (`__rdl_alloc` gets a frame, `memchr`, `fmt::write`).
-The sysroot crates are compiled at -O2: Forge's -O3 made them larger still
-(binaries +5-6%) and no faster.
+to `target/<triple>/<profile>`. This option can increase code size,
+especially in the backtrace symbolizer, even when building the standard
+library with `panic = "abort"`. Forge uses `-O2` for the sysroot crates.
+
 On `wasm32-*` the crates are `std,panic_abort` (WebAssembly only aborts).
 The target's `proc_macro`, which cargo builds with std, stays on LLVM there
 (its `Literal::f16_suffixed` takes an `f16`, which the Wasm backend
@@ -810,8 +817,8 @@ std under `-C prefer-dynamic` among them, stay boundaries) and keeps
 global what rustc exports from it, the Rust ABI of every crate it carries,
 `#[no_mangle]` symbols and its metadata symbol. Everything else only Rust
 code references becomes local. A dylib re-exporting `forge-opt` and
-`forge-ir` (15 crates, 1,056 exported symbols): `__text` 3,457,060 →
-3,351,860 bytes (−3.0%), the same exported symbols, the same behavior
+`forge-ir` (15 crates, 1,056 exported symbols): `__text` 3,457,060 ->
+3,351,860 bytes (-3.0%), the same exported symbols, the same behavior
 (`tests/run_forge_dylib_lto.sh` checks a small one end to end).
 `scripts/forge-sysroot.sh` builds the same std as a sysroot for
 `rustc --sysroot` (`SYSROOT=dir tests/run_unwind.sh`,
@@ -940,13 +947,6 @@ check`, a `cargo build`) is LLVM's, and a Forge build keeps it as long as
 it is up to date, with the option on or off: compiling it again with Forge
 would only have the next `cargo check` compile it again with LLVM, and so
 on (see "Plain cargo in the same target directory" below).
-
-Cold `forge build --release -j4` on an M4 Pro, minimum of 6 interleaved
-runs, wall / CPU: realworld (serde's derive) 2.41 s / 10.30 s without,
-2.31 s / 9.90 s with; a program with nine proc-macros (clap, serde,
-thiserror, strum, tokio, async-trait, derive_more, tracing, paste) 4.14 s /
-17.4 s without, 3.77 s / 15.8 s with. Builds from the store and no-op
-builds are the same either way.
 
 A proc-macro does not fail where it is compiled: rustc loads it and runs it
 while compiling another crate. What `forge` does then:
@@ -1355,19 +1355,11 @@ stay restorable unless longer frames push them over that limit.
 The incremental sweep and full collection both charge each shared object
 once and release it after its final reference disappears.
 
-To compare storage and restore time on synthetic data, run
+To exercise the store's chunk reuse and verify restored contents, run
 
 ```sh
 cargo test --locked -p forge-tool --bin forge store::chunks::tests:: -- --include-ignored --nocapture --test-threads=1
 ```
-
-The comparison makes eight versions of one deterministic 8 MiB file,
-flipping a byte in a different block for each version. It reports compressed
-file lengths plus record lengths and the median of 24 verified restores into
-fresh directories with a warm filesystem cache. Output comparison and
-cleanup are outside the timer. A separate case restores a 257 MiB zero-filled
-file and compares digests. These cases measure reuse and restore overhead
-under controlled conditions. They do not predict savings on a given crate.
 
 On Unix a portable store put or hit records a small reference under
 `<profile>/.forge-snapshots/<key>`. It binds the lookup key and source
@@ -1596,45 +1588,14 @@ the whole program, under what the step read: the bytes of every
 dependency's IR, the executable's own IR, the options, rustc and the
 plugin. An executable the store does not have as a unit (one that knows its
 checkout, or with `FORGE_RELOCATE_WORKSPACE=0`) is compiled by rustc, but
-the optimizer and the code generator do not run: the copy of
-bench/realworld costs 0.61 s of CPU instead of 1.63 s (bench/compile/synbench:
-0.41 s instead of 1.28 s; 0.39 s and 0.33 s of wall time). A change in any
-dependency is a new key. `forge store gc` drops these objects by age and
+the optimizer and code generator can reuse the saved object.
+A change in any dependency produces a new key. `forge store gc` drops these objects by age and
 includes their bytes in the same `--max-size` budget as compiled units.
 
-### Numbers
+### Build measurements
 
-`bench/forge_cargo.py`, Apple M4 Pro (14 cores), `/usr/bin/time -p`, minimum
-of 5 interleaved runs on a busy machine (load average ~30; expect ±10%).
-`cargo` is `cargo +nightly build --release`; CPU is user+sys of cargo and
-every rustc.
-
-| `--release` build | cargo: wall / CPU | forge: wall / CPU | forge vs cargo |
-|---|---:|---:|---:|
-| `syn` (bench/compile/synbench), cold, empty store | 3.94 s / 13.49 s | 1.83 s / 4.59 s | **2.15× / 2.94×** |
-| `regex` + `serde_json` (bench/realworld), cold, empty store | 3.03 s / 19.85 s | 1.95 s / 12.46 s | **1.55× / 1.59×** |
-| bench/realworld copied to another directory, built after the first | 3.03 s / 20.20 s | 0.39 s / 0.71 s | **7.8× / 28×** |
-| no-op rebuild (either project) | 0.03 s / 0.02 s | 0.02 s / 0.02 s | same |
-
-When this was measured, 22 of 23 units of the second project came from the
-store and only the project's own crate was compiled (it is in the store now
-too, when the sources are the same). Where the cold-build gain comes from:
-
-| cold build, wall / CPU | synbench | realworld |
-|---|---:|---:|
-| cargo | 3.94 s / 13.49 s | 3.03 s / 19.85 s |
-| `forge --llvm` (store + parallel frontend, LLVM backend) | 3.59 s / 13.82 s | 2.91 s / 23.03 s |
-| `FORGE_THREADS=1 forge` (store + Forge backend) | 2.48 s / 4.06 s | 2.42 s / 10.01 s |
-| `forge --no-store` (Forge backend + parallel frontend) | 1.93 s / 4.70 s | 1.94 s / 12.51 s |
-| `forge` | 1.83 s / 4.59 s | 1.95 s / 12.46 s |
-
-The backend is most of it. The parallel frontend trades CPU for wall time
-(−19–26% wall, +13–24% CPU on top of the Forge backend). Filling the store
-(hashing and cloning every output) is within the noise. Also measured and
-not adopted: `lld` instead of Apple's linker (recompiling and relinking
-the final crate: 0.23 s with either for realworld, 0.28 s vs 0.27 s for
-synbench: no gain). `split-debuginfo=unpacked` is
-already cargo's default for dev builds on macOS.
+See [ripgrep on Linux](benchmarks.md#rust) for cold builds, one-file
+edits and search results with Cargo, Forge 0.2.4 and Forge 0.3.0.
 
 **Comparing frontend costs.** Cargo's timing sections measure elapsed time,
 including scheduling waits, rather than CPU consumption. Summing frontend
@@ -1650,34 +1611,21 @@ measure each rustc process separately before summing cycles and instructions.
 See the [frontend measurement controls](../bench/frontend-overhead.md) for a
 repeated comparison with both backends and frontend thread settings.
 
-**The critical path of a cold build** (`forge build --release --timings`,
-2026-11-15; times from a loaded machine, so read them as proportions).
-For realworld it is the proc-macro chain, host code that LLVM compiles at
--O0: cargo's own start (resolving without a lock file, probing rustc)
-0.3 s, proc-macro2's build script (compile and link 0.2 s, run 0.1 s),
-proc-macro2 and quote up to their metadata 0.2 s, syn 0.5 s, serde_derive
-0.8 s (front-end 0.45 s, LLVM 0.15 s, link 0.2 s), serde 0.2 s, realworld
-0.2 s. The regex chain compiled by Forge ends 0.4 s earlier: Forge's code
-generation is not on that path, apart from the executable. For synbench
-the path is the same build script, then proc-macro2, quote, syn (front-end
-1.0 s, lowering and backend 0.3 s) and the executable. What `forge` does
-about it:
+**The critical path of a cold build.** Use `forge build --release --timings`
+to find the chain of jobs that determines wall time. It can include host
+build scripts, proc-macros and link steps even while target crates compile
+in parallel. Forge reduces the work on this path in several ways.
 
 * In a new target directory cargo first asks rustc four questions, one
   after the other: `-vV` twice, and `--print=cfg`, `file-names`... for the
-  host and for the target. Four rustc start-ups, 80–90 ms, before anything
+  host and for the target. Four rustc start-ups, 80-90 ms, before anything
   is compiled. The wrapper keeps the answers in `$FORGE_HOME/cache` (they
   depend on the compiler, the arguments and the files they name, and the
   `RUST*` environment; `FORGE_NO_PROBE_CACHE=1` asks rustc every time).
-  A one-file project in a new target directory, with an empty store:
-  0.20 → 0.11 s.
 * A link step on macOS starts three more processes than the linker: rustc
   asks `xcrun` for the SDK, `/usr/bin/cc` is a shim that asks the same
   machinery for the compiler driver, and a release build runs
-  `rust-objcopy --strip-debug` on the result (CPU of each, min of 30 to 50
-  runs: 4 ms, 7 ms, and 13 ms to start plus 7 ms for realworld's 1.9 MB,
-  more than an empty process). There are 8 link steps in realworld's
-  build, 3 on its critical path. `forge` asks `xcrun` both questions once,
+  `rust-objcopy --strip-debug` on the result. Forge asks `xcrun` both questions once,
   while cargo starts, and the wrapper hands the answers to rustc
   (`-C linker`, `SDKROOT`); build scripts and proc-macros are linked with
   `-S` instead of being stripped.
@@ -1698,52 +1646,37 @@ about it:
   `forge-opt` crate, 51,000 bodies and 3.6 million instructions, with
   `FORGE_LTO=1` and 4 frontend threads on an M4 Pro: peak RSS 1,900 to
   1,470 MiB, +1.4% instructions, same time, same files.
-* Whole program: the functions nothing references are not
-  optimized before they are removed (the executable's rustc: −5.2%
-  instructions on realworld, −3.7% on synbench;
-  `FORGE_OPT_DEAD_FUNCTIONS=1` for the old behavior), and a library's
-  module is printed on all cores (syn's 13 MB: 26 → 7 ms).
-
-Whole cold builds (new target directory, empty store), before → after,
-minimum of 7 interleaved runs with a load average of 10 to 30; the
-executables are the same, byte for byte: realworld 2.05 → 1.83 s (CPU
-12.2 → 12.0 s), with `FORGE_LTO=1` 3.48 → 2.57 s; synbench 1.83 → 1.68 s
-(CPU 4.29 → 4.20 s), with `FORGE_LTO=1` 2.35 → 2.09 s. Without the first
-item (minimum of 9, load 30) the rest was within the noise of that
-machine: realworld 1.92 → 1.86 s, synbench 1.82 → 1.81 s.
+* Whole-program builds discard unreferenced functions before optimization.
+  `FORGE_OPT_DEAD_FUNCTIONS=1` restores the previous behavior.
+  Forge prints each library's module in parallel.
 
 Measured and not adopted: more front-end threads (syn alone on the
 machine: 1.04 s with 4 threads, 1.05 s with 8, 1.10 s with 14), and
 lowering the CGUs of an unoptimized crate ahead too (syn in a dev build:
 0.81 s either way; there each CGU is compiled as soon as it is lowered).
 Left as it is: the wrapper, which costs each unit the start of one more
-process (3–4 ms) and 3–8 ms after rustc to hash and store 0.4–4.6 MB of
+process (3-4 ms) and 3-8 ms after rustc to hash and store 0.4-4.6 MB of
 outputs (2 GB/s); and the proc-macro chain itself, which is rustc's
 front-end and LLVM at -O0.
 `crates/forge/examples/compile_ir` compiles a module dumped by the plugin
-outside rustc (`FORGE_TIME=1` prints the phases): realworld's whole
-program is 8750 functions, 1.35 s of CPU, 160–175 ms of wall time, of
-which the two parallel phases of the optimizer are 80%. Sampled on syn
+outside rustc (`FORGE_TIME=1` prints the phases). Sampled on syn
 (4833 functions, 1.25 s of CPU on 14 threads for 185 ms), the backend's
 CPU goes first to the allocator (about 14% in `malloc`/`free`, most of
 it vectors growing in cse, compact, the inliner and sroa: no single
 site) and to `AliasInfo::compute` (about 11%: cse, dse, memcpyopt,
 heapfwd and licm each compute it again for the same function).
 
-Both were then cut, with the same objects, byte for byte (syn,
-realworld's 11 crates, and the two executables). Instructions retired by
-`compile_ir` for three compilations, before → after: syn 34.61 → 31.31 G
-(−9.6%), regex_automata 20.73 → 18.87 G (−9.0%), regex_syntax 13.30 →
-12.13 G (−8.8%); the backend's CPU for one compilation (minimum of 6
-interleaved runs): syn 1119 → 1041 ms, regex_automata 688 → 635 ms. The
-whole rustc of syn retires 27.75 → 26.56 G instructions (−4.3%),
-regex_automata's 16.55 → 15.88 G (−4.0%), regex_syntax's 13.33 → 12.90 G
-(−3.2%). The CPU time of a whole cold `forge build --release` could not
-be resolved on a machine under a load of 60 to 270: two series of
-interleaved runs gave realworld 12.80 → 12.30 s and 13.99 → 14.12 s,
-synbench 5.44 → 5.26 s and 5.22 → 5.37 s. What changed:
+Both costs fell while the objects stayed identical. Instructions retired by
+`compile_ir` for three compilations, before -> after: syn 34.61 -> 31.31 G
+(-9.6%), regex_automata 20.73 -> 18.87 G (-9.0%), regex_syntax 13.30 ->
+12.13 G (-8.8%); the backend's CPU for one compilation (minimum of 6
+interleaved runs): syn 1119 -> 1041 ms, regex_automata 688 -> 635 ms. The
+whole rustc of syn retires 27.75 -> 26.56 G instructions (-4.3%),
+regex_automata's 16.55 -> 15.88 G (-4.0%), regex_syntax's 13.33 -> 12.90 G
+(-3.2%). Load on the machine obscured the effect on whole-build time.
+The changes included the following.
 
-* alias analysis (−4.2%): cse, memcpyopt and dse hand one `AliasInfo` on
+* alias analysis (-4.2%): cse, memcpyopt and dse hand one `AliasInfo` on
   while the function is as it was (see `crates/forge-opt/README.md`);
   memcpyopt's build-in-place step only computes which slots escape; no
   root table without `noalias` params, a root fixpoint that stops after
@@ -1751,46 +1684,32 @@ synbench 5.44 → 5.26 s and 5.22 → 5.37 s. What changed:
   no param has a root; the small-integer fixpoint of the lower bounds
   runs only for a sum of two non-constants, and after its first walk
   only over the additions;
-* allocations (−3.3%): slot accesses, def/use block lists and fact lists
+* allocations (-3.3%): slot accesses, def/use block lists and fact lists
   inline or reused (slotfwd, sroa, cse), compact reuses each block's
   instruction list, the inliner reserves the callee's size at once, and
   the analysis cache recomputes the CFG and dominator tree in the vectors
   of the ones it drops;
 * unroll looks for a loop's values in the rest of the function only once
-  the loop passed every other test (−1.3% on syn: 2358 of its 2362 runs
+  the loop passed every other test (-1.3% on syn: 2358 of its 2362 runs
   change nothing); heapfwd indexes the uses only if some `memcpy` has an
   allocation's size; sroa walks the cached CFG for a slot's escaped
-  region and lists the function's edges once for all of them (−0.3 to
-  −0.9%).
+  region and lists the function's edges once for all of them (-0.3 to
+  -0.9%).
 
 Measured and not kept (no fewer instructions): one output buffer per
 pass in cse and sroa instead of swapping block lists, the reachability
 walk of `cfg_simplify` skipped after a round without change, or run on
 the cached successor lists, one map lookup instead of two per pure
-instruction in cse (−0.1%), and later rounds of the `noalias` root
+instruction in cse (-0.1%), and later rounds of the `noalias` root
 fixpoint restricted to the instructions that carry a root (+0.4%). The
 register allocator has no hot spot (its samples spread over 50 lines);
 what is left is the passes re-deriving the CFG from the terminators
 (`remove_unreachable_blocks`, `Cfg::is_current`, `incoming_edges`: about
 8% together) and `malloc`/`free` (about 13%).
 
-The programs print the same output as cargo's builds. Their run time
-(cycles, minimum of 7): `syn` parsing and printing this repository's
-sources 601 M vs 753 M for LLVM (**1.25× faster**); the `regex` +
-`serde_json` program 46 M vs 37 M (0.82×: a 10 ms run).
-
-Disk, for bench/realworld built in 6 directories:
-
-| | cargo | forge |
-|---|---:|---:|
-| 6 `target/` directories | 226.8 MB | 5.6 MB of their own (0.93 MB each) |
-| store | – | 39.9 MB |
-| **total** | **226.8 MB** | **45.5 MB (5.0× less)** |
-
-Each further project costs 37.8 MB with cargo and 0.93 MB with forge. `du`
-cannot see this (it reports 42 MB per `target/`: clones look like copies).
-`forge du` asks APFS how many bytes each file owns exclusively. Shared
-blocks can also come from clones within a single `target/` directory.
+File clones can share blocks within one `target/` directory or across
+checkouts. Standard disk usage tools count each clone as a separate copy.
+`forge du` asks APFS how many bytes each file owns exclusively.
 
 `tests/run_forge_cargo.sh` checks, end to end (68 checks): same program
 output as cargo's build; no stale hit after changing a source file, an
@@ -1849,57 +1768,19 @@ missing; `gc`.
 * The parallel frontend is a nightly feature; `FORGE_THREADS=1` turns it
   off.
 
-## Results (Apple M4 Pro, CPU time, vs LLVM from the same nightly)
+## Optimizer behavior
 
-Measured on a busy machine (load average 40–70), so numbers are CPU time
-(user+sys), best of 3–5 runs. Expect ±10% noise.
-
-### Compile time
-
-| what | LLVM | Forge | speedup |
-|---|---:|---:|---:|
-| `regex-automata` crate, -O0 (rustc CPU) | 1.99 s | 1.16 s | **1.7×** |
-| `regex-automata` crate, -O3 (rustc CPU) | 8.63 s | 1.93 s | **4.5×** |
-| `syn` + deps, `cargo build --release` (CPU / wall) | 15.3 s / 12.3–13.0 s | 4.0 s / 5.7–5.9 s | **3.8× / 2.1–2.3×** |
-| `syn` + deps, `cargo build` (dev) (CPU / wall) | 4.2 s / 6.6 s | 2.9 s / 5.5 s | 1.4× / 1.2× |
-| `regex`+`serde_json`, `cargo build --release` (CPU / wall) | 23.2 s / 8.7 s | 11.8 s / 6.4 s | 2.0× / 1.3× |
-
-All numbers include rustc's own frontend (parsing, type checking, borrow
-checking, MIR), which is identical for both backends. Forge's code
-generation is roughly 5× faster than LLVM's, so Forge's release builds
-cost about the same as LLVM's debug builds. Wall-clock gains on whole
-projects are smaller: proc-macros are still built by LLVM, and Apple's
-linker is the largest remaining fixed cost.
-
-### Runtime (-O3, single-file benchmarks in `bench/programs`)
-
-| program | Forge / LLVM runtime |
-|---|---:|
-| binary_trees | 0.83–0.99× |
-| hashmap | 0.90–0.97× |
-| matmul | 0.99–1.06× |
-| spectral_norm | 1.03–1.05× |
-| mandelbrot | 1.04–1.06× |
-| nbody | 1.09–1.21× |
-| fannkuch | 1.09–1.13× |
-| sieve | 1.10–1.16× |
-| strings | 1.19–1.20× |
-| sort | 1.19–1.26× (pivot hoisted via readonly `&T` args) |
-| **geometric mean** | **≈1.07×** |
-
-Ranges are two runs, each best of 3–5.
-
-Every program prints byte-identical output to the LLVM build, and the ABI
-interop test (Forge code ↔ LLVM-compiled library) passes at -O0 and -O3.
+See the [release measurements](benchmarks.md) for results by application.
+The following notes explain the compiler passes behind those builds.
 
 **Vectorization.** The optimizer has a loop vectorizer (`loop_vectorize`:
 innermost counted loops, unit-stride accesses, runtime overlap checks,
 integer reductions) and an SLP vectorizer (`slp`: consecutive stores,
-loop-carried value pairs, pairwise sums). Both are on at O2/O3 and cost
-<1% of optimizer time (`FORGE_VECTORIZE=0` disables them). Portable SIMD
-and `core::arch` NEON intrinsics lower to NEON instructions instead of
-lane-by-lane emulation (`FORGE_NO_VECTOR_SIMD=1` restores the emulation);
-that is what makes `hashmap` (hashbrown's NEON groups) faster than LLVM.
+loop-carried value pairs, pairwise sums). Both run at O2 and O3.
+`FORGE_VECTORIZE=0` disables them. Portable SIMD and `core::arch` NEON
+intrinsics lower to NEON instructions. `FORGE_NO_VECTOR_SIMD=1` restores
+lane-by-lane emulation. Vectors of several 16-byte chunks (AVX2 code,
+wide portable SIMD) run
 Vectors of several 16-byte chunks (AVX2 code, wide portable SIMD) run
 compares, bitmasks, bitwise operations, add/sub, shifts and splats as one
 128-bit operation per chunk (`FORGE_NO_WIDE_SIMD=1` emulates them).
@@ -1908,40 +1789,39 @@ compares, bitmasks, bitwise operations, add/sub, shifts and splats as one
 
 | workload | LLVM | Forge | Forge / LLVM |
 |---|---:|---:|---:|
-| `syn`: parse + print 11 MB of Rust (CPU cycles, min of 7) | 3.85–3.98 G | 3.53 G | **0.89–0.92×: Forge is faster** (instructions 18.2 G / 15.5 G: 0.85×) |
-| `syn` (CPU time, min of 7, machine loaded) | 1.23 s | 1.12 s | ~0.91× |
-| `regex` + `serde_json` (bench/realworld) | 0.011 s | 0.014 s | ~1.3× (too short to be precise) |
+| `syn`: parse + print 11 MB of Rust (CPU cycles, min of 7) | 3.85-3.98 G | 3.53 G | **0.89-0.92x: Forge is faster** (instructions 18.2 G / 15.5 G: 0.85x) |
+| `syn` (CPU time, min of 7, machine loaded) | 1.23 s | 1.12 s | ~0.91x |
 
 Outputs are identical. Cycles and instructions come from `/usr/bin/time -l`;
 they move far less than CPU time on the loaded machine. `syn` went from
-1.63× LLVM's cycles to ~0.92× with these changes, measured one by one:
+1.63x LLVM's cycles to ~0.92x with these changes, measured one by one:
 
 | change | syn cycles vs LLVM |
 |---|---:|
-| before | 1.63× |
-| crate-wide optimization (CGUs linked into one module, so inlining crosses them like LLVM's local ThinLTO) | 1.42× |
-| `memcmp` of a constant length → loads; equality propagation (`len == 8` makes `memcmp(.., len)` constant) | 1.29× |
-| tail calls (`b` instead of `bl` + `ret`: 236 → 1242 in syn) | 1.24× |
-| niche-discriminant compare folds, `branch_dup`, if-conversion of covered loads, readonly `&T` arguments | ~1.22× (−2% instructions) |
-| SROA no longer stores never-written fields back when a slot escapes (zero stores to the stack: 13 187 → 908) | −1.4% cycles |
-| full unrolling of pointer loops over constant tables with early exits (proc-macro2's `["r\"", "r#\"", ..].iter().any(starts_with)`, run per identifier; that pattern alone: 11× faster) | −2.9% cycles |
-| `assume(ub_checks)` blocks become unreachable when checks are off (release kept 145 precondition panics) | −1.5% instructions, cycles flat |
-| `memcpyopt`: values moved through temporaries are copied once, results are built in place in the return slot (memcpy calls 1314 → 732) | −1.7% instructions, ~−2% cycles |
-| constant `memcpy`/`memset` inlined up to 256 bytes (was 128) | −1.2% instructions |
-| `bool` loads carry their 0/1 range; `deadloop` deletes side-effect-free strided walks whose result is unused (LLVM cannot: no forward-progress guarantee in Rust) | −0.35% instructions |
-| `tagsplit` (clone the region below a merge per constant enum tag) + `heapfwd` (a heap copy that is only read, null-tested and freed reads its source instead: no `__rust_alloc`/`memcpy`/`__rust_dealloc`). syn's `peek_keyword` cloned the `Ident` under the cursor for every keyword peek; LLVM keeps that clone | **−19% cycles, −21% instructions: 0.98× LLVM** |
-| jump threading on equalities known from dominating tests (`match s.as_str()` re-tested the length before each of ~50 keywords) | −1.4% instructions, ~−3% cycles |
-| loop constants hoisted only above call-free loops | −1.5% instructions |
+| before | 1.63x |
+| crate-wide optimization (CGUs linked into one module, so inlining crosses them like LLVM's local ThinLTO) | 1.42x |
+| `memcmp` of a constant length -> loads; equality propagation (`len == 8` makes `memcmp(.., len)` constant) | 1.29x |
+| tail calls (`b` instead of `bl` + `ret`: 236 -> 1242 in syn) | 1.24x |
+| niche-discriminant compare folds, `branch_dup`, if-conversion of covered loads, readonly `&T` arguments | ~1.22x (-2% instructions) |
+| SROA no longer stores never-written fields back when a slot escapes (zero stores to the stack: 13 187 -> 908) | -1.4% cycles |
+| full unrolling of pointer loops over constant tables with early exits (proc-macro2's `["r\"", "r#\"", ..].iter().any(starts_with)`, run per identifier; that pattern alone: 11x faster) | -2.9% cycles |
+| `assume(ub_checks)` blocks become unreachable when checks are off (release kept 145 precondition panics) | -1.5% instructions, cycles flat |
+| `memcpyopt`: values moved through temporaries are copied once, results are built in place in the return slot (memcpy calls 1314 -> 732) | -1.7% instructions, ~-2% cycles |
+| constant `memcpy`/`memset` inlined up to 256 bytes (was 128) | -1.2% instructions |
+| `bool` loads carry their 0/1 range; `deadloop` deletes side-effect-free strided walks whose result is unused (LLVM cannot: no forward-progress guarantee in Rust) | -0.35% instructions |
+| `tagsplit` (clone the region below a merge per constant enum tag) + `heapfwd` (a heap copy that is only read, null-tested and freed reads its source instead: no `__rust_alloc`/`memcpy`/`__rust_dealloc`). syn's `peek_keyword` cloned the `Ident` under the cursor for every keyword peek; LLVM keeps that clone | **-19% cycles, -21% instructions: 0.98x LLVM** |
+| jump threading on equalities known from dominating tests (`match s.as_str()` re-tested the length before each of ~50 keywords) | -1.4% instructions, ~-3% cycles |
+| loop constants hoisted only above call-free loops | -1.5% instructions |
 | two-sided range checks merged into one `(x - lo) ule (hi - lo)` | neutral |
-| loops walking constant data (`"&&".chars()` in `peek_punct`, inlined ~270×) peeled with constant folding until they disappear | −2.6% instructions, ~−3% cycles, −4% code |
-| the threading above also runs late (after unrolling) | −0.5% instructions, ~−1% cycles |
+| loops walking constant data (`"&&".chars()` in `peek_punct`, inlined ~270x) peeled with constant folding until they disappear | -2.6% instructions, ~-3% cycles, -4% code |
+| the threading above also runs late (after unrolling) | -0.5% instructions, ~-1% cycles |
 
 Forge now executes 15% fewer instructions than LLVM on `syn`, mostly
 because it does not make the clones LLVM makes (time spent in `malloc` and
-`free`: 303 → 161 profile samples). What LLVM still does better is spread
+`free`: 303 -> 161 profile samples). What LLVM still does better is spread
 out, e.g. the lexer's `token_stream` (37 vs 28 samples).
 Register allocation is not the bottleneck it looked like: most of the
-"8× more stack stores" were the SROA zero stores above, and moving spill
+"8x more stack stores" were the SROA zero stores above, and moving spill
 stores from definitions to the (less frequent) places where a value
 leaves its register, by a loop-depth frequency estimate, removed stores
 from hot loops without a measurable gain (Apple cores absorb them). More
@@ -1968,15 +1848,15 @@ driver that builds the design and imports the updates twice:
 | before | 58.9 G |
 | `memcmp` of up to 16 constant bytes whose sign is used (`[u8; 16]: Ord`) is loads, byte swaps and a three-way compare, not a call per comparison | 49.7 G |
 | unrolling sees a loop bound that is arithmetic on constants not folded yet: the inlined `Hasher::write` of 8 or 16 bytes loses its loop and the stack slot the key went through | 48.1 G |
-| the direct calls the early pipeline makes out of indirect ones are inlined once every body is final: hashbrown's `find_inner(.., eq: &mut dyn FnMut(usize) -> bool)` called the key comparison out of line for every candidate bucket (54 such closures left in the driver, 3 with LLVM; its `__text` −0.65%) | 46.5 G |
+| the direct calls the early pipeline makes out of indirect ones are inlined once every body is final: hashbrown's `find_inner(.., eq: &mut dyn FnMut(usize) -> bool)` called the key comparison out of line for every candidate bucket (54 such closures left in the driver, 3 with LLVM; its `__text` -0.65%) | 46.5 G |
 | `f64::to_bits` of a loaded field (both sides of `total_cmp`) is one load into a general register, not a load and an `fmov` | 45.6 G |
 | `[MaybeUninit::uninit(); N]` writes nothing (every stable sort of more than 20 elements began with a 4 KB `memset` of its stack scratch) | 45.3 G |
 | the copy of a stack slot nothing writes is removed (the same scratch, moved into the struct that holds it: a 4 KB `memcpy` per sort) | 44.5 G |
 | cargo's best build | 42.3 G |
 
 The map and the sorts alone, as a 30-line program (10,000 nodes, 300
-times, minimum of 9 interleaved runs): 1 137 M → 921 M instructions and
-203 M → 166 M cycles, against 923 M and 188 M for
+times, minimum of 9 interleaved runs): 1 137 M -> 921 M instructions and
+203 M -> 166 M cycles, against 923 M and 188 M for
 `rustc -Copt-level=3 -Ctarget-cpu=native -Ccodegen-units=1`.
 
 The bench itself, minimum of 7 interleaved rounds (2026-11-16, load
@@ -1984,29 +1864,24 @@ falling from 90 to 10; cargo's best, Forge before, Forge after):
 
 | scenario | cargo best | before | after | after / best |
 |---|---:|---:|---:|---:|
-| open a 5,000-block page | 23.38 ms | 25.27 | 23.91 | 1.02× |
-| typing in a 10,000-char block (per key) | 3.42 µs | 3.58 | 3.54 | 1.04× |
-| sync 1,000 updates between two devices | 6 569 ms | 7 756 | 7 679 | 1.17× |
-| compaction of 1,000 updates | 25.87 ms | 28.21 | 27.49 | 1.06× |
-| open a 10,000-node design | 57.94 ms | 60.81 | 60.93 | 1.05× |
-| import 1,000 remote updates into a design | 320.2 ms | 465.4 | **333.1** | **1.04×** (was 1.45×) |
-| local edit of one design node (per op) | 14.12 µs | 15.33 | 15.42 | 1.09× |
+| open a 5,000-block page | 23.38 ms | 25.27 | 23.91 | 1.02x |
+| typing in a 10,000-char block (per key) | 3.42 us | 3.58 | 3.54 | 1.04x |
+| sync 1,000 updates between two devices | 6 569 ms | 7 756 | 7 679 | 1.17x |
+| compaction of 1,000 updates | 25.87 ms | 28.21 | 27.49 | 1.06x |
+| open a 10,000-node design | 57.94 ms | 60.81 | 60.93 | 1.05x |
+| import 1,000 remote updates into a design | 320.2 ms | 465.4 | **333.1** | **1.04x** (was 1.45x) |
+| local edit of one design node (per op) | 14.12 us | 15.33 | 15.42 | 1.09x |
 
-The bench executable's `__text`: 13 309 232 → 13 250 096 bytes (cargo's
+The bench executable's `__text`: 13 309 232 -> 13 250 096 bytes (cargo's
 best: 8 525 632). It does not get the whole-program step: `FORGE_LTO=1`
-says ``crate `rav1d` has no Forge IR``. synbench and realworld: same
-instructions and cycles within noise (the same synbench binary measured
-twice in one interleaved run: 2 920.8 M and 2 930.1 M cycles; after:
-2 916.5 M), `__text` 820 272 → 820 208 and 974 448 → 973 936, same compile
-time (instructions retired by every rustc of the build: 37.3–37.5 G and
-91.1–91.6 G before and after).
+says ``crate `rav1d` has no Forge IR``.
 
 What is left of the local edit (a loro commit and the export of its
 update) is spread over serde_columnar, postcard and loro's block encoder
 with no function standing out; the design's opening is at parity in the
 profile (the same samples under `materialize_with_index`). Tried and
-dropped: an `instcombine` in front of `licm` instead of the unroll change
-(synbench +1.1% instructions); inlining those late calls up to the O2
+dropped: an `instcombine` in front of `licm` instead of the unroll change,
+and inlining those late calls up to the O2
 threshold of 45 instead of 30 (syn's `__text` +0.6%, compile time +0.9%,
 no cycle); the whole early pipeline after them instead of
 `cfg_simplify sroa instcombine cse dce` (0.5% fewer instructions on the
@@ -2028,30 +1903,30 @@ version every other update), gives counts that repeat to 0.1% (0.3% for
 
 | driver scenario | best | before | now | now / best |
 |---|---:|---:|---:|---:|
-| sync path (`syncx`) | 79.71 G | 88.56 G | 85.45 G | 1.072× (was 1.110×) |
-| open a 5,000-block page (its setup included) | 4.56 G | 5.11 G | 4.81 G | 1.056× (was 1.12×) |
-| designs (open, 1,000 remote updates, local edits) | 54.98 G | 58.04 G | 55.42 G | 1.008× (was 1.055×) |
+| sync path (`syncx`) | 79.71 G | 88.56 G | 85.45 G | 1.072x (was 1.110x) |
+| open a 5,000-block page (its setup included) | 4.56 G | 5.11 G | 4.81 G | 1.056x (was 1.12x) |
+| designs (open, 1,000 remote updates, local edits) | 54.98 G | 58.04 G | 55.42 G | 1.008x (was 1.055x) |
 
-Without the snapshot at an earlier version the sync path was at 1.037×;
+Without the snapshot at an earlier version the sync path was at 1.037x;
 that export alone (a checkout of loro's state: 35 G with cargo's best)
 ran 20% more instructions. What was found there, none of it specific to
 loro:
 
 | change | sync path | page | designs |
 |---|---:|---:|---:|
-| a call resolved late (the key comparison behind hashbrown's `&mut dyn FnMut(usize) -> bool`) takes a callee up to 60 instead of 30 when it is in a loop of the caller: the comparison of an enum of two indices costs 36, of loro's `ContainerID` 54, and 103 probe loops called it once per candidate bucket (cargo's best: none; 12 are left). `__text` +0.01% | −0.2% | | |
-| in a whole program, a library's body takes the small callees of other crates: a plain function of another crate (not generic, not `#[inline]`) was a declaration when its caller's crate was compiled, so nobody had judged the call. Up to a cost of 8, or the fast side of a larger one: its partial plan, or the check in front of a panic, whose cold side calls the function itself and does not come back. generic_btree's `ArenaIndex::unwrap_leaf` and `unwrap_internal` (a tag test and a panic: 14) were called from 1,100 places of loro's B-trees, 4% of the page scenario's time. `__text` +0.69% on the bench (the code after the check is specialized for the tag), +64 bytes on synbench, none on realworld; at a cost of 20 synbench grows by 4% | −0.7% | −4.0% | |
-| `bump`: what follows a pointer's increment in a loop reads through the new pointer (`load p+60` after `n = p + 64` is `load n-4`; a use of the address itself is `n - 64`, sunk to where it is needed; a counter the loop leaves with is recomputed on that exit edge). `slice::Iter::next` advances first and hands out the old element: both pointers were live, in two registers, with a `mov` on every back edge. The loop of `replay_container_ops_from_empty` that skips the operations of other containers (15% of the sync path's time) goes from 12 to 10 instructions per operation (cargo's best: 11), a B-tree's search of a node from 16 to 14 per key. `__text` −0.04% | −1.6% | −1.0% | −0.1% |
-| aarch64: the increment and the first access after it, when that one is at minus the step, are one post-index access (`add x1, x1, #16; ldur x9, [x1, #-16]` is `ldr x9, [x1], #16`, or `ldp` for two 64-bit fields), as the other order already was. 895 more of them in the bench, a B-tree's search at 13 per key. `__text` −0.03% | −0.5% | −0.8% | |
-| aarch64: the negation of one bit is a sign extract (`and w13, w11, #1; neg w13, w13` is `sbfx w13, w11, #0, #1`), also for the low bit of a value shifted right, taken from the shift's operand: the shift is then the shifted operand of the `eor` that uses it. `(crc & 1).wrapping_neg()` is the mask of a bit-at-a-time CRC: loro's `mergeable_marker_crc24` (a CRC-32 per container id, 3.7% of the sync path's time) goes from 44 to 28 instructions per byte (cargo's best: 27) | −0.1 to −0.9% | −0.5% | |
-| aarch64: a rotation by a constant is the second operand of the `and`, `orr` or `eor` that takes it (`ror x12, x12, #51; eor x12, x10, x12` is `eor x12, x10, x12, ror #51`), as a shift was: `v1 = v1.rotate_left(13) ^ v0`, four times per SipHash round. The design scenarios hash every node of the document with std's `RandomState` on each remote update. 1,212 fewer `ror` in the bench, `__text` −0.04% | −0.1% | −0.1% | −4.4% |
-| aarch64: a negated factor turns a multiply-add into a multiply-subtract (`neg x9, x9; madd x9, x9, x5, x3` is `msub x9, x9, x5, x3`): `ptr.sub(i)` on elements whose size is not a power of two is `base + (-i) * size`, and hashbrown addresses its buckets that way. 822 fewer `neg` in the bench, `__text` −0.03% | −0.1% | −0.2% | −0.3% |
+| a call resolved late (the key comparison behind hashbrown's `&mut dyn FnMut(usize) -> bool`) takes a callee up to 60 instead of 30 when it is in a loop of the caller: the comparison of an enum of two indices costs 36, of loro's `ContainerID` 54, and 103 probe loops called it once per candidate bucket (cargo's best: none; 12 are left). `__text` +0.01% | -0.2% | | |
+| in a whole program, a library's body takes the small callees of other crates: a plain function of another crate (not generic, not `#[inline]`) was a declaration when its caller's crate was compiled, so nobody had judged the call. Up to a cost of 8, or the fast side of a larger one: its partial plan, or the check in front of a panic, whose cold side calls the function itself and does not come back. generic_btree's `ArenaIndex::unwrap_leaf` and `unwrap_internal` (a tag test and a panic: 14) were called from 1,100 places of loro's B-trees, 4% of the page scenario's time. `__text` +0.69% on the bench (the code after the check is specialized for the tag) | -0.7% | -4.0% | |
+| `bump`: what follows a pointer's increment in a loop reads through the new pointer (`load p+60` after `n = p + 64` is `load n-4`; a use of the address itself is `n - 64`, sunk to where it is needed; a counter the loop leaves with is recomputed on that exit edge). `slice::Iter::next` advances first and hands out the old element: both pointers were live, in two registers, with a `mov` on every back edge. The loop of `replay_container_ops_from_empty` that skips the operations of other containers (15% of the sync path's time) goes from 12 to 10 instructions per operation (cargo's best: 11), a B-tree's search of a node from 16 to 14 per key. `__text` -0.04% | -1.6% | -1.0% | -0.1% |
+| aarch64: the increment and the first access after it, when that one is at minus the step, are one post-index access (`add x1, x1, #16; ldur x9, [x1, #-16]` is `ldr x9, [x1], #16`, or `ldp` for two 64-bit fields), as the other order already was. 895 more of them in the bench, a B-tree's search at 13 per key. `__text` -0.03% | -0.5% | -0.8% | |
+| aarch64: the negation of one bit is a sign extract (`and w13, w11, #1; neg w13, w13` is `sbfx w13, w11, #0, #1`), also for the low bit of a value shifted right, taken from the shift's operand: the shift is then the shifted operand of the `eor` that uses it. `(crc & 1).wrapping_neg()` is the mask of a bit-at-a-time CRC: loro's `mergeable_marker_crc24` (a CRC-32 per container id, 3.7% of the sync path's time) goes from 44 to 28 instructions per byte (cargo's best: 27) | -0.1 to -0.9% | -0.5% | |
+| aarch64: a rotation by a constant is the second operand of the `and`, `orr` or `eor` that takes it (`ror x12, x12, #51; eor x12, x10, x12` is `eor x12, x10, x12, ror #51`), as a shift was: `v1 = v1.rotate_left(13) ^ v0`, four times per SipHash round. The design scenarios hash every node of the document with std's `RandomState` on each remote update. 1,212 fewer `ror` in the bench, `__text` -0.04% | -0.1% | -0.1% | -4.4% |
+| aarch64: a negated factor turns a multiply-add into a multiply-subtract (`neg x9, x9; madd x9, x9, x5, x3` is `msub x9, x9, x5, x3`): `ptr.sub(i)` on elements whose size is not a power of two is `base + (-i) * size`, and hashbrown addresses its buckets that way. 822 fewer `neg` in the bench, `__text` -0.03% | -0.1% | -0.2% | -0.3% |
 
 The bench itself: 445 G instructions (the median of three interleaved
 runs on a quiet machine, before the last change: 443-446 G; 454 G
-before, 421 G for cargo's best: 1.058× where it was 1.080×; under a
+before, 421 G for cargo's best: 1.058x where it was 1.080x; under a
 load of 50 the same runs give 446-462 G and 457-461 G), `__text`
-11,622,768 → 11,686,768 (+0.55%). Its times do not resolve differences
+11,622,768 -> 11,686,768 (+0.55%). Its times do not resolve differences
 of this size on a loaded machine (three earlier runs of 7 rounds, under
 a load of 5 to 55, ranked the page and the sync scenarios either way,
 by 3 to 10%). Minimum of 7 interleaved rounds at a load of 7 to 16:
@@ -2059,19 +1934,12 @@ by 3 to 10%). Minimum of 7 interleaved rounds at a load of 7 to 16:
 | scenario | cargo best | before | now |
 |---|---:|---:|---:|
 | open a 5,000-block page | 22.33 ms | 22.04 | 21.59 |
-| typing in a 10,000-char block (per key) | 3.33 µs | 3.38 | 3.25 |
+| typing in a 10,000-char block (per key) | 3.33 us | 3.38 | 3.25 |
 | sync 1,000 updates between two devices | 5 983 ms | 6 508 | 6 245 |
 | compaction of 1,000 updates | 24.92 ms | 26.07 | 26.33 |
 | open a 10,000-node design | 54.87 ms | 57.26 | 56.41 |
 | import 1,000 remote updates into a design | 307.2 ms | 319.3 | 302.4 |
-| local edit of one design node (per op) | 13.17 µs | 14.12 | 14.29 |
-
-synbench and realworld (`forge build --release`): `__text` 786,864 →
-786,800 and 923,568 → 921,200; instructions −0.2% and −0.2%, cycles
-within the noise of an interleaved run (2.80-2.82 G and 31.2-31.4 M
-either way); compile time (instructions retired by every rustc of the
-build, twice each, before the four aarch64 changes): 37.20-37.26 G →
-37.31-37.34 G and 91.11-91.22 G → 91.23-91.31 G.
+| local edit of one design node (per op) | 13.17 us | 14.12 | 14.29 |
 
 What is left is spread out. A dynamic mix estimated from the profiles
 (samples per basic block, before these changes) had Forge execute half
@@ -2090,11 +1958,9 @@ only some ways out of its block read moves there, one that nothing reads
 is dropped. That loop went from 11 to 9 instructions per turn, none of
 them on the stack, where cargo's best has 11 with two reloads; the bench
 executable has 4,200 loads and 1,300 stores fewer, 2,100 of them now
-register moves, `__text` 10,269,232 → 10,256,624; whole-bench
-instructions 444-450 G → 439 G in two interleaved runs of three, inside
-the 2% that the sync scenario's timing moves them by; synbench and
-realworld: same instructions within 0.005%, `__text` −192 and −704
-bytes; compile time +0.1 to +0.2% instructions.)
+register moves, `__text` 10,269,232 -> 10,256,624; whole-bench
+instructions 444-450 G -> 439 G in two interleaved runs of three, inside
+the 2% that the sync scenario's timing moves them by.)
 
 Two more from the same reading, in the search of a B-tree node (std's
 `BTreeMap` and loro's own trees, keys of two or three fields). The
@@ -2109,9 +1975,9 @@ only switches on such a param is taken apart for its predecessors
 one that already knows the first fields differ does not ask whether
 they are equal. One key costs 7 or 8 instructions instead of 14. A
 program that only searches (a slice of `(u64, u32)` keys, a
-`BTreeMap<(u64, i32), u64>`): 1,324 M instructions → 736 M, 417 M
-cycles → 260 M (LLVM with `target-cpu=native`: 1,265 M and 366 M);
-`BTreeMap::range` over three-field keys: 58.7 M → 48.1 M (LLVM 56.1 M).
+`BTreeMap<(u64, i32), u64>`): 1,324 M instructions -> 736 M, 417 M
+cycles -> 260 M (LLVM with `target-cpu=native`: 1,265 M and 366 M);
+`BTreeMap::range` over three-field keys: 58.7 M -> 48.1 M (LLVM 56.1 M).
 A hand-written `Ord` in the `a.cmp(b).then_with(|| c.cmp(d))` style
 (loro's history cache key, four fields) leaves a block that first asks
 whether the ordering is Equal and only then switches on it: the two
@@ -2130,16 +1996,14 @@ factor is not a power of two the branch tests the high half directly
 (`cbnz`), and `len + 1` or `n - 1` with an overflow check takes its
 constant as an immediate (`adds x0, x0, #7`). The bench executable:
 1,240 `umulh`, 1,212 `mul`, 2,400 `mov` and 2,000 `cmp` fewer, `__text`
-10,253,808 → 10,230,704; synbench 801,456 → 801,264, realworld 955,056
-→ 953,264.
+10,253,808 to 10,230,704.
 The bench executable: 290 `cset`/`csinv` pairs, 200 back-edge moves and
-150 branches fewer, `__text` 10,256,624 → 10,254,512. synbench: the same
-code; realworld: 10 moves and 14 branches fewer. Tried and not kept: frequency
+150 branches fewer, `__text` 10,256,624 to 10,254,512. Tried and not kept: frequency
 instead of depth for the allocator's block weights (same loop, same
 counts, +0.1% code); the spill store at the one place where a value
 leaves its register instead of after its definition, when there is
-exactly one (not that loop's pointer; same counts, −1.6 KB); copying a loop's top test at the latches that jump
-back to it (−0.4% instructions for +0.3% code, and with the emitter's
+exactly one (not that loop's pointer; same counts, -1.6 KB); copying a loop's top test at the latches that jump
+back to it (-0.4% instructions for +0.3% code, and with the emitter's
 block order the copy branched the wrong way in a nested loop); chaining
 the side of an `if` that the layout already puts before the join (no
 change); a callee with one call site taken beyond 1,000 instructions
@@ -2168,10 +2032,10 @@ page (its setup included), 2.4% of compaction and 2.3% of the sync path.
 
 | change | page | compaction | typing | sync path |
 |---|---:|---:|---:|---:|
-| `fastpath`: a function keeps the blocks that reach a `return` without a frame and ends in a tail call of `f.slow`, a copy of the rest (`crates/forge-opt/README.md`). A split is made when it costs next to no code; every split the plan allows gives 5.5% for 2.5% of code, nearly all of it in one iterator of the page's setup | −1.4% | −0.9% | −1.0% | −0.7% |
-| `cse`: `checked_add` is `add_with_overflow` for the flag and an unchecked add below the branch: that sum is the check's value (`adds; b.hs`, not `cmn; b.hs; add`); 2,676 `adds` in the driver where there were 445 | −0.4% | −0.1% | −0.2% | −0.1% |
+| `fastpath`: a function keeps the blocks that reach a `return` without a frame and ends in a tail call of `f.slow`, a copy of the rest (`crates/forge-opt/README.md`). A split is made when it costs next to no code; every split the plan allows gives 5.5% for 2.5% of code, nearly all of it in one iterator of the page's setup | -1.4% | -0.9% | -1.0% | -0.7% |
+| `cse`: `checked_add` is `add_with_overflow` for the flag and an unchecked add below the branch: that sum is the check's value (`adds; b.hs`, not `cmn; b.hs; add`); 2,676 `adds` in the driver where there were 445 | -0.4% | -0.1% | -0.2% | -0.1% |
 
-(Instructions per iteration, callgrind; these totals repeat to ±0.2% for
+(Instructions per iteration, callgrind; these totals repeat to +/-0.2% for
 one binary, the hash seeds differ per run.) Five more are too small to
 resolve there and never execute more than before: a select of two
 constants one apart, or of a constant and its complement or negation, is
@@ -2184,30 +2048,26 @@ a test of the bit a variable picks, `x & (1 << n)`, shifts the value and
 tests bit 0 (`lsr; tbz`, the mask is not built).
 
 Against cargo's best build, instructions per iteration (macOS drivers,
-before → after, minimum of 5): a page 1.026 → 1.016, compaction 1.043 →
-1.031, typing 1.041 → 1.028, the sync path 1.013 → 1.002. `__text` of
-the driver 4,818,160 → 4,809,584, of the bench executable 10,151,728 →
+before -> after, minimum of 5): a page 1.026 -> 1.016, compaction 1.043 ->
+1.031, typing 1.041 -> 1.028, the sync path 1.013 -> 1.002. `__text` of
+the driver 4,818,160 -> 4,809,584, of the bench executable 10,151,728 ->
 10,139,184. In cycles (whole runs, setup included, 15 to 25 interleaved
-rounds on a loaded machine, ±0.5%) the three are where they were: a page
+rounds on a loaded machine, +/-0.5%) the three are where they were: a page
 1.013 of cargo's best, compaction 0.995, the sync path 0.955.
-synbench: instructions −0.3%, cycles within noise, `__text` 800,112 →
-799,856; realworld: same instructions (±0.1% between two interleaved
-runs of 100), `__text` 951,536 → 951,472. Compile time: instructions of
-every rustc of a cold synbench build +0.2%, of the whole-program step of
-the carnet driver +0.6% (`fastpath` is one sequential pass over the
-module).
+The whole-program step of the carnet driver retired 0.6% more
+instructions. `fastpath` makes one sequential pass over the module.
 
 Measured and not kept: the moves of a loop's back edge made before the
 latch's branch when the way out does not read what they write (the edge
-block of moves and a jump goes; page +0.2 to +0.6%, the others ±0.3%:
+block of moves and a jump goes; page +0.2 to +0.6%, the others +/-0.3%:
 these loops turn about once per entry, and the moves then run on the way
 out); threading an edge on the range of its argument (the ASCII side of
-a UTF-8 decoder into `len_utf8`; compaction −0.2%, typing +0.1 to +0.4%:
+a UTF-8 decoder into `len_utf8`; compaction -0.2%, typing +0.1 to +0.4%:
 the selects behind the threaded test stay); a copy of a small loop-header
 test in every latch at emission (one branch less per turn by
 construction, 0.4 to 0.6% of the own instructions, for 0.9% of code);
 an ordered compare of a zero-extended value made in the type of the
-value (`__text` of the driver −4,160 bytes, of the bench executable
+value (`__text` of the driver -4,160 bytes, of the bench executable
 +2,624, instructions the same to 0.1%: the second `b < 0x80` of the
 decoder is not that compare, it is a copy the emitter makes of the block
 that tests the merged character).
@@ -2217,30 +2077,10 @@ values of loop-carried state, and compares LLVM's range analysis removes.
 
 ### Whole program (the default of `forge build --release`)
 
-Cold `forge build --release` with an empty store, 2026-11-15, minimum of 9
-interleaved runs on a loaded machine (load 18 to 30, so wall times are
-rough); cycles and instructions are the minimum of 11-15 interleaved runs:
-
-| | synbench | realworld |
-|---|---:|---:|
-| file, `FORGE_LTO=0` → default | 1 162 592 → **1 127 184 (−3.0%)** | 1 802 432 → **1 741 488 (−3.4%)** |
-| `__text` | 830 064 → 812 656 (−2.1%) | 984 304 → 948 016 (−3.7%) |
-| `__LINKEDIT` | 196 608 → 180 224 | 278 528 → 245 760 |
-| cycles | 2.923 G → 2.893 G (−1.0%) | 33.18 M → 33.13 M |
-| instructions retired | 12.18 G → 12.07 G (−0.9%) | 180.86 M → 180.78 M |
-| functions in the binary (cargo best: 1 264 and 1 587) | 1 481 → 1 318 | 1 867 → 1 585 |
-| cold build, wall (CPU) | 1.64 → 1.82 s (4.3 → 5.3 s) | 2.27 → 2.40 s (11.9 → 12.7 s) |
-| the executable's rustc and link alone (min of 9, load 12-15) | 0.269 → 0.338 s | 0.224 → 0.321 s |
-| `FORGE_LTO_RAW=1`: file, `__text` | 1 146 416, 829 744 | 1 744 112, 961 648 |
-| `FORGE_LTO_RAW=1`: the executable's rustc and link | 0.375 s | 0.405 s |
-
-Three programs of the corpus, the same way (plain cargo with the plugin,
-`FORGE_LTO=0` → `auto`; same output): `cli_errors` (clap, anyhow,
-thiserror...) 1 369 584 → 1 335 680 bytes (−2.5%), its executable's rustc
-and link 0.36 → 0.45 s; `async_rt` (tokio, futures) 618 352 → 606 736
-(−1.9%), 0.30 → 0.29 s; `hashes` (17 crates) 564 352 → 561 184 (−0.6%),
-0.22 → 0.25 s. The step grows with the program, not with what changed:
-a large binary that is relinked often may prefer `FORGE_LTO=0`.
+Whole-program optimization can discard unused functions and reduce the
+size of a linked executable. Its cost depends on the size of the reachable
+program even after a one-file edit. For a large binary that is relinked
+often, compare edit times with `FORGE_LTO=0`.
 
 #### Libraries without native code
 
@@ -2300,13 +2140,13 @@ gpui; its perf bench is one program of 362 crates, 68 738 functions,
 `avif-parse`) have `crate-type = ["staticlib", "rlib"]`: they wrote no
 module, and every executable above them was built per crate, without a
 word under `FORGE_LTO=auto`. With their modules, `__text` of the perf
-bench goes 13 309 232 → 12 632 304, of the app 66 → 60.2 MB, of the server
-36 → 33.1 MB. Without the traps after the calls that only unwind (see
+bench goes 13 309 232 -> 12 632 304, of the app 66 -> 60.2 MB, of the server
+36 -> 33.1 MB. Without the traps after the calls that only unwind (see
 "Unwinding"): 12 431 344. Run time moves little (minimum of 5 interleaved
 rounds, machine under a load of 35 to 125, both changes: opening a page
-26.4 → 25.3 ms, typing 3.58 → 3.46 µs per key, compaction 30.2 → 29.9 ms,
-sync of 1 000 updates 8.10 → 8.08 s, the design scenarios within 2%
-either way; a first run of 3 rounds had shown sync 10.7 → 8.4 s, which
+26.4 -> 25.3 ms, typing 3.58 -> 3.46 us per key, compaction 30.2 -> 29.9 ms,
+sync of 1 000 updates 8.10 -> 8.08 s, the design scenarios within 2%
+either way; a first run of 3 rounds had shown sync 10.7 -> 8.4 s, which
 this one does not confirm). LLVM's best build (fat
 LTO, one codegen unit) has 8 525 632, 1.65 MB of it C. What the rest is
 made of:
@@ -2319,25 +2159,25 @@ made of:
 
 Of the cleanup code, the pads that had nothing left to do and the
 `_Unwind_Resume` calls that only led to the next pad of the same function
-are gone since (see "Unwinding"): 12 338 928 → 12 119 920 bytes for the
-perf bench (−1.8%), 58 853 808 → 57 891 184 for the app, 32 448 368 →
+are gone since (see "Unwinding"): 12 338 928 -> 12 119 920 bytes for the
+perf bench (-1.8%), 58 853 808 -> 57 891 184 for the app, 32 448 368 ->
 31 925 872 for the server, 6 899 calls of `_Unwind_Resume` left of 39 045
 in the bench (LLVM's best build: 7 537), as many instructions on the
-design scenarios (±0.4%). The second rewrite runs in the late pipeline
+design scenarios (+/-0.4%). The second rewrite runs in the late pipeline
 only: done before inlining, it makes the bodies that hold inlined
 cleanups look smaller, more of them are copied, and the server grows by
 3% where the bench loses 0.4%.
 
 Inlining less costs run time. `FORGE_INLINE_THRESHOLD=45` gives 10 920 688
-bytes and slower scenarios (compaction 31.6 → 41.3 ms, a design's 1 000
-remote updates 543 → 616 ms). `FORGE_UNWIND_CALL_COST=10` makes each call
+bytes and slower scenarios (compaction 31.6 -> 41.3 ms, a design's 1 000
+remote updates 543 -> 616 ms). `FORGE_UNWIND_CALL_COST=10` makes each call
 that may unwind, outside cold blocks, cost 10 more in the body the
 inliner judges as a callee: drop glue made of calls stays a call
 (`drop_glue::<LoroValue>`, 356 bytes: called at 780 places instead of
-210). That gives 11 834 992 bytes (−4.8%) for +0.1 to +0.5% instructions
+210). That gives 11 834 992 bytes (-4.8%) for +0.1 to +0.5% instructions
 on the page, typing and design scenarios (the noise is 0.3%), and on syn
-with `panic=unwind` 974 064 → 927 344 bytes for +1.6% instructions
-(regex+serde_json: 1 077 424 → 1 057 840, as many instructions). Not a
+with `panic=unwind` 974 064 -> 927 344 bytes for +1.6% instructions
+(regex+serde_json: 1 077 424 -> 1 057 840, as many instructions). Not a
 trade that is taken by default: the knob is off. Charging only from the
 third call of a body on keeps a fifth of the gain for half the cost;
 charging the calls of cold blocks too (11 047 728 bytes) slows carnet's
@@ -2357,22 +2197,21 @@ dependencies):
 | dead functions are the ones the roots do not reach | 345 G | they were found by counting references: a local vtable only dead code named kept its methods and all they call, a dead recursive family kept itself. Reachability from what another object can name decides, in every module (a library drops the same things, they are few there), and the local data nothing reaches goes with the functions |
 | no undefined symbol for a declaration nothing refers to (Mach-O; ELF and COFF did this) | 341 G | the object named every function of every crate: 342 875 undefined symbols, 75 MB of names, all looked up by the linker. The object is 21 MB |
 | unreached code is removed before the call graph is built | | what dead code took the address of, or called into a recursive family from outside, is no longer held back by it |
-| only the bodies the program reaches are parsed and linked | 207 G | 65 430 functions were read for 20 511 reached. The modules' texts are cut into items while rustc lowers the executable's own code, a walk over the names marks what can be reached (it can only reach more than the optimizer's), and the rest is parsed as declarations. Peak memory 6.7 → 3.2 GB |
-| the parser's tokens are slices of the text | 176 G | each name was a string allocated by the lexer and copied again when the parser took the token; the names of a body's values and blocks were allocated a third time. Reading the reached bodies: 456 → 235 ms |
+| only the bodies the program reaches are parsed and linked | 207 G | 65 430 functions were read for 20 511 reached. The modules' texts are cut into items while rustc lowers the executable's own code, a walk over the names marks what can be reached (it can only reach more than the optimizer's), and the rest is parsed as declarations. Peak memory 6.7 -> 3.2 GB |
+| the parser's tokens are slices of the text | 176 G | each name was a string allocated by the lexer and copied again when the parser took the token; the names of a body's values and blocks were allocated a third time. Reading the reached bodies: 456 -> 235 ms |
 
 The executable is the same file, byte for byte, with and without the
 pruned read (`FORGE_LTO_NO_PRUNE=1`), and its `__text` is within 0.1% of what
-it was (12 348 016 → 12 338 928): the linker already removed what the
+it was (12 348 016 -> 12 338 928): the linker already removed what the
 module no longer compiles. On a quiet machine that rustc takes 2.7 s
-against 2.45 s without the whole-program step. Up to 64 MB of modules
-(synbench and realworld have 13) they are parsed whole as before, while
-rustc works on the executable's own code: parsing only what is reached
-has to wait for that code, and cost synbench's build 40 ms of its 1.6 s.
+against 2.45 s without the whole-program step. Up to 64 MB of modules,
+Forge parses the entire input while rustc works on the executable's own
+code. Parsing only the reachable functions must wait for that code.
 
-carnet's cold builds, 2026-11-16: the perf bench 53.7 → 46.3 s (405 →
+carnet's cold builds, 2026-11-16: the perf bench 53.7 -> 46.3 s (405 ->
 354 s of CPU); the application and its server (`forge build --release
 --workspace`, the better of two interleaved runs, load 4 to 28) 75.1 s
-and 673 s of CPU → 70.2 s and 636 s (under a load of 20 to 55: 86.0 →
+and 673 s of CPU -> 70.2 s and 636 s (under a load of 20 to 55: 86.0 ->
 78.4 s), with the same `__text` (58.9 and 32.5 MB). The application
 reaches 57% of the functions of its 560 crates (68 661 of 119 796; the
 bench 31%): its executable optimizes and compiles them a second time,
@@ -2386,113 +2225,78 @@ timed before the parser's change: with it that read takes 1.6 to 1.8 s
 builds no longer compare: 85.5 and 102 s for main, 84.3 and 99.6 s).
 
 Run time is what it was (minimum of 7 interleaved rounds, cargo's best,
-main, now): a page 21.82, 22.02, 22.16 ms; typing 3.33, 3.25, 3.38 µs;
+main, now): a page 21.82, 22.02, 22.16 ms; typing 3.33, 3.25, 3.38 us;
 sync 5 816, 6 242, 6 162 ms; compaction 24.44, 25.39, 26.06 ms; a design's
 opening 54.83, 56.67, 56.63 ms, its 1 000 remote updates 305.6, 317.2,
-322.2 ms, a local edit 13.04, 14.21, 14.33 µs. The code differs a little:
+322.2 ms, a local edit 13.04, 14.21, 14.33 us. The code differs a little:
 a function that only unreached code called a second time now has one
 call site and moves into its caller (850 functions of the bench changed
 size). Giving such a callee less room in a whole program
-(300 instructions instead of 1 000: `__text` −0.5%), or none at a call
+(300 instructions instead of 1 000: `__text` -0.5%), or none at a call
 site that rarely runs, measured the same within the noise of two runs
-(±2%), and neither is in.
+(+/-2%), and neither is in.
 
-Size, 2026-11-17: the perf bench's `__text` goes 11 622 768 → 10 281 840
-(−11.5%; LLVM's best: 8 525 632) and the application's 53 799 344 →
-48 114 352 (−10.6%), for as many instructions retired (the page, typing,
-sync and design scenarios on one thread: 101.23 G → 101.25 G) and the
+Size, 2026-11-17: the perf bench's `__text` goes 11 622 768 -> 10 281 840
+(-11.5%; LLVM's best: 8 525 632) and the application's 53 799 344 ->
+48 114 352 (-10.6%), for as many instructions retired (the page, typing,
+sync and design scenarios on one thread: 101.23 G -> 101.25 G) and the
 same times within 1% (minimum of 7 interleaved rounds, cargo's best,
-before, now: a page 22.44, 22.69, 22.88 ms; typing 3.38, 3.42, 3.33 µs;
+before, now: a page 22.44, 22.69, 22.88 ms; typing 3.38, 3.42, 3.33 us;
 sync 6 372, 6 673, 6 234 ms; compaction 25.00, 25.59, 25.43 ms; a
 design's opening 57.36, 58.89, 57.66 ms, its 1 000 remote updates 309.6,
-323.1, 326.5 ms, a local edit 13.12, 14.50, 14.54 µs). synbench and
-realworld built as whole programs: 786 864 → 783 216 and 923 568 →
-919 664 bytes of `__text`, as many cycles (2.928 → 2.934 G, 32.25 →
-32.21 M) and the same build times. What it was made of, in the order of
-what it gave:
-- stores in cleanup code (−5.2%): a local that a call in a landing pad
+323.1, 326.5 ms, a local edit 13.12, 14.50, 14.54 us).
+These changes contributed to the reduction in code size.
+
+- stores in cleanup code (-5.2%): a local that a call in a landing pad
   drops was promoted outside the pad, with a store of every field on
   each unwind edge that can reach it: 111 203 stores, a fifth of the
   cleanup code. Past 32 such stores the slot stays in memory. A limit
   of 24 loses half of the gain (the `String`s and `Vec`s that nine or
   ten calls may unwind past: promoted, their drop on the normal path
-  folds); counting the edges into every cold block as well costs
-  realworld 0.5% instructions without `panic=unwind`, where nothing
-  changes now. synbench with `panic=unwind`: −5.7% for +0.6%
-  instructions;
-- drop glue copied wherever a value dies (−4.1%): larger than 45 it
-  stays a call outside loops (35 costs realworld 0.7% instructions, 25
-  costs synbench 3.5%);
-- copies of a recursive function that did not fold (−1.2%): the drop
+  folds). The count applies to unwind edges only.
+- drop glue copied wherever a value dies (-4.1%): larger than 45 it
+  stays a call outside loops.
+- copies of a recursive function that did not fold (-1.2%): the drop
   glue or the deserializer of a recursive type, instantiated by several
   crates, calls itself, so no two copies named the same target. The
   object writer folds by partition refinement;
-- recursive drop glue taken to unwind (−1.0%): the pad of its call to
-  itself resumes. 82 728 → 75 666 invoking calls;
+- recursive drop glue taken to unwind (-1.0%): the pad of its call to
+  itself resumes. 82 728 -> 75 666 invoking calls;
 - callees of 111 to 220 that large callers took because they allocate
-  (−0.5%);
+  (-0.5%);
 - every conditional branch of a function over 32 KB hopping over a `b`,
-  because its bit tests are out of reach (−0.1%).
+  because its bit tests are out of reach (-0.1%).
 
-What did not pay: the inline copies of short `memcpy`s only in loops,
-or capped per function (realworld +1.5 to +2.3% instructions); less room
-for `#[inline]` callees, for the second copy of a callee, in rare blocks
-or for a dropped result (synbench or realworld +0.5 to +3.5%); a lower
-limit for drop glue in cleanup code (20: `__text` +4%, the local then
-escapes); leaving the copies of a slot that stays in memory whole (+3%);
-a caller that is large from 100 or 120 instructions on instead of 150
-(carnet −0.5%, synbench as a whole program +0.2 to +0.9% instructions).
+Other experiments capped inline copies of short `memcpy` calls, restricted
+inlining of callees with dropped results and reduced the cost limit for
+drop glue in cleanup code. The latter made local variables escape. The
+large-caller threshold remains at 150 instructions.
 What is left is not cleanup code (LLVM's best build has 0.91 MB of it:
 7 615 820 with `panic=abort`; Forge about 0.45 MB) but the copies made
 outside it, spread over 25 000 callees of which the largest is 0.75% of
 the volume: per instruction, the mix is LLVM's.
 
-The libraries used to write their unoptimized modules (`FORGE_LTO_RAW=1`
-still does), and the executable optimized the whole program from scratch:
-1.25 s of CPU in the backend for synbench's merged module, 1.40 s for
-realworld's, and a `__text` 0.8% larger than without the mode on synbench
-(proc_macro2's functions inlined into syn). With the libraries' optimized
-bodies the same step takes 0.78 and 0.89 s (what is left is the late
-pipeline and code generation of every function that survives, which the
-libraries also did for their own objects, 0.2 s to parse 13 MB of IR, and
-the callers that took a single-use callee), and the code is smaller than
-both. Judging the calls of such a body again in the executable does not
-work: every copy of a call the library's inliner made takes the callee, and
-syn's code grew by a quarter (`__text` 931 KB against 745 KB for the merged
-module) before the rule became "only the callee that is now local with one
-call site". Allowing the other crates' callees up to a cost of 20 or 45
-instructions still gave +4.5% and +11.5% on synbench's module. The calls
-made by functions the program does not reach are not counted (they were,
-so that removing those functions changed nothing else): a function whose
-other callers are all unreachable also moves into its caller (`__text`
-−0.3% on synbench, −0.1% on realworld; a higher or lower limit than 1000
-instructions for such a callee gains nothing).
+By default a library writes optimized bodies. `FORGE_LTO_RAW=1` writes
+unoptimized modules and makes the executable optimize the whole program
+from scratch. With optimized bodies, the executable still runs the late
+pipeline and generates code for each surviving function. Repeating every
+inlining decision can multiply the copies already made in the library.
+Counting only reachable callers lets a previously shared function with
+one remaining call site move into its caller.
 
-What a library writes must be all the optimizer knows of a body at that
-point. `FORGE_IR_ROUNDTRIP_MID=1` checks it: between the two phases every
-body is replaced by its own text read back, in any build. synbench and
-realworld built that way without the whole-program mode (every body of
-every crate) are the same binaries, byte for byte, and so are the objects
-of their whole programs (from optimized and from unoptimized modules).
+A library's output must preserve everything the optimizer knows about
+a body at that point. Set `FORGE_IR_ROUNDTRIP_MID=1` to serialize each
+body between the two phases and read it back. Compare the resulting
+objects with those of the same build without this setting.
 
-With std in the program (`FORGE_BUILD_STD=1`), the binaries are smaller
-still, but std's own code compiled by Forge costs cycles (synbench
-+1.5–2% instructions, realworld +3%, measured with the unoptimized
-modules). Other things that did not pay, with the unoptimized modules:
-removing unreachable functions before optimizing (40% of synbench's merged
-functions; the inliner, seeing fewer callers, inlined more: `__text`
-+2.6%), and a lower inline threshold (95: −9% `__text` but +6% cycles).
-The remaining gap to cargo's best (fat LTO, one codegen unit): synbench
-1 127 184 vs 1 079 120 bytes (+4.5%), realworld 1 741 488 vs 1 564 816
-(+11.3%). The binaries now hold about as many functions; what is left is
-the size of the code itself (realworld's `__text`: 948 016 vs 780 528),
-Forge inlining more than LLVM (syn's own functions were 554 KB vs 408 KB),
-not what the whole-program step can see.
+Compiling the standard library too (`FORGE_BUILD_STD=1`) can reduce file
+size while increasing the instruction count. Different inlining choices
+also affect the size of the code that remains after unused functions
+have been removed.
 
 ## Reproduce
 
 ```sh
-bench/run.py --opt 3              # runtime + compile time, 10 programs
 bench/run.py --dir tests/rust     # correctness programs
 tests/run_torture.sh              # tests/rust_torture vs LLVM -O2, Forge -O0..-O3 (TARGET=x86_64-apple-darwin: Rosetta 2)
 tests/torture_gen.py --seeds 0:200 # random UB-free Rust programs, LLVM vs Forge -O0..-O3
@@ -2508,12 +2312,9 @@ tests/run_stack_protector.sh      # -Zstack-protector=none/strong/all: canary ab
 TARGET=x86_64-apple-darwin tests/run_unwind.sh   # the same for x86-64 (runs under Rosetta 2)
 tests/bootstrap.sh                # Forge builds Forge: test suite, same objects, stage 2 = stage 3
 tests/corpus/run.py               # 185 registry crates + 13 programs, LLVM vs Forge (offline)
-bench/compile.py                  # syn, dev + release, both backends
-bench/compile.py --crate bench/realworld --run-args
 tests/run_forge_cargo.sh target/release/forge target/release/librustc_codegen_forge.dylib   # forge as cargo, end to end
 tests/run_forge_lazy_libs.sh target/release/forge target/release/librustc_codegen_forge.dylib   # libraries without native code
 FORGE_BACKEND=$PWD/target/release/librustc_codegen_forge.dylib cargo +nightly test -p forge-tool --test relocatable_workspace   # workspace crates in several checkouts, and Forge's DWARF for them
-bench/forge_cargo.py --forge target/release/forge --plugin target/release/librustc_codegen_forge.dylib
 CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo test --release \
   -p forge-ir -p forge-opt -p forge-interp -p forge-codegen -p forge-aarch64 -p forge-object -p forge
 ```
@@ -2559,8 +2360,6 @@ linux/arm64 on Apple silicon, so timings are native):
 rustup target add aarch64-unknown-linux-gnu --toolchain nightly-2026-11-13
 scripts/linux/test-e2e.sh                       # IR end-to-end tests, linked and run in the container
 scripts/linux/compare.py --dir tests/rust       # same output as LLVM
-scripts/linux/compare.py                        # the 10 benchmarks: output, runtime, compile time
-scripts/linux/compare.py --crate bench/compile/synbench --run-args big.rs
 TARGET=aarch64-unknown-linux-gnu tests/run_unwind.sh   # panic=unwind programs + libtest, same output as LLVM
 . scripts/linux/env.sh                          # then: cargo build/run --target aarch64-unknown-linux-gnu
 scripts/linux/test-lto.sh                       # `forge build --release --target ...`: whole program, panics across crates
@@ -2573,23 +2372,9 @@ of its release executables there as on Darwin. ELF needs nothing of its
 own: a function made internal is a local symbol, the dependencies'
 objects stay unloaded in their rlibs, and the module's object carries the
 `.eh_frame` and per-function `.gcc_except_table` sections of the whole
-program. Measured in the containers, `FORGE_LTO=0` → default, same output
-(file size; `.text`+read-only data per `size`):
+program.
 
-| | aarch64 Linux | x86_64 Linux |
-|---|---|---|
-| realworld | 2 154 360 → **2 053 872 (−4.7%)**; 1 614 286 → 1 562 930 | 2 431 440 → **2 342 984 (−3.6%)**; 1 977 083 → 1 926 891 |
-| synbench | 1 304 344 → **1 215 256 (−6.8%)**; 981 527 → 961 819 | 1 351 720 → **1 315 872 (−2.7%)**; 1 120 764 → 1 110 084 |
-
-On aarch64 Linux synbench also runs faster (min of 9 interleaved runs:
-902 → 874 ms; LLVM's build 1150 ms, 1 540 608 bytes) and realworld takes
-11.8 → 11.3 ms (LLVM's build 11.8 ms, 2 673 888 bytes).
-
-Measured in the container (Apple M4 Pro, min of 7 interleaved runs, user+sys
-CPU time): the 10 benchmarks run at 0.97x of LLVM's time (geomean, outputs
-identical); `syn` runs 1.14x faster than LLVM's build and compiles with
-3.5x less CPU (1.9x wall); `regex` + `serde_json` has the same ~1.2x gap as
-on macOS. Shared libraries (`cdylib` loaded by a C program, thread-locals
+Shared libraries (`cdylib` loaded by a C program, thread-locals
 from several threads), panic backtraces through Forge frames, C++
 exceptions unwinding through them, and a run on an emulated ARMv8.0 CPU
 (`qemu-aarch64 -cpu cortex-a53`) were checked by hand.
@@ -2618,25 +2403,12 @@ rustup target add x86_64-unknown-linux-gnu --toolchain nightly-2026-11-13
 export FORGE_LINUX_ARCH=amd64
 scripts/linux/test-e2e.sh                       # IR end-to-end tests
 scripts/linux/compare.py --dir tests/rust       # same output as LLVM (-Copt-level 0, 1, 3)
-scripts/linux/compare.py                        # the 10 benchmarks
-scripts/linux/compare.py --crate bench/compile/synbench --run-args big.rs
 ```
 
-Checked this way: the IR end-to-end tests, `tests/rust` (13 programs; the
-NEON one does not build for x86-64) and the 10 benchmarks give LLVM's
-output; `syn` too, compiling with 3.3x less CPU and running 1.10x faster
-than LLVM's build under emulation. The benchmarks take 1.10x LLVM's time
-(geomean, min of 5): `matmul` (1.96x) and `sort` (1.39x) are the slow ones.
-`matmul`'s gap is an artifact of the emulator: its inner loop happens to
-straddle a 4 KiB page boundary in the linked binary, which Rosetta's
-translator handles badly. Linked 100 bytes further (an extra object in
-front), the same code runs at LLVM's speed (0.09 s), which puts the geomean
-at about 1.02x. `sort` and `spectral_norm` (1.22x) do not move with that
-shift; Forge's code for them is instruction for instruction what it emits
-for x86_64-apple-darwin, where under Rosetta on macOS `spectral_norm` runs
-at LLVM's speed and `sort` at 1.16x, so these numbers need x86-64 hardware
-to be trusted. `regex` + `serde_json` (bench/realworld): same output, 2.0x
-less compile CPU, 1.18x LLVM's run time. By hand: thread-locals from
+The IR end-to-end tests and the applicable `tests/rust` programs gave
+the same output as LLVM. Rosetta's translation can depend on code
+alignment, so use native hardware for timing. Manual checks covered
+thread-locals from
 several threads, a `cdylib` with thread-locals loaded by a C program, a
 static executable (`-Ctarget-feature=+crt-static`), a panic backtrace
 through Forge frames, and a panic unwinding out of them to `main` (exit
@@ -2677,23 +2449,23 @@ the PE runner when cross-compiling. Run
 `cargo test --release -p forge --test e2e_abi --test e2e_progen`.
 Each generated case starts in a fresh process. The Windows driver records
 breakpoint and illegal-instruction exceptions as traps for comparison
-with Forge’s interpreter.
+with Forge's interpreter.
 
 The run check also reads and updates exported native DLL data through a Rust
 foreign static. Known gaps include Rust-to-Rust dynamic data linkage
 and reduced function-level garbage
 collection in objects needing more than 2^16 sections. Generated framed
 functions describe returns and tail-call epilogues in `.xdata`. The runtime
-check uses `RtlVirtualUnwind` at a return to verify the caller’s registers.
+check uses `RtlVirtualUnwind` at a return to verify the caller's registers.
 Out-of-line AArch64 assembly uses COFF sections with SEH annotations for
-the wrapper’s frame and saved registers. The execution test looks up an
+the wrapper's frame and saved registers. The execution test looks up an
 instruction inside the assembly block with `RtlLookupFunctionEntry`.
 
 ### Windows x64 GNU
 
 `x86_64-pc-windows-gnu` can host rustc's Forge backend DLL and the `forge.exe`
 Cargo frontend. It requires a MinGW-w64 GNU toolchain and an x86-64-v2 CPU.
-The port uses positional RCX/RDX/R8/R9 and XMM0–3 arguments, 32 bytes of
+The port uses positional RCX/RDX/R8/R9 and XMM0-3 arguments, 32 bytes of
 caller home space and rustc's aggregate classification. AMD64 COFF files carry
 COMDATs, image-relative unwind entries, native PE TLS and DLL data imports.
 Large fixed frames call `___chkstk_ms`. Panic cleanups and catches use SEH,
@@ -2816,7 +2588,7 @@ $env:PATH = "$bin;$env:PATH"
 $env:FORGE_EXPERIMENTAL_WINDOWS = '1'
 cargo build -p rustc_codegen_forge -p forge-tool -j 16
 $env:FORGE_BACKEND = (Resolve-Path target/debug/rustc_codegen_forge.dll).Path
-.\target\debug\forge.exe "+$tc" build --manifest-path bench/realworld/Cargo.toml --release -j 16
+.\target\debug\forge.exe "+$tc" build -p forge-ir --release -j 16
 ```
 
 For release builds, package the GNU driver and backend with detached debug
@@ -2832,7 +2604,7 @@ already keeps the debug information in `forge.pdb` and
 cargo build --release -p rustc_codegen_forge -p forge-tool
 .\scripts\windows\package-release.ps1 -Destination .\target\forge-dist
 $env:FORGE_BACKEND = (Resolve-Path .\target\forge-dist\rustc_codegen_forge.dll).Path
-.\target\forge-dist\forge.exe "+$tc" build --release --manifest-path bench/realworld/Cargo.toml --target x86_64-pc-windows-gnu
+.\target\forge-dist\forge.exe "+$tc" build --release -p forge-ir --target x86_64-pc-windows-gnu
 ```
 
 Use these commands from the checkout for differential testing. The Rust suite
@@ -2980,16 +2752,59 @@ How it is built:
   scripts/linux/test-e2e.sh`) runs the IR
   end-to-end test (C++ exceptions through cleanup and catch pads);
   `regex-syntax`'s 147 tests print the same as with LLVM (dev and
-  release). syn with `panic=unwind` for x86_64-apple-darwin (parsing
-  11 MB under Rosetta 2): compiled with 3.6x less CPU than LLVM (4.3 s
-  against 15.6 s; 2.6 s against 4.0 s wall), runs 1.23x faster (8.18G
-  against 10.05G cycles). For x86_64-unknown-linux-gnu (emulated
-  container, so indicative only): `tests/run_unwind.sh` and
-  `regex-syntax`'s 147 tests (dev and release) match LLVM, and syn with
-  `panic=unwind` (`CARGO_PROFILE_RELEASE_PANIC=unwind scripts/linux/compare.py
-  --crate bench/compile/synbench`) gives the same output, compiled with
-  3.7x less CPU (4.1 s against 15.3 s; 3.1 s against 4.7 s wall) and
-  running 1.23x faster (1.19 s against 1.46 s of CPU, minimum of 3).
+  release). On x86_64-unknown-linux-gnu the unwinding tests and all
+  147 `regex-syntax` tests also matched LLVM under emulation.
+* **C++ exceptions.** Each function names its personality routine
+  (`forge_ir::Personality`: `rust`, `cxx` for `__gxx_personality_v0`, `c`
+  for `__gcc_personality_v0`, cleanups only) and, for C++, a table of the
+  `typeinfo` objects it catches and of its actions (`eh_type` and
+  `eh_action` lines in the text form). `invoke normal, action N pad`
+  picks one: 0 is a cleanup, 1 a catch-all, from 2 a list of clauses
+  (`catch T`, `catch_all`, `filter(T, ...)`) tried in order, then maybe a
+  cleanup. `e, s = landingpad` also yields the selector (`x1` / `rdx`),
+  which the pad compares with `eh_typeid T`: the 1-based index of `T` in
+  the LSDA's type table. That LSDA has a chain of action records per
+  action, the type table (`DW_EH_PE_indirect | pcrel | sdata4`: through
+  a `DW.ref.<typeinfo>` slot on ELF, through the GOT on Mach-O) and the
+  filter lists after it; Rust's tables keep their bytes. ELF has a CIE
+  per personality, and each compact unwind entry names its function's.
+  Inlining merges the callee's table into the caller's and nests the
+  callee's actions in the call's (its clauses first). A resume that would
+  unwind to a catching pad of the same frame must become a jump:
+  `__gxx_personality_v0` keeps the handler it found in its search phase
+  and would enter the same cleanup again, forever (Rust's personality
+  reads the table again). The inliner chains them, and the verifier
+  rejects one left for any personality but Rust's. A resume that keeps
+  its selector is `call @__forge_eh_resume(e, s)`; code generation makes
+  it `_Unwind_Resume(e)`. Functions of two personalities that both have
+  pads are not inlined into each other, the pads copied earlier in the
+  same round included (the inliners lay out those blocks at the end of
+  the round only: `Function::has_eh_pads_in_any_block`). A catch type is
+  a reference like any other: reachability, the sidecar and LTO read a
+  body's symbols through `Function::for_each_symbol`, which lists them.
+  `eh_typeid` numbers are a function's own, so `pgo_split`, like
+  `cold_outline`, never moves one away from its pad. A Mach-O LSDA that
+  names a `local` typeinfo (an anonymous namespace's) keeps a private name
+  instead of a content key: ld64 would coalesce it with another object's
+  table for another type of the same name. The verifier also refuses a
+  type listed twice, a selector under the Rust routine and a resume
+  declared `nounwind` under another one.
+  The front end (`crates/forge-llvm-ir/src/lower/eh.rs`) puts each
+  `Invoke` right after its call: the values the unwind edge passes are
+  made before the call, and conversions of its results in a block of
+  their own on the normal edge. An `invoke` of a `nounwind` callee is a
+  call and a jump. A module unwinds (`ModuleDecls::unwind`) if one of its
+  definitions is not `nounwind` or has a landing pad: a `noexcept`
+  function has one, for `std::terminate`. What `__cxa_*` functions do is
+  only what their declarations say; `__cxa_end_catch` runs a destructor
+  and may throw. `crates/forge-llvm-ir/tests/cpp_exceptions.rs` compares
+  with Clang, in programs of one compiler and of several; its generator
+  (`tests/cpp_support/generate.rs`) nests `try`, destructors, rethrows,
+  `noexcept` and specifications at random and throws from each step in
+  turn. `FORGE_EH_SEEDS=1000..1200 FORGE_VERIFY_EACH_PASS=1` runs more.
+  `crates/forge/tests/e2e_cxx_eh.rs` runs typed catches, a `throw()`
+  filter and a cleanup inlined under a catch against the system's C++
+  runtime.
 
 Cost (syn parsing 11 MB): with `panic=abort` nothing changes (the objects
 are byte-identical to before). With `panic=unwind` Forge runs 1.29x faster
@@ -3004,9 +2819,7 @@ code, `heap2stack`/`heapfwd` follow a pointer through an `invoke`, and
 `tagsplit` looks only at the code that runs without a panic; the
 allocation count is the abort build's again. What is left: stack slots
 that only cleanup code uses still cost the frame setup on the path that
-runs, and inlining decisions differ where pads make a callee larger. The
-ten microbenchmarks with unwinding run within 2% of their abort builds
-(geomean 0.99 of LLVM with unwinding).
+runs, and inlining decisions differ where pads make a callee larger.
 
 ## Debug info
 
@@ -3200,7 +3013,7 @@ constant without a name, whose data each codegen unit names for itself.
   supported on AArch64 and x86-64 (direct `q`/`xmm` registers on AAPCS64
   and SysV x86-64, indirect/sret on Win64). On x86-64, half SIMD
   shuffles, half-to-f32 casts, the F16C f32-to-half intrinsics, and f32-to-half casts in functions with F16C are supported.
-  Apple and Windows AArch64, Windows x64 GNU and System V x86-64 (Linux, macOS) support C-variadic definitions, including passing and copying a `va_list`; on System V x86-64 the definition spills the free argument registers to a register save area and `va_arg` follows the AMD64 ABI for integers, pointers, `f64`, `i128` and `f128`. Other targets (AArch64 Linux) support calls to variadic functions only. `extern "sysv64"` and `extern "win64"` variadic functions can be called on every x86-64 target. `--emit=llvm-ir` writes the Forge IR of each codegen unit. LTO is Forge's own
+  Apple and Windows AArch64, Windows x64 GNU and System V x86-64 (Linux, macOS) support C-variadic definitions, including passing and copying a `va_list`; on System V x86-64 the definition spills the free argument registers to a register save area and `va_arg` follows the AMD64 ABI for integers, pointers, `f64`, `i128` and `f128`. In Rust code, other targets (AArch64 Linux) support calls to variadic functions only; the AArch64 backend itself builds the AAPCS64 `va_list` for definitions, which `forge llvm-ir-compile` uses. `extern "sysv64"` and `extern "win64"` variadic functions can be called on every x86-64 target. `--emit=llvm-ir` writes the Forge IR of each codegen unit. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,
   `FORGE_LTO=1` elsewhere).
 * Apple device binaries have SDK link coverage. Simulator and Mac Catalyst

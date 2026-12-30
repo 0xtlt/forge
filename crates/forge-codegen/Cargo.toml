@@ -4,6 +4,8 @@ description = "Target-independent machine layer of Forge: ISA trait, relocations
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
 
 [dependencies]
 serde_bytes = "0.11"

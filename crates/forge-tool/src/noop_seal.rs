@@ -345,6 +345,7 @@ fn parse_raw_eligibility(args: &[String]) -> Option<RawEligibility> {
                 | "--manifest-path"
                 | "--lockfile-path"
                 | "--power"
+                | "--allocator"
         ) {
             // Must have a value following.
             args.get(i)?;
@@ -481,6 +482,10 @@ pub(crate) enum EntryExpect {
     /// settled `< run_started`. On the fast path, `PresentUplift` is verified
     /// identically to `Present` (exact `FileIdentity` + settled).
     PresentUplift(FileIdentity),
+    /// Immutable content-addressed file (such as a `forge-alloc` runtime archive)
+    /// verified by both filesystem identity and full BLAKE3 digest so even an
+    /// in-place rewrite with restored mtime invalidates the seal.
+    PresentHashed(FileIdentity, [u8; 32]),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -556,6 +561,13 @@ impl NoopSeal {
                     // its backing artifact in `out/`/`deps/` is hashed in full above.
                     h.field([3u8]);
                 }
+                EntryExpect::PresentHashed(id, digest) => {
+                    h.field([4u8]);
+                    id_buf.clear();
+                    encode_identity(&id, &mut id_buf);
+                    h.field(&id_buf);
+                    h.field(digest);
+                }
             }
         }
         hex_to_32(&h.hex())
@@ -619,6 +631,11 @@ impl NoopSeal {
                 EntryExpect::PresentUplift(id) => {
                     out.push(3);
                     encode_identity(&id, &mut out);
+                }
+                EntryExpect::PresentHashed(id, digest) => {
+                    out.push(4);
+                    encode_identity(&id, &mut out);
+                    out.extend_from_slice(&digest);
                 }
             }
         }
@@ -713,6 +730,7 @@ impl NoopSeal {
                 1 => EntryExpect::Present(r.take_identity()?),
                 2 => EntryExpect::PresentDir(r.take_identity()?),
                 3 => EntryExpect::PresentUplift(r.take_identity()?),
+                4 => EntryExpect::PresentHashed(r.take_identity()?, r.take_32()?),
                 _ => return None,
             };
             entries.push(WatchedEntry { path, expect });
@@ -1043,6 +1061,10 @@ fn verify_one(entry: &WatchedEntry, now: SystemTime) -> bool {
             FileIdentity::dir_from_path(&entry.path),
             DirIdentity::Dir(Some(id)) if id == expected && id.settled(now)
         ),
+        EntryExpect::PresentHashed(expected, expected_digest) => {
+            FileIdentity::from_path(&entry.path).is_some_and(|id| id == expected && id.settled(now))
+                && crate::allocator::hash_file(&entry.path).ok() == Some(expected_digest)
+        }
     }
 }
 
@@ -1456,6 +1478,8 @@ pub(crate) struct SealContext<'a> {
     pub eager_note: Option<&'a Path>,
     /// Encoded `__FORGE_LINKER` value forwarded to the wrapper, if any.
     pub linker_env: Option<&'a str>,
+    /// Resolved `forge-alloc` runtime archive paths for active targets, if any.
+    pub alloc_seal: &'a crate::allocator::AllocSealInputs,
     pub replay_notes: Vec<String>,
 }
 
@@ -1544,21 +1568,21 @@ fn check_cargo_was_noop(ctx: &SealContext<'_>) -> Option<String> {
         return Some(format!("artifact not fresh: {} ({})", dirty.target_name, dirty.package_id));
     }
     // Check that no build script actually ran during this Cargo invocation.
-    for bs in &ctx.capture.build_scripts {
-        let Some(paths) = resolve_build_script_paths(&bs.out_dir) else {
-            return Some(format!("unrecognized build script out_dir: {}", bs.out_dir.display()));
+    for build_script in &ctx.capture.build_scripts {
+        let Some(paths) = resolve_build_script_paths(&build_script.out_dir) else {
+            return Some(format!("unrecognized build script out_dir: {}", build_script.out_dir.display()));
         };
         let Some(ts_id) = FileIdentity::from_path(&paths.invoked_ts) else {
             return Some(format!("missing build script invoked.timestamp: {}", paths.invoked_ts.display()));
         };
         if !ts_id.settled(ctx.run_started) {
-            return Some(format!("build script ran during build: {}", bs.package_id));
+            return Some(format!("build script ran during build: {}", build_script.package_id));
         }
         let Some(out_id) = FileIdentity::from_path(&paths.output) else {
             return Some(format!("missing build script output: {}", paths.output.display()));
         };
         if !out_id.settled(ctx.run_started) {
-            return Some(format!("build script output updated during build: {}", bs.package_id));
+            return Some(format!("build script output updated during build: {}", build_script.package_id));
         }
     }
     None
@@ -1639,6 +1663,29 @@ impl SealBuilder {
             return;
         }
         self.insert(path.to_path_buf(), EntryExpect::Present(id));
+    }
+
+    fn record_required_hashed_file(&mut self, path: &Path) {
+        if self.failed.is_some() {
+            return;
+        }
+        let Some(id) = FileIdentity::from_path(path) else {
+            self.fail(format!("missing/unidentifiable file {}", path.display()));
+            return;
+        };
+        if !id.settled(self.run_started) {
+            self.fail(format!("unsettled file {}", path.display()));
+            return;
+        }
+        if !self.check_fs(path, id.dev) {
+            self.fail(format!("unsupported fs for {}", path.display()));
+            return;
+        }
+        let Ok(digest) = crate::allocator::hash_file(path) else {
+            self.fail(format!("cannot hash {}", path.display()));
+            return;
+        };
+        self.insert(path.to_path_buf(), EntryExpect::PresentHashed(id, digest));
     }
 
     fn record_uplift_file(&mut self, path: &Path) {
@@ -1871,6 +1918,15 @@ fn build_seal(ctx: &SealContext<'_>) -> Result<NoopSeal, String> {
         b.record_file_or_absent(eager);
     }
     record_external_linker_shim(&mut b, ctx.linker_env);
+    for archive in &ctx.alloc_seal.hashed_files {
+        b.record_required_hashed_file(archive);
+    }
+    for src in &ctx.alloc_seal.source_files {
+        b.record_required_file(src);
+    }
+    for dir in &ctx.alloc_seal.watched_dirs {
+        b.record_dir_or_absent(dir);
+    }
     record_forge_cache_files(&mut b, &forge_home);
 
     // 6. Registry & git sentinels.
@@ -1959,23 +2015,23 @@ fn build_seal(ctx: &SealContext<'_>) -> Result<NoopSeal, String> {
 
     // 8. Build scripts (RunCustomBuild).
     let mut build_script_entry_budget = MAX_BUILD_SCRIPT_ENTRIES;
-    for bs in &ctx.capture.build_scripts {
+    for build_script in &ctx.capture.build_scripts {
         if let Some(err) = b.failed.take() {
             return Err(err);
         }
-        let pkg_root = pkg_roots.get(&bs.package_id).map(PathBuf::as_path);
+        let pkg_root = pkg_roots.get(&build_script.package_id).map(PathBuf::as_path);
         let is_path_pkg = match pkg_root {
-            Some(r) => classify_package(&bs.package_id, &r.join("Cargo.toml"), &cargo_home)?,
+            Some(r) => classify_package(&build_script.package_id, &r.join("Cargo.toml"), &cargo_home)?,
             None => false,
         };
         record_build_script(
             &mut b,
-            bs,
+            build_script,
             pkg_root,
             is_path_pkg,
             &mut build_script_entry_budget,
         )
-        .ok_or_else(|| b.failed.clone().unwrap_or_else(|| format!("build script failed for {}", bs.package_id)))?;
+        .ok_or_else(|| b.failed.clone().unwrap_or_else(|| format!("build script failed for {}", build_script.package_id)))?;
     }
 
     if let Some(err) = b.failed.take() {
@@ -3381,13 +3437,13 @@ fn build_script_has_warnings(output: &Path, stderr: &Path) -> Option<bool> {
 
 fn record_build_script(
     b: &mut SealBuilder,
-    bs: &CapturedBuildScript,
+    build_script: &CapturedBuildScript,
     pkg_root: Option<&Path>,
     is_path_pkg: bool,
     budget: &mut usize,
 ) -> Option<()> {
-    let Some(paths) = resolve_build_script_paths(&bs.out_dir) else {
-        b.fail(format!("unrecognized build script out_dir {}", bs.out_dir.display()));
+    let Some(paths) = resolve_build_script_paths(&build_script.out_dir) else {
+        b.fail(format!("unrecognized build script out_dir {}", build_script.out_dir.display()));
         return None;
     };
 
@@ -3398,7 +3454,7 @@ fn record_build_script(
         match build_script_has_warnings(&paths.output, &paths.stderr) {
             Some(false) => {}
             Some(true) => {
-                b.fail(format!("build script {} emitted warning/stderr", bs.package_id));
+                b.fail(format!("build script {} emitted warning/stderr", build_script.package_id));
                 return None;
             }
             None => {
@@ -3505,7 +3561,7 @@ fn record_build_script(
             // failing closed if > MAX_BUILD_SCRIPT_ENTRIES.
             if is_path_pkg {
                 let Some(root) = pkg_root else {
-                    b.fail(format!("missing pkg_root for legacy build script {}", bs.package_id));
+                    b.fail(format!("missing pkg_root for legacy build script {}", build_script.package_id));
                     return None;
                 };
                 if walk_tree_capped(b, root, true, budget).is_none() {
@@ -4218,6 +4274,15 @@ mod tests {
         );
         assert_ne!(base, with_custom);
 
+        // A build sealed with the C in whole-program LTO is another build
+        // without it.
+        let without_c = compute_env_digest(
+            [("A", "1"), ("B", "2"), ("FORGE_LTO_C", "0")]
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        assert_ne!(base, without_c);
+
         // `FORGE_TURBO` must stay tracked in the noop seal env digest so toggling
         // turbo mode never reuses a seal from a different effective configuration.
         let with_turbo = compute_env_digest(
@@ -4432,7 +4497,7 @@ mod tests {
 
     #[test]
     fn build_script_warning_detection() {
-        let dir = store::test_dir("noop-bs-warn");
+        let dir = store::test_dir("noop-build-script-warn");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -4876,6 +4941,32 @@ f = { path = "crates/f" }
 
         // Removing the target binary also invalidates the seal.
         fs::remove_file(&bin).unwrap();
+        assert!(!verify_entries(&entries, SystemTime::now() + Duration::from_secs(6)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hashed_allocator_archive_in_seal_invalidates_on_content_change() {
+        let dir = store::test_dir("noop-seal-alloc-archive");
+        let archive = dir.join("libforge_alloc_0123456789ab.a");
+        fs::write(&archive, b"archive-bytes-v1").unwrap();
+
+        let run_started = SystemTime::now() + Duration::from_secs(3);
+        let mut b = SealBuilder::new(run_started);
+        b.record_required_hashed_file(&archive);
+        assert!(b.failed.is_none(), "{:?}", b.failed);
+        let entries: Vec<WatchedEntry> = b
+            .entries
+            .into_iter()
+            .map(|(path, expect)| WatchedEntry { path, expect })
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(entries[0].expect, EntryExpect::PresentHashed(_, _)));
+        assert!(verify_entries(&entries, run_started));
+
+        // Same-length in-place overwrite invalidates the seal.
+        fs::write(&archive, b"archive-bytes-v2").unwrap();
         assert!(!verify_entries(&entries, SystemTime::now() + Duration::from_secs(6)));
 
         let _ = fs::remove_dir_all(&dir);

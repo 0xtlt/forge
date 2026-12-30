@@ -1,0 +1,33 @@
+package main
+
+// #include <stdlib.h>
+// #include <stdint.h>
+import "C"
+import (
+	"fmt"
+	"os"
+	"runtime/cgo"
+	"runtime/debug"
+)
+
+// HUB_IMPORTS
+
+// Fail closed even for panic(nil) or Goexit. Called directly by defer.
+func fh1Fence(done *bool) {
+	if !*done {
+		value := recover()
+		defer C.abort()
+		fmt.Fprintf(os.Stderr, "Hub panic: %v\n%s", value, debug.Stack())
+	}
+}
+
+//export fh1GoDelete
+func fh1GoDelete(id C.uint64_t) {
+	done := false
+	defer fh1Fence(&done)
+	h := cgo.Handle(id)
+	value := h.Value()
+	h.Delete()
+	value.(interface{ Drop() }).Drop()
+	done = true
+}

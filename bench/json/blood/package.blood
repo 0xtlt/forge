@@ -1,0 +1,6 @@
+Package {
+    name: "events"
+    src: "."
+    entry: "events.main"
+    caps: [.Fs, .Env, .Stdio]
+}

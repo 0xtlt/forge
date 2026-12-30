@@ -160,9 +160,25 @@ impl<'a> FunctionBuilder<'a> {
         self.cur
     }
 
+    /// Return the source of the sole incoming edge, once all edges are known.
+    pub fn single_predecessor(&self, block: Block) -> Option<Block> {
+        let state = self.ssa.blocks.get(block.index())?;
+        let &[(pred, _)] = state.preds.as_slice() else { return None };
+        state.sealed.then_some(pred)
+    }
+
     /// True if the current block already ends in a terminator.
     pub fn is_filled(&self) -> bool {
         self.cur.is_none_or(|b| self.func.terminator(b).is_some())
+    }
+
+    /// True if nothing can jump to the current block: it is sealed and has no
+    /// predecessor, and it is not the entry.
+    pub fn is_unreachable(&self) -> bool {
+        self.cur.is_some_and(|b| {
+            self.func.layout.first() != Some(&b)
+                && self.ssa.blocks.get(b.index()).is_some_and(|s| s.sealed && s.preds.is_empty())
+        })
     }
 
     pub fn append_block_param(&mut self, b: Block, ty: Type) -> Value {
@@ -536,6 +552,12 @@ impl<'a> FunctionBuilder<'a> {
         let ptr = self.func.ptr_ty();
         self.ins1(InstData::VariadicStart, ptr)
     }
+    /// The address the function returns to ([`InstData::ReturnAddress`]). Its
+    /// declaration must be [`InlineHint::Never`](crate::InlineHint::Never).
+    pub fn return_address(&mut self) -> Value {
+        let ptr = self.func.ptr_ty();
+        self.ins1(InstData::ReturnAddress, ptr)
+    }
     pub fn stack_addr(&mut self, slot: StackSlot, offset: i32) -> Value {
         let ptr = self.func.ptr_ty();
         self.ins1(InstData::StackAddr { slot, offset }, ptr)
@@ -575,6 +597,11 @@ impl<'a> FunctionBuilder<'a> {
         let ty = self.ty(expected);
         self.ins1(InstData::AtomicCas { ty, order, addr, expected, replacement }, ty)
     }
+    /// Order ordinary memory accesses in the compiler only. A relaxed
+    /// fence carries no hardware synchronization, but is a full IR barrier.
+    pub fn compiler_barrier(&mut self) {
+        self.fence(AtomicOrdering::Relaxed);
+    }
     pub fn fence(&mut self, order: AtomicOrdering) {
         self.ins(InstData::Fence { order, singlethread: false }, &[]);
     }
@@ -608,16 +635,34 @@ impl<'a> FunctionBuilder<'a> {
             self.func.create_switch(SwitchData { cases, default: BlockCall { block: default, args: ValueList::EMPTY } });
         self.ins(InstData::Switch { arg, table }, &[]);
     }
-    /// Ends the block after its invoking call (see [`InstData::Invoke`]).
+    /// Ends the block after its invoking call (see [`InstData::Invoke`]):
+    /// a pad that catches every exception, or a cleanup.
     pub fn invoke(&mut self, normal: Block, unwind: Block, catch: bool) {
+        self.invoke_action(normal, unwind, if catch { crate::ACTION_CATCH_ALL } else { crate::ACTION_CLEANUP });
+    }
+    /// Ends the block after its invoking call, with the unwind `action`
+    /// (see [`InstData::Invoke`]).
+    pub fn invoke_action(&mut self, normal: Block, unwind: Block, action: u32) {
         let normal = self.func.block_call(normal, &[]);
         let unwind = self.func.block_call(unwind, &[]);
-        self.ins(InstData::Invoke { normal, unwind, catch }, &[]);
+        self.ins(InstData::Invoke { normal, unwind, action }, &[]);
     }
     /// The exception pointer at the start of an unwind destination.
     pub fn landingpad(&mut self) -> Value {
         let ptr = self.func.ptr_ty();
         self.ins1(InstData::LandingPad, ptr)
+    }
+    /// The exception pointer and the selector (`i32`) at the start of an
+    /// unwind destination.
+    pub fn landingpad_with_selector(&mut self) -> (Value, Value) {
+        let ptr = self.func.ptr_ty();
+        let inst = self.ins(InstData::LandingPad, &[ptr, Type::I32]);
+        (self.func.result(inst, 0), self.func.result(inst, 1))
+    }
+    /// The selector value of the catch clauses naming type `ty` (see
+    /// [`InstData::EhTypeId`]).
+    pub fn eh_typeid(&mut self, ty: u32) -> Value {
+        self.ins1(InstData::EhTypeId { ty }, Type::I32)
     }
     pub fn ret(&mut self, args: &[Value]) {
         let args = self.func.make_list(args);
