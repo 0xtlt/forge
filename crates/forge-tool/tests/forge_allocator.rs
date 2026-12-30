@@ -104,9 +104,12 @@ fn forge_cmd(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> Output {
+    let cargo_home = forge_home.join("cargo_home");
+    fs::create_dir_all(&cargo_home).unwrap();
     let mut cmd = Command::new(FORGE);
     cmd.current_dir(project)
         .args(args)
+        .env("CARGO_HOME", &cargo_home)
         .env("FORGE_HOME", forge_home)
         .env("FORGE_STORE", store_dir)
         .env("FORGE_BACKEND", plugin)
