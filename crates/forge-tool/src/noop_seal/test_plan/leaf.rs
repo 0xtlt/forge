@@ -37,9 +37,18 @@ impl Leaf {
         if !command.0.iter().any(|a| a == "--test")
             || !command.0.contains(&format!("-Zcodegen-backend={}", ctx.plugin_path?.display()))
             || command.0.iter().any(|a| a.starts_with('@') || a == "--" || a == "-o")
-            || cfg!(target_os = "linux") && command.0.iter().any(|a| a.contains("split-debuginfo=unpacked"))
         {
             return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let inv = wrapper::Invocation::parse(command.0.iter().map(String::as_str))?;
+            if wrapper::codegen_options(inv.hashed.into_iter())
+                .any(|(name, value)| name == "split-debuginfo" && matches!(value, Some("packed" | "unpacked")))
+            {
+                noop_trace("skip direct test edits: split-debuginfo requested");
+                return None;
+            }
         }
         let root = ctx.ws_root?;
         let target = ctx.build_dir?;

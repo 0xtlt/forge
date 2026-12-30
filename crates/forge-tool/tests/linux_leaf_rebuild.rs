@@ -92,7 +92,23 @@ impl Sandbox {
                 cmd.env_remove(key);
             }
         }
-        for key in ["CI", "NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "TERM"] {
+        // Exercise local dev builds. Any CI marker recognized by power::ci_env
+        // disables incremental warming and leaves the checkout in DW_AT_comp_dir.
+        for key in [
+            "CI",
+            "GITHUB_ACTIONS",
+            "GITLAB_CI",
+            "BUILDKITE",
+            "CIRCLECI",
+            "JENKINS_URL",
+            "TF_BUILD",
+            "TRAVIS",
+            "BITBUCKET_BUILD_NUMBER",
+            "NO_COLOR",
+            "CLICOLOR",
+            "CLICOLOR_FORCE",
+            "TERM",
+        ] {
             cmd.env_remove(key);
         }
         cmd.current_dir(dir).env("CARGO_HOME", self.root.join("cargo_home")).env("CARGO_NET_OFFLINE", "true");
@@ -107,6 +123,30 @@ impl Sandbox {
             .output()
             .unwrap();
         assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
+    }
+
+    fn add_to_manifest(&self, section: &str) {
+        let manifest = self.proj.join("Cargo.toml");
+        fs::write(&manifest, fs::read_to_string(&manifest).unwrap() + section).unwrap();
+    }
+
+    fn sibling(&self) -> PathBuf {
+        fs::write(self.proj.join(".gitignore"), "/target\n").unwrap();
+        self.lockfile();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&self.proj)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "initial"]);
+        git(&["worktree", "add", "-q", "--detach", "../sibling"]);
+        self.root.join("sibling")
     }
 
     fn build(&self, dir: &Path) -> Output {
@@ -137,7 +177,7 @@ impl Sandbox {
         (dir.join(rel), trace)
     }
 
-    fn seed(&self) -> Option<(PathBuf, String)> {
+    fn first_build(&self) -> Option<(PathBuf, String)> {
         // Linux file identities require inputs to predate the build by at least 20 ms.
         std::thread::sleep(Duration::from_millis(40));
         let (binary, trace) = self.build_ok(&self.proj);
@@ -146,6 +186,12 @@ impl Sandbox {
             eprintln!("skipped: classic Cargo layout");
             return None;
         }
+        eprintln!("Initial test build:\n{trace}");
+        Some((binary, trace))
+    }
+
+    fn seed(&self) -> Option<(PathBuf, String)> {
+        let (binary, trace) = self.first_build()?;
         assert!(trace.contains("recorded test plan"), "{trace}");
         Some((binary, trace))
     }
@@ -168,31 +214,17 @@ fn direct_leaf_rebuild_and_sibling_worktree_reuse() {
     let main_rs = proj.join("src/main.rs");
     let base = "fn main() {}\n#[test]\nfn check() {\n    assert_eq!(7, 7);\n}\n";
     fs::write(&main_rs, base).unwrap();
-    fs::write(proj.join(".gitignore"), "/target\n").unwrap();
-    sb.lockfile();
+    let sibling = sb.sibling();
 
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(proj)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    };
-    git(&["init", "-q"]);
-    git(&["add", "."]);
-    git(&["commit", "-q", "-m", "initial"]);
-    git(&["worktree", "add", "-q", "--detach", "../sibling"]);
-
-    let Some((binary, _)) = sb.seed() else { return };
+    let Some((binary, seed)) = sb.seed() else { return };
+    assert!(!seed.contains("test executable stays checkout-local"), "expected a portable test plan");
     run(&binary, 0);
     let initial = fs::read(&binary).unwrap();
 
     let (_, warm) = sb.build_ok(proj);
     assert_direct(&warm, "verified test binary");
 
-    let (restored, trace) = sb.build_ok(&sb.root.join("sibling"));
+    let (restored, trace) = sb.build_ok(&sibling);
     assert_direct(&trace, "restored test binary");
     assert!(fs::read(&restored).unwrap() == initial, "sibling restored a different executable");
     run(&restored, 0);
@@ -221,6 +253,44 @@ fn direct_leaf_rebuild_and_sibling_worktree_reuse() {
     let bad = sb.build(proj);
     let err = String::from_utf8_lossy(&bad.stderr);
     assert!(!bad.status.success() && err.contains("mismatched types") && err.contains("cargo_wait"), "{err}");
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
+fn rust_dylib_is_built_in_each_worktree() {
+    let Some(sb) = Sandbox::new("dylib") else { return };
+    sb.add_to_manifest("[lib]\ncrate-type = [\"dylib\"]\n");
+    fs::create_dir(sb.proj.join(".cargo")).unwrap();
+    fs::write(sb.proj.join(".cargo/config.toml"), "[build]\nrustflags = [\"-Cprefer-dynamic\"]\n").unwrap();
+    fs::write(sb.proj.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+    fs::write(sb.proj.join("src/main.rs"), "fn main() {}\n#[test] fn check() { assert_eq!(demo::answer(), 42); }\n")
+        .unwrap();
+    let sibling = sb.sibling();
+
+    let Some((_, seed)) = sb.seed() else { return };
+    assert!(seed.contains("test executable stays checkout-local: shared library"), "{seed}");
+    let (_, warm) = sb.build_ok(&sb.proj);
+    assert_direct(&warm, "verified test binary");
+    let (_, trace) = sb.build_ok(&sibling);
+    assert!(trace.contains("cargo_wait") && sibling.join("target/debug/libdemo.so").is_file(), "{trace}");
+}
+
+#[test]
+fn split_debug_info_is_left_to_cargo() {
+    for mode in ["packed", "unpacked"] {
+        let Some(sb) = Sandbox::new(mode) else { return };
+        sb.add_to_manifest(&format!("[profile.test]\nsplit-debuginfo = \"{mode}\"\n"));
+        let main = sb.proj.join("src/main.rs");
+        fs::write(&main, "fn main() {}\n#[test] fn check() {}\n").unwrap();
+        sb.lockfile();
+        let Some((binary, trace)) = sb.first_build() else { return };
+        if binary.with_extension("dwp").is_file() {
+            assert!(!trace.contains("recorded test plan"), "{trace}");
+        }
+        fs::write(&main, "fn main() {}\n#[test] fn check() { assert_eq!(7, 7); }\n").unwrap();
+        let (_, edit) = sb.build_ok(&sb.proj);
+        assert!(edit.contains("cargo_wait") && !edit.contains("recompiled test leaf"), "{edit}");
+    }
 }
 
 #[test]
