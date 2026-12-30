@@ -1016,12 +1016,17 @@ pub(crate) fn options() -> &'static Options {
                         | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv" | "wide_iv" | "poly_iv"
                         | "slp" | "slp_pairs" | "carry_lanes" | "hoist" | "sink" | "tagphi"
                         | "sroa" | "instcombine" | "cse" | "load_combine" | "licm" | "countdown"
+                        | "muldiv" | "carry_store" | "field_cursor" | "late_sink" | "return_const_sink"
+                        | "select_flags" | "packed_flags" | "stack_copy" | "guarded_args" | "addr_sink"
                 ),
                 cfg_read_first: matches!(
                     name,
                     "cse" | "licm" | "deadloop" | "table_switch" | "unroll" | "runroll" | "rotate"
                         | "loop_loads" | "carry_store" | "bump" | "hoist" | "sink" | "heap2stack" | "heapfwd"
                         | "memcpyopt" | "slp" | "carry_lanes" | "tagsplit" | "peel" | "rewalk" | "layout"
+                        | "byte_pred" | "loop_unswitch" | "loop_guard" | "promote" | "range_version"
+                        | "one_entry" | "call_switch" | "repeated_fold" | "flag_pairs" | "low_exit"
+                        | "loop_fill" | "slice_cmp" | "length_thread" | "slice_search" | "loop_vectorize"
                 ),
                 compact_preserving: matches!(name, "layout" | "ro_args"),
                 stage_d_kind: match name {

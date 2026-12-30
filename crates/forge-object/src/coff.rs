@@ -123,6 +123,47 @@ fn build<'a>(
     // Functions. A COMDAT section's own symbol must come before the symbol
     // that names the group.
     let mut placements: Vec<(SectionId, u64)> = Vec::with_capacity(funcs.len());
+    // On ARM64, patch non-zero instruction addends in parallel when above threshold.
+    let mut patched_codes: Vec<Cow<'a, [u8]>> = Vec::new();
+    let par_threads = crate::parallel_limit(funcs.len(), crate::PAR_THRESHOLD);
+    if !amd64 && par_threads > 1 {
+        let mut seen_ids = vec![false; decls.funcs.len()];
+        for (id, _) in funcs {
+            if seen_ids[id.index()] {
+                return err(format!("function {} compiled twice", decls.func(*id).name));
+            }
+            seen_ids[id.index()] = true;
+        }
+        let chunk_size = (funcs.len() / (par_threads * 4)).max(64);
+        let chunks: Vec<Result<Vec<Cow<'a, [u8]>>, ObjectError>> = crate::par_chunks(
+            funcs.len(),
+            chunk_size,
+            par_threads,
+            |_, range| {
+                let mut out = Vec::with_capacity(range.len());
+                for k in range {
+                    if fcanon[k] != k as u32 {
+                        out.push(Cow::Borrowed(&[][..]));
+                        continue;
+                    }
+                    let (id, cf) = &funcs[k];
+                    let mut code = Cow::Borrowed(cf.code.as_slice());
+                    for r in &cf.relocs {
+                        if r.addend != 0 && r.kind != RelocKind::Abs64 {
+                            patch_addend(code.to_mut(), r.offset as usize, r.kind, r.addend)
+                                .map_err(|m| ObjectError(format!("{}: {m}", decls.func(*id).name)))?;
+                        }
+                    }
+                    out.push(code);
+                }
+                Ok(out)
+            },
+        );
+        patched_codes.reserve(funcs.len());
+        for chunk in chunks {
+            patched_codes.extend(chunk?);
+        }
+    }
     for (k, (id, cf)) in funcs.iter().enumerate() {
         let d = decls.func(*id);
         if syms.funcs[id.index()].is_some() {
@@ -151,13 +192,18 @@ fn build<'a>(
         }
         // Addends go into the instructions. An Abs64 field is its own
         // addend (the object writer puts it in the 8 bytes), as on AMD64.
-        let mut code = std::borrow::Cow::Borrowed(cf.code.as_slice());
-        for r in &cf.relocs {
-            if !amd64 && r.addend != 0 && r.kind != RelocKind::Abs64 {
-                patch_addend(code.to_mut(), r.offset as usize, r.kind, r.addend)
-                    .map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
+        let mut local_code = Cow::Borrowed(cf.code.as_slice());
+        let code: &[u8] = if !patched_codes.is_empty() {
+            &patched_codes[k]
+        } else {
+            for r in &cf.relocs {
+                if !amd64 && r.addend != 0 && r.kind != RelocKind::Abs64 {
+                    patch_addend(local_code.to_mut(), r.offset as usize, r.kind, r.addend)
+                        .map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
+                }
             }
-        }
+            &local_code
+        };
         let cold = cf.cold || (decls.whole_program && (d.cold || d.noreturn));
         let pack = amd64 && fine && opts.function_sections && decls.whole_program && decls.debug.is_none() && d.linkage == Linkage::Local;
         let key = pack.then(|| (groups[k], cold));
@@ -213,7 +259,7 @@ fn build<'a>(
         if amd64 {
             crate::pad_x86_text(&mut obj, sec, align);
         }
-        let off = obj.add_symbol_data(sym, sec, &code, align);
+        let off = obj.add_symbol_data(sym, sec, code, align);
         placements.push((sec, off));
     }
 
@@ -476,37 +522,128 @@ fn build<'a>(
     }
 
     // Code relocations.
-    for (k, (id, cf)) in funcs.iter().enumerate() {
-        if fcanon[k] != k as u32 { continue; }
-        let (sec, base) = placements[k];
-        for r in &cf.relocs {
-            let (typ, addend) = if amd64 {
-                match r.kind {
-                    RelocKind::X86SecRel32 => (pe::IMAGE_REL_AMD64_SECREL, r.addend),
-                    RelocKind::X86CallPc32 | RelocKind::X86PcRel32 => (pe::IMAGE_REL_AMD64_REL32, r.addend - 4),
-                    RelocKind::Abs64 => (pe::IMAGE_REL_AMD64_ADDR64, r.addend),
-                    _ => return err(format!("{}: unsupported AMD64 COFF relocation {:?}", decls.func(*id).name, r.kind)),
+    #[derive(Clone, Copy)]
+    struct PreparedCoffReloc {
+        func_idx: u32,
+        offset: u64,
+        target: RelocTarget,
+        addend: i64,
+        typ: u16,
+    }
+    if par_threads > 1 {
+        let chunk_size = (funcs.len() / (par_threads * 4)).max(64);
+        let chunks: Vec<Result<Vec<PreparedCoffReloc>, ObjectError>> = crate::par_chunks(
+            funcs.len(),
+            chunk_size,
+            par_threads,
+            |_, range| {
+                let cap: usize = range
+                    .clone()
+                    .filter(|&k| fcanon[k] == k as u32)
+                    .map(|k| funcs[k].1.relocs.len())
+                    .sum();
+                let mut out = Vec::with_capacity(cap);
+                for k in range {
+                    if fcanon[k] != k as u32 {
+                        continue;
+                    }
+                    let (id, cf) = &funcs[k];
+                    let base = placements[k].1;
+                    for r in &cf.relocs {
+                        let (typ, addend) = if amd64 {
+                            match r.kind {
+                                RelocKind::X86SecRel32 => (pe::IMAGE_REL_AMD64_SECREL, r.addend),
+                                RelocKind::X86CallPc32 | RelocKind::X86PcRel32 => (pe::IMAGE_REL_AMD64_REL32, r.addend - 4),
+                                RelocKind::Abs64 => (pe::IMAGE_REL_AMD64_ADDR64, r.addend),
+                                _ => {
+                                    return err(format!(
+                                        "{}: unsupported AMD64 COFF relocation {:?}",
+                                        decls.func(*id).name,
+                                        r.kind
+                                    ));
+                                }
+                            }
+                        } else {
+                            let at = r.offset as usize;
+                            let code_bytes: &[u8] = if !patched_codes.is_empty() { &patched_codes[k] } else { &cf.code };
+                            let word = code_bytes
+                                .get(at..at + 4)
+                                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                                .unwrap_or(0);
+                            let typ = aarch64_reloc(r.kind, word).ok_or_else(|| {
+                                ObjectError(format!(
+                                    "{}: relocation {:?} on {word:#010x} has no COFF form",
+                                    decls.func(*id).name,
+                                    r.kind
+                                ))
+                            })?;
+                            (typ, if r.kind == RelocKind::Abs64 { r.addend } else { 0 })
+                        };
+                        let addend = match r.target {
+                            RelocTarget::Data(id) => addend.wrapping_add(section_addends[id.index()]),
+                            _ => addend,
+                        };
+                        out.push(PreparedCoffReloc {
+                            func_idx: k as u32,
+                            offset: base + r.offset as u64,
+                            target: r.target,
+                            addend,
+                            typ,
+                        });
+                    }
                 }
-            } else {
-                let at = (base + u64::from(r.offset)) as usize;
-                let word = obj.section(sec).data().get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-                let typ = aarch64_reloc(r.kind, word)
-                    .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no COFF form", decls.func(*id).name, r.kind)))?;
-                // An Abs64 field holds its addend itself, as on AMD64.
-                (typ, if r.kind == RelocKind::Abs64 { r.addend } else { 0 })
-            };
-            let symbol = syms.target(&mut obj, r.target);
-            let addend = match r.target {
-                RelocTarget::Data(id) => addend.wrapping_add(section_addends[id.index()]),
-                _ => addend,
-            };
-            obj.add_relocation(
-                sec,
-                Relocation { offset: base + r.offset as u64, symbol, addend, flags: RelocationFlags::Coff { typ } },
-            )
-            .map_err(|e| ObjectError(e.to_string()))?;
+                Ok(out)
+            },
+        );
+        for chunk in chunks {
+            for pr in chunk? {
+                let symbol = syms.target(&mut obj, pr.target);
+                obj.add_relocation(
+                    placements[pr.func_idx as usize].0,
+                    Relocation {
+                        offset: pr.offset,
+                        symbol,
+                        addend: pr.addend,
+                        flags: RelocationFlags::Coff { typ: pr.typ },
+                    },
+                )
+                .map_err(|e| ObjectError(e.to_string()))?;
+            }
+        }
+    } else {
+        for (k, (id, cf)) in funcs.iter().enumerate() {
+            if fcanon[k] != k as u32 { continue; }
+            let (sec, base) = placements[k];
+            for r in &cf.relocs {
+                let (typ, addend) = if amd64 {
+                    match r.kind {
+                        RelocKind::X86SecRel32 => (pe::IMAGE_REL_AMD64_SECREL, r.addend),
+                        RelocKind::X86CallPc32 | RelocKind::X86PcRel32 => (pe::IMAGE_REL_AMD64_REL32, r.addend - 4),
+                        RelocKind::Abs64 => (pe::IMAGE_REL_AMD64_ADDR64, r.addend),
+                        _ => return err(format!("{}: unsupported AMD64 COFF relocation {:?}", decls.func(*id).name, r.kind)),
+                    }
+                } else {
+                    let at = (base + u64::from(r.offset)) as usize;
+                    let word = obj.section(sec).data().get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                    let typ = aarch64_reloc(r.kind, word)
+                        .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no COFF form", decls.func(*id).name, r.kind)))?;
+                    // An Abs64 field holds its addend itself, as on AMD64.
+                    (typ, if r.kind == RelocKind::Abs64 { r.addend } else { 0 })
+                };
+                let symbol = syms.target(&mut obj, r.target);
+                let addend = match r.target {
+                    RelocTarget::Data(id) => addend.wrapping_add(section_addends[id.index()]),
+                    _ => addend,
+                };
+                obj.add_relocation(
+                    sec,
+                    Relocation { offset: base + r.offset as u64, symbol, addend, flags: RelocationFlags::Coff { typ } },
+                )
+                .map_err(|e| ObjectError(e.to_string()))?;
+            }
         }
     }
+    drop(patched_codes);
 
     // Data relocations (the writer stores the addend in the data).
     for (i, d) in decls.datas.iter().enumerate() {
@@ -549,7 +686,11 @@ fn build<'a>(
     // Both prologue operations and LSDA ranges are function-relative. All
     // handlers in the module use the same personality. One complete record
     // can therefore serve each live function with this pair of byte strings.
-    let mut seen = rustc_hash::FxHashSet::default();
+    let mut seen = if amd64 && opts.unwind_info {
+        rustc_hash::FxHashSet::with_capacity_and_hasher(funcs.len(), Default::default())
+    } else {
+        rustc_hash::FxHashSet::default()
+    };
     let mut repeated = rustc_hash::FxHashSet::default();
     if amd64 && opts.unwind_info {
         for (k, (_, cf)) in funcs.iter().enumerate() {
@@ -562,8 +703,89 @@ fn build<'a>(
             }
         }
     }
-    let mut recipes = rustc_hash::FxHashMap::default();
+    let mut recipes = rustc_hash::FxHashMap::with_capacity_and_hasher(repeated.len(), Default::default());
     let mut associated = vec![(None, None); funcs.len()];
+    // Parallel precomputation of per-function ARM64 `.xdata` records and C++ EH
+    // tables when above the parallel threshold.
+    type CxxBuilt = (Vec<u8>, Vec<(u64, Rva)>);
+    let mut precomputed_xdata: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut precomputed_cxx: Vec<Option<CxxBuilt>> = Vec::new();
+    if par_threads > 1 && opts.unwind_info {
+        let chunk_size = (funcs.len() / (par_threads * 4)).max(64);
+        type UnwindChunk = Vec<(Option<Vec<u8>>, Option<CxxBuilt>)>;
+        let chunks: Vec<Result<UnwindChunk, ObjectError>> = crate::par_chunks(
+            funcs.len(),
+            chunk_size,
+            par_threads,
+            |_, range| {
+                let mut out = Vec::with_capacity(range.len());
+                for k in range {
+                    if fcanon[k] != k as u32 {
+                        out.push((None, None));
+                        continue;
+                    }
+                    let (id, cf) = &funcs[k];
+                    let d = decls.func(*id);
+                    let xdata_rec = match cf.unwind {
+                        UnwindInfo::CompactUnwind(enc) if !amd64 => {
+                            xdata(enc, cf.code.len(), false, false, &[])
+                                .map_err(|m| ObjectError(format!("{}: {m}", d.name)))?
+                        }
+                        UnwindInfo::WindowsArm64 { frame, varargs_home, reset_sp, ref epilogues } => {
+                            xdata(frame, cf.code.len(), varargs_home, reset_sp, epilogues)
+                                .map_err(|m| ObjectError(format!("{}: {m}", d.name)))?
+                        }
+                        _ => None,
+                    };
+                    let (x64_record, cxx, ranges): (Option<&[u8]>, Option<&CxxFuncInfo>, &[Win64Range]) = match &cf.unwind {
+                        UnwindInfo::WindowsX64 { record, cxx, ranges, .. } => (Some(record.as_slice()), cxx.as_deref(), ranges),
+                        _ => (None, None, &[]),
+                    };
+                    let cxx_built = if let Some(info) = cxx {
+                        if !amd64 || !msvc {
+                            return err(format!("{}: C++ EH tables need an x86_64 MSVC target", d.name));
+                        }
+                        if !x64_record.is_some_and(plain_x64_record) {
+                            return err(format!("{}: malformed Win64 unwind record", d.name));
+                        }
+                        check_cxx(info, cf.code.len(), ranges).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
+                        Some(cxx_tables(info))
+                    } else if ranges.iter().any(|r| r.handler) {
+                        return err(format!("{}: a funclet range has a handler but the function has no C++ EH tables", d.name));
+                    } else {
+                        None
+                    };
+                    if !cf.lsda_relocs.is_empty() || cf.personality != forge_ir::Personality::Rust {
+                        return err(format!(
+                            "{}: landing pads of the {} personality routine are not supported in COFF objects",
+                            d.name,
+                            cf.personality.name()
+                        ));
+                    }
+                    if !cf.lsda.is_empty() && msvc {
+                        return err(format!(
+                            "{}: Itanium LSDA unwinding is not supported on Windows MSVC targets (MSVC requires __CxxFrameHandler3 funclets; use -Cpanic=abort)",
+                            d.name
+                        ));
+                    }
+                    if let Some(rec) = x64_record && !plain_x64_record(rec) {
+                        return err(format!("{}: malformed Win64 unwind record", d.name));
+                    }
+                    out.push((xdata_rec, cxx_built));
+                }
+                Ok(out)
+            },
+        );
+        precomputed_xdata.reserve(funcs.len());
+        precomputed_cxx.reserve(funcs.len());
+        for chunk in chunks {
+            for (xr, cx) in chunk? {
+                precomputed_xdata.push(xr);
+                precomputed_cxx.push(cx);
+            }
+        }
+    }
+    let has_precomputed_unwind = !precomputed_xdata.is_empty();
     // What the unwind, EH and debug records of function `k` name: a weak
     // function's symbol is a weak external, which binds to a strong
     // definition that overrides the weak body, so they name the section
@@ -576,46 +798,57 @@ fn build<'a>(
         if fcanon[k] != k as u32 { continue; }
         let (fsym, foff) = body(&mut obj, syms.funcs[id.index()].unwrap(), k);
         let leader = text_leader[k];
-        let record = match cf.unwind {
-            UnwindInfo::WindowsX64 { ref record, .. } if opts.unwind_info => Some(Cow::Borrowed(record.as_slice())),
-            UnwindInfo::CompactUnwind(enc) if !amd64 && opts.unwind_info => {
-                xdata(enc, cf.code.len(), false, false, &[]).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?.map(Cow::Owned)
+        let record = if has_precomputed_unwind {
+            match cf.unwind {
+                UnwindInfo::WindowsX64 { ref record, .. } => Some(Cow::Borrowed(record.as_slice())),
+                UnwindInfo::CompactUnwind(_) if !amd64 => precomputed_xdata[k].take().map(Cow::Owned),
+                UnwindInfo::WindowsArm64 { .. } => precomputed_xdata[k].take().map(Cow::Owned),
+                _ => None,
             }
-            UnwindInfo::WindowsArm64 { frame, varargs_home, reset_sp, ref epilogues } if opts.unwind_info => {
-                xdata(frame, cf.code.len(), varargs_home, reset_sp, epilogues).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?.map(Cow::Owned)
+        } else {
+            match cf.unwind {
+                UnwindInfo::WindowsX64 { ref record, .. } if opts.unwind_info => Some(Cow::Borrowed(record.as_slice())),
+                UnwindInfo::CompactUnwind(enc) if !amd64 && opts.unwind_info => {
+                    xdata(enc, cf.code.len(), false, false, &[]).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?.map(Cow::Owned)
+                }
+                UnwindInfo::WindowsArm64 { frame, varargs_home, reset_sp, ref epilogues } if opts.unwind_info => {
+                    xdata(frame, cf.code.len(), varargs_home, reset_sp, epilogues).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?.map(Cow::Owned)
+                }
+                _ => None,
             }
-            _ => None,
         };
         let (x64_record, cxx, ranges): (Option<&[u8]>, Option<&CxxFuncInfo>, &[Win64Range]) = match &cf.unwind {
             UnwindInfo::WindowsX64 { record, cxx, ranges, .. } => (Some(record.as_slice()), cxx.as_deref(), ranges),
             _ => (None, None, &[]),
         };
-        if let Some(info) = cxx {
-            if !amd64 || !msvc {
-                return err(format!("{}: C++ EH tables need an x86_64 MSVC target", d.name));
+        if !has_precomputed_unwind {
+            if let Some(info) = cxx {
+                if !amd64 || !msvc {
+                    return err(format!("{}: C++ EH tables need an x86_64 MSVC target", d.name));
+                }
+                if !x64_record.is_some_and(plain_x64_record) {
+                    return err(format!("{}: malformed Win64 unwind record", d.name));
+                }
+                check_cxx(info, cf.code.len(), ranges).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
+            } else if ranges.iter().any(|r| r.handler) {
+                return err(format!("{}: a funclet range has a handler but the function has no C++ EH tables", d.name));
             }
-            if !x64_record.is_some_and(plain_x64_record) {
+            if !cf.lsda_relocs.is_empty() || cf.personality != forge_ir::Personality::Rust {
+                return err(format!(
+                    "{}: landing pads of the {} personality routine are not supported in COFF objects",
+                    d.name,
+                    cf.personality.name()
+                ));
+            }
+            if !cf.lsda.is_empty() && msvc {
+                return err(format!(
+                    "{}: Itanium LSDA unwinding is not supported on Windows MSVC targets (MSVC requires __CxxFrameHandler3 funclets; use -Cpanic=abort)",
+                    d.name
+                ));
+            }
+            if let Some(rec) = x64_record && opts.unwind_info && !plain_x64_record(rec) {
                 return err(format!("{}: malformed Win64 unwind record", d.name));
             }
-            check_cxx(info, cf.code.len(), ranges).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
-        } else if ranges.iter().any(|r| r.handler) {
-            return err(format!("{}: a funclet range has a handler but the function has no C++ EH tables", d.name));
-        }
-        if !cf.lsda_relocs.is_empty() || cf.personality != forge_ir::Personality::Rust {
-            return err(format!(
-                "{}: landing pads of the {} personality routine are not supported in COFF objects",
-                d.name,
-                cf.personality.name()
-            ));
-        }
-        if !cf.lsda.is_empty() && msvc {
-            return err(format!(
-                "{}: Itanium LSDA unwinding is not supported on Windows MSVC targets (MSVC requires __CxxFrameHandler3 funclets; use -Cpanic=abort)",
-                d.name
-            ));
-        }
-        if let Some(rec) = x64_record && opts.unwind_info && !plain_x64_record(rec) {
-            return err(format!("{}: malformed Win64 unwind record", d.name));
         }
         if let Some(mut record) = record {
             if !amd64 && !cf.lsda.is_empty() {
@@ -738,7 +971,11 @@ fn build<'a>(
                     nb(&mut obj, psec, at + 8, xsym, roff as i64)?;
                 }
                 if let Some(info) = cxx {
-                    let (bytes, relocs) = cxx_tables(info);
+                    let (bytes, relocs) = if has_precomputed_unwind {
+                        precomputed_cxx[k].take().unwrap()
+                    } else {
+                        cxx_tables(info)
+                    };
                     let base = obj.append_section_data(xsec, &bytes, 4);
                     for at in table_refs {
                         nb(&mut obj, xsec, at, xsym, base as i64)?;
@@ -1294,13 +1531,20 @@ fn xdata(enc: u32, code_len: usize, varargs_home: bool, reset_sp: bool, epilogue
     if words >= 1 << 18 {
         return Err("function too large for one unwind record".into());
     }
-    let pairs: Vec<(bool, u8)> = PAIRS.iter().filter(|(bit, ..)| enc & bit != 0).map(|&(_, fp, x)| (fp, x)).collect();
-    let n = pairs.len() as u32;
+    let mut pairs = [(false, 0u8); 9];
+    let mut n = 0u32;
+    for &(bit, fp, x) in &PAIRS {
+        if enc & bit != 0 {
+            pairs[n as usize] = (fp, x);
+            n += 1;
+        }
+    }
     let cs = 16 * n;
     let allocation = 16 + cs + if varargs_home { 64 } else { 0 };
-    // Codes in prologue order, reversed at the end.
-    let mut prologue: Vec<Vec<u8>> = Vec::new();
-    let pair = |(fp, x): (bool, u8), pre: bool, z: u32| -> Vec<u8> {
+    // Codes in prologue order (at most 11 entries, each 1 or 2 bytes), reversed below.
+    let mut prologue = [([0u8; 2], 0u8); 12];
+    let mut p_len = 0usize;
+    let pair = |(fp, x): (bool, u8), pre: bool, z: u32| -> ([u8; 2], u8) {
         // save_regp 110010xx xxzzzzzz / save_regp_x 110011xx xxzzzzzz
         // save_fregp 1101100x xxzzzzzz / save_fregp_x 1101101x xxzzzzzz
         let op = match (fp, pre) {
@@ -1309,48 +1553,70 @@ fn xdata(enc: u32, code_len: usize, varargs_home: bool, reset_sp: bool, epilogue
             (true, false) => 0xD8,
             (true, true) => 0xDA,
         };
-        vec![op | (x >> 2), ((x & 3) << 6) | z as u8]
+        ([op | (x >> 2), ((x & 3) << 6) | z as u8], 2)
     };
     if n == 0 {
-        prologue.push(vec![0x80 | (allocation / 8 - 1) as u8]); // save_fplr_x
+        prologue[p_len] = ([0x80 | (allocation / 8 - 1) as u8, 0], 1); // save_fplr_x
+        p_len += 1;
     } else {
-        prologue.push(pair(pairs[n as usize - 1], true, allocation / 8 - 1));
+        prologue[p_len] = pair(pairs[n as usize - 1], true, allocation / 8 - 1);
+        p_len += 1;
         for k in 0..n - 1 {
-            prologue.push(pair(pairs[k as usize], false, (cs - 16 * (k + 1)) / 8));
+            prologue[p_len] = pair(pairs[k as usize], false, (cs - 16 * (k + 1)) / 8);
+            p_len += 1;
         }
-        prologue.push(vec![0x40 | (cs / 8) as u8]); // save_fplr: [sp, #cs]
+        prologue[p_len] = ([0x40 | (cs / 8) as u8, 0], 1); // save_fplr: [sp, #cs]
+        p_len += 1;
     }
-    prologue.push(if cs == 0 { vec![0xE1] } else { vec![0xE2, (cs / 8) as u8] }); // set_fp / add_fp
-    let mut codes: Vec<u8> = prologue.iter().rev().flatten().copied().collect();
-    codes.push(0xE4); // end (ret or tail branch)
+    prologue[p_len] = if cs == 0 { ([0xE1, 0], 1) } else { ([0xE2, (cs / 8) as u8], 2) }; // set_fp / add_fp
+    p_len += 1;
+
+    let mut codes = [0u8; 64];
+    let mut codes_len = 0usize;
+    let push_entry = |buf: &mut [u8], len: &mut usize, (bytes, blen): ([u8; 2], u8)| {
+        let blen = blen as usize;
+        buf[*len..*len + blen].copy_from_slice(&bytes[..blen]);
+        *len += blen;
+    };
+    for &entry in prologue[..p_len].iter().rev() {
+        push_entry(&mut codes, &mut codes_len, entry);
+    }
+    codes[codes_len] = 0xE4; // end (ret or tail branch)
+    codes_len += 1;
     let mut ep_index = 0;
     if !epilogues.is_empty() {
         // restore_frame loads fp/lr first, then the regular pairs in
         // their storage order, then the pair that advances sp.
-        let mut ep = Vec::new();
+        let mut ep = [0u8; 32];
+        let mut ep_len = 0usize;
         if reset_sp {
-            ep.extend_from_slice(prologue.last().unwrap());
+            push_entry(&mut ep, &mut ep_len, prologue[p_len - 1]);
         }
         if n > 0 {
-            ep.extend_from_slice(&prologue[n as usize]); // fp/lr
-            for code in &prologue[1..n as usize] {
-                ep.extend_from_slice(code);
+            push_entry(&mut ep, &mut ep_len, prologue[n as usize]); // fp/lr
+            for &code in &prologue[1..n as usize] {
+                push_entry(&mut ep, &mut ep_len, code);
             }
         }
-        ep.extend_from_slice(&prologue[0]); // post-indexed pair
-        ep.push(0xE4);
-        ep_index = codes.windows(ep.len()).position(|s| s == ep).unwrap_or_else(|| {
-            let at = codes.len();
-            codes.extend_from_slice(&ep);
+        push_entry(&mut ep, &mut ep_len, prologue[0]); // post-indexed pair
+        ep[ep_len] = 0xE4;
+        ep_len += 1;
+        let ep_slice = &ep[..ep_len];
+        ep_index = codes[..codes_len].windows(ep_len).position(|s| s == ep_slice).unwrap_or_else(|| {
+            let at = codes_len;
+            codes[codes_len..codes_len + ep_len].copy_from_slice(ep_slice);
+            codes_len += ep_len;
             at
         }) as u32;
     }
-    while codes.len() % 4 != 0 {
-        codes.push(0xE3); // nop
+    while !codes_len.is_multiple_of(4) {
+        codes[codes_len] = 0xE3; // nop
+        codes_len += 1;
     }
     let count = u16::try_from(epilogues.len()).map_err(|_| "too many epilogues for one unwind record")? as u32;
-    let code_words = codes.len() as u32 / 4;
-    let mut out = Vec::new();
+    let code_words = codes_len as u32 / 4;
+    let hdr_bytes = if count <= 31 && code_words <= 31 { 4 } else { 8 };
+    let mut out = Vec::with_capacity(hdr_bytes + 4 * epilogues.len() + codes_len);
     if count <= 31 && code_words <= 31 {
         out.extend_from_slice(&(words as u32 | count << 22 | code_words << 27).to_le_bytes());
     } else {
@@ -1360,7 +1626,7 @@ fn xdata(enc: u32, code_len: usize, varargs_home: bool, reset_sp: bool, epilogue
     for &start in epilogues {
         out.extend_from_slice(&((start / 4) | (ep_index << 22)).to_le_bytes());
     }
-    out.extend_from_slice(&codes);
+    out.extend_from_slice(&codes[..codes_len]);
     Ok(Some(out))
 }
 

@@ -18,14 +18,14 @@
 //!   `LF_FUNC_ID` per name.
 
 use forge_codegen::DebugFrameBase;
-use forge_ir::{DebugFunc, DebugInfo, DebugTypeKind, DebugVar, FuncId};
+use forge_ir::{DebugFunc, DebugInfo, DebugTypeKind, DebugVar};
 use object::pe;
 use object::write::{Object, Relocation, SectionId, SymbolId};
 use object::{RelocationFlags, SectionKind};
 use rustc_hash::FxHashMap;
 
 use crate::ObjectError;
-use crate::dwarf::lookup_slot;
+use crate::dwarf::{VarIndex, lookup_slot};
 
 /// A function with code of its own in the object.
 pub(crate) struct CvFunc<'a> {
@@ -442,15 +442,13 @@ pub(crate) fn emit(obj: &mut Object<'_>, dbg: &DebugInfo, funcs: &[CvFunc<'_>], 
             next
         }));
     }
-    // Group variables by function once in O(V) and emit opaque LF_STRUCTURE
-    // records in `.debug$T` for composite variable types.
-    let mut vars_by_func: FxHashMap<FuncId, Vec<&DebugVar>> = FxHashMap::default();
+    // Group variables by function once in O(V) into a flat CSR index and emit
+    // opaque LF_STRUCTURE records in `.debug$T` for composite variable types.
+    let vars_by_func = VarIndex::build(&dbg.vars, funcs.len());
     let mut struct_types: FxHashMap<(&str, u32), u32> = FxHashMap::default();
     if !dbg.vars.is_empty() {
         let mut next_type = FIRST_TYPE + 2 + ids.len() as u32;
-        vars_by_func.reserve(funcs.len().min(dbg.vars.len()));
         for v in &dbg.vars {
-            vars_by_func.entry(v.func).or_default().push(v);
             if cv_basic_type(v.type_kind, v.type_size).is_none() {
                 let name = truncate_name(&v.type_name);
                 struct_types.entry((name, v.type_size)).or_insert_with(|| {
@@ -490,19 +488,82 @@ pub(crate) fn emit(obj: &mut Object<'_>, dbg: &DebugInfo, funcs: &[CvFunc<'_>], 
     head.subsection(DEBUG_S_SYMBOLS, &syms, &[]);
 
     let mut own = Vec::with_capacity(funcs.len());
-    for (f, &type_index) in funcs.iter().zip(&type_of) {
-        let vars = vars_by_func.get(&f.func.func).map(Vec::as_slice).unwrap_or(&[]);
-        if f.comdat {
-            let sec = obj.add_section(Vec::new(), b".debug$S".to_vec(), SectionKind::Debug);
-            // A COMDAT's sections each need a symbol.
-            obj.section_symbol(sec);
-            let mut s = DebugS::new();
-            function(&mut s, f, type_index, files, vars, &struct_types, amd64);
-            s.write(obj, sec, amd64)?;
-            own.push(Some(sec));
-        } else {
-            function(&mut head, f, type_index, files, vars, &struct_types, amd64);
-            own.push(None);
+    let threads = crate::parallel_limit(funcs.len(), crate::PAR_THRESHOLD);
+    if threads > 1 {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const CHUNK: usize = 64;
+        struct EncodedCv {
+            syms: Vec<u8>,
+            relocs: Vec<(usize, SymbolId, i64)>,
+            lines: Vec<u8>,
+        }
+        let num_chunks = funcs.len().div_ceil(CHUNK);
+        let slots: Vec<Mutex<Vec<EncodedCv>>> = (0..num_chunks).map(|_| Mutex::new(Vec::new())).collect();
+        let next = AtomicUsize::new(0);
+        let type_of_ref = &type_of;
+        let vars_ref = &vars_by_func;
+        let struct_types_ref = &struct_types;
+        forge_ir::threads::run(threads.min(num_chunks), || {
+            loop {
+                let ci = next.fetch_add(1, Ordering::Relaxed);
+                if ci >= num_chunks {
+                    break;
+                }
+                let start = ci * CHUNK;
+                let end = (start + CHUNK).min(funcs.len());
+                let mut out = Vec::with_capacity(end - start);
+                for k in start..end {
+                    let f = &funcs[k];
+                    let vars = vars_ref.get(f.func.func);
+                    let mut syms_buf = Vec::new();
+                    let mut rels = Vec::new();
+                    proc(&mut syms_buf, &mut rels, f, type_of_ref[k], vars, struct_types_ref, amd64);
+                    let line_buf = lines(f.func, f.rows, f.size, files);
+                    out.push(EncodedCv { syms: syms_buf, relocs: rels, lines: line_buf });
+                }
+                *slots[ci].lock().unwrap() = out;
+            }
+        });
+        let mut idx = 0usize;
+        for slot in slots {
+            for enc in slot.into_inner().unwrap() {
+                let f = &funcs[idx];
+                idx += 1;
+                if f.comdat {
+                    let sec = obj.add_section(Vec::new(), b".debug$S".to_vec(), SectionKind::Debug);
+                    obj.section_symbol(sec);
+                    let mut s = DebugS::new();
+                    s.subsection(DEBUG_S_SYMBOLS, &enc.syms, &enc.relocs);
+                    if !enc.lines.is_empty() {
+                        s.subsection(DEBUG_S_LINES, &enc.lines, &[(0, f.sym, f.addend)]);
+                    }
+                    s.write(obj, sec, amd64)?;
+                    own.push(Some(sec));
+                } else {
+                    head.subsection(DEBUG_S_SYMBOLS, &enc.syms, &enc.relocs);
+                    if !enc.lines.is_empty() {
+                        head.subsection(DEBUG_S_LINES, &enc.lines, &[(0, f.sym, f.addend)]);
+                    }
+                    own.push(None);
+                }
+            }
+        }
+    } else {
+        for (f, &type_index) in funcs.iter().zip(&type_of) {
+            let vars = vars_by_func.get(f.func.func);
+            if f.comdat {
+                let sec = obj.add_section(Vec::new(), b".debug$S".to_vec(), SectionKind::Debug);
+                // A COMDAT's sections each need a symbol.
+                obj.section_symbol(sec);
+                let mut s = DebugS::new();
+                function(&mut s, f, type_index, files, vars, &struct_types, amd64);
+                s.write(obj, sec, amd64)?;
+                own.push(Some(sec));
+            } else {
+                function(&mut head, f, type_index, files, vars, &struct_types, amd64);
+                own.push(None);
+            }
         }
     }
 
@@ -531,6 +592,7 @@ pub(crate) fn emit(obj: &mut Object<'_>, dbg: &DebugInfo, funcs: &[CvFunc<'_>], 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_ir::FuncId;
 
     #[test]
     fn file_names_are_full_windows_paths() {

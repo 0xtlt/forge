@@ -2,7 +2,7 @@
 //! often becomes SETcc, a live byte register and another TEST. Repeating
 //! a cheap compare lets both moves read the condition codes directly.
 
-use crate::util::{make1, use_counts};
+use crate::util::{analyses, make1, use_counts};
 use crate::{OptLevel, PassCtx};
 use forge_ir::analysis::Cfg;
 use forge_ir::*;
@@ -55,8 +55,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             {
                 continue;
             }
-            let (cfg, uses) = info.get_or_insert_with(|| (Cfg::compute(f), use_counts(f)));
-            if uses[c.index()] == 2 && nearby(f, cfg, b, pos, c, def) {
+            let (ana, uses) = info.get_or_insert_with(|| (analyses(f), use_counts(f)));
+            if uses[c.index()] == 2 && nearby(f, &ana.cfg, b, pos, c, def) {
                 edits.push((b, pos, i, data));
             }
         }

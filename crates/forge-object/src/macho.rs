@@ -873,61 +873,178 @@ fn build<'a>(
     };
 
     // Code relocations.
-    for (k, (_, cf)) in funcs.iter().enumerate() {
-        if fcanon[k] != k as u32 {
-            continue;
+    #[derive(Clone, Copy)]
+    struct PreparedMachoReloc {
+        func_idx: u32,
+        offset: u64,
+        symbol: Option<SymbolId>,
+        target: RelocTarget,
+        addend: i64,
+        r_type: u8,
+        r_pcrel: bool,
+        r_length: u8,
+    }
+    let reloc_threads = crate::parallel_limit(funcs.len(), crate::PAR_THRESHOLD);
+    if reloc_threads > 1 {
+        let chunk_size = (funcs.len() / (reloc_threads * 4)).max(64);
+        let chunks: Vec<Result<Vec<PreparedMachoReloc>, ObjectError>> = crate::par_chunks(
+            funcs.len(),
+            chunk_size,
+            reloc_threads,
+            |_, range| {
+                let cap: usize = range
+                    .clone()
+                    .filter(|&k| fcanon[k] == k as u32)
+                    .map(|k| funcs[k].1.relocs.len())
+                    .sum();
+                let mut out = Vec::with_capacity(cap);
+                for k in range {
+                    if fcanon[k] != k as u32 {
+                        continue;
+                    }
+                    let cf = &funcs[k].1;
+                    let (_, base, _) = func_loc[k];
+                    for r in &cf.relocs {
+                        let (symbol, addend) = match r.target {
+                            RelocTarget::Func(f) => (Some(func_sym(f)), r.addend),
+                            RelocTarget::Data(d) => {
+                                let (sym, adj) = place(d.index(), r.addend);
+                                (Some(sym), adj)
+                            }
+                            RelocTarget::LibCall(_) => (None, r.addend),
+                            RelocTarget::WasmStackPointer
+                            | RelocTarget::WasmIndirectTable
+                            | RelocTarget::WasmType(_)
+                            | RelocTarget::WasmUmulhi64
+                            | RelocTarget::WasmTlsBase
+                            | RelocTarget::WasmCppException => {
+                                unreachable!("Wasm relocation target in Mach-O writer")
+                            }
+                        };
+                        if x86 {
+                            let Some(r_type) = x86_reloc_type(r.kind) else {
+                                return Err(ObjectError(format!("relocation {:?} in an x86-64 object", r.kind)));
+                            };
+                            out.push(PreparedMachoReloc {
+                                func_idx: k as u32,
+                                offset: base + r.offset as u64,
+                                symbol,
+                                target: r.target,
+                                addend: addend - 4,
+                                r_type,
+                                r_pcrel: true,
+                                r_length: 2,
+                            });
+                            continue;
+                        }
+                        let (r_type, r_pcrel) = match r.kind {
+                            RelocKind::Arm64Call26 => (macho::ARM64_RELOC_BRANCH26, true),
+                            RelocKind::Arm64Page21 => (macho::ARM64_RELOC_PAGE21, true),
+                            RelocKind::Arm64PageOff12 => (macho::ARM64_RELOC_PAGEOFF12, false),
+                            RelocKind::Arm64GotPage21 => (macho::ARM64_RELOC_GOT_LOAD_PAGE21, true),
+                            RelocKind::Arm64GotPageOff12 => (macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12, false),
+                            RelocKind::Arm64TlvPage21 => (macho::ARM64_RELOC_TLVP_LOAD_PAGE21, true),
+                            RelocKind::Arm64TlvPageOff12 => (macho::ARM64_RELOC_TLVP_LOAD_PAGEOFF12, false),
+                            RelocKind::Abs64 => (macho::ARM64_RELOC_UNSIGNED, false),
+                            k => return Err(ObjectError(format!("relocation {k:?} in an arm64 object"))),
+                        };
+                        let r_length = if r.kind == RelocKind::Abs64 { 3 } else { 2 };
+                        if addend != 0
+                            && !matches!(r.kind, RelocKind::Arm64Call26 | RelocKind::Arm64Page21 | RelocKind::Arm64PageOff12)
+                        {
+                            return Err(ObjectError(format!("addend not supported on {:?}", r.kind)));
+                        }
+                        out.push(PreparedMachoReloc {
+                            func_idx: k as u32,
+                            offset: base + r.offset as u64,
+                            symbol,
+                            target: r.target,
+                            addend,
+                            r_type,
+                            r_pcrel,
+                            r_length,
+                        });
+                    }
+                }
+                Ok(out)
+            },
+        );
+        for chunk in chunks {
+            for pr in chunk? {
+                let symbol = pr.symbol.unwrap_or_else(|| sym_for(&mut obj, pr.target));
+                obj.add_relocation(
+                    func_loc[pr.func_idx as usize].0,
+                    Relocation {
+                        offset: pr.offset,
+                        symbol,
+                        addend: pr.addend,
+                        flags: RelocationFlags::MachO {
+                            r_type: pr.r_type,
+                            r_pcrel: pr.r_pcrel,
+                            r_length: pr.r_length,
+                        },
+                    },
+                )
+                .map_err(|e| ObjectError(e.to_string()))?;
+            }
         }
-        let (sec, base, _) = func_loc[k];
-        for r in &cf.relocs {
-            let (symbol, addend) = match r.target {
-                RelocTarget::Data(d) => place(d.index(), r.addend),
-                other => (sym_for(&mut obj, other), r.addend),
-            };
-            if x86 {
-                let Some(r_type) = x86_reloc_type(r.kind) else {
-                    return Err(ObjectError(format!("relocation {:?} in an x86-64 object", r.kind)));
+    } else {
+        for (k, (_, cf)) in funcs.iter().enumerate() {
+            if fcanon[k] != k as u32 {
+                continue;
+            }
+            let (sec, base, _) = func_loc[k];
+            for r in &cf.relocs {
+                let (symbol, addend) = match r.target {
+                    RelocTarget::Data(d) => place(d.index(), r.addend),
+                    other => (sym_for(&mut obj, other), r.addend),
                 };
-                // RIP-relative 32-bit field ending the instruction: the
-                // addend is relative to the end of the field.
+                if x86 {
+                    let Some(r_type) = x86_reloc_type(r.kind) else {
+                        return Err(ObjectError(format!("relocation {:?} in an x86-64 object", r.kind)));
+                    };
+                    // RIP-relative 32-bit field ending the instruction: the
+                    // addend is relative to the end of the field.
+                    obj.add_relocation(
+                        sec,
+                        Relocation {
+                            offset: base + r.offset as u64,
+                            symbol,
+                            addend: addend - 4,
+                            flags: RelocationFlags::MachO { r_type, r_pcrel: true, r_length: 2 },
+                        },
+                    )
+                    .map_err(|e| ObjectError(e.to_string()))?;
+                    continue;
+                }
+                let (r_type, r_pcrel) = match r.kind {
+                    RelocKind::Arm64Call26 => (macho::ARM64_RELOC_BRANCH26, true),
+                    RelocKind::Arm64Page21 => (macho::ARM64_RELOC_PAGE21, true),
+                    RelocKind::Arm64PageOff12 => (macho::ARM64_RELOC_PAGEOFF12, false),
+                    RelocKind::Arm64GotPage21 => (macho::ARM64_RELOC_GOT_LOAD_PAGE21, true),
+                    RelocKind::Arm64GotPageOff12 => (macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12, false),
+                    RelocKind::Arm64TlvPage21 => (macho::ARM64_RELOC_TLVP_LOAD_PAGE21, true),
+                    RelocKind::Arm64TlvPageOff12 => (macho::ARM64_RELOC_TLVP_LOAD_PAGEOFF12, false),
+                    RelocKind::Abs64 => (macho::ARM64_RELOC_UNSIGNED, false),
+                    k => return Err(ObjectError(format!("relocation {k:?} in an arm64 object"))),
+                };
+                let r_length = if r.kind == RelocKind::Abs64 { 3 } else { 2 };
+                if addend != 0
+                    && !matches!(r.kind, RelocKind::Arm64Call26 | RelocKind::Arm64Page21 | RelocKind::Arm64PageOff12)
+                {
+                    return Err(ObjectError(format!("addend not supported on {:?}", r.kind)));
+                }
                 obj.add_relocation(
                     sec,
                     Relocation {
                         offset: base + r.offset as u64,
                         symbol,
-                        addend: addend - 4,
-                        flags: RelocationFlags::MachO { r_type, r_pcrel: true, r_length: 2 },
+                        addend,
+                        flags: RelocationFlags::MachO { r_type, r_pcrel, r_length },
                     },
                 )
                 .map_err(|e| ObjectError(e.to_string()))?;
-                continue;
             }
-            let (r_type, r_pcrel) = match r.kind {
-                RelocKind::Arm64Call26 => (macho::ARM64_RELOC_BRANCH26, true),
-                RelocKind::Arm64Page21 => (macho::ARM64_RELOC_PAGE21, true),
-                RelocKind::Arm64PageOff12 => (macho::ARM64_RELOC_PAGEOFF12, false),
-                RelocKind::Arm64GotPage21 => (macho::ARM64_RELOC_GOT_LOAD_PAGE21, true),
-                RelocKind::Arm64GotPageOff12 => (macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12, false),
-                RelocKind::Arm64TlvPage21 => (macho::ARM64_RELOC_TLVP_LOAD_PAGE21, true),
-                RelocKind::Arm64TlvPageOff12 => (macho::ARM64_RELOC_TLVP_LOAD_PAGEOFF12, false),
-                RelocKind::Abs64 => (macho::ARM64_RELOC_UNSIGNED, false),
-                k => return Err(ObjectError(format!("relocation {k:?} in an arm64 object"))),
-            };
-            let r_length = if r.kind == RelocKind::Abs64 { 3 } else { 2 };
-            if addend != 0
-                && !matches!(r.kind, RelocKind::Arm64Call26 | RelocKind::Arm64Page21 | RelocKind::Arm64PageOff12)
-            {
-                return Err(ObjectError(format!("addend not supported on {:?}", r.kind)));
-            }
-            obj.add_relocation(
-                sec,
-                Relocation {
-                    offset: base + r.offset as u64,
-                    symbol,
-                    addend,
-                    flags: RelocationFlags::MachO { r_type, r_pcrel, r_length },
-                },
-            )
-            .map_err(|e| ObjectError(e.to_string()))?;
         }
     }
 
@@ -1112,6 +1229,66 @@ fn build<'a>(
             // Call-site and landing-pad offsets are relative to each function.
             // Equal tables can use one atom even when their functions differ.
             let keyed = opts.fold_identical && std::env::var_os("FORGE_NO_LSDA_KEYS").is_none();
+            let compute_lsda_key = |cf: &CompiledFunction| -> Option<u128> {
+                if keyed && cf.lsda_relocs.iter().all(|&(_, ty)| decls.data(ty).linkage != Linkage::Local) {
+                    let table = cf.lsda.as_slice();
+                    let key = if cf.lsda_relocs.is_empty() && cf.personality == Personality::Rust {
+                        crate::fold::bytes_key(table)
+                    } else {
+                        let mut bytes = Vec::with_capacity(table.len() + 32 + cf.lsda_relocs.len() * 24);
+                        bytes.extend_from_slice(table);
+                        bytes.extend_from_slice(cf.personality.symbol().as_bytes());
+                        for &(at, ty) in &cf.lsda_relocs {
+                            bytes.push(0);
+                            bytes.extend_from_slice(&at.to_le_bytes());
+                            bytes.extend_from_slice(decls.data(ty).name.as_bytes());
+                        }
+                        crate::fold::bytes_key(&bytes)
+                    };
+                    Some(key)
+                } else {
+                    None
+                }
+            };
+            // Precompute content keys for distinct LSDAs in parallel when large.
+            let mut precomputed_lsda_keys: FxHashMap<usize, Option<u128>> = FxHashMap::default();
+            if keyed && lsda_relocs.len() + dwarf_funcs.len() >= crate::PAR_THRESHOLD {
+                let mut unique_seen: rustc_hash::FxHashSet<crate::fold::LsdaKey> =
+                    rustc_hash::FxHashSet::with_capacity_and_hasher(lsda_relocs.len() + dwarf_funcs.len(), Default::default());
+                let mut unique_ks: Vec<usize> = Vec::new();
+                for &(_, k) in &lsda_relocs {
+                    let cf = &funcs[k].1;
+                    if unique_seen.insert((cf.lsda.as_slice(), cf.lsda_relocs.as_slice(), cf.personality)) {
+                        unique_ks.push(k);
+                    }
+                }
+                for &k in &dwarf_funcs {
+                    let cf = &funcs[k].1;
+                    if !cf.lsda.is_empty()
+                        && unique_seen.insert((cf.lsda.as_slice(), cf.lsda_relocs.as_slice(), cf.personality))
+                    {
+                        unique_ks.push(k);
+                    }
+                }
+                let lsda_threads = crate::parallel_limit(unique_ks.len(), crate::PAR_THRESHOLD);
+                if lsda_threads > 1 {
+                    let chunk_size = (unique_ks.len() / (lsda_threads * 4)).max(32);
+                    let hashed = crate::par_chunks(unique_ks.len(), chunk_size, lsda_threads, |_, range| {
+                        range
+                            .map(|idx| {
+                                let k = unique_ks[idx];
+                                (k, compute_lsda_key(&funcs[k].1))
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    precomputed_lsda_keys.reserve(unique_ks.len());
+                    for chunk in hashed {
+                        for (k, key) in chunk {
+                            precomputed_lsda_keys.insert(k, key);
+                        }
+                    }
+                }
+            }
             let mut tables: FxHashMap<crate::fold::LsdaKey, (SymbolId, u64)> =
                 FxHashMap::with_capacity_and_hasher(lsda_relocs.len() + dwarf_funcs.len(), Default::default());
             let gxx_ref = if triple.arch == Arch::X86_64 {
@@ -1148,19 +1325,11 @@ fn build<'a>(
                     // object's own (`Linkage::Local`: a class of an
                     // anonymous namespace) is this object's alone: another
                     // object's local one of the same name is another type.
-                    if keyed && cf.lsda_relocs.iter().all(|&(_, ty)| decls.data(ty).linkage != Linkage::Local) {
-                        let key = if cf.lsda_relocs.is_empty() && cf.personality == Personality::Rust {
-                            crate::fold::bytes_key(table)
-                        } else {
-                            let mut bytes = table.to_vec();
-                            bytes.extend_from_slice(cf.personality.symbol().as_bytes());
-                            for &(at, ty) in &cf.lsda_relocs {
-                                bytes.push(0);
-                                bytes.extend_from_slice(&at.to_le_bytes());
-                                bytes.extend_from_slice(decls.data(ty).name.as_bytes());
-                            }
-                            crate::fold::bytes_key(&bytes)
-                        };
+                    let key_opt = precomputed_lsda_keys
+                        .get(&k)
+                        .copied()
+                        .unwrap_or_else(|| compute_lsda_key(cf));
+                    if let Some(key) = key_opt {
                         s.name = keyed_name(b"l_forge.e.", key);
                         s.scope = SymbolScope::Linkage;
                         s.weak = true;
@@ -1217,7 +1386,8 @@ fn build<'a>(
             // (`S_COALESCED | S_ATTR_NO_TOC | S_ATTR_STRIP_STATIC_SYMS | S_ATTR_LIVE_SUPPORT`).
             let eh = obj.add_section(b"__TEXT".to_vec(), b"__eh_frame".to_vec(), SectionKind::ReadOnlyData);
             obj.section_mut(eh).flags = object::SectionFlags::MachO { flags: 0x6800_000b };
-            let mut eh_data = Vec::new();
+            let mut eh_data = Vec::with_capacity(64 + dwarf_funcs.len() * 48);
+            eh_pc_patches.reserve(dwarf_funcs.len());
             let need_plain_cie = dwarf_funcs.iter().any(|&k| funcs[k].1.lsda.is_empty());
             let plain_cie = need_plain_cie.then(|| {
                 let at = eh_data.len();

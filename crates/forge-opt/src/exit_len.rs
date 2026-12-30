@@ -318,10 +318,17 @@ pub(crate) fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let a = util::analyses_loops(f);
     let headers = a.li().loops.iter().filter(|l| may_count(f, l.header));
-    let mut inc = None;
-    let counters: SmallVec<[Counter; 4]> =
-        headers.filter_map(|l| counter(f, cx.decls, &a, inc.get_or_insert_with(|| util::incoming_edges(f)), l)).collect();
-    let Some(inc) = inc.filter(|_| !counters.is_empty()) else { return false };
+    let mut has_inc = false;
+    let counters: SmallVec<[Counter; 4]> = headers
+        .filter_map(|l| {
+            has_inc = true;
+            counter(f, cx.decls, &a, a.incoming(f), l)
+        })
+        .collect();
+    if !has_inc || counters.is_empty() {
+        return false;
+    }
+    let inc = a.incoming(f);
     let home = util::inst_blocks(f);
     // What each value is known to equal: everywhere for the param of a join,
     // below the exit of its loop for a counter.
@@ -329,7 +336,7 @@ pub(crate) fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut by_counter: FxHashMap<Value, usize> = FxHashMap::default();
     for (at, c) in counters.iter().enumerate() {
         by_counter.insert(c.i, at);
-        for p in joins(f, &a, cx, &inc, &home, c) {
+        for p in joins(f, &a, cx, inc, &home, c) {
             by_param.insert(p, at);
         }
     }

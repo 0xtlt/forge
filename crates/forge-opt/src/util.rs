@@ -621,16 +621,40 @@ pub fn incoming_edges(f: &Function) -> IncomingEdges {
 
 /// Fills `edges` with the incoming edges of every block, reusing its buffers.
 pub fn incoming_edges_into(f: &Function, edges: &mut IncomingEdges) {
-    collect_incoming::<false>(f, edges);
+    let _ = collect_incoming::<false>(f, edges);
 }
 
 /// Like [`incoming_edges_into`], but only records edges carrying arguments
 /// (i.e. targeting blocks with parameters), skipping the 90%+ parameterless edges.
 pub fn incoming_edges_with_args_into(f: &Function, edges: &mut IncomingEdges) {
-    collect_incoming::<true>(f, edges);
+    let _ = collect_incoming::<true>(f, edges);
 }
 
-fn collect_incoming<const WITH_ARGS: bool>(f: &Function, edges: &mut IncomingEdges) {
+#[inline]
+fn mix_edge_sig(sig: u64, b: Block, t: Inst, edge_idx: u32, dst: Block) -> u64 {
+    let mut h = sig.wrapping_mul(0x517c_c1b7_2722_0a95);
+    h ^= (u64::from(b.0) << 32) | u64::from(t.0);
+    h = h.wrapping_mul(0x517c_c1b7_2722_0a95);
+    h ^= (u64::from(edge_idx) << 32) | u64::from(dst.0);
+    h
+}
+
+/// Fast fingerprint of every block's terminator ID and edge destination list,
+/// used to validate cached [`IncomingEdges`] when the fast-path is inactive.
+fn incoming_edges_sig(f: &Function) -> u64 {
+    let mut sig = (f.layout.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for &b in &f.layout {
+        let Some(&t) = f.block_insts(b).last() else { continue };
+        let mut i = 0u32;
+        f.for_each_dest(t, |bc| {
+            sig = mix_edge_sig(sig, b, t, i, bc.block);
+            i += 1;
+        });
+    }
+    sig
+}
+
+fn collect_incoming<const WITH_ARGS: bool>(f: &Function, edges: &mut IncomingEdges) -> u64 {
     let n = f.blocks.len();
     edges.start.clear();
     edges.start.resize(n + 2, 0);
@@ -641,10 +665,14 @@ fn collect_incoming<const WITH_ARGS: bool>(f: &Function, edges: &mut IncomingEdg
     if !WITH_ARGS {
         pending.reserve(f.layout.len());
     }
+    let mut sig = (f.layout.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     for &b in &f.layout {
         let Some(&t) = f.block_insts(b).last() else { continue };
         let mut i = 0u32;
         f.for_each_dest(t, |bc| {
+            if !WITH_ARGS {
+                sig = mix_edge_sig(sig, b, t, i, bc.block);
+            }
             if !WITH_ARGS || !bc.args.is_empty() {
                 edges.start[bc.block.index() + 2] += 1;
                 pending.push((bc.block, t, i));
@@ -666,6 +694,7 @@ fn collect_incoming<const WITH_ARGS: bool>(f: &Function, edges: &mut IncomingEdg
         }
     }
     edges.start.pop();
+    sig
 }
 
 /// Removes the block params of `b` where `keep[i]` is false and drops the
@@ -802,6 +831,51 @@ pub fn remove_unreachable_blocks(f: &mut Function) -> bool {
     if f.layout.len() <= 1 {
         return false;
     }
+    let fptr = f as *const Function as usize;
+    let fast_skip = PIPE_FAST
+        .try_with(|c| {
+            let mut st = c.get();
+            if st.func_ptr == fptr && st.reachable_fast {
+                if !st.cfg_preserving {
+                    st.reachable_fast = false;
+                    c.set(st);
+                }
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if fast_skip {
+        if crate::options().verify_each {
+            let mut copy = f.layout.clone();
+            let actually_changed = remove_unreachable_blocks_impl(f);
+            assert!(
+                !actually_changed,
+                "forge-opt: stale reachable_fast skipped unreachable block removal in {}",
+                f.name
+            );
+            debug_assert_eq!(f.layout, copy);
+            copy.clear();
+        }
+        return false;
+    }
+    let changed = remove_unreachable_blocks_impl(f);
+    let _ = PIPE_FAST.try_with(|c| {
+        let mut st = c.get();
+        if st.func_ptr == fptr {
+            st.reachable_clean = true;
+            st.reachable_fast = st.cfg_preserving;
+            c.set(st);
+        }
+    });
+    changed
+}
+
+fn remove_unreachable_blocks_impl(f: &mut Function) -> bool {
+    if f.layout.len() <= 1 {
+        return false;
+    }
     let entry = f.layout[0];
     let nb = f.blocks.len();
     let words = nb.div_ceil(64);
@@ -874,7 +948,7 @@ pub fn remove_unreachable_blocks(f: &mut Function) -> bool {
 }
 
 /// The analyses of one control-flow graph, shared by the passes that run on
-/// it ([`analyses`], [`analyses_dom`], [`analyses_loops`]).
+/// it ([`analyses`], [`analyses_dom`], [`analyses_loops`], [`analyses_incoming`]).
 pub struct Analyses {
     /// What the analyses depend on besides the edges.
     nblocks: usize,
@@ -885,9 +959,14 @@ pub struct Analyses {
     rpo: OnceCell<Vec<Block>>,
     dt: OnceCell<DomTree>,
     li: OnceCell<LoopInfo>,
+    incoming: OnceCell<IncomingEdges>,
+    incoming_sig: std::cell::Cell<u64>,
     /// The dominator tree of the graph these analyses replaced in the
     /// cache, for its vectors.
     old_dt: std::cell::Cell<Option<DomTree>>,
+    /// The incoming-edges table of the graph these analyses replaced in the
+    /// cache, for its buffers.
+    old_incoming: std::cell::Cell<Option<IncomingEdges>>,
 }
 
 impl Analyses {
@@ -904,6 +983,17 @@ impl Analyses {
             Some(dt) => &dt.rpo,
             None => self.rpo.get().expect("analyses fetched without the block order"),
         }
+    }
+    /// The incoming edges table for `f`, computed lazily and cached on this
+    /// [`Analyses`] across CFG-preserving passes.
+    #[inline]
+    pub fn incoming(&self, f: &Function) -> &IncomingEdges {
+        self.incoming.get_or_init(|| {
+            let mut edges = self.old_incoming.take().unwrap_or_default();
+            let sig = collect_incoming::<false>(f, &mut edges);
+            self.incoming_sig.set(sig);
+            edges
+        })
     }
     /// `FORGE_VERIFY_EACH_PASS`: what the cache hands out for `f` is what
     /// a fresh computation returns.
@@ -926,6 +1016,14 @@ impl Analyses {
                 assert!(*li == LoopInfo::compute(f, &cfg, &fresh), "forge-opt: stale cached loops of {}", f.name);
             }
         }
+        if let Some(inc) = self.incoming.get() {
+            let fresh = incoming_edges(f);
+            assert!(
+                inc.start == fresh.start && inc.data == fresh.data,
+                "forge-opt: stale cached incoming edges of {}",
+                f.name
+            );
+        }
     }
     /// The loops (of [`analyses_loops`]).
     #[inline]
@@ -934,23 +1032,44 @@ impl Analyses {
     }
 }
 
+/// Pipeline-scoped fast-path state for the function currently being optimized
+/// on this thread.
+#[derive(Clone, Copy, Default)]
+struct PipeFast {
+    /// Address of `f` (`0` outside a pipeline).
+    func_ptr: usize,
+    /// `true` once `ANALYSES` was computed/verified for `f`.
+    cfg_cached: bool,
+    /// `true` when `ANALYSES` is known current for `f` without re-walking
+    /// terminators (`Cfg::is_current`).
+    cfg_fast: bool,
+    /// `true` when every block in `f.layout` is known reachable from entry.
+    reachable_clean: bool,
+    /// `true` when `remove_unreachable_blocks(f)` can return `false` in O(1).
+    reachable_fast: bool,
+    /// `true` while a pass that cannot mutate the CFG runs.
+    cfg_preserving: bool,
+    /// `true` when placed operands are guaranteed alias-free.
+    operands_resolved: bool,
+}
+
 thread_local! {
     /// The analyses of the last control-flow graph asked about on this
     /// thread. Most passes rewrite instructions and leave the blocks and
     /// edges alone, so the next pass asks about the same graph.
     static ANALYSES: RefCell<Option<Rc<Analyses>>> = const { RefCell::new(None) };
-    /// Pipeline-scoped fast-path state for the function currently being
-    /// optimized on this thread:
-    /// - `func_ptr`: address of `f` (`0` outside a pipeline)
-    /// - `cfg_cached`: `true` once `ANALYSES` was computed/verified for `f`
-    /// - `cfg_fast`: `true` when `ANALYSES` is known current for `f` without
-    ///   re-walking terminators (`Cfg::is_current`)
-    /// - `cfg_preserving`: `true` while a pass that cannot mutate the CFG runs
-    /// - `operands_resolved`: `true` when placed operands are guaranteed alias-free
-    static PIPE_FAST: std::cell::Cell<(usize, bool, bool, bool, bool)> = const { std::cell::Cell::new((0, false, false, false, false)) };
+    static PIPE_FAST: std::cell::Cell<PipeFast> = const { std::cell::Cell::new(PipeFast {
+        func_ptr: 0,
+        cfg_cached: false,
+        cfg_fast: false,
+        reachable_clean: false,
+        reachable_fast: false,
+        cfg_preserving: false,
+        operands_resolved: false,
+    }) };
 }
 
-pub(crate) struct PipeFastGuard((usize, bool, bool, bool, bool));
+pub(crate) struct PipeFastGuard(PipeFast);
 
 impl Drop for PipeFastGuard {
     fn drop(&mut self) {
@@ -961,36 +1080,55 @@ impl Drop for PipeFastGuard {
 #[inline]
 pub(crate) fn pipe_fast_enter(f: &Function, operands_resolved: bool) -> PipeFastGuard {
     let prev = PIPE_FAST
-        .try_with(|c| c.replace((f as *const Function as usize, false, false, false, operands_resolved)))
-        .unwrap_or((0, false, false, false, false));
+        .try_with(|c| {
+            c.replace(PipeFast {
+                func_ptr: f as *const Function as usize,
+                operands_resolved,
+                ..Default::default()
+            })
+        })
+        .unwrap_or_default();
     PipeFastGuard(prev)
 }
 
 #[inline]
 pub(crate) fn pipe_fast_before_pass(cfg_preserving: bool, cfg_read_first: bool) {
     let _ = PIPE_FAST.try_with(|c| {
-        let (ptr, cached, fast, _, res) = c.get();
-        let next_fast = fast && (cfg_preserving || cfg_read_first);
-        c.set((ptr, cached, next_fast, cfg_preserving, res));
+        let mut st = c.get();
+        let allow_fast = cfg_preserving || cfg_read_first;
+        st.cfg_fast = st.cfg_cached && allow_fast;
+        st.reachable_fast = st.reachable_clean && allow_fast;
+        st.cfg_preserving = cfg_preserving;
+        c.set(st);
     });
 }
 
 #[inline]
 pub(crate) fn pipe_fast_after_pass(f: &Function, changed: bool, cfg_preserving: bool, is_compact: bool) {
     let _ = PIPE_FAST.try_with(|c| {
-        let (ptr, cached, fast, _, res) = c.get();
-        if ptr == f as *const Function as usize {
-            let (next_cached, next_fast) = if is_compact {
-                (false, false)
+        let mut st = c.get();
+        if st.func_ptr == f as *const Function as usize {
+            if is_compact {
+                st.cfg_cached = false;
+                st.cfg_fast = false;
+                st.reachable_clean = false;
+                st.reachable_fast = false;
             } else if !changed {
-                (cached, cached)
+                st.cfg_fast = st.cfg_cached;
+                st.reachable_fast = st.reachable_clean;
             } else if cfg_preserving {
-                (cached, fast)
+                // `cfg_cached` / `cfg_fast` / `reachable_clean` / `reachable_fast`
+                // remain as left by the pass (still cleared if the pass invoked
+                // `pipe_fast_mark_cfg_dirty()`).
             } else {
-                (false, false)
-            };
-            let next_res = res || is_compact;
-            c.set((ptr, next_cached, next_fast, false, next_res));
+                st.cfg_cached = false;
+                st.cfg_fast = false;
+                st.reachable_clean = false;
+                st.reachable_fast = false;
+            }
+            st.cfg_preserving = false;
+            st.operands_resolved |= is_compact;
+            c.set(st);
         }
     });
 }
@@ -998,8 +1136,12 @@ pub(crate) fn pipe_fast_after_pass(f: &Function, changed: bool, cfg_preserving: 
 #[inline]
 pub(crate) fn pipe_fast_mark_cfg_dirty() {
     let _ = PIPE_FAST.try_with(|c| {
-        let (ptr, _, _, pres, res) = c.get();
-        c.set((ptr, false, false, pres, res));
+        let mut st = c.get();
+        st.cfg_cached = false;
+        st.cfg_fast = false;
+        st.reachable_clean = false;
+        st.reachable_fast = false;
+        c.set(st);
     });
 }
 
@@ -1007,10 +1149,27 @@ pub(crate) fn pipe_fast_mark_cfg_dirty() {
 pub(crate) fn pipe_operands_resolved(f: &Function) -> bool {
     PIPE_FAST
         .try_with(|c| {
-            let (ptr, _, _, _, res) = c.get();
-            res && ptr == f as *const Function as usize
+            let st = c.get();
+            st.operands_resolved && st.func_ptr == f as *const Function as usize
         })
         .unwrap_or(false)
+}
+
+#[inline]
+fn note_rpo_reachability(f: &Function, rpo_len: usize) {
+    if rpo_len == f.layout.len() {
+        let fptr = f as *const Function as usize;
+        let _ = PIPE_FAST.try_with(|p| {
+            let mut st = p.get();
+            if st.func_ptr == fptr && st.cfg_cached {
+                st.reachable_clean = true;
+                if st.cfg_preserving {
+                    st.reachable_fast = true;
+                }
+                p.set(st);
+            }
+        });
+    }
 }
 
 /// The CFG of `f`, from the cache if the blocks, the entry and the edges of
@@ -1022,11 +1181,13 @@ pub fn analyses(f: &Function) -> Rc<Analyses> {
     let fptr = f as *const Function as usize;
     let fast_hit = PIPE_FAST
         .try_with(|c| {
-            let (ptr, cached, fast, pres, res) = c.get();
-            if ptr == fptr && fast {
-                if !pres {
+            let mut st = c.get();
+            if st.func_ptr == fptr && st.cfg_fast {
+                if !st.cfg_preserving {
                     // A non-CFG-preserving pass may mutate the CFG before asking again.
-                    c.set((ptr, cached, false, false, res));
+                    st.cfg_fast = false;
+                    st.reachable_fast = false;
+                    c.set(st);
                 }
                 true
             } else {
@@ -1039,16 +1200,20 @@ pub fn analyses(f: &Function) -> Rc<Analyses> {
         if let Some(a) = &*c
             && a.nblocks == f.blocks.len()
             && a.entry == f.entry_block()
-            && (fast_hit || a.cfg.is_current(f))
+            && (fast_hit
+                || (a.cfg.is_current(f)
+                    && (a.incoming.get().is_none() || incoming_edges_sig(f) == a.incoming_sig.get())))
         {
             if crate::options().verify_each {
                 a.verify(f);
             }
             if !fast_hit {
                 let _ = PIPE_FAST.try_with(|p| {
-                    let (ptr, _, _, pres, res) = p.get();
-                    if ptr == fptr {
-                        p.set((ptr, true, pres, pres, res));
+                    let mut st = p.get();
+                    if st.func_ptr == fptr {
+                        st.cfg_cached = true;
+                        st.cfg_fast = st.cfg_preserving;
+                        p.set(st);
                     }
                 });
             }
@@ -1056,9 +1221,13 @@ pub fn analyses(f: &Function) -> Rc<Analyses> {
         }
         // The analyses of the graph as it was are computed again in their
         // own vectors, if no pass still holds them.
-        let (old_cfg, old_dt) = match c.take().map(Rc::try_unwrap) {
-            Some(Ok(old)) => (old.cfg, old.dt.into_inner().or(old.old_dt.into_inner())),
-            _ => (Cfg::default(), None),
+        let (old_cfg, old_dt, old_incoming) = match c.take().map(Rc::try_unwrap) {
+            Some(Ok(old)) => (
+                old.cfg,
+                old.dt.into_inner().or(old.old_dt.into_inner()),
+                old.incoming.into_inner().or(old.old_incoming.into_inner()),
+            ),
+            _ => (Cfg::default(), None, None),
         };
         let a = Rc::new(Analyses {
             nblocks: f.blocks.len(),
@@ -1067,13 +1236,18 @@ pub fn analyses(f: &Function) -> Rc<Analyses> {
             rpo: OnceCell::new(),
             dt: OnceCell::new(),
             li: OnceCell::new(),
+            incoming: OnceCell::new(),
+            incoming_sig: std::cell::Cell::new(0),
             old_dt: std::cell::Cell::new(old_dt),
+            old_incoming: std::cell::Cell::new(old_incoming),
         });
         *c = Some(a.clone());
         let _ = PIPE_FAST.try_with(|p| {
-            let (ptr, _, _, pres, res) = p.get();
-            if ptr == fptr {
-                p.set((ptr, true, pres, pres, res));
+            let mut st = p.get();
+            if st.func_ptr == fptr {
+                st.cfg_cached = true;
+                st.cfg_fast = st.cfg_preserving;
+                p.set(st);
             }
         });
         a
@@ -1084,16 +1258,19 @@ pub fn analyses(f: &Function) -> Rc<Analyses> {
 /// (`forge_ir::analysis::reverse_postorder`).
 pub fn analyses_rpo(f: &Function) -> Rc<Analyses> {
     let a = analyses(f);
-    if a.dt.get().is_none() {
-        a.rpo.get_or_init(|| reverse_postorder(f, &a.cfg));
-    }
+    let len = if let Some(dt) = a.dt.get() {
+        dt.rpo.len()
+    } else {
+        a.rpo.get_or_init(|| reverse_postorder(f, &a.cfg)).len()
+    };
+    note_rpo_reachability(f, len);
     a
 }
 
 /// [`analyses`] with the dominator tree.
 pub fn analyses_dom(f: &Function) -> Rc<Analyses> {
     let a = analyses(f);
-    a.dt.get_or_init(|| {
+    let dt = a.dt.get_or_init(|| {
         let old = a.old_dt.take().unwrap_or_default();
         // The block order of `analyses_rpo`, if a pass asked for it, is the
         // one the tree is built on.
@@ -1102,6 +1279,7 @@ pub fn analyses_dom(f: &Function) -> Rc<Analyses> {
             None => DomTree::compute_in(f, &a.cfg, old),
         }
     });
+    note_rpo_reachability(f, dt.rpo.len());
     a
 }
 
@@ -1109,6 +1287,13 @@ pub fn analyses_dom(f: &Function) -> Rc<Analyses> {
 pub fn analyses_loops(f: &Function) -> Rc<Analyses> {
     let a = analyses_dom(f);
     a.li.get_or_init(|| LoopInfo::compute(f, &a.cfg, a.dt()));
+    a
+}
+
+/// [`analyses`] with the cached [`IncomingEdges`] table.
+pub fn analyses_incoming(f: &Function) -> Rc<Analyses> {
+    let a = analyses(f);
+    let _ = a.incoming(f);
     a
 }
 
@@ -1929,6 +2114,43 @@ block2: cold
         assert!(remove_unreachable_blocks(&mut f));
         assert_eq!(f.layout, order);
         assert!(!remove_unreachable_blocks(&mut f));
+    }
+
+    #[test]
+    fn cfg_preserving_passes_reuse_analyses_incoming_and_reachability() {
+        let m = parse_module(SHAPES).unwrap();
+        let mut f = function(&m, "acyclic").clone();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let _guard = pipe_fast_enter(&f, true);
+
+        // Prime cached CFG, RPO, DomTree, LoopInfo, and IncomingEdges.
+        let initial = analyses_loops(&f);
+        let inc_before = initial.incoming(&f)[f.layout[1].index()].to_vec();
+        assert!(!inc_before.is_empty());
+        assert!(PIPE_FAST.with(|c| c.get().reachable_clean));
+
+        // Running CFG-preserving passes keeps the exact same `Rc<Analyses>`
+        // and keeps `reachable_fast` active for `remove_unreachable_blocks`.
+        for pass in ["muldiv", "instcombine", "cse", "dce", "dse", "select_flags", "packed_flags", "late_sink"] {
+            let _ = crate::run_pass(pass, &mut f, &cx);
+            assert!(
+                Rc::ptr_eq(&initial, &analyses_loops(&f)),
+                "pass `{pass}` unexpectedly invalidated cached CFG analyses"
+            );
+            assert!(!remove_unreachable_blocks(&mut f));
+        }
+
+        // Replacing a terminator with a brand-new `Inst` that keeps identical
+        // successors must still invalidate cached `IncomingEdges` when checked.
+        pipe_fast_mark_cfg_dirty();
+        let [entry, middle, _end] = *f.layout else { unreachable!() };
+        let old_term = f.terminator(entry).unwrap();
+        let data = *f.inst(old_term);
+        let new_term = f.make_inst(data, &[]);
+        *f.blocks[entry.index()].insts.last_mut().unwrap() = new_term;
+        let refreshed = analyses_incoming(&f);
+        assert!(!Rc::ptr_eq(&initial, &refreshed));
+        assert_eq!(refreshed.incoming(&f)[middle.index()][0].0, new_term);
     }
 
     #[test]

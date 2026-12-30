@@ -63,13 +63,12 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         let ana = util::analyses_loops(f);
         let li = ana.li();
         let data = devirt::DataReader::new(cx.decls);
-        let mut edges = None;
         let mut plans: Vec<Plan> = Vec::new();
         for (n, l) in li.loops.iter().enumerate() {
             if l.blocks.len() > MAX_BLOCKS || li.loops.iter().any(|o| o.parent == Some(n as u32)) {
                 continue;
             }
-            let edges = edges.get_or_insert_with(|| util::incoming_edges(f));
+            let edges = ana.incoming(f);
             plans.extend(plan(f, &data, l, &li.loops, edges));
         }
         plans

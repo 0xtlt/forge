@@ -3,8 +3,7 @@
 //! replacement can promote each slot independently. Only the original
 //! address is read on a given path.
 
-use crate::util::{make1, pipe_fast_mark_cfg_dirty, use_counts};
-use forge_ir::analysis::Cfg;
+use crate::util::{analyses, make1, pipe_fast_mark_cfg_dirty, use_counts};
 use forge_ir::*;
 
 fn slot(f: &Function, edge: BlockCall, offset: i32, ty: Type) -> Option<Value> {
@@ -64,8 +63,8 @@ pub(super) fn split(f: &mut Function) -> bool {
         if a == d {
             continue;
         }
-        let (cfg, uses) = analysis.get_or_insert_with(|| (Cfg::compute(f), use_counts(f)));
-        if cfg.preds(join).iter().any(|&from| from != b) || uses[p.index()] != 1 {
+        let (ana, uses) = analysis.get_or_insert_with(|| (analyses(f), use_counts(f)));
+        if ana.cfg.preds(join).iter().any(|&from| from != b) || uses[p.index()] != 1 {
             continue;
         }
         let [then_dest, else_dest] = [a, d].map(|addr| {

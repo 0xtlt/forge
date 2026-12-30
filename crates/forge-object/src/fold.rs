@@ -3,9 +3,77 @@
 
 use forge_codegen::{Arch, BinaryFormat, CompiledFunction, Reloc, RelocKind, RelocTarget, Triple, UnwindInfo};
 use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Number of independent hash shards used by parallel partition refinement.
+/// Must be a power of two; shard assignment depends only on the deterministic
+/// key hash, so results are identical to single-threaded refinement.
+const ICF_SHARDS: usize = 64;
+const ICF_CHUNK: usize = 64;
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct IdentityBuildHasher;
+
+impl BuildHasher for IdentityBuildHasher {
+    type Hasher = IdentityHasher;
+    #[inline]
+    fn build_hasher(&self) -> IdentityHasher {
+        IdentityHasher(0)
+    }
+}
+
+struct HashedKey<K> {
+    hash: u64,
+    key: K,
+}
+
+impl<K> Hash for HashedKey<K> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+impl<K: PartialEq> PartialEq for HashedKey<K> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.key == other.key
+    }
+}
+
+impl<K: Eq> Eq for HashedKey<K> {}
+
+#[inline]
+fn fx_hash<T: Hash>(value: &T) -> u64 {
+    let mut h = FxHasher::default();
+    value.hash(&mut h);
+    h.finish()
+}
 
 /// A language-specific data area (LSDA): its bytes, the types its type
 /// table names (relocation offset and target) and the routine that reads it.
@@ -196,7 +264,7 @@ fn refine(
     slot: &[u32],
     f_ok: &[bool],
     d_ok: &[bool],
-    tag: &dyn Fn(usize) -> u32,
+    tag: &(dyn Fn(usize) -> u32 + Sync),
     exact_addresses: bool,
 ) -> Option<(Vec<u32>, Vec<u32>)> {
     const MAX_ROUNDS: usize = 64;
@@ -232,33 +300,198 @@ fn refine(
         };
         (r.offset, r.rel32, r.addend, target(t, false, classes))
     };
-    {
+    let func_init_key = |k: usize| {
+        let cf = &funcs[k].1;
+        let relocs = RelocList(cf.relocs.iter().map(|r| code_reloc(r, None)));
+        // (An LSDA's type table names its types: `lsda_relocs`.)
+        let lsda = (&cf.lsda[..], &cf.lsda_relocs[..], cf.personality);
+        (&cf.code[..], relocs, &cf.unwind, lsda, cf.align, tag(k), (&cf.jump_tables[..], &cf.constants[..]))
+    };
+    let data_init_key = |i: usize| {
+        let d = &decls.datas[i];
+        let relocs = RelocList(d.relocs.iter().map(|r| data_reloc(r, None)));
+        (&d.bytes[..], relocs, d.align)
+    };
+
+    // Initial function partition: parallelize per-function hashing and sharded
+    // equality grouping when large; shard assignment depends solely on the
+    // deterministic hash and each shard preserves ascending `k` order.
+    type HashChunk = (Vec<(u32, u64)>, [u32; ICF_SHARDS]);
+    let f_threads = crate::parallel_limit(nf, crate::PAR_THRESHOLD);
+    if f_threads > 1 {
+        let num_chunks = nf.div_ceil(ICF_CHUNK);
+        let chunk_hashes: Vec<Mutex<HashChunk>> =
+            (0..num_chunks).map(|_| Mutex::new((Vec::new(), [0u32; ICF_SHARDS]))).collect();
+        let next_chunk = AtomicUsize::new(0);
+        forge_ir::threads::run(f_threads.min(num_chunks), || {
+            loop {
+                let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if ci >= num_chunks {
+                    break;
+                }
+                let start = ci * ICF_CHUNK;
+                let end = (start + ICF_CHUNK).min(nf);
+                let mut local = Vec::with_capacity(end - start);
+                let mut counts = [0u32; ICF_SHARDS];
+                for (offset, &ok) in f_ok[start..end].iter().enumerate() {
+                    if !ok {
+                        continue;
+                    }
+                    let k = start + offset;
+                    let h = fx_hash(&func_init_key(k));
+                    counts[(h as usize) & (ICF_SHARDS - 1)] += 1;
+                    local.push((k as u32, h));
+                }
+                *chunk_hashes[ci].lock().unwrap() = (local, counts);
+            }
+        });
+        let mut shard_totals = [0usize; ICF_SHARDS];
+        let mut chunks_vec = Vec::with_capacity(num_chunks);
+        for slot_m in chunk_hashes {
+            let (local, counts) = slot_m.into_inner().unwrap();
+            for (total, &cnt) in shard_totals.iter_mut().zip(&counts) {
+                *total += cnt as usize;
+            }
+            chunks_vec.push(local);
+        }
+        let mut shards: Vec<Vec<(u32, u64)>> = shard_totals.iter().map(|&n| Vec::with_capacity(n)).collect();
+        for local in chunks_vec {
+            for (k, h) in local {
+                shards[(h as usize) & (ICF_SHARDS - 1)].push((k, h));
+            }
+        }
+        let shard_reps: Vec<Mutex<Vec<(u32, u32)>>> = (0..ICF_SHARDS).map(|_| Mutex::new(Vec::new())).collect();
+        let next_shard = AtomicUsize::new(0);
+        forge_ir::threads::run(f_threads.min(ICF_SHARDS), || {
+            loop {
+                let s = next_shard.fetch_add(1, Ordering::Relaxed);
+                if s >= ICF_SHARDS {
+                    break;
+                }
+                let items = &shards[s];
+                if items.len() < 2 {
+                    continue;
+                }
+                let mut seen: HashMap<HashedKey<_>, u32, IdentityBuildHasher> =
+                    HashMap::with_capacity_and_hasher(items.len(), IdentityBuildHasher);
+                let mut reps = Vec::new();
+                for &(k, hash) in items {
+                    let key = HashedKey { hash, key: func_init_key(k as usize) };
+                    let rep = *seen.entry(key).or_insert(k);
+                    if rep != k {
+                        reps.push((k, rep));
+                    }
+                }
+                if !reps.is_empty() {
+                    *shard_reps[s].lock().unwrap() = reps;
+                }
+            }
+        });
+        for slot_m in shard_reps {
+            for (k, rep) in slot_m.into_inner().unwrap() {
+                class[k as usize] = rep;
+            }
+        }
+    } else {
         let mut seen = FxHashMap::with_capacity_and_hasher(nf, Default::default());
-        for (k, (_, cf)) in funcs.iter().enumerate() {
+        for k in 0..nf {
             if !f_ok[k] {
                 continue;
             }
-            let relocs = RelocList(cf.relocs.iter().map(|r| code_reloc(r, None)));
-            // (An LSDA's type table names its types: `lsda_relocs`.)
-            let lsda = (&cf.lsda[..], &cf.lsda_relocs[..], cf.personality);
-            class[k] = *seen
-                .entry((&cf.code[..], relocs, &cf.unwind, lsda, cf.align, tag(k), (&cf.jump_tables[..], &cf.constants[..])))
-                .or_insert(k as u32);
+            class[k] = *seen.entry(func_init_key(k)).or_insert(k as u32);
         }
     }
-    {
+
+    // Initial data partition (anonymous constants).
+    let d_threads = crate::parallel_limit(nd, crate::PAR_THRESHOLD);
+    if d_threads > 1 {
+        let num_chunks = nd.div_ceil(ICF_CHUNK);
+        let chunk_hashes: Vec<Mutex<HashChunk>> =
+            (0..num_chunks).map(|_| Mutex::new((Vec::new(), [0u32; ICF_SHARDS]))).collect();
+        let next_chunk = AtomicUsize::new(0);
+        forge_ir::threads::run(d_threads.min(num_chunks), || {
+            loop {
+                let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if ci >= num_chunks {
+                    break;
+                }
+                let start = ci * ICF_CHUNK;
+                let end = (start + ICF_CHUNK).min(nd);
+                let mut local = Vec::with_capacity(end - start);
+                let mut counts = [0u32; ICF_SHARDS];
+                for (offset, &ok) in d_ok[start..end].iter().enumerate() {
+                    if !ok {
+                        continue;
+                    }
+                    let i = start + offset;
+                    let h = fx_hash(&data_init_key(i));
+                    counts[(h as usize) & (ICF_SHARDS - 1)] += 1;
+                    local.push((i as u32, h));
+                }
+                *chunk_hashes[ci].lock().unwrap() = (local, counts);
+            }
+        });
+        let mut shard_totals = [0usize; ICF_SHARDS];
+        let mut chunks_vec = Vec::with_capacity(num_chunks);
+        for slot_m in chunk_hashes {
+            let (local, counts) = slot_m.into_inner().unwrap();
+            for (total, &cnt) in shard_totals.iter_mut().zip(&counts) {
+                *total += cnt as usize;
+            }
+            chunks_vec.push(local);
+        }
+        let mut shards: Vec<Vec<(u32, u64)>> = shard_totals.iter().map(|&n| Vec::with_capacity(n)).collect();
+        for local in chunks_vec {
+            for (i, h) in local {
+                shards[(h as usize) & (ICF_SHARDS - 1)].push((i, h));
+            }
+        }
+        let shard_reps: Vec<Mutex<Vec<(u32, u32)>>> = (0..ICF_SHARDS).map(|_| Mutex::new(Vec::new())).collect();
+        let next_shard = AtomicUsize::new(0);
+        forge_ir::threads::run(d_threads.min(ICF_SHARDS), || {
+            loop {
+                let s = next_shard.fetch_add(1, Ordering::Relaxed);
+                if s >= ICF_SHARDS {
+                    break;
+                }
+                let items = &shards[s];
+                if items.len() < 2 {
+                    continue;
+                }
+                let mut seen: HashMap<HashedKey<_>, u32, IdentityBuildHasher> =
+                    HashMap::with_capacity_and_hasher(items.len(), IdentityBuildHasher);
+                let mut reps = Vec::new();
+                for &(i, hash) in items {
+                    let key = HashedKey { hash, key: data_init_key(i as usize) };
+                    let id = (nf + i as usize) as u32;
+                    let rep = *seen.entry(key).or_insert(id);
+                    if rep != id {
+                        reps.push((id, rep));
+                    }
+                }
+                if !reps.is_empty() {
+                    *shard_reps[s].lock().unwrap() = reps;
+                }
+            }
+        });
+        for slot_m in shard_reps {
+            for (id, rep) in slot_m.into_inner().unwrap() {
+                class[id as usize] = rep;
+            }
+        }
+    } else {
         let mut seen = FxHashMap::with_capacity_and_hasher(nd, Default::default());
-        for (i, d) in decls.datas.iter().enumerate() {
+        for i in 0..nd {
             if !d_ok[i] {
                 continue;
             }
-            let relocs = RelocList(d.relocs.iter().map(|r| data_reloc(r, None)));
-            class[nf + i] = *seen.entry((&d.bytes[..], relocs, d.align)).or_insert((nf + i) as u32);
+            class[nf + i] = *seen.entry(data_init_key(i)).or_insert((nf + i) as u32);
         }
     }
+
     // Only a class with multiple members and relocations can split. Include
     // its representative so that numbering stays in first-member order.
-    let candidates: Vec<_> = {
+    let mut candidates: Vec<usize> = {
         let mut can_split = vec![false; class.len()];
         for (n, &c) in class.iter().enumerate() {
             if n != c as usize {
@@ -269,31 +502,148 @@ fn refine(
         (0..class.len()).filter(|&n| can_split[class[n] as usize]).collect()
     };
     let mut next = Vec::with_capacity(candidates.len());
-    let code_count = candidates.partition_point(|&n| n < nf);
+    let mut class_members = vec![0u32; class.len()];
     for _ in 0..MAX_ROUNDS {
-        let mut code = FxHashMap::with_capacity_and_hasher(code_count, Default::default());
-        let mut data = FxHashMap::with_capacity_and_hasher(candidates.len() - code_count, Default::default());
-        let mut changed = false;
-        next.clear();
-        for &n in &candidates {
-            let c = if n < nf {
-                let relocs = RelocList(funcs[n].1.relocs.iter().map(|r| code_reloc(r, Some(&class))));
-                *code.entry((class[n], relocs)).or_insert(n as u32)
-            } else {
-                let relocs = RelocList(decls.datas[n - nf].relocs.iter().map(|r| data_reloc(r, Some(&class))));
-                *data.entry((class[n], relocs)).or_insert(n as u32)
-            };
-            next.push(c);
-            changed |= c != class[n];
+        let nc = candidates.len();
+        if nc == 0 {
+            let dcanon = class[nf..].iter().map(|&c| c - nf as u32).collect();
+            class.truncate(nf);
+            return Some((class, dcanon));
         }
+        let code_count = candidates.partition_point(|&n| n < nf);
+        let r_threads = crate::parallel_limit(nc, crate::PAR_THRESHOLD);
+        let changed = if r_threads > 1 {
+            let class_ref = &class;
+            let cands_ref = &candidates;
+            let num_chunks = nc.div_ceil(ICF_CHUNK);
+            let chunk_hashes: Vec<Mutex<HashChunk>> =
+                (0..num_chunks).map(|_| Mutex::new((Vec::new(), [0u32; ICF_SHARDS]))).collect();
+            let next_chunk = AtomicUsize::new(0);
+            forge_ir::threads::run(r_threads.min(num_chunks), || {
+                loop {
+                    let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if ci >= num_chunks {
+                        break;
+                    }
+                    let start = ci * ICF_CHUNK;
+                    let end = (start + ICF_CHUNK).min(nc);
+                    let mut local = Vec::with_capacity(end - start);
+                    let mut counts = [0u32; ICF_SHARDS];
+                    for (offset, &n) in cands_ref[start..end].iter().enumerate() {
+                        let pos = start + offset;
+                        let h = if n < nf {
+                            let relocs = RelocList(funcs[n].1.relocs.iter().map(|r| code_reloc(r, Some(class_ref))));
+                            fx_hash(&(class_ref[n], relocs))
+                        } else {
+                            let relocs = RelocList(decls.datas[n - nf].relocs.iter().map(|r| data_reloc(r, Some(class_ref))));
+                            fx_hash(&(class_ref[n], relocs))
+                        };
+                        counts[(h as usize) & (ICF_SHARDS - 1)] += 1;
+                        local.push((pos as u32, h));
+                    }
+                    *chunk_hashes[ci].lock().unwrap() = (local, counts);
+                }
+            });
+            let mut shard_totals = [0usize; ICF_SHARDS];
+            let mut chunks_vec = Vec::with_capacity(num_chunks);
+            for slot_m in chunk_hashes {
+                let (local, counts) = slot_m.into_inner().unwrap();
+                for (total, &cnt) in shard_totals.iter_mut().zip(&counts) {
+                    *total += cnt as usize;
+                }
+                chunks_vec.push(local);
+            }
+            let mut shards: Vec<Vec<(u32, u64)>> = shard_totals.iter().map(|&n| Vec::with_capacity(n)).collect();
+            for local in chunks_vec {
+                for (pos, h) in local {
+                    shards[(h as usize) & (ICF_SHARDS - 1)].push((pos, h));
+                }
+            }
+            let shard_updates: Vec<Mutex<Vec<(usize, u32)>>> = (0..ICF_SHARDS).map(|_| Mutex::new(Vec::new())).collect();
+            let any_changed = AtomicBool::new(false);
+            let next_shard = AtomicUsize::new(0);
+            forge_ir::threads::run(r_threads.min(ICF_SHARDS), || {
+                loop {
+                    let s = next_shard.fetch_add(1, Ordering::Relaxed);
+                    if s >= ICF_SHARDS {
+                        break;
+                    }
+                    let items = &shards[s];
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let mut code: HashMap<HashedKey<_>, u32, IdentityBuildHasher> =
+                        HashMap::with_capacity_and_hasher(items.len(), IdentityBuildHasher);
+                    let mut data: HashMap<HashedKey<_>, u32, IdentityBuildHasher> =
+                        HashMap::with_capacity_and_hasher(items.len(), IdentityBuildHasher);
+                    let mut updates = Vec::new();
+                    let mut local_changed = false;
+                    for &(pos, hash) in items {
+                        let n = cands_ref[pos as usize];
+                        let c = if n < nf {
+                            let relocs = RelocList(funcs[n].1.relocs.iter().map(|r| code_reloc(r, Some(class_ref))));
+                            *code.entry(HashedKey { hash, key: (class_ref[n], relocs) }).or_insert(n as u32)
+                        } else {
+                            let relocs = RelocList(decls.datas[n - nf].relocs.iter().map(|r| data_reloc(r, Some(class_ref))));
+                            *data.entry(HashedKey { hash, key: (class_ref[n], relocs) }).or_insert(n as u32)
+                        };
+                        if c != class_ref[n] {
+                            local_changed = true;
+                            updates.push((n, c));
+                        }
+                    }
+                    if local_changed {
+                        any_changed.store(true, Ordering::Relaxed);
+                        *shard_updates[s].lock().unwrap() = updates;
+                    }
+                }
+            });
+            let changed = any_changed.load(Ordering::Relaxed);
+            if changed {
+                for slot_m in shard_updates {
+                    for (n, c) in slot_m.into_inner().unwrap() {
+                        class[n] = c;
+                    }
+                }
+            }
+            changed
+        } else {
+            let mut code = FxHashMap::with_capacity_and_hasher(code_count, Default::default());
+            let mut data = FxHashMap::with_capacity_and_hasher(nc - code_count, Default::default());
+            let mut changed = false;
+            next.clear();
+            for &n in &candidates {
+                let c = if n < nf {
+                    let relocs = RelocList(funcs[n].1.relocs.iter().map(|r| code_reloc(r, Some(&class))));
+                    *code.entry((class[n], relocs)).or_insert(n as u32)
+                } else {
+                    let relocs = RelocList(decls.datas[n - nf].relocs.iter().map(|r| data_reloc(r, Some(&class))));
+                    *data.entry((class[n], relocs)).or_insert(n as u32)
+                };
+                next.push(c);
+                changed |= c != class[n];
+            }
+            if changed {
+                for (&n, &c) in candidates.iter().zip(&next) {
+                    class[n] = c;
+                }
+            }
+            changed
+        };
         if !changed {
             let dcanon = class[nf..].iter().map(|&c| c - nf as u32).collect();
             class.truncate(nf);
             return Some((class, dcanon));
         }
-        for (&n, &c) in candidates.iter().zip(&next) {
-            class[n] = c;
+        // Singleton classes can never split in later rounds; prune them from
+        // `candidates` while keeping their fixed representative in `class`.
+        for &n in &candidates {
+            class_members[class[n] as usize] += 1;
         }
+        let class_ref = &class;
+        let members_ref = &class_members;
+        candidates.retain(|&n| members_ref[class_ref[n] as usize] >= 2);
+        class_members.fill(0);
     }
     None
 }
@@ -491,9 +841,58 @@ pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<Option<u1
         state[i] = State::Done(k);
         k
     }
-    let mut state = vec![State::New; decls.datas.len()];
+    let nd = decls.datas.len();
+    let mut state = vec![State::New; nd];
+    // Leaf anonymous constants (no relocations) depend only on their own bytes
+    // and alignment, so hash them in parallel before walking the relocation DAG.
+    let threads = crate::parallel_limit(nd, crate::PAR_THRESHOLD);
+    if threads > 1 {
+        let leaves: Vec<usize> = (0..nd)
+            .filter(|&i| dcanon[i] == i as u32 && is_anon_const(&decls.datas[i]) && decls.datas[i].relocs.is_empty())
+            .collect();
+        if leaves.len() >= crate::PAR_THRESHOLD {
+            let num_chunks = leaves.len().div_ceil(ICF_CHUNK);
+            let slots: Vec<Mutex<Vec<(usize, u128)>>> = (0..num_chunks).map(|_| Mutex::new(Vec::new())).collect();
+            let next_chunk = AtomicUsize::new(0);
+            let leaves_ref = &leaves;
+            forge_ir::threads::run(threads.min(num_chunks), || {
+                let mut hdr = [0u8; 20];
+                loop {
+                    let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if ci >= num_chunks {
+                        break;
+                    }
+                    let start = ci * ICF_CHUNK;
+                    let end = (start + ICF_CHUNK).min(leaves_ref.len());
+                    let mut out = Vec::with_capacity(end - start);
+                    for &i in &leaves_ref[start..end] {
+                        let d = &decls.datas[i];
+                        hdr[0..4].copy_from_slice(&d.align.to_le_bytes());
+                        hdr[4..12].copy_from_slice(&(d.bytes.len() as u64).to_le_bytes());
+                        hdr[12..20].copy_from_slice(&0u64.to_le_bytes());
+                        let mut h = [
+                            std::collections::hash_map::DefaultHasher::new(),
+                            std::collections::hash_map::DefaultHasher::new(),
+                        ];
+                        h[1].write_u8(0x5a);
+                        for h in &mut h {
+                            h.write(&hdr);
+                            h.write(&d.bytes);
+                        }
+                        out.push((i, ((h[0].finish() as u128) << 64) | h[1].finish() as u128));
+                    }
+                    *slots[ci].lock().unwrap() = out;
+                }
+            });
+            for slot_m in slots {
+                for (i, k) in slot_m.into_inner().unwrap() {
+                    state[i] = State::Done(Some(k));
+                }
+            }
+        }
+    }
     let mut meta = Vec::with_capacity(256);
-    (0..decls.datas.len())
+    (0..nd)
         .map(|i| if dcanon[i] == i as u32 { key(decls, dcanon, &mut state, &mut meta, i, 0) } else { None })
         .collect()
 }

@@ -377,9 +377,9 @@ fn pack_strict_dot_loop(
         if let Some(group) = m { groups.push(group); k += 4; } else { k += 1; }
     }
     if groups.is_empty() { return false; }
-    let cfg = forge_ir::analysis::Cfg::compute(f);
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dom) = (&ana.cfg, ana.dt());
     if cfg.preds(exit.block) != [h] { return false; }
-    let dom = forge_ir::analysis::DomTree::compute(f, &cfg);
     let block_of = inst_blocks(f);
     let mut users: FxHashMap<Value, SmallVec<[Inst; 2]>> = FxHashMap::default();
     for (_, i) in f.layout_insts() {

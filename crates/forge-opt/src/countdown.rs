@@ -87,7 +87,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let (dt, li) = (ana.dt(), ana.li());
     let iblock = inst_blocks(f);
     let uses = f.use_counts();
-    let edge_list = incoming_edges(f);
+    let edge_list = ana.incoming(f);
     let mut plans: Vec<Plan> = Vec::new();
     let mut in_loop = BitSet::new(f.blocks.len());
     for (li_idx, l) in li.loops.iter().enumerate() {

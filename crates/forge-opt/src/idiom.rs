@@ -119,7 +119,7 @@ fn unroll_zero_scan(f: &mut Function) -> bool {
         let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *f.inst(addr) else { continue };
         let base = if f.resolve(x) == idx { f.resolve(y) } else if f.resolve(y) == idx { f.resolve(x) } else { continue };
         let local = |v| f.resolve(v) == idx || f.value_inst(v).is_some_and(|i| f.block_insts(b).contains(&i));
-        if local(base) || local(end) || f.entry_block() == Some(b) || Cfg::compute(f).preds(b) != [h]
+        if local(base) || local(end) || f.entry_block() == Some(b) || crate::util::analyses(f).cfg.preds(b) != [h]
             || f.layout_insts().any(|(bb, i)| bb != b && bb != h && f.inst_args(i).iter().copied().any(local)) {
             continue;
         }
@@ -185,7 +185,8 @@ fn skip_masked_steps(f: &mut Function) -> bool {
         if f.block_params(h).contains(&n) || f.entry_block().is_some_and(|b| [h, gate, work].contains(&b)) {
             continue;
         }
-        let graph = cfg.get_or_insert_with(|| Cfg::compute(f));
+        let ana = cfg.get_or_insert_with(|| crate::util::analyses(f));
+        let graph = &ana.cfg;
         if graph.preds(gate) != [h] || graph.preds(work) != [gate] || graph.preds(h).len() != 3 {
             continue;
         }
@@ -257,13 +258,14 @@ fn copy_loops(f: &mut Function, cx: &PassCtx) -> bool {
     if !copies(f) {
         return false;
     }
-    let mut cfg = Cfg::compute(f);
+    let mut ana = crate::util::analyses(f);
     let mut changed = false;
-    for chain in crate::vectorize::chain_loops(f, &cfg) {
-        if try_copy(f, cx, &cfg, &chain) {
+    for chain in crate::vectorize::chain_loops(f, &ana.cfg) {
+        if try_copy(f, cx, &ana.cfg, &chain) {
             changed = true;
+            pipe_fast_mark_cfg_dirty();
             remove_unreachable_blocks(f);
-            cfg = Cfg::compute(f);
+            ana = crate::util::analyses(f);
         }
     }
     changed

@@ -45,13 +45,14 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let uses = crate::util::use_counts(f);
     // Prove both shortcuts on the original CFG, before any site is split.
-    let cfg = forge_ir::analysis::Cfg::compute(f);
+    let ana = crate::util::analyses(f);
+    let cfg = &ana.cfg;
     let paths: Vec<_> = sites.iter().map(|&(b, i, [_, _, len])| {
         let nonempty = matches!(cfg.preds(b), &[p]
             if p != b && Some(b) != f.entry_block() && f.terminator(p).is_some_and(|t|
                 matches!(*f.inst(t), InstData::Brif { cond, then_dest, else_dest }
                     if f.resolve(cond) == f.resolve(len) && then_dest.block == b && else_dest.block != b)));
-        let branch = result_branch(f, b, i, &uses, &cfg);
+        let branch = result_branch(f, b, i, &uses, cfg);
         Paths { nonempty, branch }
     }).collect();
     // Split from the end so earlier sites stay in the original block.

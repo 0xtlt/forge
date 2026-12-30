@@ -2,9 +2,8 @@
 //! to the different load widths of a small slice comparison. Restrict
 //! this to searches that already branch back to a loop on a miss.
 
-use crate::util::{make_const, make1};
+use crate::util::{analyses_dom, make_const, make1};
 use crate::{OptLevel, PassCtx};
-use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -105,14 +104,14 @@ fn search(f: &Function, b: Block) -> Option<(Value, Leaf)> {
     if a.bases.iter().chain(&a.other).any(|&v| in_arms(v)) {
         return None;
     }
-    let cfg = Cfg::compute(f);
+    let ana = analyses_dom(f);
+    let (cfg, dom) = (&ana.cfg, ana.dt());
     let &[pred] = cfg.preds(b) else { return None };
     let &InstData::Brif { cond, then_dest, else_dest } = f.inst(f.terminator(pred)?) else { return None };
     if cond != n || then_dest.block != b || else_dest.block == b {
         return None;
     }
     let result = *f.block_params(a.join).get(a.pos)?;
-    let dom = DomTree::compute(f, &cfg);
     let backedge = f.layout.iter().any(|&test| {
         let Some(&InstData::Brif { cond, then_dest, else_dest }) = f.terminator(test).map(|t| f.inst(t)) else {
             return false;
