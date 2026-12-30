@@ -26,9 +26,11 @@ runs:
         set -euo pipefail
         # Not ~/.forge: the tests must never find this release as the
         # installed Forge. Only scripts/ci/forge.sh knows where it is.
-        home="$RUNNER_TEMP/ci-forge"
+        temp=$RUNNER_TEMP
+        if [ "$RUNNER_OS" = Windows ]; then temp=$(cygpath -m "$temp"); fi
+        home="$temp/ci-forge"
         echo "CI_FORGE_HOME=$home" >> "$GITHUB_ENV"
-        echo "CI_FORGE_STORE=$RUNNER_TEMP/ci-forge-store" >> "$GITHUB_ENV"
+        echo "CI_FORGE_STORE=$temp/ci-forge-store" >> "$GITHUB_ENV"
         asset="forge-$VERSION-$TARGET.tar.gz"
         # The archives CI runs, by their SHA-256: written here and not read
         # from the release's SHA256SUMS.txt, which whoever can replace an
@@ -67,7 +69,9 @@ runs:
         fi
         mkdir -p "$home"
         tar -xzf "$tmp/$asset" -C "$home"
-        "$home/bin/forge" --forge-version
+        exe="$home/bin/forge"
+        if [ "$RUNNER_OS" = Windows ]; then exe="$exe.exe"; fi
+        "$exe" --forge-version
 
     - name: Restore the build store
       uses: actions/cache/restore@v4
@@ -75,5 +79,9 @@ runs:
         path: |
           ${{ runner.temp }}/ci-forge-store
           ${{ runner.temp }}/ci-forge/native-cache
-        key: forge-store-${{ inputs.version }}-${{ inputs.store }}-${{ inputs.target }}-${{ github.sha }}
-        restore-keys: forge-store-${{ inputs.version }}-${{ inputs.store }}-${{ inputs.target }}-
+        key: forge-store-${{ inputs.version }}-${{ inputs.store }}-${{ inputs.target }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || 'main' }}-${{ github.sha }}
+        # Actions also enforces branch visibility. Only same-repository
+        # PRs write their own merge ref. Main never restores a PR prefix.
+        restore-keys: |
+          forge-store-${{ inputs.version }}-${{ inputs.store }}-${{ inputs.target }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || 'main' }}-
+          forge-store-${{ inputs.version }}-${{ inputs.store }}-${{ inputs.target }}-main-

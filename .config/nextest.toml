@@ -1,0 +1,21 @@
+[profile.ci]
+fail-fast = false
+slow-timeout = { period = "90s", terminate-after = 10 }
+leak-timeout = "5s"
+
+[profile.ci.junit]
+path = "junit.xml"
+store-success-output = false
+store-failure-output = true
+
+# Keep two compilers busy even on three-core runners. Both own pools.
+[test-groups.native]
+max-threads = 2
+
+[[profile.ci.overrides]]
+filter = 'binary(=forge_go) | binary(=forge_hub) | binary(=forge_zig) | binary(=forge_swift)'
+test-group = "native"
+
+[[profile.ci.overrides]]
+filter = 'package(=forge-allocator-core) & binary(=oracle) & test(/^a_fault_at_every_call_/)'
+threads-required = "num-cpus"

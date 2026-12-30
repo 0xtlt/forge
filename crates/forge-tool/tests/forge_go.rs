@@ -16,7 +16,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -446,7 +446,7 @@ fn a_local_driver_requires_matching_tools_and_an_ordinary_go_environment() {
     let path = format!("{}/bin:/usr/bin:/bin", root.trim());
     let Some(c) = codegen() else { return };
     // Share the bootstrap cost but never change the other tests' tools.
-    let overlay = fs::read_dir(c.s.path("forge-home/go-overlays")).unwrap().flatten().find(|e| e.path().join("compile").is_file()).unwrap();
+    let overlay = fs::read_dir(c.home.join("go-overlays")).unwrap().flatten().find(|e| e.path().join("compile").is_file()).unwrap();
     let local = s.path("forge-home/go-overlays").join(overlay.file_name());
     fs::create_dir_all(&local).unwrap();
     for file in ["compile", "compile.blake3", "compiler.id", "forge-go", "forge-go-link", "forge-go-asm"] {
@@ -1404,25 +1404,33 @@ fn count_before(stderr: &str, what: &str) -> u64 {
 struct Codegen {
     s: Scratch,
     goarch: String,
+    home: PathBuf,
+    gocache: PathBuf,
     /// The report of that build, of `diff.forge`.
     first: String,
 }
 
-/// The one the tests that run at the same time share: building the compiler
-/// takes longer than most of them.
-fn codegen() -> Option<Arc<Codegen>> {
-    static SHARED: Mutex<Weak<Codegen>> = Mutex::new(Weak::new());
-    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(built) = shared.upgrade() {
-        return Some(built);
+/// Keep the compiler alive even when libtest runs tests serially. Nextest
+/// starts a process per test, so also share the locked overlay directory
+/// within a CI job. The module, executables and Forge store stay private.
+fn codegen() -> Option<&'static Codegen> {
+    static SHARED: OnceLock<Option<Codegen>> = OnceLock::new();
+    extern "C" fn cleanup() {
+        if let Some(Some(c)) = SHARED.get() {
+            let _ = fs::remove_dir_all(&c.s.0);
+        }
     }
-    let built = Arc::new(Codegen::new()?);
-    *shared = Arc::downgrade(&built);
-    Some(built)
+    SHARED.get_or_init(|| {
+        let c = Codegen::new(std::env::var_os("CI_NATIVE_CACHE").map(PathBuf::from))?;
+        // SAFETY: the callback only reads a process-lifetime static. Rust
+        // does not drop statics, so Scratch's usual cleanup would not run.
+        assert_eq!(unsafe { libc::atexit(cleanup) }, 0);
+        Some(c)
+    }).as_ref()
 }
 
 impl Codegen {
-    fn new() -> Option<Codegen> {
+    fn new(cache: Option<PathBuf>) -> Option<Codegen> {
         let s = Scratch::new("codegen");
         if !official_go(&s) {
             return None;
@@ -1439,7 +1447,14 @@ impl Codegen {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, content).unwrap();
         }
-        let mut c = Codegen { goarch: goarch.into(), first: String::new(), s };
+        let root = cache.as_ref().unwrap_or(&s.0);
+        let mut c = Codegen {
+            goarch: goarch.into(),
+            first: String::new(),
+            home: root.join("forge-home"),
+            gocache: root.join("gocache"),
+            s,
+        };
         c.first = c.build("default", "diff.forge", "./cmd/diff", &[], &[]);
         Some(c)
     }
@@ -1448,7 +1463,9 @@ impl Codegen {
     fn command(&self, program: &str) -> Command {
         let mut cmd = self.s.command(program);
         cmd.current_dir(self.s.path("m"))
-            .env("GOCACHE", self.s.path("gocache"))
+            .env("FORGE_HOME", &self.home)
+            .env("GOCACHE", &self.gocache)
+            .env("GOMAXPROCS", "2")
             .env("GOPATH", self.s.path("gopath"))
             .env("GOTOOLCHAIN", "local")
             .env("GOPROXY", "off")
@@ -1484,6 +1501,10 @@ impl Codegen {
     }
 
     fn try_run(&self, exe: &str, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if envs.contains(&("GOARCH", "amd64")) && std::env::var_os("CI_SKIP_ROSETTA").is_some() {
+            return Err("Rosetta execution is covered by full CI".into());
+        }
         let out = Command::new(self.s.path(exe)).args(args).envs(envs.iter().copied()).output().map_err(|e| e.to_string())?;
         if out.status.success() { Ok(text(&out.stdout)) } else { Err(format!("{}: {}{}", out.status, text(&out.stdout), text(&out.stderr))) }
     }
@@ -1534,7 +1555,15 @@ fn output_names_and_program_arguments_are_not_driver_flags() {
 
 #[test]
 fn official_go_runs_forges_verified_fast_paths() {
-    let Some(c) = codegen() else { return };
+    // This test checks both the cold bootstrap receipt and warm reuse.
+    let cold;
+    let c = if std::env::var_os("CI_NATIVE_CACHE").is_some() {
+        cold = Codegen::new(None);
+        cold.as_ref()
+    } else {
+        codegen()
+    };
+    let Some(c) = c else { return };
     let build = |mode: &str, exe: &str, cmd: &str, extra: &[&str]| c.build(mode, exe, cmd, extra, &[]);
     // Go's compiler alone, then Forge's, built from this GOROOT on first use.
     let stock = build("cache", "diff.cache", "./cmd/diff", &[]);
@@ -1649,7 +1678,6 @@ fn maps_counts_and_limits_are_gos_on_both_architectures() {
     }
     std::thread::scope(|scope| {
         for (goarch, level) in targets {
-            let c = &c;
             scope.spawn(move || {
                 let envs = [("GOARCH", goarch), ("GOAMD64", level), ("GOGC", "10"), ("ROSETTA_ADVERTISE_AVX", "1")];
                 let exe = |mode: &str, cmd: &str| format!("{cmd}.{goarch}.{level}.{mode}");
@@ -1776,7 +1804,6 @@ fn whole_functions_are_gos_on_both_architectures() {
     }
     std::thread::scope(|scope| {
         for (goarch, level, count, why) in targets {
-            let c = &c;
             scope.spawn(move || {
                 let envs = [("GOARCH", goarch), ("GOAMD64", level), ("ROSETTA_ADVERTISE_AVX", "1")];
                 let exe = |mode: &str| format!("whole.{goarch}.{level}.{mode}");
@@ -1826,7 +1853,6 @@ fn calls_and_write_barriers_are_gos_on_both_architectures() {
     }
     std::thread::scope(|scope| {
         for goarch in targets {
-            let c = &c;
             scope.spawn(move || {
                 let envs = [("GOARCH", goarch), ("ROSETTA_ADVERTISE_AVX", "1")];
                 let exe = |mode: &str| format!("calls.{goarch}.{mode}");
@@ -1921,7 +1947,7 @@ fn calls_and_write_barriers_are_gos_on_both_architectures() {
 fn a_helper_that_lies_is_not_believed() {
     let Some(c) = codegen() else { return };
     let s = &c.s;
-    let compiler = fs::read_dir(s.path("forge-home/go-overlays")).unwrap().flatten().map(|e| e.path().join("compile")).find(|p| p.exists()).expect("the built compiler");
+    let compiler = fs::read_dir(c.home.join("go-overlays")).unwrap().flatten().map(|e| e.path().join("compile")).find(|p| p.exists()).expect("the built compiler");
     common::write_executable(
         &s.path("bin/toolexec"),
         "#!/bin/sh\ntool=\"$1\"; shift\nprev=\nfor a in \"$@\"; do [ \"$a\" = -V=full ] && exec \"$tool\" \"$@\"; [ \"$prev\" = -p ] && pkg=\"$a\"; prev=\"$a\"; done\n\
@@ -1964,7 +1990,7 @@ fn a_helper_that_lies_is_not_believed() {
     ];
     std::thread::scope(|scope| {
         for (n, (helper, why, kind)) in cases.into_iter().enumerate() {
-            let (c, some) = (&c, &some);
+            let some = &some;
             scope.spawn(move || {
                 let s = &c.s;
                 if helper.starts_with("liar-") {

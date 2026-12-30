@@ -1,5 +1,8 @@
 /target
 /target-*
+/ci-results/
+/tests.tar.zst
+/release.tar.zst
 *.o
 /bench/out
 bench/*/Cargo.lock
