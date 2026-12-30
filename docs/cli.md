@@ -254,6 +254,8 @@ Forge uses `FORGE_EXPERIMENTAL_<FEATURE>` environment variables for experimental
 
 With `FORGE_EXPERIMENTAL_TEST_CACHE=1`, Forge builds the tests and reuses a passing result for a whole test binary when its inputs match. With `--fast`, Forge also caches test lists and can reuse individual passing tests. A hit replays the captured output and skips execution, including any side effects. Plain `forge test` still runs selected doctests through Cargo each time.
 
+Forge keeps the original package selection for doctests so that features enabled by other workspace members remain active. If a plain run includes doctests and also selects a library with `doctest = false`, Cargo runs the whole command without verdict caching.
+
 ```sh
 FORGE_EXPERIMENTAL_TEST_CACHE=1 forge test --workspace
 FORGE_EXPERIMENTAL_TEST_CACHE=1 FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE='network,slow::*' forge test --fast

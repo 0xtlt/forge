@@ -340,9 +340,35 @@ fn package_inputs(root: &Path) -> io::Result<PackageInputs> {
     Ok(PackageInputs { digest: h.hex(), files })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ElfTarget {
+    class: u8,
+    endian: Endianness,
+    machine: u16,
+}
+
+impl ElfTarget {
+    fn read(path: &Path) -> Option<Self> {
+        // EI_CLASS, EI_DATA and e_machine have the same offsets in ELF32 and
+        // ELF64. Read only this prefix, even for large system libraries.
+        let mut header = [0; 20];
+        store::open_nonblocking(path, false).ok()?.read_exact(&mut header).ok()?;
+        if header[..4] != object::elf::ELFMAG {
+            return None;
+        }
+        let endian = match header[5] {
+            object::elf::ELFDATA2LSB => Endianness::Little,
+            object::elf::ELFDATA2MSB => Endianness::Big,
+            _ => return None,
+        };
+        Some(Self { class: header[4], endian, machine: endian.read_u16_bytes([header[18], header[19]]) })
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ParsedDeps {
     Elf {
+        target: ElfTarget,
         needed: Vec<String>,
         rpaths: Vec<String>,
         runpaths: Vec<String>,
@@ -428,12 +454,13 @@ fn read_and_parse_binary(path: &Path) -> Result<ParsedBinary, String> {
     Ok(ParsedBinary { hash: digest, deps, identity })
 }
 
-fn parse_elf_dynamic<E: Endian, H: object::read::elf::FileHeader<Endian = E>>(
-    endian: E,
+fn parse_elf_dynamic<H: object::read::elf::FileHeader<Endian = Endianness>>(
+    endian: Endianness,
     header: &H,
     sections: &SectionTable<'_, H>,
     bytes: &[u8],
 ) -> Result<ParsedDeps, String> {
+    let target = ElfTarget { class: header.e_ident().class, endian, machine: header.e_machine(endian) };
     if let Some((entries, strtab_idx)) = sections
         .dynamic(endian, bytes)
         .map_err(|e| format!("malformed ELF dynamic section: {e}"))?
@@ -473,7 +500,7 @@ fn parse_elf_dynamic<E: Endian, H: object::read::elf::FileHeader<Endian = E>>(
                 _ => {}
             }
         }
-        return Ok(ParsedDeps::Elf { needed, rpaths, runpaths });
+        return Ok(ParsedDeps::Elf { target, needed, rpaths, runpaths });
     }
     // Fail closed if section headers are stripped on a dynamically linked ELF.
     let phdrs = header
@@ -486,6 +513,7 @@ fn parse_elf_dynamic<E: Endian, H: object::read::elf::FileHeader<Endian = E>>(
         return Err("dynamically linked ELF binary has stripped dynamic section headers".into());
     }
     Ok(ParsedDeps::Elf {
+        target,
         needed: Vec::new(),
         rpaths: Vec::new(),
         runpaths: Vec::new(),
@@ -703,11 +731,18 @@ const ELF_DEFAULT_DIRS: &[&str] = &[
     "/usr/lib/aarch64-linux-musl",
 ];
 
-fn elf_library<'a>(name: &str, dirs: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
+fn elf_library<'a>(name: &str, target: ElfTarget, dirs: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
     if name.contains(['/', '\\']) || matches!(name, "" | "." | "..") {
         return None;
     }
-    dirs.map(|dir| dir.join(name)).find(|path| path.is_file())
+    for path in dirs.map(|dir| dir.join(name)).filter(|path| path.is_file()) {
+        // Multiarch directories can contain the same soname. Skip incompatible
+        // copies, but fail closed if we cannot read the candidate's header.
+        if ElfTarget::read(&path)? == target {
+            return Some(path);
+        }
+    }
+    None
 }
 
 fn is_macho_system_path(path: &str) -> bool {
@@ -785,6 +820,7 @@ fn fingerprint_binary(
         };
         match parsed.deps {
             ParsedDeps::Elf {
+                target,
                 needed,
                 rpaths,
                 runpaths,
@@ -818,12 +854,12 @@ fn fingerprint_binary(
                     let path = if lib.contains('/') {
                         let p = PathBuf::from(&lib);
                         let p = if p.is_absolute() { p } else { cwd.join(p) };
-                        if !p.is_file() {
-                            return Err(format!("missing linked shared library `{lib}`"));
+                        if ElfTarget::read(&p) != Some(target) {
+                            return Err(format!("missing or incompatible linked shared library `{lib}`"));
                         }
                         p
                     } else {
-                        elf_library(&lib, search_dirs.iter().chain(memo.elf_library_dirs()))
+                        elf_library(&lib, target, search_dirs.iter().chain(memo.elf_library_dirs()))
                             .ok_or_else(|| format!("unresolved dynamic library `{lib}`"))?
                     };
                     let system = path.parent().is_some_and(is_elf_system_dir);
@@ -2286,6 +2322,26 @@ mod tests {
         assert_ne!(initial, digest(&path));
     }
 
+    const ELF_X86_64: ElfTarget = ElfTarget {
+        class: object::elf::ELFCLASS64,
+        endian: Endianness::Little,
+        machine: object::elf::EM_X86_64,
+    };
+
+    fn elf_shared_object(target: ElfTarget) -> [u8; 64] {
+        let mut buf = [0; 64];
+        buf[..4].copy_from_slice(&object::elf::ELFMAG);
+        buf[4] = target.class;
+        buf[5] = if target.endian.is_little_endian() { object::elf::ELFDATA2LSB } else { object::elf::ELFDATA2MSB };
+        buf[6] = object::elf::EV_CURRENT;
+        buf[16..18].copy_from_slice(&target.endian.write_u16_bytes(object::elf::ET_DYN));
+        buf[18..20].copy_from_slice(&target.endian.write_u16_bytes(target.machine));
+        buf[20..24].copy_from_slice(&target.endian.write_u32_bytes(1));
+        let (offset, size) = if target.class == object::elf::ELFCLASS64 { (52, 64) } else { (40, 52) };
+        buf[offset..offset + 2].copy_from_slice(&target.endian.write_u16_bytes(size));
+        buf
+    }
+
     #[test]
     fn elf_defaults_prefer_local_libraries_including_multiarch_dirs() {
         let root = PrivateDir::new("verdict-elf-order").unwrap();
@@ -2294,17 +2350,49 @@ mod tests {
         let install = |dir: &str| {
             let path = root.path().join(dir).join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, b"library").unwrap();
+            fs::write(&path, elf_shared_object(ELF_X86_64)).unwrap();
             path
         };
         let system = install("lib");
         install("usr/lib");
         for dir in ["usr/local/lib", "usr/local/lib64", "usr/local/lib/x86_64-linux-gnu", "usr/local/lib/aarch64-linux-gnu"] {
             let local = install(dir);
-            assert_eq!(elf_library(name, dirs.iter()).unwrap(), local);
+            assert_eq!(elf_library(name, ELF_X86_64, dirs.iter()).unwrap(), local);
             fs::remove_file(local).unwrap();
         }
-        assert_eq!(elf_library(name, dirs.iter()).unwrap(), system);
+        assert_eq!(elf_library(name, ELF_X86_64, dirs.iter()).unwrap(), system);
+    }
+
+    #[test]
+    fn elf_library_skips_incompatible_class_machine_and_byte_order() {
+        let root = PrivateDir::new("verdict-elf-multiarch").unwrap();
+        let dirs = ["first", "second"].map(|dir| root.path().join(dir));
+        for dir in &dirs {
+            fs::create_dir(dir).unwrap();
+        }
+        let name = "libforge_multiarch.so";
+        let exe = root.path().join("app");
+        fs::write(&exe, elf64_with_dependency(name)).unwrap();
+        let env = BTreeMap::from([("LD_LIBRARY_PATH".into(), std::env::join_paths(&dirs).unwrap())]);
+        let first = dirs[0].join(name);
+        let second = dirs[1].join(name);
+        fs::write(&second, elf_shared_object(ELF_X86_64)).unwrap();
+
+        for foreign in [
+            ElfTarget { machine: object::elf::EM_AARCH64, ..ELF_X86_64 },
+            ElfTarget { class: object::elf::ELFCLASS32, ..ELF_X86_64 },
+            ElfTarget { endian: Endianness::Big, ..ELF_X86_64 },
+        ] {
+            fs::write(&first, elf_shared_object(foreign)).unwrap();
+            let mut inputs = Inputs::new();
+            fingerprint_binary(&exe, &env, root.path(), &DepHashMemo::new(), &mut inputs).unwrap();
+            assert!(inputs.contains_key(&second), "{foreign:?}");
+            assert!(!inputs.contains_key(&first), "{foreign:?}");
+            assert_eq!(elf_library(name, ELF_X86_64, dirs[..1].iter()), None);
+            assert_eq!(elf_library(name, foreign, dirs.iter()).as_ref(), Some(&first));
+        }
+        fs::write(&first, object::elf::ELFMAG).unwrap();
+        assert_eq!(elf_library(name, ELF_X86_64, dirs.iter()), None);
     }
 
     #[cfg(unix)]
@@ -2333,19 +2421,12 @@ mod tests {
         assert!(inputs.contains_key(&root.join("inherited.dylib")));
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn unresolved_elf_dt_needed_fails_closed() {
-        // Minimal valid 64-bit little-endian ELF with a dynamic section listing
-        // a non-system DT_NEEDED library that does not exist anywhere.
-        let dir = PrivateDir::new("verdict-unresolved-so").unwrap();
-        let elf_path = dir.path().join("needs_missing");
-        let missing_lib = b"\0libforge_missing_verdict_dep_999.so\0";
-
+    fn elf64_with_dependency(name: &str) -> Vec<u8> {
+        let dynstr = format!("\0{name}\0");
         let ehdr_size: usize = 64;
         let shstrtab: &[u8] = b"\0.dynstr\0.dynamic\0.shstrtab\0";
         let dynstr_off = ehdr_size;
-        let dynamic_off = (dynstr_off + missing_lib.len() + 7) & !7;
+        let dynamic_off = (dynstr_off + dynstr.len() + 7) & !7;
         // Two Elf64_Dyn entries (16 bytes each): DT_NEEDED + DT_NULL.
         let dynamic_size = 32usize;
         let shstrtab_off = dynamic_off + dynamic_size;
@@ -2353,21 +2434,15 @@ mod tests {
 
         let mut buf = vec![0u8; shoff + 4 * 64];
         // ELF64 header
-        buf[0..4].copy_from_slice(b"\x7fELF");
-        buf[4] = 2; // ELFCLASS64
-        buf[5] = 1; // ELFDATA2LSB
-        buf[6] = 1; // EV_CURRENT
-        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
-        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        buf[..ehdr_size].copy_from_slice(&elf_shared_object(ELF_X86_64));
+        buf[16..18].copy_from_slice(&object::elf::ET_EXEC.to_le_bytes());
         buf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
-        buf[52..54].copy_from_slice(&(ehdr_size as u16).to_le_bytes()); // e_ehsize
         buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
         buf[60..62].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
         buf[62..64].copy_from_slice(&3u16.to_le_bytes()); // e_shstrndx = 3
 
         // .dynstr
-        buf[dynstr_off..dynstr_off + missing_lib.len()].copy_from_slice(missing_lib);
+        buf[dynstr_off..dynstr_off + dynstr.len()].copy_from_slice(dynstr.as_bytes());
         // .dynamic: DT_NEEDED (tag=1, val=1), DT_NULL (tag=0, val=0)
         buf[dynamic_off..dynamic_off + 8].copy_from_slice(&1u64.to_le_bytes());
         buf[dynamic_off + 8..dynamic_off + 16].copy_from_slice(&1u64.to_le_bytes());
@@ -2384,13 +2459,20 @@ mod tests {
             buf[base + 56..base + 64].copy_from_slice(&entsize.to_le_bytes());
         };
         // Section 1: .dynstr (SHT_STRTAB = 3)
-        write_shdr(&mut buf, 1, 1, 3, dynstr_off, missing_lib.len(), 0, 0);
+        write_shdr(&mut buf, 1, 1, 3, dynstr_off, dynstr.len(), 0, 0);
         // Section 2: .dynamic (SHT_DYNAMIC = 6, sh_link = 1, sh_entsize = 16)
         write_shdr(&mut buf, 2, 9, 6, dynamic_off, dynamic_size, 1, 16);
         // Section 3: .shstrtab (SHT_STRTAB = 3)
         write_shdr(&mut buf, 3, 18, 3, shstrtab_off, shstrtab.len(), 0, 0);
+        buf
+    }
 
-        fs::write(&elf_path, &buf).unwrap();
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unresolved_elf_dt_needed_fails_closed() {
+        let dir = PrivateDir::new("verdict-unresolved-so").unwrap();
+        let elf_path = dir.path().join("needs_missing");
+        fs::write(&elf_path, elf64_with_dependency("libforge_missing_verdict_dep_999.so")).unwrap();
         let err = fingerprint_binary(&elf_path, &BTreeMap::new(), dir.path(), &DepHashMemo::new(), &mut Inputs::new()).unwrap_err();
         assert!(
             err.contains("unresolved dynamic library `libforge_missing_verdict_dep_999.so`"),

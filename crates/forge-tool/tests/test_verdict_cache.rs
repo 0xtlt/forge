@@ -957,7 +957,54 @@ fn changes_input() {
 }
 
 #[test]
-fn workspace_doctests_skip_libraries_with_doctests_disabled() {
+fn workspace_doctests_keep_features_enabled_by_binary_members() {
+    let proj = Project::new("workspace-doc-features", "");
+    proj.write("Cargo.toml", "[workspace]\nmembers = ['a', 'cli']\nresolver = '2'\n");
+    proj.write("a/Cargo.toml", "[package]\nname = 'a'\nversion = '0.1.0'\nedition = '2021'\n[features]\nfull = []\n");
+    proj.write("a/src/lib.rs", r#"
+#[cfg(feature = "full")]
+/// ```
+/// a::full();
+/// let dir = std::env::var_os("COUNTER_DIR").unwrap();
+/// std::fs::write(std::path::Path::new(&dir).join("full.count"), "1").unwrap();
+/// ```
+pub fn full() {}
+"#);
+    proj.write("cli/Cargo.toml", "[package]\nname = 'cli'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\na = { path = '../a', features = ['full'] }\n");
+    proj.write("cli/src/main.rs", "fn main() { a::full(); }\n");
+
+    for warm in [false, true] {
+        let run = proj.cached_test(&["--workspace"], &[]);
+        assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+        assert_eq!(run.stderr.contains("Cached cli"), warm, "{}", run.stderr);
+        assert_eq!(proj.count("full"), 1, "{}\n{}", run.stdout, run.stderr);
+        fs::remove_file(proj.counter_dir.join("full.count")).unwrap();
+    }
+
+    let excluded = proj.cached_test(&["--workspace", "--exclude", "cli"], &[]);
+    assert_eq!(excluded.code, Some(0), "{}\n{}", excluded.stdout, excluded.stderr);
+    assert_eq!(proj.count("full"), 0, "{}", excluded.stderr);
+}
+
+#[test]
+fn workspace_doctests_preserve_selectors_when_a_dependency_has_the_same_name() {
+    let proj = Project::new("workspace-doc-versions", "");
+    proj.write("Cargo.toml", "[workspace]\nmembers = ['a']\nexclude = ['old']\nresolver = '2'\n");
+    proj.write("old/Cargo.toml", "[package]\nname = 'a'\nversion = '0.1.0'\nedition = '2021'\n");
+    proj.write("old/src/lib.rs", "pub fn value() -> u32 { 42 }\n");
+    proj.write("a/Cargo.toml", "[package]\nname = 'a'\nversion = '1.0.0'\nedition = '2021'\n[dependencies]\nold = { package = 'a', path = '../old' }\n");
+    proj.write("a/src/lib.rs", "/// ```\n/// assert_eq!(a::answer(), 42);\n/// ```\npub fn answer() -> u32 { old::value() }\n");
+
+    // Both selections are valid, but rewriting either as `-p a` is ambiguous.
+    for args in [&["--workspace"][..], &["-pa@1.0.0", "answer", "--", "--nocapture"]] {
+        let run = proj.cached_test(args, &[]);
+        assert_eq!(run.code, Some(0), "{args:?}\n{}\n{}", run.stdout, run.stderr);
+        assert!(run.stdout.contains("answer"), "{}\n{}", run.stdout, run.stderr);
+    }
+}
+
+#[test]
+fn workspace_doctests_defer_mixed_library_settings_to_cargo() {
     let proj = Project::new("workspace-mixed-doc", "");
     proj.write("Cargo.toml", "[workspace]\nmembers = ['a', 'b']\nresolver = '2'\n");
     proj.write("a/Cargo.toml", "[package]\nname = 'a'\nversion = '0.1.0'\nedition = '2021'\n[features]\ncheck = []\n");
@@ -971,20 +1018,19 @@ pub fn a() {}
     proj.write("b/Cargo.toml", "[package]\nname = 'b'\nversion = '0.1.0'\nedition = '2021'\n[lib]\ndoctest = false\n[features]\nextra = []\n");
     proj.write("b/src/lib.rs", "/// ```\n/// panic!(\"disabled doctest\");\n/// ```\npub fn b() {}\n");
 
-    let check = |args: &[&str]| {
+    for args in [
+        &["--workspace"][..],
+        &["-pa", "--package=b"],
+        &["--all", "--features", "a/check"],
+        &["--workspace", "--features=b/extra"],
+    ] {
         let run = proj.cached_test(args, &[]);
         assert_eq!(run.code, Some(0), "{args:?}\n{}\n{}", run.stdout, run.stderr);
         assert_eq!(proj.count("doctest"), 1, "{}", run.stderr);
         assert!(!run.stderr.contains("Doc-tests b"), "{}", run.stderr);
+        assert!(proj.verdict_files().is_empty(), "{}", run.stderr);
         fs::remove_file(proj.counter_dir.join("doctest.count")).unwrap();
-        run
-    };
-    check(&["--workspace"]);
-    let warm = check(&["-pa", "--package=b"]);
-    assert!(warm.stderr.contains("Cached b"), "{}", warm.stderr);
-    check(&["--all", "--features", "a/check"]);
-    // Only the member omitted from the doctest run defines this feature.
-    check(&["--workspace", "--features=b/extra"]);
+    }
 }
 
 #[test]
