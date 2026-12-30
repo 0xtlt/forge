@@ -15,6 +15,9 @@ impl<'a> Lower<'a> {
         match *f.inst(inst) {
             InstData::Iconst { ty, imm } => {
                 let r = f.first_result(inst);
+                if ty == Type::I64 && self.shared_const(imm as u64).is_some() {
+                    return Ok(());
+                }
                 let rd = self.vreg(r);
                 self.emit(MInst::LoadConst { sz: size_of(ty), rd, value: imm as u64 & ty.mask() });
             }
@@ -584,9 +587,7 @@ impl<'a> Lower<'a> {
         if separate { self.emit(MInst::CompilerBarrier); }
     }
 
-    /// Keep a wide numeric base visible to `reuse_consts`. A `RegOff`
-    /// here would leave the shift separate and rebuild the constant in
-    /// the emitter's scratch register at every access.
+    /// Unfoldable wide numeric address `base + (i << scale)`.
     fn wide_indexed(&mut self, add: Inst, index: Value, off: i64, size: u32) -> Option<AMode> {
         let index = self.f.resolve(index);
         let d = self.f.value_inst(index)?;
@@ -603,14 +604,6 @@ impl<'a> Lower<'a> {
         {
             return None;
         }
-
-        // A64 cannot encode both a register index and a displacement.
-        // Only spend an ADD on a field if dropping the low halfword
-        // saves at least one move even without another use of the base.
-        let low = off as u16;
-        let high = off as u64 & !0xffff;
-        let scaled = u32::from(low).is_multiple_of(size) && (u32::from(low) >> scale) < 4096;
-        let split = low != 0 && (low < 256 || scaled) && const_cost(high, Size::X) < const_cost(off as u64, Size::X);
         if self.c.uses[index.index()] == 1 {
             self.fuse(d);
             self.consume(shift);
@@ -620,16 +613,29 @@ impl<'a> Lower<'a> {
             self.consume(index);
             self.c.uses[self.f.resolve(i).index()] += 1;
         }
-        let rn = self.new_int();
-        self.mark_fresh(rn);
-        self.emit(MInst::LoadConst { sz: Size::X, rd: rn, value: if split { high } else { off as u64 } });
+
+        let (rn, delta) = if let Some(base) = self.shared_base_off(off, size) {
+            base
+        } else {
+            // A64 cannot encode both a register index and a displacement.
+            // Only spend an ADD on a field if dropping the low halfword
+            // saves at least one move even without another use of the base.
+            let low = off as u16;
+            let high = off as u64 & !0xffff;
+            let scaled = u32::from(low).is_multiple_of(size) && (u32::from(low) >> scale) < 4096;
+            let split = low != 0 && (low < 256 || scaled) && const_cost(high, Size::X) < const_cost(off as u64, Size::X);
+            let rn = self.new_int();
+            self.mark_fresh(rn);
+            self.emit(MInst::LoadConst { sz: Size::X, rd: rn, value: if split { high } else { off as u64 } });
+            (rn, if split { i64::from(low) } else { 0 })
+        };
         let rm = self.reg(i);
-        if !split {
+        if delta == 0 {
             return Some(AMode::RegReg { rn, rm, scaled: true });
         }
         let rd = self.new_int();
         self.emit(MInst::AluRRRShift { op: AluOp::Add, sz: Size::X, rd, rn, rm, shift: ShiftOp::Lsl, amt: scale as u8 });
-        Some(AMode::RegOff { rn: rd, off: i64::from(low) })
+        Some(AMode::RegOff { rn: rd, off: delta })
     }
 
     /// Address mode for an access of `size` bytes at `addr + offset`.
@@ -780,6 +786,21 @@ impl<'a> Lower<'a> {
                                 && let Some(mem) = self.wide_indexed(d, x, off, size)
                             {
                                 return mem;
+                            }
+                            // A hoisted/shared index (or one the local shift
+                            // fold cannot take) still needs the base: use the
+                            // shared entry register instead of rebuilding a
+                            // wide constant in the emitter's scratch register.
+                            if !self.c.fast
+                                && let Some((rn, delta)) = self.shared_base_off(off, size)
+                            {
+                                let rm = self.reg(x);
+                                if delta == 0 {
+                                    return AMode::RegReg { rn, rm, scaled: false };
+                                }
+                                let rd = self.new_int();
+                                self.emit(MInst::AluRRR { op: AluOp::Add, sz: Size::X, rd, rn, rm });
+                                return AMode::RegOff { rn: rd, off: delta };
                             }
                             let rn = self.reg(x);
                             return AMode::RegOff { rn, off };
