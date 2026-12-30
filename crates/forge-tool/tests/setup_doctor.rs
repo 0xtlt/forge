@@ -1212,6 +1212,7 @@ fn stable_toolchain_default_store_ingest_and_hit() {
         &dir.join("bin/rustc"),
         &format!(
             "if [ \"$1\" = -vV ]; then printf '{version}'; exit 0; fi\n\
+             if [ \"$1\" = -Z ] && [ \"$2\" = help ]; then exit 0; fi\n\
              case \" $* \" in *' --crate-name=forge_threads_probe '*) exit 0 ;; esac\n\
              echo run >> '{}'\n\
              out_dir=''\n\
