@@ -574,10 +574,12 @@ impl PgoProfile {
         files.sort();
         dedupe_profile_files(&mut files);
         let mut merged = PgoProfile::new();
-        // Fast-path state for the first valid file's metadata table: subsequent
-        // files from the same instrumented binary share exact metadata bytes, so
-        // we sum their raw counter arrays directly without re-parsing metadata
-        // or probing the hash map per function.
+        // Fast-path state per distinct metadata table (up to 8 CGUs/binaries):
+        // subsequent files from the same instrumented CGU share exact metadata
+        // bytes, so we sum their raw counter arrays directly without re-parsing
+        // metadata or probing the hash map per function (even when a small CGU
+        // file sorts before a large CGU file).
+        const MAX_FAST_GROUPS: usize = 8;
         struct FastGroup {
             num_funcs: usize,
             total_counters: usize,
@@ -586,29 +588,40 @@ impl PgoProfile {
             records: Vec<FuncMetaRecord>,
             counters: Vec<u64>,
         }
-        let mut first: Option<FastGroup> = None;
+        let mut groups: Vec<FastGroup> = Vec::new();
         for file in files {
             match std::fs::read(&file) {
                 Ok(bytes) => {
-                    let known = first.as_ref().map(|g| {
+                    let cand_idx = if bytes.len() >= FPROF_HEADER_SIZE {
+                        let nf = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+                        let tc = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+                        let mc = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+                        groups.iter().position(|g| {
+                            g.num_funcs == nf && g.total_counters == tc && g.meta_crc == mc
+                        })
+                    } else {
+                        None
+                    };
+                    let known = cand_idx.map(|i| {
+                        let g = &groups[i];
                         (g.num_funcs, g.total_counters, g.meta_crc, g.meta_bytes.as_slice())
                     });
                     match Self::validate_blob(&bytes, known) {
                         Ok((num_funcs, total_counters, meta_crc, meta_bytes, counters_raw, matched)) => {
                             if matched {
-                                let g = first.as_mut().unwrap();
+                                let g = &mut groups[cand_idx.unwrap()];
                                 for (dst, &chunk) in g.counters.iter_mut().zip(counters_raw.as_chunks::<8>().0) {
                                     *dst = dst.saturating_add(u64::from_le_bytes(chunk));
                                 }
                                 merged.files_loaded += 1;
-                            } else if first.is_none() {
+                            } else if groups.len() < MAX_FAST_GROUPS {
                                 match Self::parse_meta_records(meta_bytes, num_funcs, total_counters) {
                                     Ok(records) => {
                                         let mut counters = Vec::with_capacity(total_counters);
                                         for &chunk in counters_raw.as_chunks::<8>().0 {
                                             counters.push(u64::from_le_bytes(chunk));
                                         }
-                                        first = Some(FastGroup {
+                                        groups.push(FastGroup {
                                             num_funcs,
                                             total_counters,
                                             meta_crc,
@@ -665,10 +678,11 @@ impl PgoProfile {
                 }
             }
         }
-        if let Some(g) = first {
-            if merged.entries.capacity() < g.records.len() {
-                merged.entries.reserve(g.records.len().saturating_sub(merged.entries.len()));
-            }
+        let total_group_fns: usize = groups.iter().map(|g| g.records.len()).sum();
+        if merged.entries.capacity() < total_group_fns {
+            merged.entries.reserve(total_group_fns.saturating_sub(merged.entries.len()));
+        }
+        for g in groups {
             for r in g.records {
                 let start = r.counter_offset as usize;
                 let end = start + r.num_counters as usize;
@@ -1057,7 +1071,9 @@ block2:
             },
         ]);
 
-        let blobs = [p1.write_bytes(), p2.write_bytes(), p_other.write_bytes(), p3.write_bytes()];
+        // Place a different-metadata file FIRST alphabetically so multi-group
+        // fast-path must match the second CGU's subsequent files as well.
+        let blobs = [p_other.write_bytes(), p1.write_bytes(), p2.write_bytes(), p3.write_bytes()];
         for (i, b) in blobs.iter().enumerate() {
             std::fs::write(dir.join(format!("run_{i}.fprof")), b).unwrap();
         }
