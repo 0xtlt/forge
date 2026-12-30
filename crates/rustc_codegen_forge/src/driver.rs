@@ -901,6 +901,7 @@ const CGU_BODY_CACHE_OPTS: forge_ir::body_cache::BodyCacheOptions =
         allow_debug: true,
         min_funcs: 16,
         min_insts: 32,
+        verify: false,
     };
 
 fn hash_cgu_field(h: &mut blake3::Hasher, data: &[u8]) {

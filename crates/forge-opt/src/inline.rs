@@ -2607,11 +2607,6 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let use_cache = f.pgo_entry_count.is_none() && f.pgo_block_counts.is_empty();
         let facts = |g: FuncId| (summaries.get(g).map_or(0, |s| s.encode()), summaries.nounwind(g));
         let key = if use_cache { cache.as_ref().and_then(|c| c.key_with_state(fid, f, decls, clean, Some(&facts))) } else { None };
-        if let (Some(c), Some(k)) = (&cache, &key)
-            && let Some(saved) = c.restore_function(k) {
-            *f = saved;
-            return;
-        }
         let run = |f: &mut Function| {
             if lv != level || fsize != size {
                 let (_, late) = crate::pipeline_indices_sized(lv, fsize);
@@ -2620,6 +2615,16 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                 crate::run_pass_indices_with_clean(late.iter().copied(), f, &cx, clean);
             }
         };
+        if let (Some(c), Some(k)) = (&cache, &key)
+            && let Some(saved) = c.restore_function(k) {
+            c.check_hit(&f.name, &saved, || {
+                let mut fresh = f.clone();
+                run(&mut fresh);
+                fresh
+            });
+            *f = saved;
+            return;
+        }
         match &key {
             Some(k) => {
                 // A summary read outside the key's functions is one it does
@@ -4106,7 +4111,12 @@ fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Op
     if let Some(((queries, clean), saved)) = cache.restore_with_function::<(Queries, crate::PassMask)>(&key)
         && clean.leading_zeros() as usize >= crate::PassMask::BITS as usize - crate::PASSES.len()
         && queries.iter().all(|&(position, before)| matches!(key.symbol(position), Some(Symbol::Func(id)) if facts(id) == before)) {
-        *body = saved;
+        let saved = (clean, saved);
+        cache.check_hit(&body.name, &saved, || {
+            let mut fresh = body.clone();
+            (run(&mut fresh), fresh)
+        });
+        *body = saved.1;
         return clean;
     }
     let (clean, ids) = key.track(|| crate::fnattr::track_queries(|| run(body)));
@@ -15219,7 +15229,7 @@ block0(x: i64, y: i64):
             m.decls.whole_program = true;
             m
         };
-        let opts = BodyCacheOptions { allow_non_whole_program: true, allow_debug: false, min_funcs: 1, min_insts: 1 };
+        let opts = BodyCacheOptions { allow_non_whole_program: true, allow_debug: false, min_funcs: 1, min_insts: 1, verify: true };
         let dir = std::env::temp_dir().join(format!("forge-opt-body-cache-renumber-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("m.bodies");
@@ -15272,7 +15282,7 @@ block0(x: f32):
         #[derive(Clone, Copy, PartialEq, Debug)]
         enum Accessor { No, Import, Define }
         use Accessor::*;
-        let opts = BodyCacheOptions { allow_non_whole_program: true, allow_debug: false, min_funcs: 1, min_insts: 1 };
+        let opts = BodyCacheOptions { allow_non_whole_program: true, allow_debug: false, min_funcs: 1, min_insts: 1, verify: true };
         let dir = std::env::temp_dir().join(format!("forge-opt-body-cache-errno-{}", std::process::id()));
         for name in forge_ir::ERRNO_ACCESSORS {
             let build = |accessor| {

@@ -861,19 +861,23 @@ fn compile_one(
     ctx: &mut codegen::CodegenContext,
 ) -> Result<CompiledFunction, CodegenError> {
     let key = cache.and_then(|c| c.key(id, f, decls));
+    let mut compile = || {
+        ctx.relocatable_jump_tables = relocatable_jump_tables;
+        ctx.function_cold = Some(padding_cold_for(decls, layout, id, f));
+        let mut compiled = isa.compile_function(decls, f, ctx)?;
+        compiled.align = compiled.align.max(decls.func(id).align);
+        Ok::<_, CodegenError>(compiled)
+    };
     if let (Some(c), Some(key)) = (cache, &key)
         && let Some(compiled) = c.restore(key)
     {
+        c.check_hit(&f.name, &compiled, || compile().expect("compiled before"));
         return Ok(compiled);
     }
-    ctx.relocatable_jump_tables = relocatable_jump_tables;
-    ctx.function_cold = Some(padding_cold_for(decls, layout, id, f));
-    let mut compile = || isa.compile_function(decls, f, ctx);
-    let mut compiled = match &key {
+    let compiled = match &key {
         Some(key) => key.track(compile),
         None => compile(),
     }?;
-    compiled.align = compiled.align.max(decls.func(id).align);
     if let (Some(c), Some(key)) = (cache, &key) {
         c.record(key, &compiled);
     }
@@ -2240,6 +2244,7 @@ block0(p: ptr):
             allow_debug: true,
             min_funcs: 1,
             min_insts: 1,
+            verify: true,
         };
         for with_debug in [false, true] {
             let base = build_large_test_module(with_debug);

@@ -36,6 +36,9 @@ pub struct BodyCacheOptions {
     pub min_funcs: usize,
     /// Minimum IR instruction count in a function before computing its key.
     pub min_insts: usize,
+    /// For tests: also do the work of every hit, and panic when the result
+    /// is not the saved one.
+    pub verify: bool,
 }
 
 impl Default for BodyCacheOptions {
@@ -45,6 +48,7 @@ impl Default for BodyCacheOptions {
             allow_debug: false,
             min_funcs: 512,
             min_insts: 32,
+            verify: false,
         }
     }
 }
@@ -447,6 +451,7 @@ pub struct FunctionCache {
     path: PathBuf,
     extension: String,
     min_insts: usize,
+    verify: bool,
     counters: Arc<ScopeCounters>,
     phase_hits: AtomicUsize,
     common: blake3::Hasher,
@@ -691,6 +696,7 @@ impl FunctionCache {
             path,
             extension: extension.to_string(),
             min_insts: opts.min_insts,
+            verify: opts.verify,
             counters,
             phase_hits: AtomicUsize::new(0),
             common,
@@ -731,6 +737,15 @@ impl FunctionCache {
         {
             Self::saturating_dec(&c.hits);
             c.misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Under [`BodyCacheOptions::verify`]: does the work whose result was
+    /// restored as `saved`, and panics when the two differ.
+    pub fn check_hit<T: std::fmt::Debug>(&self, name: &str, saved: &T, work: impl FnOnce() -> T) {
+        if self.verify {
+            let (saved, fresh) = (format!("{saved:?}"), format!("{:?}", work()));
+            assert!(saved == fresh, "the saved `{}` result of {name} is not what this module gives:\n{saved}\n{fresh}", self.extension);
         }
     }
 
@@ -1570,6 +1585,7 @@ mod tests {
             allow_debug: true,
             min_funcs: 16,
             min_insts: 32,
+            verify: false,
         };
 
         // Default whole-program options still refuse non-whole-program modules.
@@ -1714,6 +1730,7 @@ mod tests {
             allow_debug: true,
             min_funcs: 16,
             min_insts: 32,
+            verify: false,
         };
 
         // Populate a baseline O1 entry with no extra target features and no debuginfo.
