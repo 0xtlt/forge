@@ -28,10 +28,443 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::front;
-use crate::store::{self, Method};
+use crate::store::{self, LinkMode, Method};
+
+/// Environment variable controlling transparent auto-seeding on secondary Git
+/// worktrees. Enabled by default when unset or empty; disabled when set to
+/// `"0"`, `"false"`, `"off"`, or `"no"` (ASCII case-insensitive, ignoring
+/// surrounding whitespace).
+pub(crate) const AUTO_SEED_ENV: &str = "FORGE_AUTO_SEED";
+
+/// Whether transparent worktree auto-seeding is enabled for the given
+/// `FORGE_AUTO_SEED` value.
+pub(crate) fn auto_seed_enabled(val: Option<&OsStr>) -> bool {
+    let Some(val) = val.and_then(OsStr::to_str) else {
+        return true;
+    };
+    !matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+fn is_auto_seed_subcommand(subcommand: Option<&str>) -> bool {
+    matches!(
+        subcommand,
+        Some("build" | "b" | "test" | "t" | "check" | "c" | "run" | "r")
+    )
+}
+
+fn auto_seed_verbose(quiet: bool) -> bool {
+    !quiet && std::env::var_os("FORGE_VERBOSE").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SecondaryWorktree {
+    worktree_root: PathBuf,
+    main_worktree: PathBuf,
+}
+
+/// Returns `true` if a Git `config` file sets `bare = true` in `[core]`.
+fn is_bare_git_config(config_path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(config_path) else {
+        return false;
+    };
+    let mut in_core = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(section) = rest.split(']').next() {
+                in_core = section.trim().eq_ignore_ascii_case("core");
+            }
+            continue;
+        }
+        if in_core
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("bare")
+        {
+            let v = val.split(['#', ';']).next().unwrap_or("").trim();
+            return v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes");
+        }
+    }
+    false
+}
+
+/// Detects whether `start` is inside a secondary Git worktree (`.git` is a
+/// regular file containing `gitdir: .../worktrees/...` belonging to a non-bare
+/// main worktree). Performs pure filesystem inspection with zero subprocesses
+/// on main checkouts, non-git directories, submodules, bare repositories, and
+/// standard secondary worktrees.
+fn detect_secondary_worktree(start: &Path) -> Option<SecondaryWorktree> {
+    let start_canon = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+    let mut worktree_root = None;
+    for ancestor in start_canon.ancestors() {
+        let dot_git = ancestor.join(".git");
+        match fs::symlink_metadata(&dot_git) {
+            Ok(md) if md.is_dir() => return None,
+            Ok(md) if md.is_file() => {
+                worktree_root = Some(ancestor.to_path_buf());
+                break;
+            }
+            Ok(_) => return None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+    }
+    let worktree_root = worktree_root?;
+    let text = fs::read_to_string(worktree_root.join(".git")).ok()?;
+    let first_line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let raw_gitdir = first_line.strip_prefix("gitdir:")?.trim();
+    if raw_gitdir.is_empty() {
+        return None;
+    }
+    let gitdir_path = if Path::new(raw_gitdir).is_absolute() {
+        PathBuf::from(raw_gitdir)
+    } else {
+        worktree_root.join(raw_gitdir)
+    };
+    let gitdir = gitdir_path.canonicalize().ok()?;
+    if !gitdir.is_dir() {
+        return None;
+    }
+    // Only Git worktree admin directories (`<common-git-dir>/worktrees/<name>`),
+    // never submodule directories (`.../.git/modules/<name>`).
+    if gitdir.parent().and_then(Path::file_name) != Some(OsStr::new("worktrees")) {
+        return None;
+    }
+    let common_git_dir = match fs::read_to_string(gitdir.join("commondir")) {
+        Ok(rel) => {
+            let trimmed = rel.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let p = Path::new(trimmed);
+            let joined = if p.is_absolute() { p.to_path_buf() } else { gitdir.join(p) };
+            joined.canonicalize().ok()?
+        }
+        Err(_) => gitdir.parent()?.parent()?.canonicalize().ok()?,
+    };
+    if !common_git_dir.is_dir() || is_bare_git_config(&common_git_dir.join("config")) {
+        return None;
+    }
+    let worktree_root = worktree_root.canonicalize().ok()?;
+    let main_worktree = if common_git_dir.file_name() == Some(OsStr::new(".git")) {
+        common_git_dir.parent()?.canonicalize().ok()?
+    } else {
+        let list = git(&worktree_root, &["worktree", "list", "--porcelain"]).ok()?;
+        let main = main_worktree(&list)?;
+        Path::new(main).canonicalize().ok()?
+    };
+    if main_worktree == worktree_root || !main_worktree.is_dir() {
+        return None;
+    }
+    Some(SecondaryWorktree { worktree_root, main_worktree })
+}
+
+fn targets_overlap(dest_canon: &Path, source_canon: &Path) -> bool {
+    dest_canon == source_canon
+        || dest_canon.starts_with(source_canon)
+        || source_canon.starts_with(dest_canon)
+}
+
+fn dir_is_absent_or_empty(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Ok(md) if md.is_dir() => fs::read_dir(path).is_ok_and(|mut rd| rd.next().is_none()),
+        _ => false,
+    }
+}
+
+fn is_seedable_profile_dir(dir: &Path) -> bool {
+    real_dir(&dir.join("build"))
+        || real_dir(&dir.join(".fingerprint"))
+        || real_dir(&dir.join(".forge-snapshots"))
+}
+
+fn acquire_auto_seed_lock(store_root: &Path, dest_canon: &Path) -> Result<store::FileLock> {
+    let lock_dir = store_root.parent().unwrap_or(store_root).join("locks");
+    store::create_private_dir_all(&lock_dir)
+        .map_err(|e| format!("cannot create {}: {e}", lock_dir.display()))?;
+    let key = crate::hash::hex_of(dest_canon.as_os_str().as_encoded_bytes());
+    let lock_path = lock_dir.join(format!("worktree-seed-{}.lock", &key[..32]));
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+    match store::try_lock_bounded(file, Duration::from_secs(5)) {
+        Ok(Some(guard)) => Ok(guard),
+        Ok(None) => Err("another auto-seed is in progress".into()),
+        Err(e) => Err(format!("cannot lock {}: {e}", lock_path.display())),
+    }
+}
+
+/// Transparently seeds absent or empty profile directories in a secondary Git
+/// worktree from the main worktree's `target/` before Cargo starts.
+///
+/// Always fail-open and non-blocking: any detection, locking, I/O, or seeding
+/// error is ignored (and reported only under `FORGE_VERBOSE`) so the build
+/// proceeds normally.
+pub(crate) fn maybe_auto_seed(
+    parsed: &front::CargoArgs,
+    project_dir: &Path,
+    store_root: &Path,
+    resolve_target: impl FnOnce() -> Option<(PathBuf, PathBuf, Vec<PathBuf>)>,
+) {
+    if !auto_seed_enabled(std::env::var_os(AUTO_SEED_ENV).as_deref()) {
+        return;
+    }
+    if !is_auto_seed_subcommand(parsed.subcommand.as_deref()) {
+        return;
+    }
+    if parsed
+        .cargo
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--help" || a == "-h")
+    {
+        return;
+    }
+    let Some(wt) = detect_secondary_worktree(project_dir) else {
+        return;
+    };
+    let Some((workspace_raw, dest_target_raw, dest_profiles)) = resolve_target() else {
+        return;
+    };
+    match auto_seed_profiles(
+        &wt,
+        &workspace_raw,
+        &dest_target_raw,
+        &dest_profiles,
+        store_root,
+        parsed.no_store,
+    ) {
+        Ok(Some(summary)) => {
+            if auto_seed_verbose(parsed.quiet) {
+                eprintln!("forge: auto-{summary}");
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            if auto_seed_verbose(parsed.quiet) {
+                eprintln!("forge: auto-seed skipped: {e}");
+            }
+        }
+    }
+}
+
+fn auto_seed_profiles(
+    wt: &SecondaryWorktree,
+    workspace_raw: &Path,
+    dest_target_raw: &Path,
+    dest_profiles: &[PathBuf],
+    store_root: &Path,
+    no_store: bool,
+) -> Result<Option<String>> {
+    let workspace = workspace_raw
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", workspace_raw.display()))?;
+    if !workspace.starts_with(&wt.worktree_root) {
+        return Ok(None);
+    }
+    match fs::symlink_metadata(dest_target_raw) {
+        Ok(md) if md.is_symlink() || !md.is_dir() => return Ok(None),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("{}: {e}", dest_target_raw.display()));
+        }
+        _ => {}
+    }
+    let missing: Vec<&PathBuf> = dest_profiles
+        .iter()
+        .filter(|p| dir_is_absent_or_empty(p))
+        .collect();
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let relative = workspace.strip_prefix(&wt.worktree_root).unwrap_or(Path::new(""));
+    let source_target = wt.main_worktree.join(relative).join("target");
+    let Ok(source_real) = source_target.canonicalize() else {
+        return Ok(None);
+    };
+    if !fs::metadata(&source_real).is_ok_and(|md| md.is_dir()) {
+        return Ok(None);
+    }
+    let dest_abs = std::path::absolute(dest_target_raw).unwrap_or_else(|_| dest_target_raw.to_path_buf());
+    let dest_canon = store::canonicalize_existing_prefix(&dest_abs);
+    if targets_overlap(&dest_canon, &source_real) {
+        return Ok(None);
+    }
+
+    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for dest_prof in missing {
+        let Ok(rel_prof) = dest_prof.strip_prefix(dest_target_raw) else {
+            continue;
+        };
+        if rel_prof.as_os_str().is_empty()
+            || rel_prof.components().any(|c| !matches!(c, Component::Normal(_)))
+        {
+            continue;
+        }
+        let source_prof = source_real.join(rel_prof);
+        if is_seedable_profile_dir(&source_prof) {
+            candidates.push((source_prof, dest_canon.join(rel_prof)));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let _seed_lock = acquire_auto_seed_lock(store_root, &dest_canon)?;
+    match fs::symlink_metadata(&dest_canon) {
+        Ok(md) if md.is_symlink() || !md.is_dir() => return Ok(None),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("{}: {e}", dest_canon.display()));
+        }
+        _ => {}
+    }
+    candidates.retain(|(_, dest_prof)| dir_is_absent_or_empty(dest_prof));
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let _source_locks = lock(&source_real, false)?;
+    let _dest_locks = lock(&dest_canon, true)?;
+
+    let foreign = foreign_paths(&wt.worktree_root, &wt.main_worktree, relative, &source_target, &source_real, None);
+    let cargo_home = cargo_homes();
+    let store = store::Store::new(store_root);
+    let mut copy_state = CopyState::new(store::link_mode());
+    let mut total_units = 0usize;
+    let mut kept_units = 0usize;
+    let mut total_snapshots = 0usize;
+    let mut seeded_any = false;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+
+    for (idx, (source_prof, dest_prof)) in candidates.iter().enumerate() {
+        let profile_units = units(source_prof);
+        let keep = select_seedable_units(&profile_units, &source_real, &cargo_home, &foreign);
+        let may_have_snapshots = !no_store && real_dir(&source_prof.join(".forge-snapshots"));
+        if keep.is_empty() && !may_have_snapshots {
+            continue;
+        }
+        let Some(dest_parent) = dest_prof.parent() else {
+            continue;
+        };
+        let created_dirs = missing_ancestors(dest_parent, &dest_canon);
+        fs::create_dir_all(dest_parent)
+            .map_err(|e| format!("cannot create {}: {e}", dest_parent.display()))?;
+        let staging_prof = dest_parent.join(format!(".forge-seed-{}-{nanos}-{idx}", std::process::id()));
+        fs::create_dir(&staging_prof)
+            .map_err(|e| format!("cannot create {}: {e}", staging_prof.display()))?;
+
+        let stage_res = (|| -> io::Result<(usize, bool)> {
+            for unit in &keep {
+                for piece in &unit.pieces {
+                    let Ok(rel) = piece.strip_prefix(source_prof) else {
+                        continue;
+                    };
+                    copy_piece(piece, &staging_prof.join(rel), source_prof, unit.kind, &mut copy_state)?;
+                }
+                unit.rewrite_profile(&source_real, source_prof, &staging_prof, &foreign, &dest_canon)?;
+            }
+            let snaps = if no_store {
+                0
+            } else {
+                crate::wrapper::snapshot::seed(&store, source_prof, &staging_prof)
+            };
+            if keep.is_empty() && snaps == 0 {
+                return Ok((0, false));
+            }
+            fs::write(staging_prof.join(front::SEEDED_MARKER), b"")?;
+            publish_profile(&staging_prof, dest_prof)?;
+            ensure_cachedir_tag(&dest_canon)?;
+            Ok((snaps, true))
+        })();
+
+        match stage_res {
+            Ok((snaps, true)) => {
+                total_units += profile_units.len();
+                kept_units += keep.len();
+                total_snapshots += snaps;
+                seeded_any = true;
+            }
+            Ok((_, false)) => {
+                let _ = fs::remove_dir_all(&staging_prof);
+                cleanup_empty_dirs(&created_dirs);
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging_prof);
+                cleanup_empty_dirs(&created_dirs);
+                return Err(format!("cannot seed {}: {e}", dest_prof.display()));
+            }
+        }
+    }
+
+    if !seeded_any {
+        return Ok(None);
+    }
+    Ok(Some(format_seed_summary(
+        kept_units,
+        total_units,
+        &wt.main_worktree,
+        &copy_state.total,
+        total_snapshots,
+    )))
+}
+
+/// Returns the non-existent directories from `dir` up to (and including) `stop`
+/// in deepest-first order so empty newly-created directories can be removed on
+/// rollback without touching pre-existing directories.
+fn missing_ancestors(dir: &Path, stop: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut cur = dir;
+    loop {
+        if !cur.exists() {
+            out.push(cur.to_path_buf());
+        } else {
+            break;
+        }
+        if cur == stop {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    out
+}
+
+fn cleanup_empty_dirs(dirs: &[PathBuf]) {
+    for dir in dirs {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+fn ensure_cachedir_tag(target_dir: &Path) -> io::Result<()> {
+    use std::io::Write;
+    let path = target_dir.join("CACHEDIR.TAG");
+    match File::options().write(true).create_new(true).open(&path) {
+        Ok(mut f) => f.write_all(CACHEDIR_TAG.as_bytes()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomically publishes a staged profile directory into `dest_prof`.
+/// Succeeds if `dest_prof` does not exist or is an empty directory; fails
+/// atomically if another process already populated `dest_prof`.
+fn publish_profile(staging_prof: &Path, dest_prof: &Path) -> io::Result<()> {
+    fs::rename(staging_prof, dest_prof)
+}
 
 /// Cargo's mark of a target directory, which the wrapper looks for. Cargo
 /// only adds it to a directory that it creates.
@@ -172,23 +605,7 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
 
     let _source_locks = lock(&real, false)?;
     let _dest_locks = lock(&dest, true)?;
-    // The ways the other checkout's paths can be spelled in its outputs.
-    let mut paths = vec![source.clone(), source.join(relative), source_target.clone(), real.clone()];
-    if let Some(dir) = from {
-        paths.extend(std::path::absolute(dir));
-    }
-    if let Ok(list) = git(&here, &["worktree", "list", "--porcelain"]) {
-        // As git, and so a shell, spells it.
-        paths.extend(
-            list.lines()
-                .filter_map(|l| l.strip_prefix("worktree "))
-                .map(PathBuf::from)
-                .filter(|p| p.canonicalize().is_ok_and(|p| p == source)),
-        );
-    }
-    let mut foreign: Vec<Vec<u8>> = paths.iter().map(|p| p.as_os_str().as_encoded_bytes().to_vec()).collect();
-    foreign.sort();
-    foreign.dedup();
+    let foreign = foreign_paths(&here, &source, relative, &source_target, &real, from);
 
     let source_profiles = profiles(&real);
     let units: Vec<Unit> = source_profiles
@@ -196,24 +613,7 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
         .flat_map(|profile| units(profile))
         .collect();
     let cargo_home = cargo_homes();
-    let states: Vec<State> = units.iter().map(|u| u.state(&real, &cargo_home)).collect();
-    // A build script's run says nothing about where its package is from:
-    // the script's own compilation does.
-    let (mut pinned, mut local): (HashMap<&str, bool>, HashMap<&str, bool>) = Default::default();
-    for (u, s) in units.iter().zip(&states) {
-        match s {
-            State::Pinned if u.kind == UnitKind::BuildScript => drop(pinned.insert(&u.package, true)),
-            State::Local => drop(local.insert(&u.package, true)),
-            _ => {}
-        }
-    }
-    let keep: Vec<&Unit> = units
-        .iter()
-        .zip(&states)
-        .filter(|(u, s)| !local.contains_key(u.package.as_str()) && (**s == State::Pinned || (**s == State::Run && pinned.contains_key(u.package.as_str()))))
-        .map(|(u, _)| u)
-        .filter(|u| u.relocatable(&foreign))
-        .collect();
+    let keep = select_seedable_units(&units, &real, &cargo_home, &foreign);
 
     // Another machine or container can have this process id in the same
     // directory. Only a directory made here is removed below.
@@ -222,14 +622,16 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
     fs::create_dir(&staging).map_err(|e| format!("cannot create {}: {e}", staging.display()))?;
     let store = store::Store::new(&store::Store::default_root());
     let mut snapshots = 0;
-    let mut total = Copied::default();
+    let mut copy_state = CopyState::new(store::link_mode());
     let result = (|| -> io::Result<()> {
         for unit in &keep {
+            let rel_prof = unit.profile.strip_prefix(&real).map_err(io::Error::other)?;
+            let staging_prof = staging.join(rel_prof);
             for piece in &unit.pieces {
                 let Ok(rel) = piece.strip_prefix(&real) else { continue };
-                copy(piece, &staging.join(rel), &mut total)?;
+                copy_piece(piece, &staging.join(rel), &unit.profile, unit.kind, &mut copy_state)?;
             }
-            unit.rewrite(&real, &staging, &foreign, &dest)?;
+            unit.rewrite_profile(&real, &unit.profile, &staging_prof, &foreign, &dest)?;
         }
         // A workspace with no third-party dependencies may still have
         // portable sessions. Keep Cargo's first build cold in both cases.
@@ -254,14 +656,88 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
         let _ = fs::remove_dir_all(&staging);
         return Err(format!("cannot seed {}: {e}", dest.display()));
     }
-    let how = if total.copied == 0 { "cloned, no extra disk" } else { "copied" };
-    Ok(format!(
-        "seeded {} of {} units from {} ({} {how}, {snapshots} snapshot references); cargo builds the others (this repository's crates, and what names the other checkout)",
-        keep.len(),
-        units.len(),
+    Ok(format_seed_summary(keep.len(), units.len(), &source, &copy_state.total, snapshots))
+}
+
+fn foreign_paths(
+    here: &Path,
+    source: &Path,
+    relative: &Path,
+    source_target: &Path,
+    real: &Path,
+    from: Option<&Path>,
+) -> Vec<Vec<u8>> {
+    // The ways the other checkout's paths can be spelled in its outputs.
+    let mut paths = vec![source.to_path_buf(), source.join(relative), source_target.to_path_buf(), real.to_path_buf()];
+    if let Some(dir) = from {
+        paths.extend(std::path::absolute(dir));
+    }
+    if let Ok(list) = git(here, &["worktree", "list", "--porcelain"]) {
+        // As git, and so a shell, spells it.
+        paths.extend(
+            list.lines()
+                .filter_map(|l| l.strip_prefix("worktree "))
+                .map(PathBuf::from)
+                .filter(|p| p.canonicalize().is_ok_and(|p| p == source)),
+        );
+    }
+    let mut foreign: Vec<Vec<u8>> = paths.iter().map(|p| p.as_os_str().as_encoded_bytes().to_vec()).collect();
+    foreign.sort();
+    foreign.dedup();
+    foreign
+}
+
+fn select_seedable_units<'a>(
+    all_units: &'a [Unit],
+    source_target: &Path,
+    cargo_home: &[PathBuf],
+    foreign: &[Vec<u8>],
+) -> Vec<&'a Unit> {
+    let states: Vec<State> = all_units.iter().map(|u| u.state(source_target, cargo_home)).collect();
+    // A build script's run says nothing about where its package is from:
+    // the script's own compilation does.
+    let (mut pinned, mut local): (HashMap<&str, bool>, HashMap<&str, bool>) = Default::default();
+    for (u, s) in all_units.iter().zip(&states) {
+        match s {
+            State::Pinned if u.kind == UnitKind::BuildScript => drop(pinned.insert(&u.package, true)),
+            State::Local => drop(local.insert(&u.package, true)),
+            _ => {}
+        }
+    }
+    all_units
+        .iter()
+        .zip(&states)
+        .filter(|(u, s)| !local.contains_key(u.package.as_str()) && (**s == State::Pinned || (**s == State::Run && pinned.contains_key(u.package.as_str()))))
+        .map(|(u, _)| u)
+        .filter(|u| u.relocatable(foreign))
+        .collect()
+}
+
+fn format_seed_summary(
+    kept: usize,
+    total_units: usize,
+    source: &Path,
+    copied: &Copied,
+    snapshots: usize,
+) -> String {
+    let transfer = if copied.copied == 0 && copied.hardlinked == 0 {
+        format!("{} cloned, no extra disk", store::human(copied.bytes))
+    } else if copied.hardlinked == 0 {
+        format!("{} copied", store::human(copied.bytes))
+    } else if copied.copied == 0 {
+        format!("{} hardlinked, no extra disk", store::human(copied.bytes))
+    } else {
+        format!(
+            "{} ({} hardlinked, {} copied)",
+            store::human(copied.bytes),
+            store::human(copied.hardlinked),
+            store::human(copied.copied),
+        )
+    };
+    format!(
+        "seeded {kept} of {total_units} units from {} ({transfer}, {snapshots} snapshot references); cargo builds the others (this repository's crates, and what names the other checkout)",
         source.display(),
-        store::human(total.bytes)
-    ))
+    )
 }
 
 /// Puts the finished directory in place. Only `--force` replaces files, and
@@ -384,6 +860,9 @@ enum State {
 struct Unit {
     package: String,
     kind: UnitKind,
+    /// The profile directory (`target/<profile>` or `target/<triple>/<profile>`)
+    /// containing this unit's pieces.
+    profile: PathBuf,
     /// The files and directories this unit owns.
     pieces: Vec<PathBuf>,
     /// What the build script printed, and where it was told to write.
@@ -395,7 +874,7 @@ fn hash_suffix(name: &str) -> Option<(&str, &str)> {
     (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some((stem, hash))
 }
 
-fn unit(package: &str, fingerprint: &Path, pieces: Vec<PathBuf>) -> Option<Unit> {
+fn unit(package: &str, profile: &Path, fingerprint: &Path, pieces: Vec<PathBuf>) -> Option<Unit> {
     let names: Vec<String> = children(fingerprint).iter().filter_map(|p| Some(p.file_name()?.to_str()?.to_string())).collect();
     let record = names.iter().find(|n| n.ends_with(".json"))?.strip_suffix(".json")?;
     // Cargo empties the record of a unit it is about to build.
@@ -407,7 +886,7 @@ fn unit(package: &str, fingerprint: &Path, pieces: Vec<PathBuf>) -> Option<Unit>
         _ if record.starts_with("build-script-") => UnitKind::BuildScript,
         _ => UnitKind::Other,
     };
-    Some(Unit { package: package.to_string(), kind, pieces, run: None })
+    Some(Unit { package: package.to_string(), kind, profile: profile.to_path_buf(), pieces, run: None })
 }
 
 /// The finished units of a profile, in either of Cargo's layouts:
@@ -420,7 +899,7 @@ fn units(profile: &Path) -> Vec<Unit> {
     for package in build.iter().flat_map(|d| children(d)).filter(|d| real_dir(d)) {
         let Some(name) = package.file_name().and_then(OsStr::to_str) else { continue };
         for dir in children(&package).into_iter().filter(|d| real_dir(&d.join("fingerprint"))) {
-            if let Some(mut u) = unit(name, &dir.join("fingerprint"), vec![dir.clone()]) {
+            if let Some(mut u) = unit(name, profile, &dir.join("fingerprint"), vec![dir.clone()]) {
                 u.run = (u.kind == UnitKind::Run).then(|| [dir.join("run/stdout"), dir.join("run/root-output")]);
                 found.push(u);
             }
@@ -446,7 +925,7 @@ fn units(profile: &Path) -> Vec<Unit> {
             pieces.push(build.clone());
         }
         pieces.extend(deps.remove(hash).unwrap_or_default());
-        if let Some(mut u) = unit(name, &fingerprint, pieces) {
+        if let Some(mut u) = unit(name, profile, &fingerprint, pieces) {
             u.run = (u.kind == UnitKind::Run).then(|| [build.join("output"), build.join("root-output")]);
             found.push(u);
         }
@@ -567,9 +1046,22 @@ impl Unit {
 
     /// Gives the copies of dep-info and of a script's output the paths of
     /// this worktree.
-    fn rewrite(&self, target: &Path, staging: &Path, foreign: &[Vec<u8>], dest: &Path) -> io::Result<()> {
-        let Some(dest) = dest.to_str() else { return Err(io::Error::other("the path is not Unicode")) };
-        let moved = |path: &Path| path.strip_prefix(target).ok().map(|rel| staging.join(rel));
+    fn rewrite_profile(
+        &self,
+        source_target: &Path,
+        source_profile: &Path,
+        staging_profile: &Path,
+        foreign: &[Vec<u8>],
+        dest_target: &Path,
+    ) -> io::Result<()> {
+        let Some(dest_str) = dest_target.to_str() else {
+            return Err(io::Error::other("the path is not Unicode"));
+        };
+        let moved = |path: &Path| {
+            path.strip_prefix(source_profile)
+                .ok()
+                .map(|rel| staging_profile.join(rel))
+        };
         let replace = |path: &Path, from: &str, to: &str| -> io::Result<()> {
             let text = fs::read_to_string(path)?;
             if text.contains(from) {
@@ -579,9 +1071,12 @@ impl Unit {
         };
         if let Some([stdout, root]) = &self.run {
             let old = fs::read_to_string(root)?;
-            let out = root.parent().and_then(Path::parent).filter(|_| root.parent().is_some_and(|p| p.ends_with("run")));
-            let out = out.or(root.parent()).unwrap_or(target).join("out");
-            let new = Path::new(dest).join(out.strip_prefix(target).map_err(io::Error::other)?);
+            let out = root
+                .parent()
+                .and_then(Path::parent)
+                .filter(|_| root.parent().is_some_and(|p| p.ends_with("run")));
+            let out = out.or(root.parent()).unwrap_or(source_target).join("out");
+            let new = Path::new(dest_str).join(out.strip_prefix(source_target).map_err(io::Error::other)?);
             for file in [stdout, root].into_iter().filter_map(|f| moved(f)) {
                 replace(&file, &old, &new.to_string_lossy())?;
             }
@@ -593,9 +1088,13 @@ impl Unit {
             let mut rewritten = text.clone();
             // The target directory is below the checkout; the canonical spelling of a
             // target reached through a link need not be named `target`.
-            let target_spellings = foreign.iter().rev().filter_map(|p| std::str::from_utf8(p).ok()).filter(|p| p.ends_with("/target") || Path::new(*p) == target);
+            let target_spellings = foreign
+                .iter()
+                .rev()
+                .filter_map(|p| std::str::from_utf8(p).ok())
+                .filter(|p| p.ends_with("/target") || Path::new(*p) == source_target);
             for path in target_spellings {
-                rewritten = replace_depinfo_dir(&rewritten, path, dest);
+                rewritten = replace_depinfo_dir(&rewritten, path, dest_str);
             }
             if rewritten != text {
                 rewrite_file(&file, rewritten.as_bytes())?;
@@ -632,26 +1131,305 @@ fn rewrite_file(path: &Path, data: &[u8]) -> io::Result<()> {
 struct Copied {
     bytes: u64,
     copied: u64,
+    hardlinked: u64,
 }
 
-fn copy(from: &Path, to: &Path, total: &mut Copied) -> io::Result<()> {
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(target_os = "macos")]
+fn no_file_flags(md: &fs::Metadata) -> bool {
+    std::os::macos::fs::MetadataExt::st_flags(md) == 0
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn no_file_flags(_md: &fs::Metadata) -> bool {
+    true
+}
+
+#[allow(unreachable_patterns)] // On Linux, ENOTSUP == EOPNOTSUPP.
+fn is_reflink_unsupported(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::ENOTSUP | libc::ENOSYS | libc::ENOTTY)
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn try_reflink(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::ffi::{CString, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
+    }
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    let s = CString::new(src.as_os_str().as_bytes())?;
+    let d = CString::new(dst.as_os_str().as_bytes())?;
+    // SAFETY: both pointers are valid NUL-terminated paths.
+    if unsafe { clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_reflink(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let from = store::open_regular(src)?;
+    let md = from.metadata()?;
+    let modified = md.modified()?;
+    let perms = md.permissions();
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    options.mode(perms.mode() & 0o777);
+    let to = options.open(dst)?;
+    // SAFETY: both descriptors stay open for the duration of the ioctl.
+    let result = if unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } == 0 {
+        to.set_permissions(perms).and_then(|()| to.set_modified(modified))
+    } else {
+        Err(io::Error::last_os_error())
+    };
+    if result.is_err() {
+        drop(to);
+        let _ = fs::remove_file(dst);
+    }
+    result
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn try_reflink(_src: &Path, _dst: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Strict allowlist of seeded files eligible for read-only (`0444`)
+/// hardlinking when CoW reflink is unavailable.
+///
+/// Only immutable library outputs (`.rlib`, `.forge-lto`, `.forge-c-ir`) of
+/// non-build-script units (`UnitKind::Other`) are eligible:
+/// - Classic Cargo layout: `<profile>/deps/<file>`
+/// - Cargo per-unit layout: `<profile>/build/<pkg>/<hash>/out/<file>`
+///
+/// Mutable files (`.rmeta`, `.d`, `.fingerprint/**`, `fingerprint/**`,
+/// `.forge-ids/**`, classic `build/<pkg>-<hash>/out/**`, build-script runs,
+/// build-script binaries, executables, and incremental sessions) are never
+/// hardlinked.
+fn is_hardlink_eligible(profile: &Path, unit_kind: UnitKind, from: &Path) -> bool {
+    if unit_kind != UnitKind::Other || !store::hardlink_eligible_path(from) {
+        return false;
+    }
+    let Ok(rel) = from.strip_prefix(profile) else {
+        return false;
+    };
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => parts.push(s),
+            _ => return false,
+        }
+    }
+    match parts.as_slice() {
+        [dir, _file] => *dir == OsStr::new("deps"),
+        [build, _pkg, _hash, out, _file] => {
+            *build == OsStr::new("build") && *out == OsStr::new("out")
+        }
+        _ => false,
+    }
+}
+
+/// Links `from` into `to` as a read-only (`0444`) hardlink on the same
+/// filesystem (Unix non-root only), enforcing mode `0444` before linking so
+/// neither worktree can silently mutate the shared inode in place.
+/// Returns `Ok(false)` on any precondition failure so the caller falls back to
+/// byte copy.
+#[cfg(unix)]
+fn try_hardlink_readonly(from: &Path, to: &Path, dst_parent_dev: u64) -> io::Result<bool> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if running_as_root() {
+        return Ok(false);
+    }
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    let Ok(file) = store::open_regular(from) else {
+        return Ok(false);
+    };
+    let Ok(md) = file.metadata() else {
+        return Ok(false);
+    };
+    let cur_mode = md.permissions().mode() & 0o7777;
+    if !md.is_file()
+        || md.len() == 0
+        || md.dev() != dst_parent_dev
+        || md.uid() != euid
+        || (cur_mode & 0o7111) != 0
+        || !no_file_flags(&md)
+    {
+        return Ok(false);
+    }
+    let Ok(path_md) = fs::symlink_metadata(from) else {
+        return Ok(false);
+    };
+    if !path_md.is_file() || path_md.dev() != md.dev() || path_md.ino() != md.ino() {
+        return Ok(false);
+    }
+    let mut changed_mode = false;
+    let orig_mode = cur_mode & 0o777;
+    if cur_mode != 0o444 {
+        // Never chmod an already-shared writable inode.
+        if md.nlink() != 1 {
+            return Ok(false);
+        }
+        if file.set_permissions(fs::Permissions::from_mode(0o444)).is_err() {
+            return Ok(false);
+        }
+        changed_mode = true;
+        let ok = file.metadata().is_ok_and(|after| {
+            after.dev() == md.dev()
+                && after.ino() == md.ino()
+                && after.len() == md.len()
+                && after.mtime() == md.mtime()
+                && after.mtime_nsec() == md.mtime_nsec()
+                && after.nlink() == 1
+                && (after.permissions().mode() & 0o7777) == 0o444
+        });
+        if !ok {
+            let _ = file.set_permissions(fs::Permissions::from_mode(orig_mode));
+            return Ok(false);
+        }
+    }
+    if fs::hard_link(from, to).is_err() {
+        if changed_mode {
+            let _ = file.set_permissions(fs::Permissions::from_mode(orig_mode));
+        }
+        return Ok(false);
+    }
+    let linked_ok = fs::symlink_metadata(to).is_ok_and(|lmd| {
+        lmd.is_file()
+            && lmd.dev() == md.dev()
+            && lmd.ino() == md.ino()
+            && (lmd.permissions().mode() & 0o7777) == 0o444
+    });
+    if !linked_ok {
+        let _ = fs::remove_file(to);
+        if changed_mode {
+            let _ = file.set_permissions(fs::Permissions::from_mode(orig_mode));
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+struct CopyState {
+    mode: LinkMode,
+    reflink_supported: HashMap<(u64, u64), bool>,
+    total: Copied,
+}
+
+impl CopyState {
+    fn new(mode: LinkMode) -> Self {
+        Self {
+            mode,
+            reflink_supported: HashMap::new(),
+            total: Copied::default(),
+        }
+    }
+
+    fn copy_file_with(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        md: &fs::Metadata,
+        hardlink_eligible: bool,
+        clone_fn: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<Method> {
+        use std::os::unix::fs::MetadataExt;
+        let parent = to
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+        let src_dev = md.dev();
+        let dst_dev = fs::metadata(parent)?.dev();
+        let same_fs = src_dev == dst_dev;
+
+        // 1. Copy-on-write reflink first when supported on this filesystem pair.
+        if self.mode == LinkMode::Auto
+            && same_fs
+            && self.reflink_supported.get(&(src_dev, dst_dev)) != Some(&false)
+        {
+            if !hardlink_eligible && self.reflink_supported.get(&(src_dev, dst_dev)) == Some(&true) {
+                let method = store::with_parent(to, || store::clone_or_copy(from, to))?;
+                if method == Method::Copy {
+                    File::open(to)?.set_modified(md.modified()?)?;
+                    self.total.copied += md.len();
+                }
+                self.total.bytes += md.len();
+                return Ok(method);
+            }
+            match clone_fn(from, to) {
+                Ok(()) => {
+                    self.reflink_supported.insert((src_dev, dst_dev), true);
+                    self.total.bytes += md.len();
+                    return Ok(Method::Clone);
+                }
+                Err(e) => {
+                    if is_reflink_unsupported(&e) {
+                        self.reflink_supported.insert((src_dev, dst_dev), false);
+                    }
+                }
+            }
+        }
+
+        // 2. Non-reflink fallback: read-only `0444` hardlink on the same
+        //    filesystem (Unix non-root only) for eligible immutable artifacts.
+        if hardlink_eligible
+            && self.mode != LinkMode::Copy
+            && same_fs
+            && try_hardlink_readonly(from, to, dst_dev)?
+        {
+            self.total.hardlinked += md.len();
+            self.total.bytes += md.len();
+            return Ok(Method::Hardlink);
+        }
+
+        // 3. Plain byte copy (preserves modification time).
+        store::with_parent(to, || store::copy_new(from, to))?;
+        File::open(to)?.set_modified(md.modified()?)?;
+        self.total.copied += md.len();
+        self.total.bytes += md.len();
+        Ok(Method::Copy)
+    }
+}
+
+fn copy_piece(
+    from: &Path,
+    to: &Path,
+    profile: &Path,
+    unit_kind: UnitKind,
+    state: &mut CopyState,
+) -> io::Result<()> {
     let md = fs::symlink_metadata(from)?;
     if md.is_dir() {
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
-            copy(&entry.path(), &to.join(entry.file_name()), total)?;
+            copy_piece(&entry.path(), &to.join(entry.file_name()), profile, unit_kind, state)?;
         }
     } else if md.is_symlink() {
         let target = sibling_link(from).ok_or_else(|| io::Error::other("a link changed while it was copied"))?;
-        std::os::unix::fs::symlink(target, to)?;
+        store::with_parent(to, || std::os::unix::fs::symlink(&target, to))?;
     } else {
-        // A clone keeps the modification time, a copy does not.
-        if store::with_parent(to, || store::clone_or_copy(from, to))? == Method::Copy {
-            total.copied += md.len();
-            File::open(to)?.set_modified(md.modified()?)?;
-        }
-        total.bytes += md.len();
+        let eligible = is_hardlink_eligible(profile, unit_kind, from);
+        state.copy_file_with(from, to, &md, eligible, try_reflink)?;
     }
     Ok(())
 }
@@ -799,9 +1577,9 @@ mod tests {
         );
         fs::write(&file, &text).unwrap();
         fs::copy(&file, staging.join("debug/deps/x.d")).unwrap();
-        let unit = Unit { package: "dep".into(), kind: UnitKind::Other, pieces: vec![target.join("debug/deps")], run: None };
+        let unit = Unit { package: "dep".into(), kind: UnitKind::Other, profile: target.join("debug"), pieces: vec![target.join("debug/deps")], run: None };
         let foreign = [target.to_str().unwrap().as_bytes().to_vec()];
-        unit.rewrite(&target, &staging, &foreign, &dest).unwrap();
+        unit.rewrite_profile(&target, &target.join("debug"), &staging.join("debug"), &foreign, &dest).unwrap();
         let expected = format!(
             "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n# env-dep:GENERATED={}/generated.h\n",
             dest.display(),
@@ -832,9 +1610,9 @@ mod tests {
         );
         fs::write(&file, &text).unwrap();
         fs::copy(&file, staging.join("debug/deps/x.d")).unwrap();
-        let unit = Unit { package: "dep".into(), kind: UnitKind::Other, pieces: vec![target.join("debug/deps")], run: None };
+        let unit = Unit { package: "dep".into(), kind: UnitKind::Other, profile: target.join("debug"), pieces: vec![target.join("debug/deps")], run: None };
         let foreign = [target.to_str().unwrap().as_bytes().to_vec()];
-        unit.rewrite(&target, &staging, &foreign, &dest).unwrap();
+        unit.rewrite_profile(&target, &target.join("debug"), &staging.join("debug"), &foreign, &dest).unwrap();
         let expected = format!(
             "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n",
             dest.display(),
@@ -842,6 +1620,354 @@ mod tests {
             escaped(&dest)
         );
         assert_eq!(fs::read_to_string(staging.join("debug/deps/x.d")).unwrap(), expected);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_seed_env_parsing() {
+        assert!(auto_seed_enabled(None));
+        for on in ["", "1", "true", "TRUE", "on", "yes", "  1  ", "auto"] {
+            assert!(auto_seed_enabled(Some(OsStr::new(on))), "expected enabled for {on:?}");
+        }
+        for off in ["0", "false", "FALSE", "False", "off", "OFF", "no", "NO", "  0  ", "\tfalse\n"] {
+            assert!(!auto_seed_enabled(Some(OsStr::new(off))), "expected disabled for {off:?}");
+        }
+    }
+
+    #[test]
+    fn auto_seed_subcommand_selection() {
+        for sub in ["build", "b", "test", "t", "check", "c", "run", "r"] {
+            assert!(is_auto_seed_subcommand(Some(sub)), "{sub}");
+        }
+        for sub in ["clean", "metadata", "install", "clippy", "doc", "bench", "fmt"] {
+            assert!(!is_auto_seed_subcommand(Some(sub)), "{sub}");
+        }
+        assert!(!is_auto_seed_subcommand(None));
+    }
+
+    #[test]
+    fn secondary_worktree_detection_distinguishes_worktree_main_submodule_bare_and_nongit() {
+        let root = store::test_dir("seed-detect").canonicalize().unwrap();
+
+        // 1. Non-git directory.
+        let nongit = root.join("nongit/nested");
+        fs::create_dir_all(&nongit).unwrap();
+        assert_eq!(detect_secondary_worktree(&nongit), None);
+
+        // 2. Main repository (`.git` is a directory).
+        let main = root.join("main");
+        fs::create_dir_all(main.join(".git/worktrees/wt1")).unwrap();
+        fs::create_dir_all(main.join(".git/worktrees/wt2")).unwrap();
+        fs::create_dir_all(main.join(".git/modules/sub")).unwrap();
+        fs::write(main.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n").unwrap();
+        fs::write(main.join(".git/worktrees/wt1/commondir"), "../..\n").unwrap();
+        fs::write(main.join(".git/worktrees/wt2/commondir"), "../..\n").unwrap();
+        fs::create_dir_all(main.join("crates/app")).unwrap();
+        assert_eq!(detect_secondary_worktree(&main), None);
+        assert_eq!(detect_secondary_worktree(&main.join("crates/app")), None);
+
+        // 3. Secondary worktree with absolute `gitdir: .../worktrees/...`.
+        let wt1 = root.join("wt1");
+        fs::create_dir_all(wt1.join("crates/app")).unwrap();
+        fs::write(wt1.join(".git"), format!("gitdir: {}\n", main.join(".git/worktrees/wt1").display())).unwrap();
+        let detected = detect_secondary_worktree(&wt1.join("crates/app")).expect("expected secondary worktree");
+        assert_eq!(detected.worktree_root, wt1);
+        assert_eq!(detected.main_worktree, main);
+
+        // 4. Secondary worktree with relative `gitdir: ../main/.git/worktrees/wt2`.
+        let wt2 = root.join("wt2");
+        fs::create_dir_all(&wt2).unwrap();
+        fs::write(wt2.join(".git"), "gitdir: ../main/.git/worktrees/wt2\n").unwrap();
+        let detected2 = detect_secondary_worktree(&wt2).expect("expected relative secondary worktree");
+        assert_eq!(detected2.worktree_root, wt2);
+        assert_eq!(detected2.main_worktree, main);
+
+        // 5. Submodule (`.git` file pointing to `.git/modules/...`) is NOT a secondary worktree.
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join(".git"), format!("gitdir: {}\n", main.join(".git/modules/sub").display())).unwrap();
+        assert_eq!(detect_secondary_worktree(&sub), None);
+
+        // 6. Bare repository worktree is NOT auto-seeded.
+        let bare = root.join("repo.git");
+        fs::create_dir_all(bare.join("worktrees/wt-bare")).unwrap();
+        fs::write(bare.join("config"), "[core]\n\tbare = true\n").unwrap();
+        fs::write(bare.join("worktrees/wt-bare/commondir"), "../..\n").unwrap();
+        let wt_bare = root.join("wt-bare");
+        fs::create_dir_all(&wt_bare).unwrap();
+        fs::write(wt_bare.join(".git"), format!("gitdir: {}\n", bare.join("worktrees/wt-bare").display())).unwrap();
+        assert_eq!(detect_secondary_worktree(&wt_bare), None);
+
+        // 7. Symlinked `.git` entry fails safe to None.
+        let sym = root.join("sym");
+        fs::create_dir_all(&sym).unwrap();
+        std::os::unix::fs::symlink(wt1.join(".git"), sym.join(".git")).unwrap();
+        assert_eq!(detect_secondary_worktree(&sym), None);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn targets_overlap_catches_equal_ancestor_descendant_and_symlinks() {
+        let root = store::test_dir("seed-overlap").canonicalize().unwrap();
+        let main_target = root.join("main/target");
+        fs::create_dir_all(&main_target).unwrap();
+        let link_to_main = root.join("link-main");
+        std::os::unix::fs::symlink(root.join("main"), &link_to_main).unwrap();
+
+        let source_real = main_target.canonicalize().unwrap();
+        assert!(targets_overlap(&store::canonicalize_existing_prefix(&main_target), &source_real));
+        assert!(targets_overlap(&store::canonicalize_existing_prefix(&main_target.join("nested")), &source_real));
+        assert!(targets_overlap(&store::canonicalize_existing_prefix(&root.join("main")), &source_real));
+        assert!(targets_overlap(&store::canonicalize_existing_prefix(&link_to_main.join("target")), &source_real));
+        assert!(targets_overlap(&store::canonicalize_existing_prefix(&link_to_main.join("target/sub")), &source_real));
+        assert!(!targets_overlap(&store::canonicalize_existing_prefix(&root.join("two/target")), &source_real));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hardlink_eligibility_matches_only_immutable_library_artifacts() {
+        let prof = Path::new("/ws/target/debug");
+        // Eligible classic layout artifacts.
+        for path in [
+            prof.join("deps/libdep-0123456789abcdef.rlib"),
+            prof.join("deps/libdep-0123456789abcdef.forge-lto"),
+            prof.join("deps/libdep-0123456789abcdef.forge-c-ir"),
+            // Eligible Cargo per-unit layout artifacts (UnitKind::Other only).
+            prof.join("build/dep/0123456789abcdef/out/libdep-0123456789abcdef.rlib"),
+            prof.join("build/dep/0123456789abcdef/out/libdep-0123456789abcdef.forge-lto"),
+            prof.join("build/dep/0123456789abcdef/out/libdep-0123456789abcdef.forge-c-ir"),
+        ] {
+            assert!(is_hardlink_eligible(prof, UnitKind::Other, &path), "expected eligible: {}", path.display());
+            assert!(!is_hardlink_eligible(prof, UnitKind::Run, &path), "Run must never hardlink: {}", path.display());
+            assert!(!is_hardlink_eligible(prof, UnitKind::BuildScript, &path), "BuildScript must never hardlink: {}", path.display());
+        }
+        // Ineligible mutable files (even if carrying `.rlib` in a mutable subdir).
+        for path in [
+            prof.join("deps/libdep-0123456789abcdef.rmeta"),
+            prof.join("deps/dep-0123456789abcdef.d"),
+            prof.join("deps/libproc-0123456789abcdef.so"),
+            prof.join("deps/libproc-0123456789abcdef.dylib"),
+            prof.join("deps/app-0123456789abcdef"),
+            prof.join("deps/.forge-ids/libdep-0123456789abcdef.rlib"),
+            prof.join(".fingerprint/dep-0123456789abcdef/lib-dep"),
+            prof.join(".fingerprint/dep-0123456789abcdef/fake.rlib"),
+            prof.join("build/dep-0123456789abcdef/out/gen.rlib"),
+            prof.join("build/dep/0123456789abcdef/fingerprint/lib-dep.rlib"),
+            prof.join("build/dep/0123456789abcdef/out/.forge-ids/libdep-0123456789abcdef.rlib"),
+            prof.join("build/dep/0123456789abcdef/out/libdep-0123456789abcdef.rmeta"),
+            prof.join("build/dep/0123456789abcdef/out/dep-0123456789abcdef.d"),
+            prof.join("incremental/dep/s-123/query-cache.bin"),
+        ] {
+            assert!(!is_hardlink_eligible(prof, UnitKind::Other, &path), "expected ineligible: {}", path.display());
+        }
+    }
+
+    #[test]
+    fn non_reflink_fallback_hardlinks_immutable_0444_and_copies_mutable() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if running_as_root() {
+            return;
+        }
+        let root = store::test_dir("seed-hardlink-fallback").canonicalize().unwrap();
+        let src_prof = root.join("main/target/debug");
+        let dst_prof = root.join("two/target/debug");
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        let mk = |rel: &str, data: &[u8], mode: u32| -> PathBuf {
+            let p = src_prof.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, data).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+            File::open(&p).unwrap().set_modified(stamp).unwrap();
+            p
+        };
+
+        let immutable = [
+            mk("deps/libdep-0123456789abcdef.rlib", b"rlib-payload", 0o644),
+            mk("deps/libdep-0123456789abcdef.forge-lto", b"lto-payload", 0o644),
+            mk("deps/libdep-0123456789abcdef.forge-c-ir", b"cir-payload", 0o644),
+            mk("build/dep/0123456789abcdef/out/libdep-0123456789abcdef.rlib", b"per-unit-rlib", 0o644),
+        ];
+        let mutable = [
+            mk("deps/libdep-0123456789abcdef.rmeta", b"rmeta-payload", 0o644),
+            mk("deps/dep-0123456789abcdef.d", b"dep-info", 0o644),
+            mk("deps/.forge-ids/libdep-0123456789abcdef.rlib", b"stamp", 0o644),
+            mk(".fingerprint/dep-0123456789abcdef/lib-dep", b"fp", 0o644),
+            mk("build/dep-0123456789abcdef/out/gen.rs", b"pub fn v() -> i32 { 1 }", 0o644),
+            mk("deps/app-0123456789abcdef", b"elf-bin", 0o755),
+        ];
+
+        // Force non-reflink (`EOPNOTSUPP`) deterministically regardless of host FS.
+        let mut clone_probes = 0usize;
+        let mut state = CopyState::new(LinkMode::Auto);
+        for src in &immutable {
+            let rel = src.strip_prefix(&src_prof).unwrap();
+            let dst = dst_prof.join(rel);
+            let md = fs::symlink_metadata(src).unwrap();
+            let method = state
+                .copy_file_with(src, &dst, &md, is_hardlink_eligible(&src_prof, UnitKind::Other, src), |_, _| {
+                    clone_probes += 1;
+                    Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+                })
+                .unwrap();
+            assert_eq!(method, Method::Hardlink, "expected hardlink for {}", rel.display());
+            let smd = fs::symlink_metadata(src).unwrap();
+            let dmd = fs::symlink_metadata(&dst).unwrap();
+            assert_eq!(smd.ino(), dmd.ino(), "expected shared inode for {}", rel.display());
+            assert_eq!(smd.permissions().mode() & 0o777, 0o444);
+            assert_eq!(dmd.permissions().mode() & 0o777, 0o444);
+            assert_eq!(dmd.modified().unwrap(), stamp);
+            assert_eq!(
+                File::options().write(true).open(&dst).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "0444 hardlink must block in-place writes"
+            );
+        }
+        for src in &mutable {
+            let rel = src.strip_prefix(&src_prof).unwrap();
+            let dst = dst_prof.join(rel);
+            let md = fs::symlink_metadata(src).unwrap();
+            let method = state
+                .copy_file_with(src, &dst, &md, is_hardlink_eligible(&src_prof, UnitKind::Other, src), |_, _| {
+                    clone_probes += 1;
+                    Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+                })
+                .unwrap();
+            assert_eq!(method, Method::Copy, "mutable file must be copied: {}", rel.display());
+            let smd = fs::symlink_metadata(src).unwrap();
+            let dmd = fs::symlink_metadata(&dst).unwrap();
+            assert_ne!(smd.ino(), dmd.ino(), "mutable file must have distinct inode: {}", rel.display());
+            assert_eq!(dmd.modified().unwrap(), stamp);
+        }
+        // Only the very first file should probe reflink; subsequent files hit the per-dev cache.
+        assert_eq!(clone_probes, 1, "expected 1 reflink probe, got {clone_probes}");
+        assert!(state.total.hardlinked > 0 && state.total.copied > 0);
+
+        // Edge safety checks:
+        // 1. Already-shared writable inode (`nlink == 2`, mode `0644`) must NOT be chmodded; falls back to Copy.
+        let shared_writable = mk("deps/libshared-0123456789abcdef.rlib", b"shared-w", 0o644);
+        let peer_link = root.join("peer-writable");
+        fs::hard_link(&shared_writable, &peer_link).unwrap();
+        let dst_sw = dst_prof.join("deps/libshared-0123456789abcdef.rlib");
+        let md_sw = fs::symlink_metadata(&shared_writable).unwrap();
+        let m = state
+            .copy_file_with(&shared_writable, &dst_sw, &md_sw, true, |_, _| Err(io::ErrorKind::Unsupported.into()))
+            .unwrap();
+        assert_eq!(m, Method::Copy);
+        assert_eq!(fs::symlink_metadata(&shared_writable).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_ne!(fs::symlink_metadata(&shared_writable).unwrap().ino(), fs::symlink_metadata(&dst_sw).unwrap().ino());
+
+        // 2. Already-shared read-only `0444` inode (`nlink == 2`) IS safely hardlinked (`nlink == 3`).
+        let shared_ro = mk("deps/libsharedro-0123456789abcdef.rlib", b"shared-ro", 0o444);
+        let peer_ro = root.join("peer-ro");
+        fs::hard_link(&shared_ro, &peer_ro).unwrap();
+        let dst_sro = dst_prof.join("deps/libsharedro-0123456789abcdef.rlib");
+        let md_sro = fs::symlink_metadata(&shared_ro).unwrap();
+        let m = state
+            .copy_file_with(&shared_ro, &dst_sro, &md_sro, true, |_, _| Err(io::ErrorKind::Unsupported.into()))
+            .unwrap();
+        assert_eq!(m, Method::Hardlink);
+        assert_eq!(fs::symlink_metadata(&shared_ro).unwrap().ino(), fs::symlink_metadata(&dst_sro).unwrap().ino());
+        assert_eq!(fs::symlink_metadata(&dst_sro).unwrap().nlink(), 3);
+
+        // 3. Executable or zero-byte `.rlib` falls back to Copy.
+        let exec_rlib = mk("deps/libexec-0123456789abcdef.rlib", b"exec", 0o755);
+        let zero_rlib = mk("deps/libzero-0123456789abcdef.rlib", b"", 0o644);
+        for src in [exec_rlib, zero_rlib] {
+            let rel = src.strip_prefix(&src_prof).unwrap();
+            let dst = dst_prof.join(rel);
+            let md = fs::symlink_metadata(&src).unwrap();
+            let m = state
+                .copy_file_with(&src, &dst, &md, true, |_, _| Err(io::ErrorKind::Unsupported.into()))
+                .unwrap();
+            assert_eq!(m, Method::Copy);
+        }
+
+        // 4. `LinkMode::Copy` forces byte copy even for eligible immutable artifacts.
+        let copy_only_src = mk("deps/libcopyonly-0123456789abcdef.rlib", b"copy-only", 0o644);
+        let copy_only_dst = dst_prof.join("deps/libcopyonly-0123456789abcdef.rlib");
+        let mut copy_mode = CopyState::new(LinkMode::Copy);
+        let m = copy_mode
+            .copy_file_with(&copy_only_src, &copy_only_dst, &fs::symlink_metadata(&copy_only_src).unwrap(), true, |_, _| {
+                panic!("LinkMode::Copy must not attempt reflink")
+            })
+            .unwrap();
+        assert_eq!(m, Method::Copy);
+        assert_eq!(fs::symlink_metadata(&copy_only_src).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_ne!(fs::symlink_metadata(&copy_only_src).unwrap().ino(), fs::symlink_metadata(&copy_only_dst).unwrap().ino());
+
+        // 5. When reflink succeeds, CoW clone takes priority and does NOT chmod source to 0444.
+        let cow_src = mk("deps/libcow-0123456789abcdef.rlib", b"cow-payload", 0o644);
+        let cow_dst = dst_prof.join("deps/libcow-0123456789abcdef.rlib");
+        let mut cow_state = CopyState::new(LinkMode::Auto);
+        let m = cow_state
+            .copy_file_with(&cow_src, &cow_dst, &fs::symlink_metadata(&cow_src).unwrap(), true, |s, d| {
+                fs::copy(s, d)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(m, Method::Clone);
+        assert_eq!(fs::symlink_metadata(&cow_src).unwrap().permissions().mode() & 0o777, 0o644);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_seed_profiles_seeds_empty_skips_populated_and_protects_shared_target() {
+        let root = store::test_dir("seed-auto-unit").canonicalize().unwrap();
+        let main = root.join("main");
+        let wt = root.join("two");
+        let store_root = root.join("forge-home/store");
+        fs::create_dir_all(&main).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        let sec = SecondaryWorktree { worktree_root: wt.clone(), main_worktree: main.clone() };
+
+        // Missing main/target -> Ok(None), does not create wt/target.
+        let dest_target = wt.join("target");
+        let dest_debug = dest_target.join("debug");
+        assert_eq!(
+            auto_seed_profiles(&sec, &wt, &dest_target, std::slice::from_ref(&dest_debug), &store_root, false).unwrap(),
+            None
+        );
+        assert!(!dest_target.exists());
+
+        // Populate main/target/debug with a pinned unit whose source lives in our cargo home.
+        let home = cargo_homes().into_iter().next().unwrap();
+        let pinned_src = home.join("index/dep-1.0/src/lib.rs");
+        write_unit(
+            &main.join("target"),
+            "dep",
+            "0123456789abcdef",
+            "lib-dep",
+            &[pinned_src.to_str().unwrap()],
+            "rlib-bytes",
+        );
+
+        // Self-seed protection when dest_target == main/target.
+        let main_target = main.join("target");
+        let main_release = main_target.join("release");
+        assert_eq!(
+            auto_seed_profiles(&sec, &wt, &main_target, &[main_release], &store_root, false).unwrap(),
+            None
+        );
+
+        // Empty pre-existing `wt/target/debug` triggers auto-seed.
+        fs::create_dir_all(&dest_debug).unwrap();
+        let seeded = auto_seed_profiles(&sec, &wt, &dest_target, std::slice::from_ref(&dest_debug), &store_root, false)
+            .unwrap()
+            .expect("expected auto-seed to run on empty profile dir");
+        assert!(seeded.contains("seeded 1 of 1 units"), "{seeded}");
+        assert!(dest_debug.join(front::SEEDED_MARKER).is_file());
+        assert!(dest_target.join("CACHEDIR.TAG").is_file());
+
+        // Already populated `wt/target/debug` is skipped cleanly.
+        assert_eq!(
+            auto_seed_profiles(&sec, &wt, &dest_target, std::slice::from_ref(&dest_debug), &store_root, false).unwrap(),
+            None
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 }

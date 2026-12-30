@@ -8739,6 +8739,20 @@ fn run_cargo_traced(
     let mut cached_ws_root: Option<Option<PathBuf>> = None;
     let mut cached_build_dir: Option<Result<PathBuf, BuildDirUnresolved>> = None;
     let mut profile_rustflags: Option<Vec<String>> = None;
+    cmd.env_remove("FORGE_AUTO_SEED");
+    #[cfg(unix)]
+    crate::worktree::maybe_auto_seed(parsed, &project_dir, &store_root, || {
+        let ws = cached_ws_root.get_or_insert_with(|| workspace_root(&project_dir)).clone()?;
+        let target = cached_build_dir
+            .get_or_insert_with(|| resolve_build_dir_exact(parsed, &cwd, &project_dir, Some(&ws), Some(&tc)))
+            .as_ref()
+            .ok()?
+            .clone();
+        let prof = profile_dir_name(&parsed.profile)?;
+        let targets = configured_targets_in(parsed, &cwd, Some(&tc))?;
+        let profiles = all_profile_dirs(&target, prof, &targets, tc.host())?;
+        Some((ws, target, profiles))
+    });
     trace.enter(FrontSpan::ChooseBackend);
     let backend_choice = choose_backend(parsed, kind, &tc);
     trace.enter(FrontSpan::ManifestAndProfile);
