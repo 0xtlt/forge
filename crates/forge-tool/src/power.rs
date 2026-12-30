@@ -474,6 +474,17 @@ impl Budget {
         }
         Ok(self)
     }
+
+    /// Bounds front-end threads to the active job limit when the user did not
+    /// explicitly set `FORGE_THREADS`, avoiding parallel front-end contention
+    /// under tight `-j` / `FORGE_JOBS` / `CARGO_BUILD_JOBS` or bounded
+    /// inherited jobserver limits.
+    pub fn clamp_threads_to_jobs(mut self, jobs: usize) -> Budget {
+        let cap = jobs.max(1);
+        self.threads = self.threads.min(cap);
+        self.llvm_threads = self.llvm_threads.min(cap);
+        self
+    }
 }
 
 /// Where a job count can come from, besides the mode.
@@ -536,13 +547,43 @@ pub(crate) fn jobs(v: &str, cores: usize) -> Option<usize> {
 /// counts if cargo inherits it: make closes it for a recipe that is not
 /// marked `+`, whose variables still name it, and cargo then makes its own.
 pub fn inherited_jobserver(var: impl Fn(&str) -> Option<String>) -> bool {
-    let Some(flags) = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"].iter().find_map(|v| var(v)) else { return false };
+    inherited_jobserver_flags(var).is_some()
+}
+
+fn inherited_jobserver_flags(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let flags = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"].iter().find_map(|v| var(v))?;
     // (As in make, the last one wins.)
-    let auth = flags.split_whitespace().rev().find_map(|f| f.strip_prefix("--jobserver-auth=").or_else(|| f.strip_prefix("--jobserver-fds=")));
-    auth.is_some_and(|auth| match auth.split_once(',') {
+    let auth = flags.split_whitespace().rev().find_map(|f| f.strip_prefix("--jobserver-auth=").or_else(|| f.strip_prefix("--jobserver-fds=")))?;
+    let active = match auth.split_once(',') {
         Some((read, write)) if !auth.starts_with("fifo:") => [read, write].iter().all(|fd| fd.parse().is_ok_and(is_inherited_pipe)),
         _ => true,
-    })
+    };
+    active.then_some(flags)
+}
+
+/// Explicit positive job limit carried alongside an inherited jobserver
+/// (`-jN`, `-j N`, `--jobs=N`, `--jobs N`), or `None` when unbounded or
+/// absent.
+pub fn inherited_jobserver_limit(var: impl Fn(&str) -> Option<String>) -> Option<usize> {
+    let flags = inherited_jobserver_flags(var)?;
+    let mut limit = None;
+    let mut iter = flags.split_whitespace().peekable();
+    while let Some(tok) = iter.next() {
+        let raw = if let Some(v) = tok.strip_prefix("--jobs=") {
+            Some(v)
+        } else if tok == "--jobs" || tok == "-j" {
+            iter.peek().copied().filter(|next| !next.starts_with('-'))
+        } else {
+            tok.strip_prefix("-j").filter(|v| !v.is_empty())
+        };
+        if let Some(raw) = raw
+            && let Ok(n) = raw.parse::<usize>()
+            && n > 0
+        {
+            limit = Some(n);
+        }
+    }
+    limit
 }
 
 /// Is `fd` a pipe the programs this process starts will have too? (The
@@ -991,11 +1032,33 @@ mod tests {
     #[test]
     fn jobservers_are_recognized() {
         let inherited = |name: &'static str, value: &'static str| inherited_jobserver(|v| (v == name).then(|| value.to_string()));
+        let limit = |name: &'static str, value: &'static str| inherited_jobserver_limit(|v| (v == name).then(|| value.to_string()));
         assert!(inherited("MAKEFLAGS", " -j8 --jobserver-auth=fifo:/tmp/x"));
         assert!(inherited("MAKEFLAGS", " -j8 --jobserver-auth=fifo:/tmp/x,y"));
         assert!(inherited("CARGO_MAKEFLAGS", "-j --jobserver-auth=a_semaphore"));
         assert!(!inherited("MAKEFLAGS", "-k"));
         assert!(!inherited("PATH", "--jobserver-auth=fifo:/tmp/x"));
+
+        assert_eq!(limit("MAKEFLAGS", " -j8 --jobserver-auth=fifo:/tmp/x"), Some(8));
+        assert_eq!(limit("MAKEFLAGS", " -j 2 --jobserver-auth=fifo:/tmp/x"), Some(2));
+        assert_eq!(limit("MAKEFLAGS", " --jobs=3 --jobserver-auth=fifo:/tmp/x"), Some(3));
+        assert_eq!(limit("CARGO_MAKEFLAGS", "-j --jobserver-auth=a_semaphore"), None);
+        assert_eq!(limit("MAKEFLAGS", "-j2"), None);
+    }
+
+    #[test]
+    fn budget_clamps_frontend_threads_to_active_job_limit() {
+        let max = Budget::of(Mode::Max, &M4);
+        assert_eq!(max, Budget { jobs: 14, threads: 4, llvm_threads: 4, background: false });
+        assert_eq!(max.clamp_threads_to_jobs(1), Budget { jobs: 14, threads: 1, llvm_threads: 1, background: false });
+        assert_eq!(max.clamp_threads_to_jobs(2), Budget { jobs: 14, threads: 2, llvm_threads: 2, background: false });
+        assert_eq!(max.clamp_threads_to_jobs(8), max);
+        // Zero defensive floor never drops below one thread.
+        assert_eq!(max.clamp_threads_to_jobs(0), Budget { jobs: 14, threads: 1, llvm_threads: 1, background: false });
+        // Desktop AC keeps llvm_threads at 1 when clamped to 2.
+        let auto = Budget::of(Mode::Auto, &M4);
+        assert_eq!(auto.clamp_threads_to_jobs(2), Budget { jobs: 11, threads: 2, llvm_threads: 1, background: false });
+        assert_eq!(auto.clamp_threads_to_jobs(1), Budget { jobs: 11, threads: 1, llvm_threads: 1, background: false });
     }
 
     #[cfg(unix)]

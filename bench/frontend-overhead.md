@@ -138,11 +138,16 @@ left untouched.
 
 ## Source audit
 
-The wrapper adds `-Zthreads=4`, backend selection, path remapping and macOS
-linker settings. It does not add the proposed `always-encode-mir`,
-`share-generics`, `inline-mir`, or `mir-opt-level` flags, nor add metadata
-emission or debuginfo flags. This workload's profile supplies the LTO and
-codegen-unit settings.
+In the 2026-11-25 measurements at `3959c16`, the wrapper added `-Zthreads=4`,
+backend selection, path remapping and macOS linker settings. It left
+`always-encode-mir`, `share-generics`, `inline-mir`, `mir-opt-level`, metadata
+emission and debuginfo unchanged. The workload's profile supplied the LTO
+and codegen-unit settings.
+
+As of 2026-12-30, eligible optimized libraries and binaries using Forge
+whole-program LTO receive `-Zshare-generics=yes` unless explicitly overridden.
+Some nightly x86-64 Linux builds with unwinding also receive
+`-Zmir-opt-level=1`. The measurements above predate these changes.
 
 In this nightly, `rustc_interface::passes` calls
 `rustc_metadata::fs::encode_and_write_metadata` before entering

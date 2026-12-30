@@ -354,10 +354,7 @@ fn profile_package_name(spec: &str) -> &str {
 }
 
 fn is_deferred_target(t: &str) -> bool {
-    t.contains("-apple-")
-        || (t.starts_with("x86_64-") && t.contains("-windows-"))
-        || ((t.starts_with("x86_64-") || t.starts_with("aarch64-"))
-            && (t.ends_with("-linux-gnu") || t.ends_with("-linux-musl")))
+    crate::wrapper::is_deferred_target(t)
 }
 
 fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>>>, name: &'a str) -> Profile<'a> {
@@ -3937,6 +3934,108 @@ fn probe_parallel_frontend_in(rustc: &Path, dir: Option<&Path>, timeout: Duratio
         Some(false)
     } else {
         None
+    }
+}
+
+fn parse_z_help_flag(stdout: &str, name: &str) -> bool {
+    stdout.lines().any(|line| {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("-Z") else { return false };
+        let token = rest.split_whitespace().next().unwrap_or("");
+        let key = token.split_once('=').map_or(token, |(k, _)| k);
+        crate::wrapper::same_flag_name(key, name)
+    })
+}
+
+fn dep_info_probe_cache(rustc: &Path, version: &str, nightly: bool) -> Option<PathBuf> {
+    let canon = rustc.canonicalize().ok()?;
+    let mut h = Hasher::derive_key("forge store v1 rustc dep-info-omit");
+    h.field(version);
+    h.field(if nightly { "nightly" } else { "bootstrap" });
+    tool_file_identity(&canon, &mut h)?;
+    if let Some((_, drivers)) = direct_toolchain_binary(&canon) {
+        for driver in drivers {
+            h.field(driver);
+        }
+    }
+    Some(store::forge_home().join("cache").join(format!("rustc-dep-info-omit-{}", &h.hex()[..24])))
+}
+
+fn probe_dep_info_omit_in(
+    rustc: &Path,
+    dir: Option<&Path>,
+    nightly: bool,
+    timeout: Duration,
+) -> Option<bool> {
+    let mut cmd = Command::new(rustc);
+    cmd.args(["-Z", "help"])
+        .env_remove("MAKEFLAGS")
+        .env_remove("MFLAGS")
+        .env_remove("CARGO_MAKEFLAGS")
+        .env_remove("RUSTC_LOG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !nightly {
+        cmd.env("RUSTC_BOOTSTRAP", "1");
+    }
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    let mut child = crate::child::spawn(&mut cmd).ok()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut stdout) = stdout {
+            let _ = stdout.read_to_end(&mut text);
+        }
+        text
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut stderr) = stderr {
+            let _ = stderr.read_to_end(&mut text);
+        }
+        text
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Err(_) => return None,
+        }
+    };
+    status.code()?;
+    let out_bytes = out_reader.join().unwrap_or_default();
+    let err_bytes = err_reader.join().unwrap_or_default();
+    if !status.success() {
+        let err_text = String::from_utf8_lossy(&err_bytes);
+        if err_text.contains("only accepted on the nightly compiler")
+            || err_text.contains("unknown unstable option")
+            || err_text.contains("Unrecognized option")
+        {
+            return Some(false);
+        }
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out_bytes);
+    Some(parse_z_help_flag(&text, "dep-info-omit-d-target"))
+}
+
+/// Check for `-Zdep-info-omit-d-target` once per compiler and bootstrap mode.
+/// Leave transient failures uncached so the next build can retry.
+fn supports_dep_info_omit(rustc: &Path, version: &str, dir: &Path, nightly: bool) -> bool {
+    let probe = || probe_dep_info_omit_in(rustc, Some(dir), nightly, THREADS_PROBE_TIMEOUT);
+    match dep_info_probe_cache(rustc, version, nightly) {
+        Some(cache) => remembered_answer(&cache, probe),
+        None => probe().unwrap_or(false),
     }
 }
 
@@ -9099,8 +9198,13 @@ fn run_cargo_traced(
     // carry `--jobs-frontend` or `-Zthreads` in rustflags keep their own flag
     // (`wrapper::frontend_threads_arg`), leaving host/dep store keys intact.
     let asked = std::env::var("FORGE_THREADS").is_ok_and(|v| !v.is_empty());
-    let threads = frontend_threads(budget.threads, asked, broken);
-    let llvm_threads = frontend_threads(budget.llvm_threads, asked, broken);
+    // The resulting -Zthreads flag is in K1 because the output bytes can
+    // differ. FORGE_THREADS pins it across builds with different job limits.
+    let job_cap = power::inherited_jobserver_limit(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+        .map_or(jobs.count, |limit| jobs.count.min(limit));
+    let effective_budget = if asked { budget } else { budget.clamp_threads_to_jobs(job_cap) };
+    let threads = frontend_threads(effective_budget.threads, asked, broken);
+    let llvm_threads = frontend_threads(effective_budget.llvm_threads, asked, broken);
     let (threads, llvm_threads) = match frontend_threads_scope(tc.nightly(), stable_bootstrap, crate::wrapper::rustc_bootstrap_disabled()) {
         ThreadsScope::Every => (threads, llvm_threads),
         // Asked of the rustc only when it would get more than one thread.
@@ -9116,7 +9220,7 @@ fn run_cargo_traced(
     if asked || broken {
         cmd.env_remove("__FORGE_ADAPTIVE_THREADS");
     } else {
-        let effective_cores = Host.cores().min(jobs.count);
+        let effective_cores = Host.cores().min(job_cap);
         let packages = if effective_cores <= power::LOW_CORE_LIMIT {
             resolve_ws_root().map_or(0, |root| power::lockfile_packages(&root.join("Cargo.lock")))
         } else {
@@ -9124,6 +9228,13 @@ fn run_cargo_traced(
         };
         let apple_release = tc.host() == "aarch64-apple-darwin" && parsed.profile == "release";
         cmd.env("__FORGE_ADAPTIVE_THREADS", power::adaptive_threads_env(effective_cores, packages, apple_release));
+    }
+    cmd.env_remove("__FORGE_Z_DEP_INFO_OMIT");
+    if !crate::wrapper::rustc_bootstrap_disabled()
+        && (tc.nightly() || stable_bootstrap)
+        && supports_dep_info_omit(&tc.rustc, &tc.version, &cwd, tc.nightly())
+    {
+        cmd.env("__FORGE_Z_DEP_INFO_OMIT", "1");
     }
     trace.enter(FrontSpan::SchedulerStart);
     // Every build of the machine shares its cores. A number of jobs the user
@@ -9201,6 +9312,8 @@ fn run_cargo_traced(
         )
     });
     crate::inputs::configure(&mut cmd, followed.as_deref(), input_profiles.as_deref());
+    let mut s3_uploader: Option<crate::s3::BackgroundUploader> = None;
+    cmd.env_remove(crate::s3::UPLOAD_QUEUE_ENV);
     match &current_exe {
         Ok(exe) => {
             if !parsed.quiet && let Some(other) = configured_rustc_wrapper(parsed, &tc) {
@@ -9213,6 +9326,26 @@ fn run_cargo_traced(
             cmd.env("__FORGE_STORE", &store_root);
             if let Some(path) = session {
                 cmd.env("__FORGE_SESSION", path);
+                if !parsed.no_store
+                    && !parsed.offline
+                    && !offline_mode()
+                    && !crate::s3::is_offline()
+                    && !crate::s3::sync_upload_requested()
+                    && let Ok(Some(s3_cfg)) = crate::s3::resolve_active_config(&store::forge_home())
+                    && !s3_cfg.is_read_only()
+                    && s3_cfg.has_credentials()
+                {
+                    let queue_dir = crate::wrapper::memo_dir(path).join("s3-uploads");
+                    if let Ok(uploader) = crate::s3::BackgroundUploader::start(
+                        s3_cfg,
+                        store_root.clone(),
+                        queue_dir,
+                        path.to_path_buf(),
+                    ) {
+                        cmd.env(crate::s3::UPLOAD_QUEUE_ENV, uploader.queue_dir());
+                        s3_uploader = Some(uploader);
+                    }
+                }
             } else {
                 cmd.env_remove("__FORGE_SESSION");
             }
@@ -9355,6 +9488,13 @@ fn run_cargo_traced(
     }
     if let Some(copy) = time_copy {
         copy.finish();
+    }
+    // Cargo and all retries have exited. Uploads only need the store and
+    // session files, so release the scheduler before waiting on the network.
+    drop(scheduled);
+    if let Some(uploader) = s3_uploader {
+        uploader.finish();
+        log = read_log();
     }
     if status.as_ref().is_ok_and(std::process::ExitStatus::success) {
         for marker in seeded_markers {
@@ -9609,7 +9749,6 @@ fn run_cargo_traced(
         let _ = fs::remove_dir_all(crate::wrapper::memo_dir(path));
     }
     link_tools.remove();
-    drop(scheduled);
     // The store keeps what was compiled; dropping the directory removes it.
     drop(temp_target);
     trace.finish();
@@ -16134,5 +16273,64 @@ mod tests {
             );
             assert_eq!(base, with_alloc, "{scope:?} must ignore raw FORGE_ALLOCATOR");
         }
+    }
+
+    #[test]
+    fn unstable_flag_help_parsing() {
+        let sample = "\
+    -Z                        dep-info-omit-d-target=val -- omit targets for dep-info files\n\
+    -Z                                share-generics=val -- share generic instantiations\n";
+        assert!(parse_z_help_flag(sample, "dep-info-omit-d-target"));
+        assert!(parse_z_help_flag("    -Z dep_info_omit_d_target=val -- alt\n", "dep-info-omit-d-target"));
+        assert!(parse_z_help_flag(sample, "share-generics"));
+        assert!(!parse_z_help_flag(sample, "embed-metadata"));
+        // Echoing `-Z help` (fake rustc scripts) never triggers a false positive.
+        assert!(!parse_z_help_flag("-Z help\n", "dep-info-omit-d-target"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dep_info_probe_distinguishes_unsupported_flags_from_transient_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = store::test_dir("zflags-probe");
+        let make_rustc = |name: &str, body: &str| {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        // Stable/non-nightly compiler: requires RUSTC_BOOTSTRAP=1, strips jobserver/log env.
+        let stable = make_rustc(
+            "stable",
+            r#"[ "$1" = -Z ] && [ "$2" = help ] || exit 2
+[ "$RUSTC_BOOTSTRAP" = 1 ] || { echo 'error: the option `Z` is only accepted on the nightly compiler' >&2; exit 1; }
+[ -z "${MAKEFLAGS:-}${MFLAGS:-}${CARGO_MAKEFLAGS:-}${RUSTC_LOG:-}" ] || exit 3
+printf '    -Z dep-info-omit-d-target=val -- omit\n'"#,
+        );
+        let missing = make_rustc("missing", r"printf '    -Z share-generics=val -- share\n'");
+        // Compiler that rejects `-Z` even with bootstrap.
+        let refuses = make_rustc(
+            "refuses",
+            "echo 'error: the option `Z` is only accepted on the nightly compiler' >&2; exit 1",
+        );
+        // Transient failure / signal kill / timeout: must return None so cache is not poisoned.
+        let transient = make_rustc("transient", "echo 'error: unknown error loading rustc_driver' >&2; exit 1");
+        let unknown = make_rustc("unknown", "echo 'error: unknown unstable option: `help`' >&2; exit 1");
+        let unrecognized = make_rustc("unrecognized", "echo 'error: Unrecognized option: Z' >&2; exit 1");
+        let killed = make_rustc("killed", "kill -9 $$");
+        let hangs = make_rustc("hangs", "exec sleep 30");
+
+        let timeout = Duration::from_secs(10);
+        assert_eq!(probe_dep_info_omit_in(&stable, None, false, timeout), Some(true));
+        // Without bootstrap the stable script rejects `-Z` cleanly.
+        assert_eq!(probe_dep_info_omit_in(&stable, None, true, timeout), Some(false));
+        for compiler in [missing, refuses, unknown, unrecognized] {
+            assert_eq!(probe_dep_info_omit_in(&compiler, None, false, timeout), Some(false));
+        }
+        assert_eq!(probe_dep_info_omit_in(&transient, None, false, timeout), None);
+        assert_eq!(probe_dep_info_omit_in(&killed, None, false, timeout), None);
+        assert_eq!(probe_dep_info_omit_in(&hangs, None, false, Duration::from_millis(200)), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
