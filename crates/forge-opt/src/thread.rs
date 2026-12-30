@@ -20,6 +20,7 @@
 //! preserved. One block is threaded per round (analyses are recomputed);
 //! rounds are bounded.
 
+use forge_ir::analysis::Cfg;
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -3492,6 +3493,12 @@ const MAX_DUP_REGION_INSTS: usize = 16;
 /// `is_ascii` check). Eliminates the second branch and live range of `c` on
 /// all paths and exposes constant incoming params (e.g. `utf8_len = 1`).
 pub fn dup_correlated_join(f: &mut Function) -> bool {
+    dup_correlated_join_of(f, retest_may_dup)
+}
+
+/// [`dup_correlated_join`], looking only at the second branches (block and
+/// condition) that `wanted` keeps (tests compare with keeping all of them).
+fn dup_correlated_join_of(f: &mut Function, wanted: impl Fn(&Function, &Cfg, Block, Value) -> bool + Copy) -> bool {
     if f.layout.len() < 4 {
         return false;
     }
@@ -3512,7 +3519,7 @@ pub fn dup_correlated_join(f: &mut Function) -> bool {
     }
     let mut changed = false;
     for _ in 0..MAX_DUP_ROUNDS {
-        if !dup_correlated_join_one(f) {
+        if !dup_correlated_join_one(f, wanted) {
             break;
         }
         changed = true;
@@ -3564,7 +3571,53 @@ fn clone_inst_with_fresh_lists(f: &mut Function, old_i: Inst, remap_blk: impl Fn
     }
 }
 
-fn dup_correlated_join_one(f: &mut Function) -> bool {
+/// The checks of [`dup_correlated_join_one`] on the region around the block
+/// `retest`, which branches on `rcond`, that come out the same for every
+/// dominating branch. Most branches fail one, and are then not worth a walk up
+/// the dominator tree. `false` where that walk would find nothing:
+///
+/// - `retest` is in every region, and so is its only predecessor if it has just
+///   one. These blocks are copied, so they must not define `rcond`, nor hold
+///   more than [`MAX_DUP_REGION_INSTS`] instructions, a landing pad, a call or
+///   a memory operation (only the detour of a region with two predecessors of
+///   `retest` may hold a call).
+/// - An only predecessor is the join, and `retest` then takes no parameters.
+///   The join needs an edge from each side of the dominating branch, so it has
+///   two predecessors: all edges from one block are on one side
+///   (`wave34_correlated_join_filter.lean`: `sides_need_two_preds`).
+///
+/// `filter_exact` there proves that skipping such branches keeps the first
+/// region found, given that each of them has none. That these checks are the
+/// ones of the walk is tested, not proved.
+fn retest_may_dup(f: &Function, cfg: &Cfg, retest: Block, rcond: Value) -> bool {
+    let join = match *cfg.preds(retest) {
+        [j] if !f.block_params(retest).is_empty() || cfg.preds(j).len() < 2 => return false,
+        [j] => Some(j),
+        _ => None,
+    };
+    let def = f.value_def(rcond);
+    let mut cost = 0usize;
+    [Some(retest), join].into_iter().flatten().all(|b| {
+        !matches!(def, ValueDef::Param(pb, _) if pb == b)
+            // Backwards: most conditions are computed right before their branch.
+            && f.block_insts(b).iter().rev().all(|&i| {
+                let d = f.inst(i);
+                cost += usize::from(!matches!(d, InstData::Iconst { .. }));
+                cost <= MAX_DUP_REGION_INSTS
+                    && !matches!(def, ValueDef::Result(di, _) if di == i)
+                    && !matches!(
+                        d,
+                        InstData::LandingPad
+                            | InstData::Call { .. }
+                            | InstData::CallIndirect { .. }
+                            | InstData::Invoke { .. }
+                            | InstData::MemOp { .. }
+                    )
+            })
+    })
+}
+
+fn dup_correlated_join_one(f: &mut Function, wanted: impl Fn(&Function, &Cfg, Block, Value) -> bool) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
@@ -3597,6 +3650,9 @@ fn dup_correlated_join_one(f: &mut Function) -> bool {
             continue;
         }
         let rcond = f.resolve(rcond);
+        if !wanted(f, cfg, retest, rcond) {
+            continue;
+        }
         let rtest = if let Some(i) = f.value_inst(rcond)
             && let InstData::Icmp { cc, args: [a, c] } = *f.inst(i)
         {
@@ -4963,6 +5019,132 @@ block3:
         let id2 = m2.decls.func_by_name("f").unwrap();
         assert!(!dup_correlated_join(m2.bodies[id2.index()].as_mut().unwrap()));
         verify_module(&m2).unwrap();
+    }
+
+    /// Leaving out the branches [`retest_may_dup`] rejects changes nothing, on
+    /// random regions of every shape the walk knows and near misses of each.
+    /// Filters that reject more than they may do change some.
+    #[test]
+    fn dup_correlated_join_filter_changes_nothing_on_random_regions() {
+        use std::fmt::Write;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let holds_call = |f: &Function, b: Block| f.block_insts(b).iter().any(|&i| matches!(f.inst(i), InstData::Call { .. }));
+        type Filter<'a> = &'a dyn Fn(&Function, &Cfg, Block, Value) -> bool;
+        let too_strict: [Filter; 4] = [
+            &|f, cfg, b, c| retest_may_dup(f, cfg, b, c) && cfg.preds(b).len() > 1,
+            &|f, cfg, b, c| retest_may_dup(f, cfg, b, c) && f.block_params(b).is_empty(),
+            &|f, cfg, b, c| retest_may_dup(f, cfg, b, c) && f.block_insts(b).len() < MAX_DUP_REGION_INSTS,
+            &|f, cfg, b, c| retest_may_dup(f, cfg, b, c) && !cfg.preds(b).iter().any(|&p| holds_call(f, p)),
+        ];
+        let mut noticed = [0; 4];
+        let (mut changed, mut rejected, mut kept) = (0, 0, 0);
+        for _ in 0..6000 {
+            let shape = next(4);
+            let (join_param, last_param) = (next(2) == 0, shape == 1 && next(4) == 0);
+            let near_miss = next(3) == 0;
+            // The second branch's block and the join; one block in shape 0.
+            let mut body = [String::new(), String::new()];
+            let mut fresh = 40;
+            for (k, text) in body.iter_mut().enumerate() {
+                let pads = if next(4) == 0 { 5 + next(14) } else { next(4) };
+                for _ in 0..pads {
+                    let op = if next(5) == 0 { "iconst.i32 3" } else { "iadd x, k9" };
+                    writeln!(text, "  v{fresh} = {op}").unwrap();
+                    fresh += 1;
+                }
+                if near_miss && next(4) == 0 {
+                    text.push_str(if next(2) == 0 { "  call @g(p)\n" } else { "  memcpy p, q, k64\n" });
+                }
+                writeln!(text, "  d{k} = icmp ult x, k9").unwrap();
+            }
+            let cond = match next(if near_miss { 9 } else { 5 }) {
+                0..=2 => "c0",
+                3 => "c1",
+                4 => "c2",
+                5 => "d0",
+                6 => "d1",
+                7 if last_param => "r",
+                _ if join_param => "j",
+                _ => "d0",
+            };
+            let first = ["c0", "c0", "c1", "c2"][next(4)];
+            let to_join = |v: &str| if join_param { format!("block4({v})") } else { "block4".to_string() };
+            let mut arms = [format!("  jump {}", to_join("c0")), format!("  jump {}", to_join("c2"))];
+            let mut heads = ["block2", "block3"].map(String::from);
+            match next(8) {
+                0 => arms[next(2)] = "  return k64".into(),
+                1 => heads[next(2)] = to_join("c1"),
+                2 => arms[next(2)] = format!("  brif c3, {}, block9", to_join("c1")),
+                3 => arms[next(2)] = format!("  brif c3, {0}, {0}", to_join("c1")),
+                _ => {}
+            }
+            // An edge into the join that neither arm decides.
+            let around = if next(8) == 0 { to_join("c2") } else { "block9".into() };
+            let taken = if !join_param && next(12) == 0 { "block4" } else { "block7" };
+            let branch = format!("{}  brif {cond}, {taken}, block8\n", body[0]);
+            let last = if last_param { "block6(c3)" } else { "block6" };
+            let detour = if next(2) == 0 { "  call @g(p)\n" } else { "" };
+            let tail = match shape {
+                0 => String::new(),
+                1 => format!("{}  jump {last}\n", body[1]),
+                2 => format!("{}  brif c3, block5, block6\nblock5: cold\n{detour}  jump block6\n", body[1]),
+                _ => format!("{}  brif c3, block9, block6\n", body[1]),
+            };
+            let last_def = if last_param { "block6(r: i8)" } else { "block6" };
+            let region = if shape == 0 {
+                branch.replace("d1", "d0")
+            } else {
+                format!("{tail}{last_def}:\n{branch}")
+            };
+            let out = match next(3) {
+                0 if join_param => "  s = uext.i64 j\n  return s",
+                1 => "  s = uext.i64 d0\n  return s",
+                _ => "  return p",
+            };
+            let src = format!(
+                "decl @g(i64) import\nfunc @f(i8, i8, i32, i64, i64) -> i64 export {{\nblock0(c0: i8, c3: i8, x: i32, p: i64, q: i64):\n  \
+                 k9 = iconst.i32 9\n  k5 = iconst.i32 5\n  k64 = iconst.i64 64\n  c1 = icmp ult x, k9\n  c2 = icmp ult x, k5\n  \
+                 brif c3, block1, {around}\nblock1:\n  brif {first}, {}, {}\nblock2:\n{}\nblock3:\n{}\nblock4{}:\n{region}\
+                 block7:\n{out}\nblock8:\n  return q\nblock9:\n  return k64\n}}\n",
+                heads[0],
+                heads[1],
+                arms[0],
+                arms[1],
+                if join_param { "(j: i8)" } else { "" },
+            );
+            let base = parse_module(&src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+            verify_module(&base).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            let id = base.decls.func_by_name("f").unwrap().index();
+            let go = |wanted: Filter| {
+                let mut m = base.clone();
+                let c = dup_correlated_join_of(m.bodies[id].as_mut().unwrap(), wanted);
+                verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+                (c, format!("{:?}", m.bodies[id]))
+            };
+            let old = go(&|_, _, _, _| true);
+            let count = std::cell::Cell::new((0, 0));
+            let new = go(&|f, cfg, b, c| {
+                let (r, k) = count.get();
+                let keep = retest_may_dup(f, cfg, b, c);
+                count.set(if keep { (r, k + 1) } else { (r + 1, k) });
+                keep
+            });
+            assert!(old == new, "{src}");
+            changed += usize::from(old.0);
+            rejected += count.get().0;
+            kept += count.get().1;
+            for (n, wrong) in noticed.iter_mut().zip(too_strict) {
+                *n += usize::from(go(wrong) != old);
+            }
+        }
+        assert!(changed > 600 && rejected > 600 && kept > 600, "{changed} changed, {rejected} branches rejected, {kept} kept");
+        assert!(noticed.iter().all(|&n| n > 20), "{noticed:?}");
     }
 
     #[test]
