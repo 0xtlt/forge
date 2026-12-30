@@ -44,6 +44,7 @@ use forge::ir::unwind::ELF_SLOT;
 use forge::{CompileOptions, FramePointers, InlinePolicy, OptLevel};
 use forge_llvm_ir::lower::{FramePointerPolicy, LowerOptions, Lowered};
 use forge_llvm_ir::lower::target::{Os, Target};
+use forge_llvm_ir::{ReasonKind, TextError};
 use object::{Object as _, ObjectSymbol as _};
 
 use super::{Compile, CompilerInfo, DirectKeys, Key};
@@ -1434,7 +1435,8 @@ impl Job {
     fn compile(&self, m: &Miss<'_>, ir: Option<Emitted>) -> Result<(Compiled, Vec<u8>, Duration), Failure> {
         let (ir, stderr, clang) = match ir {
             Some(ir) => ir,
-            None => self.emit_ir(m)?,
+            // Replace the preprocessor's `-E -fpch-preprocess` with IR emission.
+            None => self.emit_ir(m.remap_flags, &m.c.preprocess[2..], m.output)?,
         }
         .text()?;
         let local = m.prefixes.iter().map(|p| p.0.clone().into_bytes());
@@ -1447,16 +1449,37 @@ impl Job {
         Ok((compiled, stderr, clang))
     }
 
+    /// The cache cannot prove which files the assembler reads. Ask the same
+    /// lowerer for its diagnostic, without generating or caching an object.
+    pub(super) fn diagnose_asm(&self, c: &Compile, remap_flags: &[String], ir: Option<Emitted>) {
+        let ir = ir.or_else(|| {
+            // A freshly edited source had no speculative frontend. Leave
+            // the requested dependency file to the original compiler.
+            let args: Vec<_> = c.options.iter().chain([&c.source]).collect();
+            self.emit_ir(remap_flags, &args, &c.output).ok()
+        });
+        let Some((ir, ..)) = ir.and_then(|out| out.text().ok()) else { return };
+        let selector = self.usual_selector;
+        match guarded(timeout(), move || {
+            let Err(TextError::Lower(e)) = lower(&ir, selector) else { return Ok(None) };
+            Ok(e.reason().is_some_and(|r| r.kind == ReasonKind::InlineAsm).then(|| e.to_string()))
+        }) {
+            Ok(Some(reason)) => self.fall_back(&reason),
+            Err(f) if f.expired => {
+                self.abandoned();
+                restart();
+            }
+            _ => {}
+        }
+    }
+
     /// The LLVM IR of the source before any optimization, and what Clang
-    /// says about the source. The dependency file is written as by the
-    /// original command.
-    fn emit_ir(&self, m: &Miss<'_>) -> Result<Emitted, Failure> {
+    /// says about the source. The caller chooses the dependency flags.
+    fn emit_ir(&self, remap_flags: &[String], args: &[impl AsRef<str>], output: &Path) -> Result<Emitted, Failure> {
         let clock = Instant::now();
         // For Zig, `-` is the name of a file.
-        let file = is_zig(&self.clang).then(|| store::temp_sibling(m.output));
-        // `preprocess` is the command with `-E -fpch-preprocess` for the
-        // `-c -o <object>`.
-        let mut cmd = self.ir_command(m.remap_flags, &m.c.preprocess[2..], file.as_deref().unwrap_or(Path::new("-")));
+        let file = is_zig(&self.clang).then(|| store::temp_sibling(output));
+        let mut cmd = self.ir_command(remap_flags, args, file.as_deref().unwrap_or(Path::new("-")));
         let out = crate::child::output(&mut cmd);
         let written = file.map(|file| {
             let text = fs::read(&file).unwrap_or_default();
@@ -1776,16 +1799,16 @@ fn run_guarded<T: Send + 'static>(
 }
 
 fn compile_ir(mut work: Work) -> Result<Compiled, String> {
-    let lowered = lower(&std::mem::take(&mut work.ir), work.usual_selector)?;
+    let lowered = lower(&std::mem::take(&mut work.ir), work.usual_selector).map_err(|e| match e {
+        TextError::Parse(e) => format!("LLVM IR: {e}"),
+        TextError::Lower(e) => e.to_string(),
+    })?;
     compile_lowered(lowered, &work)
 }
 
-fn lower(ir: &str, usual_selector: bool) -> Result<Lowered, String> {
+fn lower(ir: &str, usual_selector: bool) -> Result<Lowered, TextError> {
     let options = LowerOptions { optimized_clang: usual_selector, ..LowerOptions::default() };
-    forge_llvm_ir::lower_text(ir, &options).map_err(|e| match e {
-        forge_llvm_ir::TextError::Parse(e) => format!("LLVM IR: {e}"),
-        forge_llvm_ir::TextError::Lower(e) => e.to_string(),
-    })
+    forge_llvm_ir::lower_text(ir, &options)
 }
 
 /// Give the Mach-O linker permission to hide a coalesced inline function
@@ -2071,11 +2094,15 @@ fn command() -> &'static str {
 /// Notes that the C compiler gets a source Forge was to compile.
 fn fallback(source: &str, reason: &str, started: SystemTime) {
     let reason = one_line(reason);
-    if std::env::var_os("FORGE_VERBOSE").is_some_and(|v| !v.is_empty() && v != "0") || explaining() {
+    if reporting_fallbacks() {
         eprintln!("{}: {source}: fallback ({reason})", command());
     }
     let kind = if CXX.load(Ordering::Relaxed) { "cxx-fallback" } else { "cc-fallback" };
     super::log_line(kind, source, &reason, started);
+}
+
+pub(super) fn reporting_fallbacks() -> bool {
+    explaining() || std::env::var_os("FORGE_VERBOSE").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 fn explaining() -> bool {
