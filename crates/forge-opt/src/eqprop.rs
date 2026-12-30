@@ -34,7 +34,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let hot_o3 = cx.level == crate::OptLevel::O3 && not_size_or_cold;
     let c = if hot_o3 { uge_bound_run(f) } else { false };
     let d = if not_size_or_cold { nowrap_add_bound_run(f) } else { false };
-    let e = if hot_o3 { ule_rel_run(f) } else { false };
+    let e = if hot_o3 && may_have_loops(f) { ule_rel_run(f) } else { false };
     ult_run(f) | product_run(f) | a | b | c | d | e
 }
 
@@ -137,18 +137,27 @@ fn nowrap_add_bound_run(f: &mut Function) -> bool {
 }
 
 fn nowrap_add_bound_once(f: &mut Function) -> bool {
-    // Fast pre-scan: require at least one unsigned ordered compare in a Brif.
+    let Some(entry) = f.entry_block() else { return false };
+    // Zero-alloc pre-scan: require a potential loop and a non-entry block with
+    // block params whose Brif tests an unsigned ordered compare against an `iadd`.
+    if !may_have_loops(f) {
+        return false;
+    }
     let mut any_cand = false;
     for &b in &f.layout {
+        if b == entry || f.block_params(b).is_empty() {
+            continue;
+        }
         let Some(t) = f.terminator(b) else { continue };
         let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { continue };
         if then_dest.block == else_dest.block {
             continue;
         }
-        if matches!(
-            f.value_inst_data(f.resolve(cond)),
-            Some(InstData::Icmp { cc: IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge, .. })
-        ) {
+        if let Some(&InstData::Icmp { cc: IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge, args: [x, y] }) =
+            f.value_inst_data(f.resolve(cond))
+            && (matches!(f.value_inst_data(f.resolve(x)), Some(InstData::Binary { op: BinaryOp::Iadd, .. }))
+                || matches!(f.value_inst_data(f.resolve(y)), Some(InstData::Binary { op: BinaryOp::Iadd, .. })))
+        {
             any_cand = true;
             break;
         }
@@ -157,7 +166,6 @@ fn nowrap_add_bound_once(f: &mut Function) -> bool {
         return false;
     }
 
-    let Some(entry) = f.entry_block() else { return false };
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
     let iblock = crate::util::inst_blocks(f);
@@ -1164,22 +1172,35 @@ fn extract_uge_edge_fact(f: &Function, pred: Block, target: Block) -> Option<(Va
 fn uge_bound_run(f: &mut Function) -> bool {
     const MAX_BOUNDS_PER_BLOCK: usize = 16;
 
-    // Fast path: skip functions with no unsigned branch compare against a constant.
+    // Fast path: skip functions with no unsigned branch compare against a constant,
+    // or with fewer than 2 constant-RHS unsigned/equality compares (1 guard + 1 to fold).
     let mut any_guard = false;
+    let mut cmp_const = 0u32;
     for &b in &f.layout {
-        let Some(term) = f.terminator(b) else { continue };
-        let InstData::Brif { then_dest, else_dest, .. } = *f.inst(term) else { continue };
-        if then_dest.block == else_dest.block {
-            continue;
+        for &i in f.block_insts(b) {
+            if let InstData::Icmp {
+                cc: IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge | IntCC::Eq | IntCC::Ne,
+                args: [a, rhs],
+            } = *f.inst(i)
+                && (iconst_of(f, a).is_some() || iconst_of(f, rhs).is_some())
+            {
+                cmp_const += 1;
+            }
         }
-        if extract_uge_edge_fact(f, b, then_dest.block).is_some()
-            || extract_uge_edge_fact(f, b, else_dest.block).is_some()
+        if !any_guard
+            && let Some(term) = f.terminator(b)
+            && let InstData::Brif { then_dest, else_dest, .. } = *f.inst(term)
+            && then_dest.block != else_dest.block
+            && (extract_uge_edge_fact(f, b, then_dest.block).is_some()
+                || extract_uge_edge_fact(f, b, else_dest.block).is_some())
         {
             any_guard = true;
+        }
+        if any_guard && cmp_const >= 2 {
             break;
         }
     }
-    if !any_guard {
+    if !any_guard || cmp_const < 2 {
         return false;
     }
 

@@ -430,12 +430,13 @@ impl TargetIsa for X64Isa {
         let protected = forge_codegen::stack_protect::protect(func, decls, fail);
         let canary_slot = protected.as_ref().map(|(_, slot)| slot.0);
         let func = protected.as_ref().map_or(func, |(f, _)| f);
-        let rebased = (!ctx.fast).then(|| rebase::rebase(func)).flatten();
+        let rebased = (!ctx.fast && !ctx.pgo_gen).then(|| rebase::rebase(func)).flatten();
         let func = rebased.as_ref().unwrap_or(func);
-        let readdressed = (!ctx.fast).then(|| store_addr::readdress(func)).flatten();
+        let readdressed = (!ctx.fast && !ctx.pgo_gen).then(|| store_addr::readdress(func)).flatten();
         let func = readdressed.as_ref().unwrap_or(func);
         let mut s = ctx.take_isa_scratch::<Scratch>();
         s.emit.regalloc.set_options(self.ra_options);
+        s.emit.pgo_gen = ctx.pgo_gen;
         let r = (|| {
             s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;
             s.lower.msvc = self.triple.is_msvc();
@@ -514,6 +515,7 @@ impl TargetIsa for X64Isa {
             let rbp_ok = self.elf()
                 && !self.darwin
                 && !win64
+                && !ctx.pgo_gen
                 && !s.lower.opt_size
                 && self.frame_pointers == FramePointers::MayOmit
                 && (self.rbp_gpr || !s.lower.loop_parent.is_empty())
@@ -642,6 +644,7 @@ impl X64Isa {
     ) -> Result<(CompiledFunction, emit::EhOut), CodegenError> {
         let mut s = ctx.take_isa_scratch::<Scratch>();
         s.emit.regalloc.set_options(self.ra_options);
+        s.emit.pgo_gen = ctx.pgo_gen;
         let funclet = matches!(eh, emit::EhFrame::Funclet { .. });
         let r = (|| {
             s.lower.win64 = true;

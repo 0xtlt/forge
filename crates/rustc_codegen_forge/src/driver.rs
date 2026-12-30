@@ -1739,6 +1739,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             let n = c.iter().filter(|c| !**c).count();
             let settled = if has_c { crate::lto::c_ir::settle_definitions(&mut parts, &c) } else { Default::default() };
             let mut m = crate::backend::ir::try_merge_modules(parts)?;
+            crate::memory::release_free_pages();
             let optimized = module.opts.opt_level != crate::backend::OptLevel::O0;
             let merge_consts = |m: &mut crate::backend::ir::Module| {
                 if !crate::env_flag("FORGE_NO_CONST_MERGE") {
@@ -2301,6 +2302,7 @@ fn link_cgus(
     let asm: Vec<(String, String)> = parts.iter_mut().flat_map(|p| std::mem::take(&mut p.2)).collect();
     let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
     let mut module = crate::backend::ir::try_merge_modules(parts).unwrap_or_else(|err| dcx.fatal(err));
+    crate::memory::release_free_pages();
     // Each CGU brought its own copy of the constants it mentions.
     let mut opts = opts.expect("no modules");
     if !crate::env_flag("FORGE_NO_CONST_MERGE") {

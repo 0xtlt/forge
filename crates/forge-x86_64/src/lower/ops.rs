@@ -18,6 +18,10 @@ enum CopyBase {
     Reg(Value),
 }
 
+/// The largest struct copied in words after the call that returned it (see
+/// `last_written_by_call`): each 16 bytes take one more load and store.
+const MAX_WORD_COPY: i32 = 64;
+
 impl<'a> Lower<'a> {
     pub(super) fn lower_inst(&mut self, inst: Inst) -> R<()> {
         let f = self.f;
@@ -788,6 +792,78 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Whether the last write to bytes `lo..hi` of stack slot `slot` before
+    /// instruction `pos` of the current block was made by a call that just
+    /// returned: the caller of a `String::clone` moving the result into place.
+    ///
+    /// Callees write a struct word by word, and those stores are still in the
+    /// store buffer here. A load wider than one of them cannot be forwarded
+    /// and waits for them to retire (about 20 cycles); loads of 8 bytes are
+    /// forwarded. Only the last call counts: the stores before it have mostly
+    /// retired. Where code size matters the slot must be the call's return
+    /// storage, since a call that takes its address otherwise may only read it.
+    ///
+    /// Only for speed: `false` is always correct.
+    fn last_written_by_call(&self, slot: u32, lo: i64, hi: i64, pos: usize) -> bool {
+        let f = self.f;
+        let cold = |b: u32| f.blocks.get(b as usize).is_some_and(|b| b.cold);
+        if self.c.fast || f.pgo_entry_count == Some(0) || cold(self.cur_block) {
+            return false;
+        }
+        let sret_only = self.c.opt_size || self.c.min_size;
+        let same_bytes = |addr: Value, off: i32, len: i64| {
+            let (base, off) = self.copy_addr(f.resolve(addr), off);
+            base == CopyBase::Slot(slot) && i64::from(off) < hi && lo < i64::from(off).saturating_add(len)
+        };
+        let mut budget = 64;
+        let (mut b, mut end) = (Block(self.cur_block), pos);
+        loop {
+            for &i in f.block_insts(b)[..end].iter().rev() {
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                let (args, sig) = match *f.inst(i) {
+                    InstData::Call { callee, args } => {
+                        if forge_codegen::legalize::func_id_libcall(callee).is_some() {
+                            return false;
+                        }
+                        (args, &self.decls.func(callee).sig)
+                    }
+                    InstData::CallIndirect { sig, args, .. } => (args, &f.sigs[sig.index()]),
+                    InstData::Store { value, addr, offset, .. }
+                        if same_bytes(addr, offset, i64::from(f.value_type(value).bytes())) =>
+                    {
+                        return false;
+                    }
+                    InstData::AtomicStore { addr, .. } | InstData::AtomicRmw { addr, .. } | InstData::AtomicCas { addr, .. }
+                        if same_bytes(addr, 0, 16) =>
+                    {
+                        return false;
+                    }
+                    InstData::MemOp { args: [dst, ..], .. } if same_bytes(dst, 0, i64::MAX) => return false,
+                    InstData::Fence { .. } => return false,
+                    _ => continue,
+                };
+                return f.list(args).iter().enumerate().any(|(k, &a)| {
+                    let purpose = sig.params.get(k).map_or(ArgPurpose::Normal, |p| p.purpose);
+                    let written = match purpose {
+                        ArgPurpose::StructReturn => true,
+                        ArgPurpose::Normal => !sret_only,
+                        // The callee's own copy.
+                        _ => false,
+                    };
+                    written && same_bytes(a, 0, i64::MAX)
+                });
+            }
+            if Some(b) == f.entry_block() || self.c.in_edges[b.index()] != 1 {
+                return false;
+            }
+            b = self.c.last_pred[b.index()];
+            end = f.block_insts(b).len();
+        }
+    }
+
     /// 8-byte loads from `[s + o]`, `[s + o + 8]` stored only to `[d + p]`,
     /// `[d + p + 8]`: one 16-byte `movups` load and store (8 bytes of code
     /// instead of 16), as a copy of 16 bytes or more is.
@@ -919,13 +995,19 @@ impl<'a> Lower<'a> {
         };
         // Refuse to widen loads into a `width`-byte (16 or 32) vector load when
         // a preceding narrower (`< width`) store to the same base overlaps
-        // `[src + lo_off .. +width)`, preventing STLF stalls.
+        // `[src + lo_off .. +width)`, preventing STLF stalls. The same holds
+        // for a stack slot a call has just written (`last_written_by_call`).
         let has_narrow_store_hazard = |me: &Self, lo_off: i32, width: i64, ld1: Inst, ld2: Inst| -> bool {
             let Some(p1) = insts[..=k].iter().rposition(|&i| i == ld1) else { return true };
             let Some(p2) = insts[..=k].iter().rposition(|&i| i == ld2) else { return true };
             let min_ld_pos = p1.min(p2);
             let l0 = i64::from(lo_off);
             let l1 = l0 + width;
+            if let CopyBase::Slot(slot) = src
+                && me.last_written_by_call(slot, l0, l1, min_ld_pos)
+            {
+                return true;
+            }
             for &prev_inst in insts[..min_ld_pos].iter().rev().take(256) {
                 match *f.inst(prev_inst) {
                     InstData::Call { .. }
@@ -6039,7 +6121,22 @@ impl<'a> Lower<'a> {
             let n = n as i32;
             let widest = if kind == MemOpKind::Move { 16 } else { chunk as i32 };
             let mut chunks: SmallVec<[(i32, i32); 10]> = SmallVec::new();
-            if n >= 16 {
+            // A small struct a call has just returned in a stack slot: copy it
+            // in the words the callee stored, each of which is forwarded.
+            // (`wave37_baseline_kernels_and_copy_split.lean` `copy16_eq_two_copy8`.)
+            let words = kind == MemOpKind::Copy
+                && (9..=if self.c.opt_size || self.c.min_size { MAX_WORD_COPY / 2 } else { MAX_WORD_COPY }).contains(&n)
+                && matches!(self.copy_addr(self.f.resolve(src), 0), (CopyBase::Slot(slot), off)
+                    if self.last_written_by_call(slot, i64::from(off), i64::from(off) + i64::from(n), self.cur_pos));
+            if words {
+                let mut off = 0i32;
+                for w in [8, 4, 2, 1] {
+                    while n - off >= w {
+                        chunks.push((off, w));
+                        off += w;
+                    }
+                }
+            } else if n >= 16 {
                 let mut off = 0i32;
                 for w in [64, 32, 16] {
                     while w <= widest && n - off >= w {
@@ -10589,6 +10686,101 @@ block0(dst: ptr, src: ptr):
             "-Oz non-YMM 32B memcpy must not emit MemCopy256: {:?}",
             c_oz.insts
         );
+    }
+
+    /// (16-byte or wider loads, 8-byte loads) from stack slot 0.
+    fn slot_loads(ir: &str, avx: bool, tweak: impl Fn(&mut forge_ir::Function)) -> (usize, usize) {
+        let mut m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+        let id = m.defined_funcs().next().unwrap().0;
+        tweak(m.bodies[id.index()].as_mut().unwrap());
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+        let f = m.bodies[id.index()].as_ref().unwrap();
+        let mut c = super::super::LowerCtx::default();
+        c.set_features(crate::X86Features { avx, avx2: avx, ..Default::default() }, false, false);
+        Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        let mut n = (0, 0);
+        for i in &c.insts {
+            match i {
+                MInst::Load { op: LoadOp::V128 | LoadOp::V256, mem: AMode::Slot { slot: 0, .. }, .. }
+                | MInst::MemCopy256 { src: AMode::Slot { slot: 0, .. }, .. } => n.0 += 1,
+                MInst::Load { op: LoadOp::Q64, mem: AMode::Slot { slot: 0, .. }, .. } => n.1 += 1,
+                _ => {}
+            }
+        }
+        n
+    }
+
+    /// `body` with the slot `s` and the destination `d` in scope; `@make`
+    /// returns through its first argument, `@look` only takes an address.
+    fn after_call(body: &str) -> String {
+        format!(
+            "decl @make(ptr sret) import\ndecl @look(ptr) import\ndecl @other() import\n\
+             func @t(ptr) export {{\n  ss0 = slot 64 align 8\nblock0(d: ptr):\n  s = stack_addr ss0\n{body}\n  return\n}}\n"
+        )
+    }
+
+    const MEMCPY32: &str = "  n = iconst.i64 32\n  memcpy d, s, n";
+    const WORDS32: &str = "  a = load.i64 s\n  b = load.i64 s+8\n  e = load.i64 s+16\n  g = load.i64 s+24\n\
+                             store a, d\n  store b, d+8\n  store e, d+16\n  store g, d+24";
+    const ALTERNATING16: &str = "  a = load.i64 s\n  store a, d\n  b = load.i64 s+8\n  store b, d+8";
+
+    #[test]
+    fn copies_of_a_slot_a_call_just_wrote_stay_in_words() {
+        for avx in [false, true] {
+            for (copy, words) in [(MEMCPY32, 4), (WORDS32, 4), (ALTERNATING16, 2)] {
+                for size in [forge_ir::OptSize::None, forge_ir::OptSize::Size, forge_ir::OptSize::MinSize] {
+                    let n = |body: &str| slot_loads(&after_call(body), avx, |f| f.opt_size = size);
+                    // The call's return storage, in the same block and through
+                    // a block with one way in.
+                    assert_eq!(n(&format!("  call @make(s)\n{copy}")), (0, words), "{copy} {size:?} {avx}");
+                    assert_eq!(n(&format!("  call @make(s)\n  jump block1\nblock1:\n{copy}")), (0, words), "{copy} {size:?} {avx}");
+                    // Not written by the last call, or not by a call at all.
+                    for before in ["", "  call @make(s)\n  call @other()\n", "  call @make(s)\n  fence seqcst\n"] {
+                        let (wide, narrow) = n(&format!("{before}{copy}"));
+                        assert!(wide >= 1 && narrow == 0, "{before}{copy} {size:?} {avx}: {wide} {narrow}");
+                    }
+                    // Another argument may be written, or only read: words
+                    // only where speed is all that counts.
+                    let look = n(&format!("  call @look(s)\n{copy}"));
+                    if size == forge_ir::OptSize::None {
+                        assert_eq!(look, (0, words), "{copy} {avx}");
+                    } else {
+                        assert!(look.0 >= 1 && look.1 == 0, "{copy} {size:?} {avx}: {look:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cold_copies_after_a_call_stay_wide() {
+        for copy in [MEMCPY32, WORDS32, ALTERNATING16] {
+            let ir = after_call(&format!("  call @make(s)\n{copy}"));
+            let (wide, narrow) = slot_loads(&ir, false, |f| f.pgo_entry_count = Some(0));
+            assert!(wide >= 1 && narrow == 0, "{copy}: {wide} {narrow}");
+            let ir = after_call(&format!("  call @make(s)\n  jump block1\nblock1: cold\n{copy}"));
+            let (wide, narrow) = slot_loads(&ir, false, |_| ());
+            assert!(wide >= 1 && narrow == 0, "{copy}: {wide} {narrow}");
+        }
+    }
+
+    #[test]
+    fn word_copies_after_a_call_cover_the_tail_and_stop_at_their_cap() {
+        let loads = |n: u64, avx, size| {
+            slot_loads(&after_call(&format!("  call @make(s)\n  n = iconst.i64 {n}\n  memcpy d, s, n")), avx, |f| f.opt_size = size)
+        };
+        for n in 9..=64u64 {
+            assert_eq!(loads(n, false, forge_ir::OptSize::None), (0, n as usize / 8), "{n}");
+        }
+        for n in 9..=32u64 {
+            assert_eq!(loads(n, false, forge_ir::OptSize::Size), (0, n as usize / 8), "{n}");
+        }
+        assert_eq!(loads(48, false, forge_ir::OptSize::Size), (3, 0));
+        // A store after the call overlaps the copy: the rule for narrow
+        // stores decides, as before. One beside it does not matter.
+        let ir = |off| after_call(&format!("  call @make(s)\n  store d, s+{off}\n  n = iconst.i64 32\n  memcpy d, s, n"));
+        assert_eq!(slot_loads(&ir(32), false, |_| ()), (0, 4));
+        assert_eq!(slot_loads(&ir(24), false, |_| ()), (2, 0));
     }
 
     #[test]

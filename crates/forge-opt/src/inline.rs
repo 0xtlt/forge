@@ -1764,7 +1764,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // A public entry: bodies from outside get owned lists and tables before
     // any pipeline (which refuses shared ones in debug builds) sees them.
     crate::own_module_input(m);
-    optimize_module_staged_owned(m, level, after_inline, stop_after_hook, policy);
+    optimize_module_staged_owned(m, level, after_inline, stop_after_hook, policy, false);
 }
 
 pub(crate) fn optimize_module_staged_owned(
@@ -1773,6 +1773,7 @@ pub(crate) fn optimize_module_staged_owned(
     mut after_inline: Option<&mut dyn FnMut(&Module)>,
     stop_after_hook: bool,
     policy: InlinePolicy,
+    pgo_gen: bool,
 ) {
     let nf = m.decls.funcs.len();
     m.bodies.resize_with(nf, || None);
@@ -1823,7 +1824,7 @@ pub(crate) fn optimize_module_staged_owned(
     // large match can inline a separate single-use copy into every arm before
     // the pre-late merge gets a chance to share the body.
     let few_limit = level >= OptLevel::O3 && crate::options().few_sites_limit;
-    if level >= OptLevel::O2 && std::env::var_os("FORGE_NO_ICF").is_none() {
+    if !pgo_gen && level >= OptLevel::O2 && std::env::var_os("FORGE_NO_ICF").is_none() {
         crate::merge_funcs::merge_dispatch_helpers(m, few_sites(few_limit) as usize);
     }
     // Indirect calls of known functions become direct calls before the
@@ -2659,7 +2660,7 @@ pub(crate) fn optimize_module_staged_owned(
     // The calls are final: parameters that always receive a private slot
     // of their caller become `noalias` and dereferenceable. At O1 too: its
     // late pipeline has the `licm` and `promote` that use them.
-    if level >= OptLevel::O1 && std::env::var_os("FORGE_NO_ARGFACTS").is_none() {
+    if !pgo_gen && level >= OptLevel::O1 && std::env::var_os("FORGE_NO_ARGFACTS").is_none() {
         let t0 = Instant::now();
         crate::argfacts::run(m);
         crate::ARGFACTS_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2676,9 +2677,11 @@ pub(crate) fn optimize_module_staged_owned(
     // bodies are all known now: the summaries are solved again as a whole,
     // which settles the recursive families.
     let (_, late) = crate::pipeline_indices_sized(level, size);
+    let late_cold = crate::pipeline_late_cold_indices();
+    let late_pgo_gen = crate::pipeline_late_pgo_gen_indices();
     let decls = &m.decls;
     let t0 = Instant::now();
-    let solved = if no_attrs { None } else { crate::fnattr::solve_module(&m.bodies, decls) };
+    let solved = if no_attrs || pgo_gen { None } else { crate::fnattr::solve_module(&m.bodies, decls) };
     crate::FNATTR_NANOS[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let has_useful_summary = |s: &crate::fnattr::Summaries, id: FuncId| {
         s.get(id) != s.abi_only(id) || (decls.unwind && s.nounwind(id))
@@ -2710,20 +2713,23 @@ pub(crate) fn optimize_module_staged_owned(
     // Callees no larger than their call (see `tiny_callees`): every call
     // of one that is left takes its body now, whatever kept the first
     // round from it.
-    let tiny = if level >= OptLevel::O1 { tiny_callees(m) } else { Vec::new() };
+    let tiny = if !pgo_gen && level >= OptLevel::O1 { tiny_callees(m) } else { Vec::new() };
     let any_tiny = tiny.iter().any(|t| t.is_some());
     // Hot sites take the bodies the first round made (see `HotRound`).
     // Whole-program PGO knows both the actual hot sites and the remaining
     // call sites. Let a single-use local helper move into a repeatedly
     // executed caller after the recursive-family scheduling restrictions of
     // the first round no longer apply. Keep the broader tuning rounds opt-in.
-    let automatic_hot = level == OptLevel::O3
+    let automatic_hot = !pgo_gen
+        && level == OptLevel::O3
         && size == 0
         && m.decls.whole_program
         && m.decls.target_arch() == Some(TargetArch::X86_64)
         && std::env::var_os("FORGE_PGO_LATE_HOT").is_none()
         && m.bodies.iter().flatten().any(crate::pgo::has_hot_pgo);
-    let (late_hot, very) = if automatic_hot {
+    let (late_hot, very) = if pgo_gen {
+        (HotRound { limit: 0, depth: 0, caller_max: 0 }, true)
+    } else if automatic_hot {
         (HotRound { limit: 2000, depth: 0, caller_max: MAX_CALLER_SIZE }, false)
     } else if level >= OptLevel::O2 {
         pgo_late_hot()
@@ -2790,11 +2796,19 @@ pub(crate) fn optimize_module_staged_owned(
         {
             clean &= !attrs_mask;
         }
-        let use_cache = f.pgo_entry_count.is_none() && f.pgo_block_counts.is_empty();
+        let use_cache = !pgo_gen && f.pgo_entry_count.is_none() && f.pgo_block_counts.is_empty();
         let facts = |g: FuncId| (summaries.get(g).map_or(0, |s| s.encode()), summaries.nounwind(g));
         let key = if use_cache { cache.as_ref().and_then(|c| c.key_with_state(fid, f, decls, clean, Some(&facts))) } else { None };
         let run = |f: &mut Function| {
-            if lv != level || fsize != size {
+            if pgo_gen {
+                if lv >= OptLevel::O1 {
+                    crate::run_pass_indices_with_clean(late_pgo_gen.iter().copied(), f, &PassCtx { level: lv, ..cx }, clean);
+                }
+            } else if f.pgo_entry_count == Some(0) {
+                if lv >= OptLevel::O1 {
+                    crate::run_pass_indices_with_clean(late_cold.iter().copied(), f, &PassCtx { level: lv, ..cx }, clean);
+                }
+            } else if lv != level || fsize != size {
                 let (_, late) = crate::pipeline_indices_sized(lv, fsize);
                 crate::run_pass_indices_with_clean(late.iter().copied(), f, &PassCtx { level: lv, ..cx }, clean);
             } else {
@@ -2848,7 +2862,7 @@ pub(crate) fn optimize_module_staged_owned(
     if let Some(c) = cache {
         c.publish();
     }
-    if level >= OptLevel::O2 && size == 0 && !m.decls.ptr_32 && std::env::var_os("FORGE_NO_BOUNDED_SLOTS").is_none() {
+    if !pgo_gen && level >= OptLevel::O2 && size == 0 && !m.decls.ptr_32 && std::env::var_os("FORGE_NO_BOUNDED_SLOTS").is_none() {
         let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: None });
         crate::heap2stack::run_bounded_module(m, level, attrs);
         if crate::options().verify_each {

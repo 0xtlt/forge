@@ -253,6 +253,49 @@ fn bypass_idle_trips(
 }
 
 fn remove_one(f: &mut Function, bypass: bool) -> bool {
+    // Fast pre-check before computing LoopInfo: both `bypass_idle_trips` and
+    // dead-loop removal require at least one non-entry header block with a
+    // block parameter whose body has no writes, calls, traps, or volatile loads.
+    let Some(entry) = f.entry_block() else { return false };
+    let mut has_cand_header = false;
+    let mut has_bypass_shape = false;
+    for &b in &f.layout {
+        if b == entry {
+            continue;
+        }
+        let params = f.block_params(b);
+        if params.is_empty() {
+            continue;
+        }
+        let insts = f.block_insts(b);
+        let Some((&term, prefix)) = insts.split_last() else { continue };
+        let header_ok = prefix.iter().all(|&i| match f.inst(i) {
+            InstData::Load { flags, .. } => !flags.contains(MemFlags::VOLATILE),
+            InstData::Trap { .. } => false,
+            InstData::Binary { op: BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem, args: [_, y] } => {
+                iconst_of(f, *y).is_some_and(|(_, c)| c != 0)
+            }
+            d => !d.writes_memory() && !d.is_call() && !d.reads_memory(),
+        });
+        if header_ok {
+            has_cand_header = true;
+            if bypass
+                && params.len() == 1
+                && let InstData::Brif { cond, .. } = *f.inst(term)
+                && matches!(f.value_inst_data(f.resolve(cond)), Some(InstData::Icmp { cc: IntCC::Ult | IntCC::Ugt, .. }))
+                && prefix.iter().all(|&i| f.inst(i).is_pure() && !matches!(f.inst(i), InstData::TlsAddr { .. }))
+            {
+                has_bypass_shape = true;
+            }
+            if has_cand_header && (!bypass || has_bypass_shape) {
+                break;
+            }
+        }
+    }
+    if !has_cand_header {
+        return false;
+    }
+    let bypass = bypass && has_bypass_shape;
     let ana = crate::util::analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     'loops: for l in li.loops.iter().rev() {
@@ -981,6 +1024,22 @@ fn parse_poly2(
 /// linear IVs and degree ≤ 2 polynomial accumulators (`acc' = acc ± (p0 + p1*k + p2*k^2)`)
 /// directly to `O(1)` branchless, division-free, overflow-exact modular arithmetic.
 pub(crate) fn fold_closed_form_loop(f: &mut Function) -> bool {
+    // Fast pre-check before computing LoopInfo: requires at least one non-entry
+    // block with params whose non-terminator instructions are all strictly pure.
+    let Some(entry) = f.entry_block() else { return false };
+    let has_pure_header = f.layout.iter().any(|&b| {
+        if b == entry || f.block_params(b).is_empty() {
+            return false;
+        }
+        let Some((_, prefix)) = f.block_insts(b).split_last() else { return false };
+        prefix.iter().all(|&i| {
+            let d = f.inst(i);
+            d.is_pure() && !matches!(d, InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::TlsAddr { .. })
+        })
+    });
+    if !has_pure_header {
+        return false;
+    }
     let ana = crate::util::analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
 

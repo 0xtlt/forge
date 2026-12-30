@@ -179,7 +179,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // handed to `grow_one` keeps its buffer on the heap while any grow call
     // is reachable. Prove the grow branches dead first; the header is then
     // scalarized and the buffer below becomes a constant-size allocation.
-    if f.opt_size == OptSize::None && f.pgo_entry_count != Some(0) && fold_dead_grow(f, cx) {
+    if cx.level == crate::OptLevel::O3 && f.opt_size == OptSize::None && f.pgo_entry_count != Some(0) && fold_dead_grow(f, cx) {
         changed = true;
         crate::run_passes(&["instcombine", "cfg_simplify", "dce", "sroa", "instcombine", "cse", "dce", "cfg_simplify"], f, cx);
     }
@@ -273,15 +273,21 @@ fn fold_dead_grow_of(f: &mut Function, cx: &PassCtx, wanted: fn(&Function, &[Sta
     {
         return false;
     }
-    // Only functions that allocate: the payoff is the buffer. Candidate
-    // slots: their address is handed to a direct call.
+    // Only functions that allocate and call a `grow`/`reserve` helper: the
+    // payoff is promoting the buffer once dead grow branches are folded.
+    // Candidate slots: their address is handed to a direct call.
     let mut has_alloc = false;
+    let mut has_grow = false;
     let mut cands = GrowSlots::new();
     for (_, i) in f.layout_insts() {
         let InstData::Call { callee, args } = *f.inst(i) else { continue };
         has_alloc = has_alloc || is_alloc_callee(cx.decls, callee).is_some();
+        if !has_grow {
+            let name = cx.decls.func(callee).name.as_str();
+            has_grow = name.contains("grow") || name.contains("reserve");
+        }
         if cands.len() == GROW_MAX_SLOTS {
-            if has_alloc {
+            if has_alloc && has_grow {
                 break;
             }
             continue;
@@ -302,7 +308,7 @@ fn fold_dead_grow_of(f: &mut Function, cx: &PassCtx, wanted: fn(&Function, &[Sta
             }
         }
     }
-    if !has_alloc || cands.is_empty() {
+    if !has_alloc || !has_grow || cands.is_empty() {
         return false;
     }
     let mut keep = wanted(f, &cands);

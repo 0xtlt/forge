@@ -40,6 +40,12 @@
 //! vectorized one ([`crate::vectorize::is_vector_tail`]): they run fewer
 //! iterations than one vector step.
 //!
+//! A hot loop that rotates its state ([`crate::unroll::rotates_state`]: the
+//! eight words of SHA-512 each take the place of the next every round) gets
+//! eight copies instead of four, and may be larger. Eight rounds put every
+//! word back where it was, so the unrolled trip moves none of them; four
+//! would leave each four places away.
+//!
 //! An integer sum the loop carries (`s' = s + x`) would make the copies
 //! wait for each other, one addition after another. Each copy adds to its
 //! own partial sum instead, and the partials are added up on the way out,
@@ -62,6 +68,10 @@ use crate::util::*;
 
 const FACTOR: usize = 4;
 const MAX_BODY: usize = 24;
+/// Copies of the body of a loop that rotates its state, and the largest one:
+/// a round of SHA-512 is 47 instructions.
+const ROTATION_FACTOR: usize = 8;
+const MAX_ROTATION_BODY: usize = 64;
 
 /// Integer registers the allocator hands out: x86-64 has 16 but for the
 /// stack and frame pointers and the emitter's scratch (r11); AArch64 has
@@ -76,7 +86,7 @@ fn int_regs(cx: &PassCtx) -> usize {
     }
 }
 
-/// Whether `FACTOR` partial sums per reduction fit the registers with the
+/// Whether [`Plan::factor`] partial sums per reduction fit the registers with the
 /// loop's other integers: the values it carries, those it uses from before
 /// the loop (constants aside: they fold into immediates or are rebuilt),
 /// and one value in flight per copy.
@@ -96,16 +106,16 @@ fn partials_fit(f: &Function, p: &Plan, body: &[Inst], nred: usize, regs: usize)
             }
         });
     }
-    carried + outside.len() + FACTOR * (nred + 1) <= regs
+    carried + outside.len() + p.factor * (nred + 1) <= regs
 }
 
-/// Direction and guard distance of a step: (counts down, `FACTOR * |step|`),
+/// Direction and guard distance of a step: (counts down, `factor * |step|`),
 /// or `None` if that distance does not fit `ty` or its IR immediate.
-fn guard_distance(ty: Type, step: u128) -> Option<(bool, u128)> {
+fn guard_distance(ty: Type, step: u128, factor: usize) -> Option<(bool, u128)> {
     let step = mask(ty, step);
     let down = sext(ty, step) < 0;
     let mag = if down { mask(ty, step.wrapping_neg()) } else { step };
-    let dist = mag.checked_mul(FACTOR as u128)?;
+    let dist = mag.checked_mul(factor as u128)?;
     (mag != 0 && mask(ty, dist) == dist && const_data(ty, dist).is_some()).then_some((down, dist))
 }
 
@@ -212,6 +222,8 @@ struct Plan {
     step: u128,
     end: Value,
     exit: Exit,
+    /// Copies of the body in an unrolled trip.
+    factor: usize,
 }
 
 fn is_pure_x86_intrinsic_call(decls: &ModuleDecls, d: &InstData) -> bool {
@@ -339,11 +351,13 @@ fn find(f: &Function, done: &[Block], cx: &PassCtx, only_rings: bool) -> Option<
             continue;
         }
         let size = f.block_insts(h).len() + f.block_insts(b).len();
-        if size > MAX_BODY + 8 {
+        if size > MAX_ROTATION_BODY {
             continue;
         }
         let cyclic = ring(f, f.block_params(h), f.list(dest.args)).is_some();
-        if (only_rings || size > MAX_BODY) && !cyclic {
+        // (A ring's own mask may be too short for eight copies.)
+        let rotates = !only_rings && !cyclic && crate::unroll::wants_speed(f) && crate::unroll::rotates_state(f, h, &[h, b]);
+        if !rotates && (size > MAX_BODY + 8 || ((only_rings || size > MAX_BODY) && !cyclic)) {
             continue;
         }
         // Nothing volatile, no fdiv or sqrt (throughput-bound loops:
@@ -436,7 +450,15 @@ fn find(f: &Function, done: &[Block], cx: &PassCtx, only_rings: bool) -> Option<
         if step == 0 || ty != f.value_type(pv) || !f.value_type(pv).is_int() {
             continue;
         }
-        let Some((down, _)) = guard_distance(ty, step) else { continue };
+        // Eight steps may wrap where four do not.
+        let factor = if rotates && guard_distance(ty, step, ROTATION_FACTOR).is_some() {
+            ROTATION_FACTOR
+        } else if size > MAX_BODY && !cyclic {
+            continue;
+        } else {
+            FACTOR
+        };
+        let Some((down, _)) = guard_distance(ty, step, factor) else { continue };
         if let Some(call) = fold {
             // The accumulator lives in the call's one or two integer
             // result registers. Avoid unrelated state across calls.
@@ -494,7 +516,7 @@ fn find(f: &Function, done: &[Block], cx: &PassCtx, only_rings: bool) -> Option<
                     && !tiny_zero_start
                     && !(size <= 20 && simple_loop)
                     && {
-                        let probe_plan = Plan { h, b, iv, step, end, exit: Exit::Less };
+                        let probe_plan = Plan { h, b, iv, step, end, exit: Exit::Less, factor };
                         let body_insts: SmallVec<[Inst; 24]> = f
                             .block_insts(h)
                             .iter()
@@ -508,7 +530,7 @@ fn find(f: &Function, done: &[Block], cx: &PassCtx, only_rings: bool) -> Option<
                 if !(cyclic
                     || fold.is_some()
                     || (!decls.ptr_32
-                        && (has_intrinsic || tiny_zero_start || has_candidate_reduction || (size <= 20 && simple_loop))))
+                        && (has_intrinsic || tiny_zero_start || has_candidate_reduction || rotates || (size <= 20 && simple_loop))))
                 {
                     continue;
                 }
@@ -525,7 +547,7 @@ fn find(f: &Function, done: &[Block], cx: &PassCtx, only_rings: bool) -> Option<
         if multi_pointer_vector_loop(f, decls, h, b, f.list(dest.args)) {
             continue;
         }
-        return Some(Plan { h, b, iv, step, end, exit });
+        return Some(Plan { h, b, iv, step, end, exit, factor });
     }
     None
 }
@@ -583,7 +605,7 @@ fn find_self_loop(f: &Function, cfg: &forge_ir::analysis::Cfg, decls: &ModuleDec
     let &InstData::Binary { op: BinaryOp::Iadd, args: [a, c] } = f.value_inst_data(args[iv])? else { return None };
     let step = if strip(a) == pv { iconst_of(f, c) } else if strip(c) == pv { iconst_of(f, a) } else { None };
     let (ty, step) = step?;
-    if step == 0 || ty != f.value_type(pv) || guard_distance(ty, step).is_none() || crate::vectorize::is_vector_tail(f, cfg, h, iv) {
+    if step == 0 || ty != f.value_type(pv) || guard_distance(ty, step, FACTOR).is_none() || crate::vectorize::is_vector_tail(f, cfg, h, iv) {
         return None;
     }
     if multi_pointer_vector_loop(f, decls, h, h, &args) {
@@ -595,7 +617,7 @@ fn find_self_loop(f: &Function, cfg: &forge_ir::analysis::Cfg, decls: &ModuleDec
     if crate::unroll::loop_values_used_outside(f, &[h], &in_loop) {
         return None;
     }
-    Some(Plan { h, b: h, iv, step, end, exit: Exit::NotEqual })
+    Some(Plan { h, b: h, iv, step, end, exit: Exit::NotEqual, factor: FACTOR })
 }
 
 /// Associative + commutative integer reduction op certified for 4-way
@@ -733,7 +755,7 @@ fn aligned_limit(f: &mut Function, p: &Plan, ty: Type, span: u128, range: bool) 
 fn apply(f: &mut Function, p: &Plan, regs: usize) -> bool {
     let (h, b) = (p.h, p.b);
     let ty = f.value_type(f.block_params(h)[p.iv]);
-    let (down, dist) = guard_distance(ty, p.step).expect("checked by find");
+    let (down, dist) = guard_distance(ty, p.step, p.factor).expect("checked by find");
     let range = p.exit == Exit::Less;
     let limit = if down { None } else { aligned_limit(f, p, ty, dist, range) };
     let hparams: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(h));
@@ -758,15 +780,15 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) -> bool {
     // Partial sums, or each trip's sum joining one accumulator (see the
     // module documentation).
     let split = nr > 0 && partials_fit(f, p, &body, nr, regs);
-    // D: the new loop entry; params = H's params + (FACTOR-1) partials per
+    // D: the new loop entry; params = H's params + (factor-1) partials per
     // reduction when they are split.
     let d = f.create_block();
     let dparams: SmallVec<[Value; 8]> = hparams.iter().map(|&v| f.append_block_param(d, f.value_type(v))).collect();
-    let mut extra: Vec<SmallVec<[Value; 4]>> = Vec::new(); // per reduction: partials 1..FACTOR
+    let mut extra: Vec<SmallVec<[Value; 4]>> = Vec::new(); // per reduction: partials 1..factor
     if split {
         for r in &red {
             let t = f.value_type(hparams[r.param]);
-            extra.push((1..FACTOR).map(|_| f.append_block_param(d, t)).collect());
+            extra.push((1..p.factor).map(|_| f.append_block_param(d, t)).collect());
         }
     }
     let u = f.create_block();
@@ -856,7 +878,7 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) -> bool {
     let to_u = f.block_call(u, &[]);
     let br = f.make_inst(InstData::Brif { cond: cv, then_dest: to_u, else_dest: to_h }, &[]);
     f.append_inst(d, br);
-    // U: FACTOR copies; reduction k of copy j accumulates into partial j, or
+    // U: `factor` copies; reduction k of copy j accumulates into partial j, or
     // starts from its monoid identity when joining one accumulator after the copies.
     let mut cur: SmallVec<[Value; 8]> = dparams.clone();
     let mut partial: Vec<SmallVec<[Value; 4]>> = if split {
@@ -867,7 +889,7 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) -> bool {
                 let t = f.value_type(hparams[r.param]);
                 let (zi, zv) = make_const(f, t, red_identity(r.op, t)).unwrap();
                 f.append_inst(u, zi);
-                SmallVec::from_elem(zv, FACTOR)
+                SmallVec::from_elem(zv, p.factor)
             })
             .collect()
     };
@@ -875,7 +897,7 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) -> bool {
     // Unsplit: per reduction, the combined values so far (a binary
     // counter: value and how many levels of pairs it combines).
     let mut pending: Vec<SmallVec<[(Value, u32); 4]>> = vec![SmallVec::new(); nr];
-    for j in 0..FACTOR {
+    for j in 0..p.factor {
         let mut vmap: FxHashMap<Value, Value> = FxHashMap::default();
         for (&hp, &c) in hparams.iter().zip(&cur) {
             vmap.insert(hp, c);
@@ -981,7 +1003,7 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) -> bool {
             let sums = combine(f, x, &red, &partial);
             for a in eargs.iter_mut() {
                 for (k, r) in red.iter().enumerate() {
-                    if *a == crate::unroll::map_v(f, &last_map, r.next) || *a == partial[k][FACTOR - 1] {
+                    if *a == crate::unroll::map_v(f, &last_map, r.next) || *a == partial[k][p.factor - 1] {
                         *a = sums[k];
                     }
                 }
@@ -1024,7 +1046,7 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) -> bool {
             if bc.block == h {
                 let mut args: SmallVec<[Value; 8]> = f.list(bc.args).iter().copied().collect();
                 for &z in &id_consts {
-                    for _ in 1..FACTOR {
+                    for _ in 1..p.factor {
                         args.push(z);
                     }
                 }
@@ -1401,10 +1423,10 @@ block3:
 
     #[test]
     fn a_guard_must_fit_the_counter_and_the_constant_encoding() {
-        assert_eq!(guard_distance(Type::I64, i64::MIN as u128), None);
-        assert_eq!(guard_distance(Type::I128, 1 << 61), None);
-        assert_eq!(guard_distance(Type::I128, (-(1i128 << 61)) as u128), None);
-        assert_eq!(guard_distance(Type::I128, 1 << 60), Some((false, 1 << 62)));
+        assert_eq!(guard_distance(Type::I64, i64::MIN as u128, FACTOR), None);
+        assert_eq!(guard_distance(Type::I128, 1 << 61, FACTOR), None);
+        assert_eq!(guard_distance(Type::I128, (-(1i128 << 61)) as u128, FACTOR), None);
+        assert_eq!(guard_distance(Type::I128, 1 << 60, FACTOR), Some((false, 1 << 62)));
     }
 
     #[test]
@@ -1910,5 +1932,103 @@ block0:
         let after = run_outcome(&opt, did, &[], 50_000);
         check_refines(&before, &after).unwrap();
         assert_eq!(after.result, Ok(vec![Val::f32(1.0)]));
+    }
+
+    /// SHA-512's rounds over words at `p`: eight words of state, six of
+    /// which move one place each trip.
+    const STATE: &str = r#"
+data @mem local data align 8 = "MEM"
+func @kernel(i64, i64) -> i64 export {
+block0(p: i64, n: i64):
+  k = iconst.i64 8
+  s0 = iconst.i64 1
+  s1 = iconst.i64 2
+  s2 = iconst.i64 3
+  s3 = iconst.i64 5
+  s4 = iconst.i64 7
+  s5 = iconst.i64 11
+  s6 = iconst.i64 13
+  s7 = iconst.i64 17
+  zero = iconst.i64 0
+  jump block1(zero, s0, s1, s2, s3, s4, s5, s6, s7)
+block1(i: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  at = iadd p, i
+  w = load.i64 notrap at
+  r = iconst.i64 14
+  q = rotl e, r
+  t = iadd h, w
+  t1 = iadd t, q
+  e2 = iadd d, t1
+  m = band a, b
+  a2 = iadd t1, m
+  i2 = iadd i, k
+  jump block1(i2, a2, a, b, c, e2, e, f, g)
+block3:
+  x1 = bxor a, b
+  x2 = iadd x1, c
+  x3 = bxor x2, d
+  x4 = iadd x3, e
+  x5 = bxor x4, f
+  x6 = iadd x5, g
+  x7 = bxor x6, h
+  return x7
+}
+func @drive(i64) -> i64 export {
+block0(n: i64):
+  p = symbol_addr @mem
+  r = call @kernel(p, n)
+  return r
+}
+"#;
+
+    /// Copies of the body in the unrolled loop, after comparing the results.
+    fn copies(src: &str, tweak: impl Fn(&mut Function)) -> usize {
+        let bytes: String = (0..512u32).map(|k| format!("\\{:02x}", k.wrapping_mul(167) as u8)).collect();
+        let orig = forge_ir::parse::parse_module(&src.replace("MEM", &bytes)).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        m.decls.x86_64 = true;
+        let id = m.decls.func_by_name("kernel").unwrap();
+        tweak(m.bodies[id.index()].as_mut().unwrap());
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_pass("runroll", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        for n in 0..=40u64 {
+            for n in [8 * n, 8 * n + 3] {
+                let eval = |m: &Module| Interpreter::new(m).call("drive", &[Val::u64(n)]).unwrap();
+                assert_eq!(eval(&orig), eval(&m), "n={n}\n{m}");
+            }
+        }
+        let f = m.body(id).unwrap();
+        let loads = |b: &Block| f.block_insts(*b).iter().filter(|&&i| matches!(f.inst(i), InstData::Load { .. })).count();
+        f.layout.iter().map(loads).max().unwrap()
+    }
+
+    #[test]
+    fn a_loop_that_rotates_its_state_takes_eight_copies() {
+        assert_eq!(copies(STATE, |_| ()), ROTATION_FACTOR);
+        assert_eq!(copies(&STATE.replace("icmp ult i, n", "icmp ugt n, i"), |_| ()), ROTATION_FACTOR);
+        // Three words that move are not a rotation of the state.
+        let few = STATE.replace("block1(i2, a2, a, b, c, e2, e, f, g)", "block1(i2, a2, a, b, d, e2, e, g, h)");
+        assert_ne!(copies(&few, |_| ()), ROTATION_FACTOR);
+        // Size and cold code.
+        assert_ne!(copies(STATE, |f| f.opt_size = OptSize::Size), ROTATION_FACTOR);
+        assert_ne!(copies(STATE, |f| f.opt_size = OptSize::MinSize), ROTATION_FACTOR);
+        assert_ne!(copies(STATE, |f| f.pgo_entry_count = Some(0)), ROTATION_FACTOR);
+    }
+
+    #[test]
+    fn eight_copies_need_eight_steps_in_the_counter() {
+        let fits = |ty, step: i128, factor| guard_distance(ty, step as u128, factor).is_some();
+        assert!(fits(Type::I32, 1 << 27, ROTATION_FACTOR));
+        assert_eq!(guard_distance(Type::I64, 24, ROTATION_FACTOR), Some((false, 24 * 8)));
+        // Eight steps wrap where four do not.
+        assert!(fits(Type::I32, 1 << 29, FACTOR));
+        assert!(!fits(Type::I32, 1 << 29, ROTATION_FACTOR));
+        assert!(!fits(Type::I32, 1 << 30, FACTOR));
+        assert!(!fits(Type::I64, i128::from(i64::MIN), ROTATION_FACTOR));
     }
 }

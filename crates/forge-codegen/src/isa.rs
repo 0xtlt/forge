@@ -825,6 +825,10 @@ pub struct CodegenContext {
     /// Fast `-O0` codegen mode: skip non-essential machine optimization passes
     /// while preserving ABI, unwind info, debug line tables, and frame safety.
     pub fast: bool,
+    /// Building a PGO-instrumented training binary (`PgoMode::Gen`): skip
+    /// speed-only post-RA machine optimization passes that cost compile time
+    /// without materially affecting training speed or profile counters.
+    pub pgo_gen: bool,
     /// Preserve x86-64 ELF jump-table references for post-link tools.
     pub relocatable_jump_tables: bool,
     /// Whether the function is cold enough to skip optional fetch padding:

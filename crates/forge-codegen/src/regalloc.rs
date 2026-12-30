@@ -3318,6 +3318,8 @@ pub struct RegAllocator {
     /// Fast `-O0` mode: skip loop analysis, copy coalescing/recoloring, and
     /// post-allocation reload/store optimizations.
     fast: bool,
+    /// Skip `hoist_partial_reloads` (for `pgo_gen` and never-entered cold functions).
+    no_hoist: bool,
     stat_n: u64,
     stat_active: u64,
     stat_inactive: u64,
@@ -3332,6 +3334,11 @@ impl RegAllocator {
     pub fn set_fast(&mut self, fast: bool) {
         self.fast = fast;
         self.before_float_recolor.clear();
+    }
+
+    /// Enables or disables partial-reload hoisting during `forward_reloads`.
+    pub fn set_hoist_reloads(&mut self, on: bool) {
+        self.no_hoist = !on;
     }
 
     /// Allocates registers for `f`. Results go to `out` (cleared first).
@@ -3371,7 +3378,7 @@ impl RegAllocator {
             if self.has_spills {
                 let predecessors = BlockPredecessors { blocks: &self.preds, offsets: &self.pred_start };
                 let has_pairs = !self.callee_pairs.is_empty();
-                forward_reloads_with_preds(f, env, predecessors, Some(&self.def_pos), Some(&self.block_weight), has_pairs, true, out);
+                forward_reloads_with_preds(f, env, predecessors, Some(&self.def_pos), Some(&self.block_weight), has_pairs, !self.no_hoist, out);
             }
             if out.num_spill_slots > 0 {
                 sink_spill_stores_with(f, env, &self.block_weight, !self.callee_pairs.is_empty(), out);

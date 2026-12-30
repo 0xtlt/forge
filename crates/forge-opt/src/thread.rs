@@ -1742,7 +1742,10 @@ fn range_facts_from_brif(f: &Function, guard: Value, truth: bool) -> SmallVec<[(
             && ty.bits() <= 64
         {
             let m = mask(ty, u128::MAX);
-            let uext_ok = !norm_cc.is_signed();
+            // An i8 sign test on its nonnegative edge is also the unsigned
+            // interval [0,127]. Lift that interval, never the signed predicate.
+            let nonnegative_byte = ty == Type::I8 && matches!((norm_cc, k), (IntCC::Sge, 0) | (IntCC::Sgt, 255));
+            let uext_ok = !norm_cc.is_signed() || nonnegative_byte;
             out.push((v, ty, RangeSet::from_icmp(norm_cc, k, m), uext_ok));
             if let Some((base, lo, _)) = shifted_base(f, v)
                 && let Some(sr) = RangeSet::from_shifted_unsigned(norm_cc, lo, k, m)
@@ -2907,6 +2910,85 @@ fn keep_guarded<T>(f: &Function, queries: &mut Vec<T>, test: impl Fn(&T) -> (Blo
     });
 }
 
+/// A UTF-8 decoder joins the zero-extended ASCII byte and the multibyte
+/// values before a pair of upper bounds. The byte's sign fact belongs to
+/// just one incoming edge. Copy the short first test there, bypassing the
+/// second on the way back to the loop. The low arm still enters the join,
+/// preserving all uses of its parameters in the classifier.
+fn thread_byte_join(f: &mut Function, cfg: &Cfg, dt: &forge_ir::analysis::DomTree, upper: Block) -> bool {
+    let Some(&term) = f.block_insts(upper).last() else { return false };
+    let InstData::Brif { cond, then_dest: back, .. } = *f.inst(term) else { return false };
+    let Some(&InstData::Icmp { cc: IntCC::Ule, args: [x, hi] }) = f.value_inst_data(cond) else { return false };
+    let Some((ty, hi)) = iconst_of(f, hi) else { return false };
+    let ValueDef::Param(join, k) = f.value_def(x) else { return false };
+    if !(127..255).contains(&hi) || !matches!(ty, Type::I32 | Type::I64)
+        || cfg.preds(upper) != [join] || !f.block_params(upper).is_empty()
+        || !dt.dominates(back.block, join) || back.block == join
+        || !(2..=8).contains(&cfg.preds(join).len())
+    { return false; }
+    let ins = f.block_insts(upper);
+    if ins.len() > 3 || !ins[..ins.len()-1].iter().all(|&i| matches!(f.inst(i), InstData::Icmp { .. } | InstData::Iconst { .. }))
+        || f.list(back.args).iter().any(|&v| f.value_inst(v).is_some_and(|i| ins.contains(&i)))
+    { return false; }
+    let Some((&jt, body)) = f.block_insts(join).split_last() else { return false };
+    let InstData::Brif { cond: low, then_dest, else_dest } = *f.inst(jt) else { return false };
+    if else_dest.block != upper || then_dest.block == upper || body.len() > 5
+        || !body.iter().all(|&i| matches!(f.inst(i), InstData::Iconst { .. } | InstData::Icmp { .. }
+            | InstData::Unary { op: UnaryOp::NonNull, .. }
+            | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. }))
+    { return false; }
+    let Some(&InstData::Icmp { cc: IntCC::Ule, args: [y, lo] }) = f.value_inst_data(low) else { return false };
+    if x != y || !iconst_of(f, lo).is_some_and(|(_, c)| c < 127) { return false; }
+    for &p in cfg.preds(join) {
+        let [g] = cfg.preds(p) else { continue };
+        let Some(pt) = f.terminator(p) else { continue };
+        let InstData::Jump { dest } = *f.inst(pt) else { continue };
+        let Some(gt) = f.terminator(*g) else { continue };
+        let InstData::Brif { cond: guard, then_dest, else_dest } = *f.inst(gt) else { continue };
+        let arg = f.list(dest.args)[k as usize];
+        if !dt.is_reachable(p) || dt.dominates(join, p) || then_dest.block == else_dest.block
+            || f.value_type(uext_source(f, arg)) != Type::I8
+            || EdgeTest::Constant(IntCC::Ule, arg, hi).under(f, guard, then_dest.block == p) != Some(true)
+        { continue; }
+
+        let body = SmallVec::<[Inst; 5]>::from_slice(body);
+        let mut map: SmallVec<[(Value, Value); 8]> = f.block_params(join).iter().copied()
+            .zip(f.list(dest.args).iter().copied()).collect();
+        let subst = |map: &[(Value, Value)], v| map.iter().find(|&&(old, _)| old == v).map_or(v, |&(_, new)| new);
+        f.blocks[p.index()].insts.pop();
+        for i in body {
+            let old = f.first_result(i);
+            // On the single-byte arm (next - ptr) is just the stride.
+            // This runs after instcombine, so cancel the add here.
+            if let InstData::Binary { op: BinaryOp::Isub, args: [end, start] } = *f.inst(i) {
+                let start = subst(&map, start);
+                let end = subst(&map, end);
+                let end = match f.value_inst_data(end) {
+                    Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => arg,
+                    _ => end,
+                };
+                if let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) = f.value_inst_data(end)
+                    && (a == start || b == start)
+                {
+                    map.push((old, if a == start { b } else { a }));
+                    continue;
+                }
+            }
+            let (copy, new) = make1(f, *f.inst(i), f.value_type(old));
+            f.map_args(copy, |v| subst(&map, v));
+            f.append_inst(p, copy);
+            map.push((old, new));
+        }
+        let args: SmallVec<[Value; 8]> = f.list(back.args).iter().map(|&v| subst(&map, v)).collect();
+        let fast = f.block_call(back.block, &args);
+        *f.inst_mut(pt) = InstData::Brif { cond: subst(&map, low), then_dest: dest, else_dest: fast };
+        f.append_inst(p, pt);
+        crate::util::pipe_fast_mark_cfg_dirty();
+        return true;
+    }
+    false
+}
+
 /// Fold an in-place branch or select after late transforms have exposed a redundant
 /// path test. Unlike jump threading, the block may have side effects and
 /// local definitions: only the predicate user is replaced, so side effects still execute.
@@ -2942,6 +3024,7 @@ pub fn late_path_tests(f: &mut Function, cx: &PassCtx) -> bool {
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
     let mut edits = Vec::new();
+    let mut threaded = false;
     for (b, t, cond, site) in queries {
         if !dt.is_reachable(b) { continue; }
         let cond = f.resolve(cond);
@@ -2950,6 +3033,9 @@ pub fn late_path_tests(f: &mut Function, cx: &PassCtx) -> bool {
             Some(&InstData::Icmp { cc, args: [x, y] }) => EdgeTest::compare(f, cc, f.resolve(x), f.resolve(y)),
             _ => EdgeTest::Constant(IntCC::Ne, cond, 0),
         };
+        if !threaded && matches!(site, Site::Branch(..)) && matches!(query, EdgeTest::Constant(IntCC::Ule, _, 127..=254)) {
+            threaded = thread_byte_join(f, cfg, dt, b);
+        }
         let masked = mask_test(f, cond);
         let mut cur = Some(b);
         for _ in 0..48 {
@@ -3011,7 +3097,7 @@ pub fn late_path_tests(f: &mut Function, cx: &PassCtx) -> bool {
             }
         }
     }
-    if edits.is_empty() { return false; }
+    if edits.is_empty() { return threaded; }
     let mut cfg_changed = false;
     for (b, t, site, truth) in edits {
         match site {
@@ -5907,6 +5993,108 @@ block5:
                     let args = [Val::new(Type::I8, flag), Val::new(Type::I8, x), Val::new(Type::I8, y)];
                     check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&opt, id, &args, 100)).unwrap();
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_join_threads_the_upper_bound_only_on_the_guarded_edge() {
+        let src = r#"
+func @f(i8, i32) -> i32 export {
+block0(b: i8, wide: i32):
+  zero = iconst.i32 0
+  one = iconst.i32 1
+  base = iconst.i32 16
+  jump block1(zero)
+block1(turn: i32):
+  done = icmp ne turn, zero
+  brif done, block8, block2
+block2:
+  z = iconst.i8 0
+  neg = icmp slt b, z
+  brif neg, block4, block3
+block3:
+  ascii = uext.i32 b
+  pos = iadd base, one
+  jump block5(ascii, pos)
+block4:
+  pos2 = iadd base, one
+  jump block5(wide, pos2)
+block5(x: i32, end: i32):
+  ptr = nonnull.i32 end
+  stride = isub ptr, base
+  next = iadd turn, stride
+  space = iconst.i32 32
+  low = icmp ule x, space
+  brif low, block7, block6
+block6:
+  bound = iconst.i32 132
+  small = icmp ule x, bound
+  brif small, block1(next), block7
+block7:
+  return x
+block8:
+  return turn
+}"#;
+        for (case, threads) in [
+            (src.to_owned(), true),
+            (src.replace("slt b", "sge b"), false),
+            (src.replace("i32 132", "i32 124"), false),
+        ] {
+            let before = parse_module(&case).unwrap();
+            let mut m = before.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            m.decls.x86_64 = true;
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            late_path_tests(f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
+            let term = f.terminator(f.layout[3]).unwrap();
+            assert_eq!(matches!(f.inst(term), InstData::Brif { else_dest, .. } if else_dest.block == f.layout[1]), threads, "{f}");
+            assert!(!f.block_insts(f.layout[3]).iter().any(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Isub, .. })), "{f}");
+            verify_module(&m).unwrap();
+            for b in i8::MIN..=i8::MAX {
+                let run = |module| run_outcome(module, id, &[Val::i8(b), Val::i32(160)], 100);
+                check_refines(&run(&before), &run(&m)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn byte_sign_fact_lifts_only_on_the_nonnegative_edge() {
+        let src = r#"
+func @f(i8) -> i32 export {
+block0(b: i8):
+  x = uext.i32 b
+  z = iconst.i8 0
+  neg = icmp slt b, z
+  brif neg, block4, block1
+block1:
+  space = iconst.i32 32
+  above = icmp ugt x, space
+  brif above, block2, block4
+block2:
+  bound = iconst.i32 132
+  small = icmp ule x, bound
+  brif small, block3, block4
+block3:
+  return x
+block4:
+  none = iconst.i32 0
+  return none
+}"#;
+        for (case, folds) in [
+            (src.to_owned(), true),
+            (src.replace("slt b", "sge b"), false),
+            (src.replace("i32 132", "i32 126"), false),
+        ] {
+            let before = parse_module(&case).unwrap();
+            let mut m = before.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(eq_thread(f), folds, "{f}");
+            verify_module(&m).unwrap();
+            for b in i8::MIN..=i8::MAX {
+                let run = |module| run_outcome(module, id, &[Val::i8(b)], 100);
+                check_refines(&run(&before), &run(&m)).unwrap();
             }
         }
     }

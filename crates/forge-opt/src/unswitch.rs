@@ -779,6 +779,29 @@ pub fn hoist_guards(f: &mut Function, cx: &PassCtx) -> bool {
     if f.opt_size != OptSize::None || f.pgo_entry_count == Some(0) || !may_have_loops(f) {
         return false;
     }
+    // Fast pre-check before running loop analyses: require at least one
+    // non-entry Brif block (a potential loop header or invariant exit guard)
+    // and either a non-slot Load or a second Brif with a pure prefix.
+    let Some(entry) = f.entry_block() else { return false };
+    let mut non_entry_brifs = 0u32;
+    let mut pure_brifs = 0u32;
+    let mut has_load = false;
+    for &b in &f.layout {
+        let insts = f.block_insts(b);
+        let Some((&term, body)) = insts.split_last() else { continue };
+        if !has_load && body.iter().any(|&i| matches!(*f.inst(i), InstData::Load { .. })) {
+            has_load = true;
+        }
+        if b != entry && matches!(*f.inst(term), InstData::Brif { .. }) {
+            non_entry_brifs += 1;
+            if pure_brifs < 2 && body.iter().all(|&i| f.inst(i).is_pure()) {
+                pure_brifs += 1;
+            }
+        }
+    }
+    if non_entry_brifs == 0 || (!has_load && pure_brifs == 0) {
+        return false;
+    }
     let mut guarded = false;
     if cx.level >= crate::OptLevel::O2 {
         for _ in 0..MAX_GUARD_ROUNDS {
@@ -799,6 +822,7 @@ pub fn hoist_guards(f: &mut Function, cx: &PassCtx) -> bool {
         crate::run_pass("rotate", f, cx);
         crate::run_pass("cfg_simplify", f, cx);
         crate::run_pass("dce", f, cx);
+        crate::run_pass("licm", f, cx);
         true
     } else {
         false

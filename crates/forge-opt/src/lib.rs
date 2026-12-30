@@ -581,6 +581,8 @@ struct PipelineStep {
     is_dse: bool,
     is_heap2stack: bool,
     is_heapfwd: bool,
+    is_switch_branches: bool,
+    is_call_switch: bool,
     dirties_slots: bool,
     dirties_thread: bool,
     dirties_mem: bool,
@@ -707,11 +709,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ifconv",
             "dce",
             "cfg_simplify",
-            // On a clean CFG, and before versioning: a peeled dispatch is gone
-            // from both copies of the loop, a versioned one from only one.
-            "late_peel",
             "loop_loads",
-            "range_version",
             "cfg_simplify",
             "loop_idiom",
             "loop_vectorize",
@@ -733,7 +731,6 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // Rotated loops run their body at least once: what they keep
             // storing to one location is stored once on exit.
             "promote",
-            "hoist_guards",
             "loop_guard",
             // After the loop passes, which want the counters as they were.
             "poly_iv",
@@ -852,7 +849,6 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // storing to one location is stored once on exit.
             "promote",
             "hoist_guards",
-            "licm",
             "loop_guard",
             // After the loop passes, which want the counters as they were.
             "poly_iv",
@@ -881,10 +877,6 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "field_cursor",
             "pgo_switch_peel",
             "switch_branches",
-            "eqprop",
-            "jump_thread",
-            "cfg_simplify",
-            "dce",
             "call_switch",
             "repeated_fold",
             "twin_ranges",
@@ -1023,6 +1015,8 @@ pub(crate) fn options() -> &'static Options {
                 is_dse: name == "dse",
                 is_heap2stack: name == "heap2stack",
                 is_heapfwd: name == "heapfwd",
+                is_switch_branches: name == "switch_branches",
+                is_call_switch: name == "call_switch",
                 dirties_slots: !matches!(
                     name,
                     "ro_args" | "dse" | "fsched" | "reassoc" | "poly_iv" | "scale_iv" | "bit_rotate"
@@ -1163,6 +1157,53 @@ pub(crate) fn pipeline_indices(level: OptLevel) -> (&'static [usize], &'static [
     (early, late)
 }
 
+/// Slim late pipeline for PGO-profiled functions that were never entered
+/// (`pgo_entry_count == Some(0)`): keeps cleanup, tail merging, switch
+/// lowering, unwind chaining, layout, and compaction while skipping speed-only
+/// loop/vectorization/speculative passes.
+pub fn pipeline_late_cold() -> &'static [&'static str] {
+    &[
+        "two_way_switches",
+        "instcombine",
+        "dce",
+        "cfg_simplify",
+        "merge_ends",
+        "merge_tails",
+        "chain_resumes",
+        "switch_branches",
+        "layout",
+        "compact",
+    ]
+}
+
+pub(crate) fn pipeline_late_cold_indices() -> &'static [usize] {
+    static PLAN: OnceLock<Vec<usize>> = OnceLock::new();
+    PLAN.get_or_init(|| pipeline_late_cold().iter().map(|name| pass_index(name)).collect())
+}
+
+/// Slim late pipeline for PGO-instrumented training builds (`pgo_gen`):
+/// keeps loop hoisting/rotation and core scalar cleanup so training stays fast
+/// while skipping heavy vectorization/unrolling/speculative passes.
+pub fn pipeline_late_pgo_gen() -> &'static [&'static str] {
+    &[
+        "two_way_switches",
+        "licm",
+        "instcombine",
+        "cse",
+        "dce",
+        "cfg_simplify",
+        "rotate",
+        "chain_resumes",
+        "layout",
+        "compact",
+    ]
+}
+
+pub(crate) fn pipeline_late_pgo_gen_indices() -> &'static [usize] {
+    static PLAN: OnceLock<Vec<usize>> = OnceLock::new();
+    PLAN.get_or_init(|| pipeline_late_pgo_gen().iter().map(|name| pass_index(name)).collect())
+}
+
 /// Passes that copy code to run faster (a loop's first turn, a tag's
 /// cases, a branch's tail, inline compares and copies), or prepare loops for
 /// the vectorizer, which does not run either: left out of both
@@ -1172,7 +1213,6 @@ pub(crate) fn pipeline_indices(level: OptLevel) -> (&'static [usize], &'static [
 /// call or one instruction).
 pub const SIZE_SKIPPED: &[&str] = &[
     "peel",
-    "late_peel",
     "tagsplit",
     "branch_dup",
     "slice_cmp",
@@ -1181,8 +1221,6 @@ pub const SIZE_SKIPPED: &[&str] = &[
     "pgo_switch_peel",
     "tail_dup",
     "wide_iv",
-    "hoist_guards",
-    "range_version",
     "incl_range",
 ];
 
@@ -1210,7 +1248,7 @@ pub(crate) fn pipeline_indices_sized(level: OptLevel, size_level: u8) -> (&'stat
             let indices = |names: &'static [&'static str]| {
                 pipeline_sized(names, 1)
                     .into_iter()
-                    .filter(|n| !VECTORIZERS.contains(n) && *n != "scale_iv")
+                    .filter(|n| !VECTORIZERS.contains(n) && !matches!(*n, "scale_iv" | "late_peel" | "range_version" | "hoist_guards"))
                     .map(pass_index)
                     .collect()
             };
@@ -1869,6 +1907,21 @@ fn run_pipeline(
                 if in_stage_d {
                     stage_d_changed = true;
                 }
+                if step.is_switch_branches
+                    && cx.level == OptLevel::O3
+                    && indices.clone().any(|i| steps[i].is_call_switch)
+                {
+                    alias::share(false);
+                    for name in ["eqprop", "jump_thread", "cfg_simplify", "dce"] {
+                        run_pass(name, func, cx);
+                    }
+                    owned = false;
+                    epoch += 1;
+                    non_dce_epoch += 1;
+                    cfg_epoch += 1;
+                    compact_epoch += 1;
+                    cached_flags = None;
+                }
                 alias::share(false);
                 if step.invalidates_flags {
                     // Devirtualization can expose direct allocator or memcmp calls,
@@ -2056,7 +2109,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
         }
         // No outlining, splitting or interprocedural rewrites across a
         // resumable frame. Other bodies still get the local pipelines.
-        inline::optimize_module_staged_owned(module, level, after_inline, false, policy);
+        inline::optimize_module_staged_owned(module, level, after_inline, false, policy, pgo_gen);
         drop_available_externally(module);
         return;
     }
@@ -2072,7 +2125,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
             mod_phases.push((name, t0.elapsed().as_secs_f64() * 1e3));
         }
     };
-    if level >= OptLevel::O2 && options().switch_lut {
+    if !pgo_gen && level >= OptLevel::O2 && options().switch_lut {
         let t0 = timing.then(Instant::now);
         switch_lut::run(module);
         record("switch_lut(early)", t0);
@@ -2082,7 +2135,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
         }
     }
     let t0 = timing.then(Instant::now);
-    inline::optimize_module_staged_owned(module, level, after_inline, false, policy);
+    inline::optimize_module_staged_owned(module, level, after_inline, false, policy, pgo_gen);
     record("inline+pipelines", t0);
     own_module_pool_entries(module, "inline+pipelines");
     // Inlining is over: what the copies of other objects' functions could
@@ -2090,7 +2143,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
     // merging) must not make code of their own out of them.
     drop_available_externally(module);
     if level >= OptLevel::O2 {
-        if options().switch_lut {
+        if !pgo_gen && options().switch_lut {
             let t0 = timing.then(Instant::now);
             switch_lut::run(module);
             record("switch_lut(late)", t0);
@@ -2101,7 +2154,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
         }
         // Apple arm64 already turns these bit steps into a single hardware CRC;
         // on Linux AArch64, `crc::run` skips functions with hardware CRC enabled.
-        if triple.starts_with("x86_64") || (triple.starts_with("aarch64") && triple.contains("linux")) {
+        if !pgo_gen && (triple.starts_with("x86_64") || (triple.starts_with("aarch64") && triple.contains("linux"))) {
             let t0 = timing.then(Instant::now);
             crc::run(module, level);
             record("crc", t0);
@@ -2114,7 +2167,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
         }
         // Perform argument promotion before fastpath can forward the
         // original pointer to a cold copy of the function.
-        if module.decls.x86_64 && !module.decls.ptr_32 && triple.contains("-linux-") {
+        if !pgo_gen && module.decls.x86_64 && !module.decls.ptr_32 && triple.contains("-linux-") {
             let t0 = timing.then(Instant::now);
             promote_args::run(module);
             record("promote_args", t0);
@@ -2196,13 +2249,15 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
             record("cold_args", t0);
             own_module_pool_entries(module, "cold_args");
         }
-        let t0 = timing.then(Instant::now);
-        sret_promote_and_clean(module, level);
-        record("sret_promote", t0);
-        own_module_pool_entries(module, "sret_promote");
+        if !pgo_gen {
+            let t0 = timing.then(Instant::now);
+            sret_promote_and_clean(module, level);
+            record("sret_promote", t0);
+            own_module_pool_entries(module, "sret_promote");
+        }
         // This pass uses the x86-64 System V integer register budget.
         // Limit the default policy to the Linux ABI validated here.
-        if module.decls.x86_64 && !module.decls.ptr_32 && triple.contains("-linux-") {
+        if !pgo_gen && module.decls.x86_64 && !module.decls.ptr_32 && triple.contains("-linux-") {
             let t0 = timing.then(Instant::now);
             dead_args::run(module);
             record("dead_args", t0);
@@ -2279,7 +2334,7 @@ pub fn optimize_module_early_with_policy(
 ) {
     debug_assert!(level != OptLevel::O0);
     own_module_input(module);
-    inline::optimize_module_staged_owned(module, level, Some(after_inline), true, policy);
+    inline::optimize_module_staged_owned(module, level, Some(after_inline), true, policy, false);
     if options().time {
         print_timings();
     }

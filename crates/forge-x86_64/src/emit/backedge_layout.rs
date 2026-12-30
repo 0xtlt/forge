@@ -32,6 +32,8 @@
 //! `FORGE_X86_NO_BACKEDGE_LAYOUT=1` disables this pass.
 
 use super::{LowerCtx, MInst, NONE, elided_copy, is_terminator_inst};
+use crate::regs::is_ra_preg;
+use forge_codegen::{Edit, Loc};
 
 /// `FORGE_X86_NO_BACKEDGE_LAYOUT=1`: keep back-edge split blocks in place.
 pub(super) fn enabled() -> bool {
@@ -72,6 +74,106 @@ impl Preds {
     fn all_in_loop(&self, l: u32) -> bool {
         !self.mixed && self.in_loop == Some(l) && (self.cond_br || self.count > 1)
     }
+}
+
+/// Restore a copy that jump forwarding merged into a shared latch. Reuse
+/// its original label and allocator gaps, so no instruction indices change.
+/// Other entries keep targeting the old copy (Wave 36, explicit_edge_copy).
+/// When the ASCII path already has distinct moves after allocation, use
+/// its own explicit edge without disturbing the other latches.
+pub(super) fn place_with_copies(lc: &mut LowerCtx, forward: &mut [u32], tails_from: u32, edits: &[Edit]) -> u32 {
+    let moved = place(lc, forward, tails_from);
+    if lc.fast || lc.skip_fetch_padding || lc.opt_size || lc.pgo_entry_count.is_some()
+        || lc.loop_header.is_empty() || lc.emit_seq.len() < 4 || edits.is_empty()
+    { return moved; }
+    let main = lc.order_block.len() as u32;
+    // Most functions have no merged auxiliary copies. Skip all extra
+    // predecessor indexing and loop walks there.
+    if !forward.iter().enumerate().skip(main as usize).any(|(i, &to)| to >= main && to != i as u32) {
+        return moved;
+    }
+    let block = |li: u32| &lc.mblocks[li as usize];
+    let owner = |li| lc.loop_of.get(block(li).ir_block as usize).copied().unwrap_or(NONE);
+    let last = |li| {
+        let mb = block(li);
+        (mb.start < mb.end).then(|| lc.insts[mb.end as usize - 1])
+    };
+    let copies = |li| {
+        let mb = block(li);
+        if mb.id < main || mb.id >= tails_from || mb.cold || mb.sunk || mb.shared_tail
+            || !matches!(last(li), Some(MInst::Jump { .. }))
+            || !lc.insts[mb.start as usize..mb.end as usize - 1].iter().all(elided_copy)
+        { return None; }
+        let i = edits.partition_point(|e| e.gap < mb.start);
+        let n = edits[i..].partition_point(|e| e.gap < mb.end);
+        let moves = &edits[i..i+n];
+        let reg = |l| matches!(l, Loc::Reg(p) if is_ra_preg(p));
+        ((1..=2).contains(&n) && moves.iter().all(|e| reg(e.from) && reg(e.to))).then_some(moves)
+    };
+    // Only unmerge an auxiliary label with exactly one explicit user.
+    // Include landing pads, jump-table targets and non-emitted blocks.
+    let mut refs = vec![0u32; forward.len()];
+    let mut succs = Vec::new();
+    for mi in &lc.insts {
+        if is_terminator_inst(*mi) {
+            if super::edge_hoist::succs(mi, &lc.jt_targets, &mut succs).is_none() { return moved; }
+            for &id in &succs { refs[id as usize] += 1; }
+        }
+    }
+    let mut by_id = vec![NONE; forward.len()];
+    for &li in &lc.emit_seq { by_id[block(li).id as usize] = li; }
+    let mut restored = 0;
+    for (l, &ir) in lc.loop_header.iter().enumerate() {
+        if lc.loop_parent.contains(&(l as u32)) { continue; }
+        let Some(h) = lc.emit_seq.iter().position(|&li| {
+            let b = block(li);
+            b.id < main && lc.order_block[b.id as usize] == ir && b.ir_block == ir
+                && !b.cold && !b.sunk && forward[b.id as usize] == b.id
+        }) else { continue };
+        let header = block(lc.emit_seq[h]).id;
+        let before = lc.emit_seq[..h].iter().rev().copied().find(|&li| li == 0 || forward[block(li).id as usize] == block(li).id);
+        let Some(prev) = before else { continue };
+        if !last(prev).is_some_and(is_terminator_inst) || owner(prev) == l as u32 { continue; }
+        let mut choice = None;
+        for &li in &lc.emit_seq[h..] {
+            let b = block(li);
+            if owner(li) != l as u32 || b.cold || b.sunk || forward[b.id as usize] != b.id { continue; }
+            let Some(MInst::CondBr { taken, not_taken, .. }) = last(li) else { continue };
+            if forward[taken as usize] == forward[not_taken as usize] { continue; }
+            for id in [taken, not_taken] {
+                let kept = forward[id as usize];
+                if refs[id as usize] != 1 || lc.jt_targets.contains(&id) { continue; }
+                let (a, b) = (by_id[id as usize], by_id[kept as usize]);
+                if a == NONE || b == NONE || owner(a) != l as u32 || owner(b) != l as u32 { continue; }
+                let to_header = |li| matches!(last(li), Some(MInst::Jump { target }) if forward[target as usize] == header);
+                if !to_header(a) || !to_header(b) { continue; }
+                let (Some(x), Some(y)) = (copies(a), copies(b)) else { continue };
+                if id == kept {
+                    // A live copy must have no other forwarded entrants.
+                    // Moving it cannot sever an implicit fallthrough.
+                    if forward.iter().filter(|&&target| target == id).nth(1).is_some() { continue; }
+                    let pos = lc.emit_seq.iter().position(|&li| li == a).unwrap();
+                    let before = lc.emit_seq[..pos].iter().rev().copied()
+                        .find(|&li| li == 0 || forward[block(li).id as usize] == block(li).id);
+                    if !before.and_then(last).is_some_and(is_terminator_inst) { continue; }
+                }
+                if x.len() == y.len() && x.iter().zip(y).all(|(u, v)| (u.from, u.to, u.class) == (v.from, v.to, v.class)) {
+                    choice = Some((a, id));
+                    break;
+                }
+            }
+            if choice.is_some() { break; }
+        }
+        if let Some((a, id)) = choice {
+            let pos = lc.emit_seq.iter().position(|&li| li == a).unwrap();
+            if pos <= h { continue; }
+            lc.emit_seq.remove(pos);
+            lc.emit_seq.insert(h, a);
+            forward[id as usize] = id;
+            restored += 1;
+        }
+    }
+    moved + restored
 }
 
 /// Relocates qualifying innermost-loop back-edge auxiliary split blocks `E`
@@ -503,6 +605,56 @@ mod tests {
         lc.loop_header = vec![1];
         lc.emit_seq = vec![0, 1, 2, 3, 5, 4];
         lc
+    }
+
+    #[test]
+    fn restore_only_the_explicit_register_copy_edge() {
+        use crate::regs::RDX;
+        use forge_codegen::RegClass;
+        let build = || {
+            // The preheader also uses E. Keep E in place, restore the
+            // equal copy E' for the in-loop conditional branch alone.
+            let mut lc = shared_latch(MInst::Jump { target: 5 }, MInst::Jump { target: 5 });
+            lc.insts[2] = MInst::CondBr { cc: Cc::E, taken: 6, not_taken: 3 };
+            lc.insts.push(MInst::Jump { target: 1 });
+            lc.mblocks.push(mk_block(6, 6, 7, 2));
+            lc.emit_seq.push(6);
+            lc.num_mblock_ids = 7;
+            let edits = [5, 6].map(|gap| Edit { gap, from: Loc::Reg(RDX), to: Loc::Reg(RAX), class: RegClass::Int });
+            (lc, [0, 1, 2, 3, 4, 5, 5], edits)
+        };
+        let (mut lc, mut forward, edits) = build();
+        assert_eq!(place_with_copies(&mut lc, &mut forward, NONE, &edits), 1);
+        assert_eq!(lc.emit_seq, [0, 6, 1, 2, 3, 5, 4]);
+        assert_eq!(forward, [0, 1, 2, 3, 4, 5, 6]);
+        // Another pair of edges shares E, but the selected edge has
+        // different moves and already owns an unmerged copy.
+        let (mut lc, _, mut edits) = build();
+        lc.insts.push(MInst::Jump { target: 1 });
+        lc.mblocks.push(mk_block(7, 7, 8, 3));
+        lc.emit_seq.push(7);
+        lc.num_mblock_ids = 8;
+        lc.insts[3] = MInst::Jump { target: 7 };
+        edits[1].from = Loc::Reg(RAX);
+        edits[1].to = Loc::Reg(RDX);
+        let mut forward = [0, 1, 2, 3, 4, 5, 6, 5];
+        assert_eq!(place_with_copies(&mut lc, &mut forward, NONE, &edits), 1);
+        assert_eq!(lc.emit_seq, [0, 6, 1, 2, 3, 5, 4, 7]);
+        for case in 0..6 {
+            let (mut lc, mut forward, mut edits) = build();
+            match case {
+                0 => edits[1].from = Loc::Reg(RAX),
+                1 => lc.insts[0] = MInst::Mov { rd: Reg::preg(RAX), rm: Reg::preg(RDX) },
+                2 => lc.insts[0] = MInst::Jump { target: 6 },
+                3 => lc.loop_of[2] = NONE,
+                4 => lc.jt_targets.push(6),
+                _ => lc.mblocks[6].shared_tail = true,
+            }
+            let seq = lc.emit_seq.clone();
+            assert_eq!(place_with_copies(&mut lc, &mut forward, NONE, &edits), 0, "case {case}");
+            assert_eq!(lc.emit_seq, seq);
+            assert_eq!(forward[6], 5);
+        }
     }
 
     /// `demo_order` of `wave35_backedge_multi_pred.lean`.

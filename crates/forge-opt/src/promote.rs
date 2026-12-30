@@ -824,7 +824,16 @@ fn check(
         }
         _ => false,
     };
-    let allow_eq_triangle = matches!(base, Base::Slot(_)) || (noalias_val && can_reload_loc);
+    // A nested push through an invariant pointer (e.g. &mut &mut Vec)
+    // need not carry dereferenceability metadata. With stores kept, the
+    // original overwrite must kill *every* possible clobber before a read.
+    // This is only a profitability exemption for the equality triangle, not
+    // permission to reload through the pointer or speculate the entry load.
+    let nested_counter = keep_stores && cx.decls.x86_64 && any_store && !can_reload_loc
+        && matches!(base, Base::Val(_)) && ty.is_int()
+        && li.loops.iter().any(|child| child.header != l.header && in_loop.contains(child.header.index()))
+        && stored_before_read(f, cfg, in_loop, blocks, &accesses, &clobbers);
+    let allow_eq_triangle = matches!(base, Base::Slot(_)) || (noalias_val && can_reload_loc) || nested_counter;
     if keep_stores
         && cx.decls.x86_64
         && !allow_eq_triangle
@@ -902,7 +911,7 @@ fn check(
                 load_flags = MemFlags(store_flags.0 & (MemFlags::NOTRAP.0 | MemFlags::ALIGNED.0 | MemFlags::STACK.0));
             }
         }
-    } else if !clobbers.is_empty() && !stored_before_read(f, cfg, in_loop, blocks, &accesses, &clobbers) {
+    } else if !nested_counter && !clobbers.is_empty() && !stored_before_read(f, cfg, in_loop, blocks, &accesses, &clobbers) {
         for &c in &clobbers {
             let cb = iblock[c.index()];
             let on_every = latches.iter().any(|&lat| dt.dominates(cb, lat));
@@ -2011,6 +2020,41 @@ block0(v0: i64):
   return v15
 }
 "#;
+
+    #[test]
+    fn nested_push_guards_empty_input_and_kills_clobbers_before_reuse() {
+        // n=0 passes null, n=1 takes the short edge. Longer inputs take
+        // both edges and grow() deliberately overwrites the length.
+        let src = PUSH.replace("brif v4, block2(v3), block3", r#"brif v4, block2(v3), block6
+block6:
+  zero = iconst.i64 0
+  short = icmp eq v3, zero
+  brif short, block3, block7(v3)
+block7(x: i64):
+  old = load.i64 v0+16
+  cap = load.i64 v0
+  full = icmp eq old, cap
+  brif full, block8, block9
+block8:
+  call @grow(v0)
+  jump block9
+block9:
+  one = iconst.i64 1
+  len = iadd old, one
+  store len, v0+16
+  next = isub x, one
+  again = icmp ne next, zero
+  brif again, block7(next), block3"#);
+        let (t, changed) = promote_for(&src, &[0, 1, 2, 3, 6], true);
+        assert!(changed, "{t}");
+        assert_eq!(t.matches("load.i64 v0+16").count(), 1, "{t}");
+        assert!(t.find("brif").unwrap() < t.find("load.i64 v0+16").unwrap(), "{t}");
+        for clobber in ["call @grow(v0)", "store one, v0+15"] {
+            let bad = src.replace("store len, v0+16", &format!("store len, v0+16\n  {clobber}"));
+            let (t, changed) = promote_for(&bad, &[0, 1, 2], true);
+            assert!(!changed, "{t}");
+        }
+    }
 
     #[test]
     fn a_vec_len_stays_in_a_register_across_its_push() {

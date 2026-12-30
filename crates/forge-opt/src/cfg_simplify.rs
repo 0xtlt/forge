@@ -338,6 +338,8 @@ fn simplify_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
         }
     }
     if let Some(cx) = cx
+        && f.opt_size == OptSize::None
+        && f.layout.len() > 2
         && canonicalize_zero_only_params(f, cx)
     {
         changed = true;
@@ -1515,6 +1517,8 @@ struct CfgScratch {
     npreds: Vec<u32>,
     incoming: IncomingEdges,
     uses: Vec<u32>,
+    zero_flags: Vec<u8>,
+    switch_uses: Vec<u32>,
 }
 
 thread_local! {
@@ -2925,14 +2929,19 @@ fn canonicalize_zero_only_params(f: &mut Function, cx: &PassCtx) -> bool {
 /// (`wave34_zero_only_params_filter.lean`: `skip_exact`, on a model of the
 /// two; that they are what the model says is tested, not proved).
 fn tested_param_gets_nonzero(f: &Function, cx: &PassCtx) -> bool {
-    let entry = f.entry_block();
+    let Some(entry) = f.entry_block() else { return false };
+    if f.layout.len() <= 1
+        || !f.layout.iter().any(|&b| b != entry && f.block_params(b).iter().any(|&p| f.value_type(p).is_int()))
+    {
+        return false;
+    }
     // The parameters tested, a superset of the ones the rewrite takes: their
     // other uses do not count here.
     let mut tested: SmallVec<[Value; 8]> = SmallVec::new();
     let mut note = |v: Value| {
         let v = f.resolve(v);
         if let ValueDef::Param(b, _) = f.values[v.index()].def
-            && Some(b) != entry
+            && b != entry
             && f.value_type(v).is_int()
             && tested.last() != Some(&v)
         {
@@ -2980,9 +2989,17 @@ fn tested_param_gets_nonzero(f: &Function, cx: &PassCtx) -> bool {
 /// [`canonicalize_zero_only_params`], whether or not there is anything to
 /// rewrite.
 fn canonicalize_zero_only_params_in(f: &mut Function, cx: &PassCtx) -> bool {
+    const IS_CAND: u8 = 1;
+    const SEEN_USE: u8 = 2;
+    const BAD_USE: u8 = 4;
     let Some(entry) = f.entry_block() else { return false };
+    if f.layout.len() <= 1 {
+        return false;
+    }
     let nvals = f.values.len();
-    let mut is_cand = vec![false; nvals];
+    let mut sc = CFG_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    sc.zero_flags.clear();
+    sc.zero_flags.resize(nvals, 0);
     let mut has_any_cand = false;
     for &b in &f.layout {
         if b == entry {
@@ -2990,83 +3007,87 @@ fn canonicalize_zero_only_params_in(f: &mut Function, cx: &PassCtx) -> bool {
         }
         for &p in f.block_params(b) {
             if f.value_type(p).is_int() {
-                is_cand[p.index()] = true;
+                sc.zero_flags[p.index()] = IS_CAND;
                 has_any_cand = true;
             }
         }
     }
     if !has_any_cand {
+        let _ = CFG_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
         return false;
     }
 
     // Exhaustive live-function use classification: reject any param used outside
     // direct `Brif` cond, `Icmp(Eq|Ne, p, 0)`, or `Select` cond (excluding `p` in
     // any destination arg, self-cmp `icmp p, p`, or select data arm).
-    let mut seen_use = vec![false; nvals];
-    let mut bad_use = vec![false; nvals];
-    let mut switch_ref_uses: rustc_hash::FxHashMap<SwitchRef, u32> = rustc_hash::FxHashMap::default();
+    let has_switches = !f.switches.is_empty();
+    if has_switches {
+        sc.switch_uses.clear();
+        sc.switch_uses.resize(f.switches.len(), 0);
+    }
+    let flags = &mut sc.zero_flags;
     for &b in &f.layout {
         for &i in f.block_insts(b) {
-            if let InstData::Switch { table, .. } = *f.inst(i) {
-                *switch_ref_uses.entry(table).or_insert(0) += 1;
+            if has_switches && let InstData::Switch { table, .. } = *f.inst(i) {
+                sc.switch_uses[table.index()] += 1;
             }
             // Any appearance in a successor edge argument disqualifies the param
             // (covers self-loops, forwarding edges, and `brif p, b1(p), b2`).
             f.for_each_dest(i, |bc| {
                 for &a in f.list(bc.args) {
                     let a = f.resolve(a);
-                    if is_cand[a.index()] {
-                        bad_use[a.index()] = true;
+                    if flags[a.index()] & IS_CAND != 0 {
+                        flags[a.index()] |= BAD_USE;
                     }
                 }
             });
             match *f.inst(i) {
                 InstData::Brif { cond, .. } => {
                     let c = f.resolve(cond);
-                    if is_cand[c.index()] {
-                        seen_use[c.index()] = true;
+                    if flags[c.index()] & IS_CAND != 0 {
+                        flags[c.index()] |= SEEN_USE;
                     }
                 }
                 InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [x, y] } => {
                     let (x, y) = (f.resolve(x), f.resolve(y));
                     if x == y {
-                        if is_cand[x.index()] {
-                            bad_use[x.index()] = true;
+                        if flags[x.index()] & IS_CAND != 0 {
+                            flags[x.index()] |= BAD_USE;
                         }
                     } else if iconst_of(f, y).is_some_and(|(_, k)| k == 0) {
-                        if is_cand[x.index()] {
-                            seen_use[x.index()] = true;
+                        if flags[x.index()] & IS_CAND != 0 {
+                            flags[x.index()] |= SEEN_USE;
                         }
                     } else if iconst_of(f, x).is_some_and(|(_, k)| k == 0) {
-                        if is_cand[y.index()] {
-                            seen_use[y.index()] = true;
+                        if flags[y.index()] & IS_CAND != 0 {
+                            flags[y.index()] |= SEEN_USE;
                         }
                     } else {
-                        if is_cand[x.index()] {
-                            bad_use[x.index()] = true;
+                        if flags[x.index()] & IS_CAND != 0 {
+                            flags[x.index()] |= BAD_USE;
                         }
-                        if is_cand[y.index()] {
-                            bad_use[y.index()] = true;
+                        if flags[y.index()] & IS_CAND != 0 {
+                            flags[y.index()] |= BAD_USE;
                         }
                     }
                 }
                 InstData::Select { cond, args: [t, e] } => {
                     let (c, t, e) = (f.resolve(cond), f.resolve(t), f.resolve(e));
-                    if is_cand[t.index()] {
-                        bad_use[t.index()] = true;
+                    if flags[t.index()] & IS_CAND != 0 {
+                        flags[t.index()] |= BAD_USE;
                     }
-                    if is_cand[e.index()] {
-                        bad_use[e.index()] = true;
+                    if flags[e.index()] & IS_CAND != 0 {
+                        flags[e.index()] |= BAD_USE;
                     }
-                    if is_cand[c.index()] {
-                        seen_use[c.index()] = true;
+                    if flags[c.index()] & IS_CAND != 0 {
+                        flags[c.index()] |= SEEN_USE;
                     }
                 }
                 _ => {
                     f.for_each_arg(i, |a| {
                         let a = f.resolve(a);
-                        if is_cand[a.index()] {
-                            bad_use[a.index()] = true;
+                        if flags[a.index()] & IS_CAND != 0 {
+                            flags[a.index()] |= BAD_USE;
                         }
                     });
                 }
@@ -3074,15 +3095,9 @@ fn canonicalize_zero_only_params_in(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
 
-    let mut eligible = vec![false; nvals];
-    let mut any_eligible = false;
-    for idx in 0..nvals {
-        if is_cand[idx] && seen_use[idx] && !bad_use[idx] {
-            eligible[idx] = true;
-            any_eligible = true;
-        }
-    }
+    let any_eligible = sc.zero_flags.contains(&(IS_CAND | SEEN_USE));
     if !any_eligible {
+        let _ = CFG_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
         return false;
     }
 
@@ -3115,7 +3130,7 @@ fn canonicalize_zero_only_params_in(f: &mut Function, cx: &PassCtx) -> bool {
             }
             let mut updates: SmallVec<[(usize, Type); 4]> = SmallVec::new();
             for (pi, (&pv, &av)) in params.iter().zip(old_args).enumerate() {
-                if !eligible[pv.index()] {
+                if sc.zero_flags[pv.index()] != (IS_CAND | SEEN_USE) {
                     continue;
                 }
                 let a = f.resolve(av);
@@ -3175,7 +3190,7 @@ fn canonicalize_zero_only_params_in(f: &mut Function, cx: &PassCtx) -> bool {
                     changed = true;
                 }
             }
-            InstData::Switch { table, .. } if switch_ref_uses.get(&table).copied() == Some(1) => {
+            InstData::Switch { table, .. } if has_switches && sc.switch_uses[table.index()] == 1 => {
                 let def = f.switches[table.index()].default;
                 let nd = rewrite_bc(f, def);
                 let ncases = f.switches[table.index()].cases.len();
@@ -3198,6 +3213,7 @@ fn canonicalize_zero_only_params_in(f: &mut Function, cx: &PassCtx) -> bool {
             _ => {}
         }
     }
+    let _ = CFG_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     changed
 }
 

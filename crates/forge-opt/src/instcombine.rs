@@ -836,7 +836,7 @@ fn combine_inner(
     if has_stack_truth_cand.get() && fold_truth_stack_args(f) {
         pre_changed = true;
     }
-    if has_implied_cand.get() && fold_implied_params(f) {
+    if f.opt_size == OptSize::None && has_implied_cand.get() && fold_implied_params(f) {
         pre_changed = true;
     }
     if has_non_entry_int_param && has_bor && simplify_dead_param_bitfields(f) {
@@ -1655,17 +1655,26 @@ struct Implied {
 fn fold_implied_params(f: &mut Function) -> bool {
     const MAX_PARAMS: usize = IMPLIED_MAX_PARAMS;
     const MAX_FACTS: usize = 256;
+    if f.opt_size != OptSize::None {
+        return false;
+    }
     let Some(entry) = f.entry_block() else { return false };
     let param_of = |f: &Function, v: Value| match f.value_def(f.resolve(v)) {
         ValueDef::Param(b, i) if b != entry => Some((b, usize::from(i))),
         _ => None,
     };
     // Only where a `brif` tests a param of a block with a second param.
-    let tested = |f: &Function, b: Block| match f.terminator(b).map(|t| f.inst(t)) {
-        Some(&InstData::Brif { cond, .. }) => implied_test_of(f, cond),
-        _ => None,
-    };
-    if !f.layout.iter().any(|&b| tested(f, b).is_some()) {
+    let mut needed: FxHashSet<(Block, usize)> = FxHashSet::default();
+    let mut work: SmallVec<[(Block, usize); 8]> = SmallVec::new();
+    for &b in &f.layout {
+        if let Some(&InstData::Brif { cond, .. }) = f.terminator(b).map(|t| f.inst(t))
+            && let Some(ti) = implied_test_of(f, cond)
+            && needed.insert(ti)
+        {
+            work.push(ti);
+        }
+    }
+    if work.is_empty() {
         return false;
     }
     let mut incoming: Vec<SmallVec<[ValueList; 2]>> = vec![SmallVec::new(); f.blocks.len()];
@@ -1688,6 +1697,20 @@ fn fold_implied_params(f: &mut Function) -> bool {
         let ps = f.block_params(b);
         i != j && f.resolve(ps[i]) == ps[i] && f.resolve(ps[j]) == ps[j] && f.value_type(ps[j]).is_int()
     };
+    // Backward closure of `(b, i)` that are `brif`-tested or transitively feed one.
+    while let Some((b, i)) = work.pop() {
+        if !shape_ok(f, b) {
+            continue;
+        }
+        for &l in &incoming[b.index()] {
+            if let Some((b2, i2)) = param_of(f, f.list(l)[i])
+                && shape_ok(f, b2)
+                && needed.insert((b2, i2))
+            {
+                work.push((b2, i2));
+            }
+        }
+    }
     let mut facts: Vec<Implied> = Vec::new();
     // `(block, i, j)` -> index into `facts`.
     let mut index: FxHashMap<(Block, usize, usize), usize> = FxHashMap::default();
@@ -1697,19 +1720,33 @@ fn fold_implied_params(f: &mut Function) -> bool {
         }
         let n = f.block_params(b).len();
         for i in 0..n {
+            if !needed.contains(&(b, i)) {
+                continue;
+            }
             if !incoming[b.index()].iter().any(|&l| zero(f, f.list(l)[i])) {
                 continue;
             }
             for j in 0..n {
-                if pair_ok(f, b, i, j) {
-                    if facts.len() == MAX_FACTS {
-                        break 'seed;
-                    }
-                    index.insert((b, i, j), facts.len());
-                    facts.push(Implied { b, i, j, ty: f.value_type(f.block_params(b)[j]), k: 0, live: false });
+                if !pair_ok(f, b, i, j) {
+                    continue;
                 }
+                let ty = f.value_type(f.block_params(b)[j]);
+                if !incoming[b.index()]
+                    .iter()
+                    .any(|&l| !zero(f, f.list(l)[i]) && iconst_of(f, f.resolve(f.list(l)[j])).is_some_and(|(t, _)| t == ty))
+                {
+                    continue;
+                }
+                if facts.len() == MAX_FACTS {
+                    break 'seed;
+                }
+                index.insert((b, i, j), facts.len());
+                facts.push(Implied { b, i, j, ty, k: 0, live: false });
             }
         }
+    }
+    if facts.is_empty() {
+        return false;
     }
     // A pair passed on to another block's params.
     for _ in 0..MAX_PARAMS {
@@ -1721,6 +1758,9 @@ fn fold_implied_params(f: &mut Function) -> bool {
             let n = f.block_params(b).len();
             for &l in &incoming[b.index()] {
                 for i in 0..n {
+                    if !needed.contains(&(b, i)) {
+                        continue;
+                    }
                     for j in 0..n {
                         if !pair_ok(f, b, i, j) || index.contains_key(&(b, i, j)) {
                             continue;

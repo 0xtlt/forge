@@ -737,6 +737,7 @@ fn compile_module_inner<T>(
         opts.threads,
         pgo_layout.as_ref(),
         fast,
+        is_pgo_gen,
         opts.relocatable_jump_tables,
         budget,
     )?;
@@ -1346,7 +1347,22 @@ pub fn compile_functions_consuming(
     module: &mut ir::Module,
     threads: usize,
 ) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
-    compile_functions_with_layout_consuming(isa, module, threads, None, false, false, usize::MAX)
+    compile_functions_with_layout_consuming(isa, module, threads, None, false, false, false, usize::MAX)
+}
+
+/// Hints to the system allocator to return freed heap pages to the OS.
+pub fn release_free_pages() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> core::ffi::c_int;
+        }
+        // SAFETY: glibc `malloc_trim(0)` releases free top-of-heap memory back
+        // to the OS and is safe to call from any thread.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
 }
 
 /// Whether function `id` is placed in a cold section under `layout`.
@@ -1421,6 +1437,7 @@ fn compile_scheduled<T: Send>(
     sizes: &[usize],
     threads: usize,
     fast: bool,
+    pgo_gen: bool,
     compile: impl Fn(ir::FuncId, T, &mut codegen::CodegenContext) -> Result<CompiledFunction, CodegenError> + Sync,
 ) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
     use std::sync::Mutex;
@@ -1435,6 +1452,7 @@ fn compile_scheduled<T: Send>(
     if nthreads <= 1 {
         let mut ctx = codegen::CodegenContext::new();
         ctx.fast = fast;
+        ctx.pgo_gen = pgo_gen;
         for (id, body) in work {
             funcs.push((id, compile(id, body, &mut ctx)?));
         }
@@ -1451,6 +1469,7 @@ fn compile_scheduled<T: Send>(
         let worker = || {
             let mut ctx = codegen::CodegenContext::new();
             ctx.fast = fast;
+            ctx.pgo_gen = pgo_gen;
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 if i >= order.len() {
@@ -1507,7 +1526,7 @@ fn compile_functions_with_layout(
         })
     };
     let decls = &module.decls;
-    let result = compile_scheduled(work, &sizes, threads, fast, |id, f, ctx| {
+    let result = compile_scheduled(work, &sizes, threads, fast, false, |id, f, ctx| {
         let mut cf = compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, id, f, ctx)?;
         cf.cold = placed_cold(decls, layout, id);
         Ok(cf)
@@ -1521,16 +1540,18 @@ fn compile_functions_with_layout(
 /// updating any `FunctionCache` entry) so IR memory is freed during codegen
 /// rather than held through object emission. `module.bodies` is left empty
 /// even if compilation returns an error.
+#[allow(clippy::too_many_arguments)]
 fn compile_functions_with_layout_consuming(
     isa: &dyn TargetIsa,
     module: &mut ir::Module,
     threads: usize,
     layout: Option<&forge_opt::pgo::PgoLayout>,
     fast: bool,
+    pgo_gen: bool,
     relocatable_jump_tables: bool,
     budget: usize,
 ) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
-    let cache = if layout.is_some() || module.defined_funcs().any(|(_, f)| f.layout.len() > budget)
+    let cache = if pgo_gen || layout.is_some() || module.defined_funcs().any(|(_, f)| f.layout.len() > budget)
     {
         None
     } else {
@@ -1553,7 +1574,7 @@ fn compile_functions_with_layout_consuming(
             .collect(),
     };
     let sizes: Vec<_> = work.iter().map(|(_, slot)| slot.as_ref().unwrap().num_live_insts()).collect();
-    let result = compile_scheduled(work, &sizes, threads, fast, |id, slot, ctx| {
+    let result = compile_scheduled(work, &sizes, threads, fast, pgo_gen, |id, slot, ctx| {
         ctx.fast = fast || slot.as_ref().unwrap().layout.len() > budget;
         let compiled = compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, id, slot.as_ref().unwrap(), ctx);
         *slot = None;
@@ -1562,6 +1583,7 @@ fn compile_functions_with_layout_consuming(
         Ok(cf)
     })?;
     drop(bodies);
+    release_free_pages();
     if let Some(c) = cache { c.publish(); }
     Ok(result)
 }
@@ -2945,7 +2967,7 @@ block0(p: ptr):
     fn parallel_codegen_reports_the_first_error_in_output_order() {
         for threads in [1, 2] {
             let work = vec![(ir::FuncId::new(9), "first"), (ir::FuncId::new(3), "second")];
-            let failure = compile_scheduled(work, &[1, 4000], threads, false, |_, name, _| {
+            let failure = compile_scheduled(work, &[1, 4000], threads, false, false, |_, name, _| {
                 Err(CodegenError::Invalid(name.into()))
             }).unwrap_err();
             assert_eq!(failure.0, "invalid input: first");
@@ -2965,7 +2987,7 @@ block0(p: ptr):
         let profile = forge_opt::pgo::PgoLayout { order, is_cold };
         let isa = lookup_isa("aarch64-apple-darwin").unwrap();
         let (expected, _) = compile_functions_with_layout(&*isa, &m, 1, Some(&profile), false, false).unwrap();
-        let (actual, stats) = compile_functions_with_layout_consuming(&*isa, &mut m, 2, Some(&profile), false, false, usize::MAX).unwrap();
+        let (actual, stats) = compile_functions_with_layout_consuming(&*isa, &mut m, 2, Some(&profile), false, false, false, usize::MAX).unwrap();
         assert!(m.bodies.is_empty());
         assert_eq!(stats.threads_used, 2);
         assert_eq!(actual.len(), expected.len());
