@@ -30,7 +30,7 @@ use forge_ir::*;
 use smallvec::SmallVec;
 
 use crate::unroll::strip_nonnull;
-use crate::util::{self, incoming_edges, remove_block_params};
+use crate::util::{self, remove_block_params};
 use crate::PassCtx;
 
 /// `v` as `base + offset` through adds and subtractions of constants.
@@ -130,9 +130,13 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 fn merge_params(f: &mut Function) -> bool {
+    if !f.layout.iter().any(|&b| (2..=32).contains(&f.block_params(b).len())) {
+        return false;
+    }
     let mut changed = false;
     let mut bi = 0;
-    let mut inc = incoming_edges(f);
+    let ana = util::analyses_incoming(f);
+    let inc = ana.incoming(f);
     while bi < f.layout.len() {
         let b = f.layout[bi];
         let params: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(b));
@@ -250,7 +254,6 @@ fn merge_params(f: &mut Function) -> bool {
         remove_block_params(f, b, &keep, &edges);
         f.replace_uses(params[j], new);
         util::resolve_aliases(f);
-        inc = incoming_edges(f);
         changed = true;
         // The same block again: another pair may remain.
     }
@@ -397,7 +400,7 @@ pub fn run_urem(f: &mut Function, cx: &PassCtx) -> bool {
     if found.is_empty() {
         return false;
     }
-    let inc = incoming_edges(f);
+    let inc = a.incoming(f);
     let mut changed = false;
     'cand: for (h, k, len, rems) in found {
         let iv = f.block_params(h)[k];

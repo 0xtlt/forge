@@ -452,7 +452,8 @@ fn own_switch_tables(f: &mut Function) {
 /// A copy also knows the outcome of every other test of its invariant
 /// guard. Do not substitute an integer one for the condition itself: the
 /// true edge accepts any nonzero value.
-fn specialize_tests(f: &mut Function, b: Block, guard: Value, taken: bool) {
+fn specialize_tests(f: &mut Function, b: Block, guard: Value, taken: bool) -> bool {
+    let mut aliased = false;
     for k in (0..f.block_insts(b).len()).rev() {
         let i = f.block_insts(b)[k];
         match *f.inst(i) {
@@ -470,10 +471,12 @@ fn specialize_tests(f: &mut Function, b: Block, guard: Value, taken: bool) {
             } if f.resolve(cond) == guard => {
                 f.replace_uses(f.first_result(i), if taken { yes } else { no });
                 f.blocks[b.index()].insts.remove(k);
+                aliased = true;
             }
             _ => {}
         }
     }
+    aliased
 }
 
 fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
@@ -522,9 +525,13 @@ fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
     {
         let guard = f.resolve(cond);
         let taken = then_dest.block == h;
+        let mut aliased = false;
         for &b in &c.blocks {
-            specialize_tests(f, b, guard, taken);
-            specialize_tests(f, bmap[&b], guard, !taken);
+            aliased |= specialize_tests(f, b, guard, taken);
+            aliased |= specialize_tests(f, bmap[&b], guard, !taken);
+        }
+        if aliased {
+            crate::util::resolve_aliases(f);
         }
     }
     let j = f.make_inst(term, &[]);

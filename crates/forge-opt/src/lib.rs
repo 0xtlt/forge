@@ -1016,12 +1016,17 @@ pub(crate) fn options() -> &'static Options {
                         | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv" | "wide_iv" | "poly_iv"
                         | "slp" | "slp_pairs" | "carry_lanes" | "hoist" | "sink" | "tagphi"
                         | "sroa" | "instcombine" | "cse" | "load_combine" | "licm" | "countdown"
+                        | "muldiv" | "carry_store" | "field_cursor" | "late_sink" | "return_const_sink"
+                        | "select_flags" | "packed_flags" | "stack_copy" | "guarded_args" | "addr_sink"
                 ),
                 cfg_read_first: matches!(
                     name,
                     "cse" | "licm" | "deadloop" | "table_switch" | "unroll" | "runroll" | "rotate"
                         | "loop_loads" | "carry_store" | "bump" | "hoist" | "sink" | "heap2stack" | "heapfwd"
                         | "memcpyopt" | "slp" | "carry_lanes" | "tagsplit" | "peel" | "rewalk" | "layout"
+                        | "byte_pred" | "loop_unswitch" | "loop_guard" | "promote" | "range_version"
+                        | "one_entry" | "call_switch" | "repeated_fold" | "flag_pairs" | "low_exit"
+                        | "loop_fill" | "slice_cmp" | "length_thread" | "slice_search" | "loop_vectorize"
                 ),
                 compact_preserving: matches!(name, "layout" | "ro_args"),
                 stage_d_kind: match name {
@@ -1082,9 +1087,9 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
     }
     let idx = pass_index(name);
     let step = opts.steps[idx];
-    util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
+    let saved = util::pipe_fast_before_standalone_pass(func, step.cfg_preserving, step.cfg_read_first);
     let changed = run_pass_at(idx, func, cx, opts, Some(PASSES[idx].run), cx.decls.unwind, cx.decls.unwind);
-    util::pipe_fast_after_pass(func, changed, step.cfg_preserving, step.is_compact);
+    util::pipe_fast_after_standalone_pass(func, changed, step.cfg_preserving, step.is_compact, saved);
     changed
 }
 
@@ -1504,7 +1509,7 @@ fn run_pipeline(
         let force_invoke = cx.decls.unwind && check_incoming_invoke_tails;
         let may_have_invoke = cx.decls.unwind && cached_flags.is_none_or(|fl| fl.has(FuncFlags::INVOKE));
         check_incoming_invoke_tails = false;
-        util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
+        util::pipe_fast_before_pass(func, step.cfg_preserving, step.cfg_read_first);
         // Only a pipeline that actually ran loop_vectorize may retry it.
         // This also respects size pipelines, disabled passes and target features.
         loop_vectorize_ran |= step.is_loop_vectorize && run_body;

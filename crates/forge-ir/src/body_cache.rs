@@ -119,7 +119,214 @@ impl ScopeCounters {
     }
 }
 
-type Snapshot = FxHashMap<Digest, Saved>;
+const NUM_BUCKETS: usize = 64;
+const BUCKET_META_LEN: usize = 4 + 4 + 1; // uncompressed_len, stored_len, flags
+const BUCKET_FLAG_RAW: u8 = 0;
+const BUCKET_FLAG_LZ4: u8 = 1;
+const BUCKET_COMPRESS_MIN: usize = 4 << 10;
+
+#[inline]
+fn bucket_of(key: &Digest) -> usize {
+    // Top 6 bits preserve lexicographic Digest order across buckets 0..64.
+    (key[0] >> 2) as usize
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+}
+
+struct StoredBucket {
+    bytes: Vec<u8>,
+    uncompressed_len: u32,
+    compressed: bool,
+}
+
+#[derive(Default)]
+struct LoadedBucket {
+    count: usize,
+    raw: Vec<u8>,
+    used: Vec<AtomicBool>,
+    /// Retained on-disk compressed/raw bytes for untouched buckets so partial
+    /// updates avoid re-serialization and re-compression.
+    stored: Option<StoredBucket>,
+}
+
+impl LoadedBucket {
+    fn decode(raw: Vec<u8>, stored: Option<StoredBucket>) -> Option<Self> {
+        if raw.is_empty() {
+            return Some(Self {
+                count: 0,
+                raw,
+                used: Vec::new(),
+                stored,
+            });
+        }
+        if raw.len() < 4 {
+            return None;
+        }
+        let count = read_u32_le(&raw, 0) as usize;
+        if count == 0 {
+            return None;
+        }
+        let keys_end = 4usize.checked_add(count.checked_mul(32)?)?;
+        let header_end = keys_end.checked_add(count.checked_mul(4)?)?;
+        if header_end > raw.len() {
+            return None;
+        }
+        let keys = raw[4..keys_end].as_chunks::<32>().0;
+        if keys.windows(2).any(|w| w[0] >= w[1]) {
+            return None;
+        }
+        let bodies_len = raw.len() - header_end;
+        let mut prev_end = 0usize;
+        for i in 0..count {
+            let end = read_u32_le(&raw, keys_end + i * 4) as usize;
+            if end < prev_end || end > bodies_len {
+                return None;
+            }
+            prev_end = end;
+        }
+        if prev_end != bodies_len {
+            return None;
+        }
+        let used = (0..count).map(|_| AtomicBool::new(false)).collect();
+        Some(Self { count, raw, used, stored })
+    }
+
+    fn encode_from_pairs(pairs: &[(Digest, &[u8])]) -> Vec<u8> {
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        let count = pairs.len();
+        let bodies_len: usize = pairs.iter().map(|(_, b)| b.len()).sum();
+        let total = 4 + count * 36 + bodies_len;
+        let mut raw = Vec::with_capacity(total);
+        raw.extend_from_slice(&(count as u32).to_le_bytes());
+        for (k, _) in pairs {
+            raw.extend_from_slice(k);
+        }
+        let mut end = 0u32;
+        for (_, b) in pairs {
+            end += b.len() as u32;
+            raw.extend_from_slice(&end.to_le_bytes());
+        }
+        for (_, b) in pairs {
+            raw.extend_from_slice(b);
+        }
+        raw
+    }
+
+    #[inline]
+    fn keys(&self) -> &[[u8; 32]] {
+        if self.count == 0 {
+            return &[];
+        }
+        self.raw[4..4 + self.count * 32].as_chunks::<32>().0
+    }
+
+    #[inline]
+    fn find(&self, key: &Digest) -> Option<usize> {
+        self.keys().binary_search(key).ok()
+    }
+
+    #[inline]
+    fn key(&self, idx: usize) -> Digest {
+        self.keys()[idx]
+    }
+
+    #[inline]
+    fn body(&self, idx: usize) -> &[u8] {
+        let offsets_base = 4 + self.count * 32;
+        let bodies_base = offsets_base + self.count * 4;
+        let start = if idx == 0 { 0 } else { read_u32_le(&self.raw, offsets_base + (idx - 1) * 4) as usize };
+        let end = read_u32_le(&self.raw, offsets_base + idx * 4) as usize;
+        &self.raw[bodies_base + start..bodies_base + end]
+    }
+
+    fn all_used(&self) -> bool {
+        self.used.iter().all(|u| u.load(Ordering::Relaxed))
+    }
+
+    fn unused_count(&self) -> usize {
+        self.used.iter().filter(|u| !u.load(Ordering::Relaxed)).count()
+    }
+}
+
+struct Snapshot {
+    buckets: Vec<LoadedBucket>,
+    total_entries: usize,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            buckets: (0..NUM_BUCKETS).map(|_| LoadedBucket::default()).collect(),
+            total_entries: 0,
+        }
+    }
+}
+
+impl Snapshot {
+    fn len(&self) -> usize {
+        self.total_entries
+    }
+
+    fn contains_key(&self, key: &Digest) -> bool {
+        self.buckets[bucket_of(key)].find(key).is_some()
+    }
+
+    fn get_and_mark(&self, key: &Digest) -> Option<&[u8]> {
+        let bucket = &self.buckets[bucket_of(key)];
+        let idx = bucket.find(key)?;
+        bucket.used[idx].store(true, Ordering::Relaxed);
+        Some(bucket.body(idx))
+    }
+
+    fn unused_count(&self) -> usize {
+        self.buckets.iter().map(LoadedBucket::unused_count).sum()
+    }
+
+    #[cfg(test)]
+    fn get_body(&self, key: &Digest) -> Option<&[u8]> {
+        let bucket = &self.buckets[bucket_of(key)];
+        let idx = bucket.find(key)?;
+        Some(bucket.body(idx))
+    }
+
+    #[cfg(test)]
+    fn all_keys(&self) -> Vec<Digest> {
+        let mut out = Vec::with_capacity(self.total_entries);
+        for b in &self.buckets {
+            out.extend_from_slice(b.keys());
+        }
+        out
+    }
+
+    fn from_legacy_entries(entries: Vec<Entry>) -> Self {
+        let mut by_bucket: Vec<Vec<(Digest, Vec<u8>)>> = (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
+        for e in entries {
+            by_bucket[bucket_of(&e.key)].push((e.key, e.body));
+        }
+        let mut buckets = Vec::with_capacity(NUM_BUCKETS);
+        let mut total_entries = 0usize;
+        for mut list in by_bucket {
+            list.sort_by_key(|a| a.0);
+            list.dedup_by(|a, b| a.0 == b.0);
+            let pairs: Vec<(Digest, &[u8])> = list.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+            let raw = LoadedBucket::encode_from_pairs(&pairs);
+            let count = pairs.len();
+            total_entries += count;
+            buckets.push(LoadedBucket {
+                count,
+                raw,
+                used: (0..count).map(|_| AtomicBool::new(false)).collect(),
+                stored: None,
+            });
+        }
+        Self { buckets, total_entries }
+    }
+}
 
 struct Scope {
     path: PathBuf,
@@ -198,7 +405,7 @@ pub fn with_body_cache_opts<R>(
 
 type Digest = [u8; 32];
 
-/// What a snapshot file holds for one key.
+/// What a legacy monolithic snapshot file holds for one key.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Entry {
     key: Digest,
@@ -206,21 +413,17 @@ struct Entry {
     body: Vec<u8>,
 }
 
-/// A saved entry, as loaded.
-struct Saved {
-    body: Vec<u8>,
-    /// A key of this build asked for it: it stays when the snapshot is
-    /// rewritten. The others belong to functions that changed or are gone.
-    used: AtomicBool,
-}
-
 const MAX_BYTES: u64 = 256 << 20;
 // 0xff is reserved by bincode's variable-length integer encoding, so no
-// legacy snapshot (which starts with a map length) has this prefix.
+// legacy snapshot (which starts with a map length) has these prefixes.
 const PACKED: &[u8] = b"\xffLZ4";
-/// The format of the keys and of the entries: a snapshot without it, or
-/// with another one, is empty (every lookup misses).
+const BUCKETED: &[u8] = b"\xffFB1";
+/// The legacy monolithic snapshot format tag (read-only backward compatibility).
 const FORMAT: &[u8] = b"forge-fn-cache-v11\0";
+/// The bucketed snapshot format tag: a snapshot with another version or magic
+/// misses cleanly without corruption.
+const BUCKETED_FORMAT: &[u8] = b"forge-fn-cache-v12\0";
+const BUCKETED_HEADER_LEN: usize = BUCKETED.len() + BUCKETED_FORMAT.len() + 1 + NUM_BUCKETS * BUCKET_META_LEN;
 
 #[derive(Default)]
 struct Changes {
@@ -943,9 +1146,7 @@ impl FunctionCache {
 
     /// The saved entry of `key`, marked as used by this build.
     fn saved(&self, key: &BodyKey) -> Option<&[u8]> {
-        let saved = self.previous.get(&key.digest)?;
-        saved.used.store(true, Ordering::Relaxed);
-        Some(&saved.body)
+        self.previous.get_and_mark(&key.digest)
     }
 
     /// Whether `f` names only symbols `key` covers.
@@ -1092,10 +1293,9 @@ impl FunctionCache {
 
     pub fn publish(self) {
         let changes = self.changed.into_inner().unwrap();
-        let unused = self.previous.values().filter(|s| !s.used.load(Ordering::Relaxed)).count();
-        // A handful of misses costs less to redo than replacing a large
-        // snapshot; so do a few entries no function of this build uses.
-        if changes.entries.len() <= self.previous.len() / 100
+        let unused = self.previous.unused_count();
+        // Skip rewriting when no entry changed and only a small share is stale.
+        if changes.entries.is_empty()
             && changes.cutoff.is_none()
             && unused <= self.previous.len() / 4
         {
@@ -1135,34 +1335,189 @@ impl FunctionCache {
     }
 }
 
-fn publish_sync(path: PathBuf, mut changes: Changes, previous: Snapshot) {
-    use std::io::Write;
-    // Keep what this build used; drop entries of functions that changed or
-    // are gone.
-    for (key, saved) in previous {
-        if saved.used.into_inner() && !changes.entries.contains_key(&key) {
-            changes.insert(key, saved.body, ENTRY_BUDGET);
+#[derive(Default, Debug, PartialEq, Eq)]
+struct PublishStats {
+    reused_buckets: usize,
+    rebuilt_buckets: usize,
+    empty_buckets: usize,
+}
+
+fn pack_bucket(raw: Vec<u8>) -> StoredBucket {
+    let uncompressed_len = raw.len() as u32;
+    if raw.len() >= BUCKET_COMPRESS_MIN {
+        let mut compressed = vec![0u8; lz4_flex::block::get_maximum_output_size(raw.len())];
+        if let Ok(len) = lz4_flex::block::compress_into(&raw, &mut compressed)
+            && len < raw.len()
+        {
+            compressed.truncate(len);
+            return StoredBucket {
+                bytes: compressed,
+                uncompressed_len,
+                compressed: true,
+            };
         }
     }
-    let entries: Vec<Entry> = std::mem::take(&mut changes.entries)
-        .into_iter()
-        .map(|(key, body)| Entry { key, body })
-        .collect();
-    let mut bytes = FORMAT.to_vec();
-    if bincode::DefaultOptions::new()
-        .with_limit(MAX_BYTES)
-        .serialize_into(&mut bytes, &entries)
-        .is_err()
-    {
-        return;
+    StoredBucket {
+        bytes: raw,
+        uncompressed_len,
+        compressed: false,
     }
-    drop(entries);
-    let Some(dir) = path.parent() else {
-        return;
-    };
+}
+
+fn publish_sync(path: PathBuf, changes: Changes, previous: Snapshot) {
+    let _ = publish_sync_with_stats(path, changes, previous);
+}
+
+fn publish_sync_with_stats(path: PathBuf, changes: Changes, previous: Snapshot) -> Option<PublishStats> {
+    use std::io::{BufWriter, Write};
+
+    let cutoff = changes.cutoff;
+    let mut changed_by_bucket: Vec<Vec<(Digest, Vec<u8>)>> = (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
+    for (key, body) in changes.entries {
+        changed_by_bucket[bucket_of(&key)].push((key, body));
+    }
+
+    let mut remaining_budget = ENTRY_BUDGET;
+    let mut budget_exhausted = false;
+    let mut out_buckets: Vec<Option<StoredBucket>> = Vec::with_capacity(NUM_BUCKETS);
+    let mut stats = PublishStats::default();
+
+    for (b, (mut prev, chg)) in previous.buckets.into_iter().zip(changed_by_bucket.iter()).enumerate() {
+        if budget_exhausted || cutoff.is_some_and(|cut| b > bucket_of(&cut)) {
+            out_buckets.push(None);
+            stats.empty_buckets += 1;
+            continue;
+        }
+        let cutoff_in_bucket = cutoff.is_some_and(|cut| b == bucket_of(&cut));
+        let clean = chg.is_empty() && !cutoff_in_bucket && prev.all_used();
+        if clean && prev.count == 0 {
+            out_buckets.push(None);
+            stats.empty_buckets += 1;
+            continue;
+        }
+        if clean
+            && prev.raw.len() <= remaining_budget
+            && let Some(stored) = prev.stored.take()
+        {
+            remaining_budget -= prev.raw.len();
+            out_buckets.push(Some(stored));
+            stats.reused_buckets += 1;
+            continue;
+        }
+
+        // Dirty bucket (or upgraded from legacy format, or crossing budget):
+        // two-pointer merge of already-sorted surviving previous entries and changes.
+        let mut merged: Vec<(Digest, &[u8])> = Vec::with_capacity(prev.count + chg.len());
+        let mut pi = 0usize;
+        let mut ci = 0usize;
+        let mut bucket_bytes = 4usize; // u32 count header
+        fn push_entry<'a>(
+            key: Digest,
+            body: &'a [u8],
+            cutoff: Option<Digest>,
+            remaining_budget: usize,
+            merged: &mut Vec<(Digest, &'a [u8])>,
+            bucket_bytes: &mut usize,
+            budget_exhausted: &mut bool,
+        ) -> bool {
+            if cutoff.is_some_and(|cut| key >= cut) {
+                return false;
+            }
+            let entry_cost = 36 + body.len();
+            if *bucket_bytes + entry_cost > remaining_budget {
+                *budget_exhausted = true;
+                return false;
+            }
+            *bucket_bytes += entry_cost;
+            merged.push((key, body));
+            true
+        }
+        while pi < prev.count || ci < chg.len() {
+            while pi < prev.count && !prev.used[pi].load(Ordering::Relaxed) {
+                pi += 1;
+            }
+            match (pi < prev.count, ci < chg.len()) {
+                (true, true) => {
+                    let pk = prev.key(pi);
+                    let ck = chg[ci].0;
+                    match pk.cmp(&ck) {
+                        std::cmp::Ordering::Less => {
+                            if !push_entry(pk, prev.body(pi), cutoff, remaining_budget, &mut merged, &mut bucket_bytes, &mut budget_exhausted) {
+                                break;
+                            }
+                            pi += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            if !push_entry(ck, &chg[ci].1, cutoff, remaining_budget, &mut merged, &mut bucket_bytes, &mut budget_exhausted) {
+                                break;
+                            }
+                            ci += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            if !push_entry(ck, &chg[ci].1, cutoff, remaining_budget, &mut merged, &mut bucket_bytes, &mut budget_exhausted) {
+                                break;
+                            }
+                            pi += 1;
+                            ci += 1;
+                        }
+                    }
+                }
+                (true, false) => {
+                    let pk = prev.key(pi);
+                    if !push_entry(pk, prev.body(pi), cutoff, remaining_budget, &mut merged, &mut bucket_bytes, &mut budget_exhausted) {
+                        break;
+                    }
+                    pi += 1;
+                }
+                (false, true) => {
+                    let ck = chg[ci].0;
+                    if !push_entry(ck, &chg[ci].1, cutoff, remaining_budget, &mut merged, &mut bucket_bytes, &mut budget_exhausted) {
+                        break;
+                    }
+                    ci += 1;
+                }
+                (false, false) => break,
+            }
+        }
+        if merged.is_empty() {
+            out_buckets.push(None);
+            stats.empty_buckets += 1;
+        } else {
+            remaining_budget = remaining_budget.saturating_sub(bucket_bytes);
+            let raw = LoadedBucket::encode_from_pairs(&merged);
+            out_buckets.push(Some(pack_bucket(raw)));
+            stats.rebuilt_buckets += 1;
+        }
+    }
+
+    let dir = path.parent()?;
     if std::fs::create_dir_all(dir).is_err() {
-        return;
+        return None;
     }
+    let mut header = Vec::with_capacity(BUCKETED_HEADER_LEN);
+    header.extend_from_slice(BUCKETED);
+    header.extend_from_slice(BUCKETED_FORMAT);
+    header.push(NUM_BUCKETS as u8);
+    for slot in &out_buckets {
+        match slot {
+            Some(stored) => {
+                header.extend_from_slice(&stored.uncompressed_len.to_le_bytes());
+                header.extend_from_slice(&(stored.bytes.len() as u32).to_le_bytes());
+                header.push(if stored.compressed { BUCKET_FLAG_LZ4 } else { BUCKET_FLAG_RAW });
+            }
+            None => {
+                header.extend_from_slice(&[0u8; BUCKET_META_LEN]);
+            }
+        }
+    }
+    debug_assert_eq!(header.len(), BUCKETED_HEADER_LEN);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&header);
+    for stored in out_buckets.iter().flatten() {
+        hasher.update(&stored.bytes);
+    }
+    let root_digest = hasher.finalize();
+
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let tmp = path.with_extension(format!(
         "tmp{}-{}",
@@ -1170,18 +1525,25 @@ fn publish_sync(path: PathBuf, mut changes: Changes, previous: Snapshot) {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let save = || -> std::io::Result<()> {
-        let mut out = std::fs::File::create_new(&tmp)?;
-        let payload = pack_snapshot(bytes);
-        out.write_all(blake3::hash(&payload).as_bytes())?;
-        out.write_all(&payload)?;
+        let file = std::fs::File::create_new(&tmp)?;
+        let mut out = BufWriter::with_capacity(64 << 10, file);
+        out.write_all(root_digest.as_bytes())?;
+        out.write_all(&header)?;
+        for stored in out_buckets.iter().flatten() {
+            out.write_all(&stored.bytes)?;
+        }
+        out.flush()?;
         drop(out);
         std::fs::rename(&tmp, &path)
     };
     if save().is_err() {
         let _ = std::fs::remove_file(tmp);
+        return None;
     }
+    Some(stats)
 }
 
+#[cfg(test)]
 fn pack_snapshot(bytes: Vec<u8>) -> Vec<u8> {
     if bytes.len() < 16 << 10 {
         return bytes;
@@ -1200,17 +1562,88 @@ fn pack_snapshot(bytes: Vec<u8>) -> Vec<u8> {
     if packed.len() < bytes.len() { packed } else { bytes }
 }
 
+fn read_bucketed_snapshot(payload: &[u8]) -> Option<Snapshot> {
+    let header = payload.get(..BUCKETED_HEADER_LEN)?;
+    let rest = header.strip_prefix(BUCKETED)?;
+    let rest = rest.strip_prefix(BUCKETED_FORMAT)?;
+    let (&num_buckets, mut meta_bytes) = rest.split_first()?;
+    if usize::from(num_buckets) != NUM_BUCKETS {
+        return None;
+    }
+    let mut data = &payload[BUCKETED_HEADER_LEN..];
+    let mut buckets = Vec::with_capacity(NUM_BUCKETS);
+    let mut total_entries = 0usize;
+    let mut total_uncompressed = 0u64;
+    for _ in 0..NUM_BUCKETS {
+        let (meta, next_meta) = meta_bytes.split_at_checked(BUCKET_META_LEN)?;
+        meta_bytes = next_meta;
+        let uncompressed_len = read_u32_le(meta, 0) as usize;
+        let stored_len = read_u32_le(meta, 4) as usize;
+        let flags = meta[8];
+        if stored_len == 0 {
+            if uncompressed_len != 0 || flags != BUCKET_FLAG_RAW {
+                return None;
+            }
+            buckets.push(LoadedBucket::default());
+            continue;
+        }
+        let (stored_slice, next_data) = data.split_at_checked(stored_len)?;
+        data = next_data;
+        total_uncompressed = total_uncompressed.checked_add(uncompressed_len as u64)?;
+        if total_uncompressed > MAX_BYTES {
+            return None;
+        }
+        let (raw, compressed) = match flags {
+            BUCKET_FLAG_RAW => {
+                if stored_len != uncompressed_len {
+                    return None;
+                }
+                (stored_slice.to_vec(), false)
+            }
+            BUCKET_FLAG_LZ4 => {
+                if uncompressed_len > stored_len.saturating_mul(255) {
+                    return None;
+                }
+                let decoded = lz4_flex::block::decompress(stored_slice, uncompressed_len).ok()?;
+                if decoded.len() != uncompressed_len {
+                    return None;
+                }
+                (decoded, true)
+            }
+            _ => return None,
+        };
+        let stored = StoredBucket {
+            bytes: stored_slice.to_vec(),
+            uncompressed_len: uncompressed_len as u32,
+            compressed,
+        };
+        let bucket = LoadedBucket::decode(raw, Some(stored))?;
+        total_entries += bucket.count;
+        buckets.push(bucket);
+    }
+    if !data.is_empty() {
+        return None;
+    }
+    Some(Snapshot { buckets, total_entries })
+}
+
 fn read_snapshot(path: &std::path::Path) -> Option<Snapshot> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    if !(32..=MAX_BYTES + 32).contains(&len) {
+    if !(32..=MAX_BYTES + 32 + BUCKETED_HEADER_LEN as u64).contains(&len) {
         return None;
     }
     let mut bytes = Vec::with_capacity(len as usize);
     file.take(len).read_to_end(&mut bytes).ok()?;
     let (digest, payload) = bytes.split_at_checked(32)?;
     if digest != blake3::hash(payload).as_bytes() {
+        return None;
+    }
+    if payload.starts_with(BUCKETED) {
+        return read_bucketed_snapshot(payload);
+    }
+    if len > MAX_BYTES + 32 {
         return None;
     }
     let decoded;
@@ -1233,12 +1666,7 @@ fn read_snapshot(path: &std::path::Path) -> Option<Snapshot> {
         .with_limit(MAX_BYTES)
         .deserialize(payload.strip_prefix(FORMAT)?)
         .ok()?;
-    Some(
-        entries
-            .into_iter()
-            .map(|e| (e.key, Saved { body: e.body, used: AtomicBool::new(false) }))
-            .collect(),
-    )
+    Some(Snapshot::from_legacy_entries(entries))
 }
 
 #[cfg(test)]
@@ -1299,7 +1727,7 @@ mod tests {
         };
         for payload in [&raw, &packed] {
             write(payload);
-            assert_eq!(read_snapshot(&path).unwrap()[&key].body, body);
+            assert_eq!(read_snapshot(&path).unwrap().get_body(&key).unwrap(), body.as_slice());
         }
         write(&packed[..packed.len() / 2]);
         assert!(read_snapshot(&path).is_none());
@@ -2092,16 +2520,145 @@ mod tests {
     fn rewritten_snapshots_drop_unused_entries() {
         let dir = scratch("unused");
         let path = dir.join("unit.bodies");
-        let saved = |used| Saved { body: vec![1, 2, 3], used: AtomicBool::new(used) };
-        let mut previous = Snapshot::default();
-        previous.insert([1; 32], saved(true));
-        previous.insert([2; 32], saved(false));
+        let previous = Snapshot::from_legacy_entries(vec![
+            Entry { key: [1; 32], body: vec![1, 2, 3] },
+            Entry { key: [2; 32], body: vec![1, 2, 3] },
+        ]);
+        assert!(previous.get_and_mark(&[1; 32]).is_some());
         let mut changes = Changes::default();
         changes.insert([3; 32], vec![4], ENTRY_BUDGET);
         publish_sync(path.clone(), changes, previous);
-        let mut keys: Vec<_> = read_snapshot(&path).unwrap().into_keys().map(|k| k[0]).collect();
+        let mut keys: Vec<_> = read_snapshot(&path).unwrap().all_keys().into_iter().map(|k| k[0]).collect();
         keys.sort_unstable();
         assert_eq!(keys, [1, 3]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partial_update_reuses_untouched_compressed_buckets() {
+        let dir = scratch("partial-reuse");
+        let path = dir.join("unit.bodies");
+        // Seed 64 buckets with 32 entries each (2048 functions total, >4 KiB per bucket so LZ4 activates).
+        let mut initial = Changes::default();
+        let mut keys = Vec::with_capacity(NUM_BUCKETS * 32);
+        for b in 0..NUM_BUCKETS {
+            for j in 0..32u8 {
+                let mut key = [0u8; 32];
+                key[0] = (b as u8) << 2;
+                key[1] = j;
+                let mut body = vec![(b as u8).wrapping_add(j); 512];
+                body[0] = b as u8;
+                body[1] = j;
+                initial.insert(key, body, ENTRY_BUDGET);
+                keys.push(key);
+            }
+        }
+        let cold_stats = publish_sync_with_stats(path.clone(), initial, Snapshot::default()).unwrap();
+        assert_eq!(cold_stats.rebuilt_buckets, NUM_BUCKETS);
+        assert_eq!(cold_stats.reused_buckets, 0);
+
+        // Reload, touch every entry except one modified entry in bucket 7, and record its replacement.
+        let loaded = read_snapshot(&path).unwrap();
+        assert_eq!(loaded.len(), keys.len());
+        let modified_idx = 7 * 32 + 5;
+        for (idx, k) in keys.iter().enumerate() {
+            if idx != modified_idx {
+                let body = loaded.get_and_mark(k).unwrap();
+                assert_eq!(body.len(), 512);
+                assert_eq!(body[0], (idx / 32) as u8);
+                assert_eq!(body[1], (idx % 32) as u8);
+            }
+        }
+        let mut updated_key = keys[modified_idx];
+        updated_key[2] = 0x99; // stays in bucket 7
+        let mut changes = Changes::default();
+        changes.insert(updated_key, vec![0xEE; 768], ENTRY_BUDGET);
+
+        let update_stats = publish_sync_with_stats(path.clone(), changes, loaded).unwrap();
+        assert_eq!(update_stats.reused_buckets, NUM_BUCKETS - 1);
+        assert_eq!(update_stats.rebuilt_buckets, 1);
+        assert_eq!(update_stats.empty_buckets, 0);
+
+        // Reload again and verify every untouched entry plus the updated entry.
+        let reloaded = read_snapshot(&path).unwrap();
+        assert_eq!(reloaded.len(), keys.len());
+        assert!(reloaded.get_body(&keys[modified_idx]).is_none());
+        assert_eq!(reloaded.get_body(&updated_key).unwrap(), vec![0xEE; 768].as_slice());
+        for (idx, k) in keys.iter().enumerate() {
+            if idx != modified_idx {
+                let body = reloaded.get_body(k).unwrap();
+                assert_eq!(body.len(), 512);
+                assert_eq!(body[0], (idx / 32) as u8);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bucketed_snapshots_reject_wrong_version_and_corrupted_buckets() {
+        let dir = scratch("bucket-compat");
+        let path = dir.join("unit.bodies");
+        let mut changes = Changes::default();
+        let key = [0x20u8; 32];
+        changes.insert(key, vec![0x5A; 8192], ENTRY_BUDGET);
+        publish_sync(path.clone(), changes, Snapshot::default());
+        let valid = std::fs::read(&path).unwrap();
+        assert!(valid[32..].starts_with(BUCKETED));
+        assert_eq!(read_snapshot(&path).unwrap().get_body(&key).unwrap(), vec![0x5A; 8192].as_slice());
+
+        // Corrupting the header digest misses cleanly.
+        let mut bad = valid.clone();
+        bad[0] ^= 0xff;
+        std::fs::write(&path, &bad).unwrap();
+        assert!(read_snapshot(&path).is_none());
+
+        // Corrupting a byte inside a bucket payload misses cleanly.
+        let mut bad = valid.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0x01;
+        std::fs::write(&path, &bad).unwrap();
+        assert!(read_snapshot(&path).is_none());
+
+        // Wrong format version (even with a valid file digest) misses cleanly.
+        let mut bad = valid.clone();
+        let fmt_pos = 32 + BUCKETED.len();
+        bad[fmt_pos + BUCKETED_FORMAT.len() - 2] = b'9'; // v12 -> v19
+        let new_root = blake3::hash(&bad[32..]);
+        bad[..32].copy_from_slice(new_root.as_bytes());
+        std::fs::write(&path, &bad).unwrap();
+        assert!(read_snapshot(&path).is_none());
+
+        // Unknown bucketed magic misses cleanly.
+        let mut bad = valid.clone();
+        bad[32..36].copy_from_slice(b"\xffFB9");
+        let new_root = blake3::hash(&bad[32..]);
+        bad[..32].copy_from_slice(new_root.as_bytes());
+        std::fs::write(&path, &bad).unwrap();
+        assert!(read_snapshot(&path).is_none());
+
+        // Truncated file misses cleanly.
+        std::fs::write(&path, &valid[..valid.len() - 5]).unwrap();
+        assert!(read_snapshot(&path).is_none());
+
+        // Re-signing only the outer 32-byte payload digest after flipping a byte
+        // inside a raw bucket loads the modified body (required by verify mode).
+        let mut small = Changes::default();
+        let raw_key = [0x40u8; 32];
+        small.insert(raw_key, vec![0x11, 0x22, 0x33, 0x44], ENTRY_BUDGET);
+        publish_sync(path.clone(), small, Snapshot::default());
+        let saved = std::fs::read(&path).unwrap();
+        let mut payload = saved[32..].to_vec();
+        let pos = payload
+            .windows(4)
+            .position(|w| w == [0x11, 0x22, 0x33, 0x44])
+            .expect("raw body bytes present in payload");
+        payload[pos] ^= 0x04;
+        std::fs::write(&path, [blake3::hash(&payload).as_bytes().as_slice(), &payload].concat()).unwrap();
+        assert_eq!(
+            read_snapshot(&path).unwrap().get_body(&raw_key).unwrap(),
+            &[0x15, 0x22, 0x33, 0x44]
+        );
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 

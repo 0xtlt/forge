@@ -94,7 +94,8 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     if cand_blocks.is_empty() {
         return false;
     }
-    let incoming = incoming_edges(f);
+    let ana = analyses_incoming(f);
+    let incoming = ana.incoming(f);
     let term_block = {
         let mut m = rustc_hash::FxHashMap::default();
         for &b in &f.layout {

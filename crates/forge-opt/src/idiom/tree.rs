@@ -4,7 +4,6 @@
 
 use crate::PassCtx;
 use crate::util::{iconst_sext, make1, remove_unreachable_blocks};
-use forge_ir::analysis::Cfg;
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -275,8 +274,8 @@ fn match_tree(f: &Function, h: Block) -> Option<Walk> {
 }
 
 fn is_private(f: &Function, p: &Walk) -> bool {
-    let cfg = Cfg::compute(f);
-    if p.private.iter().any(|&(b, from)| cfg.preds(b) != [from]) {
+    let ana = crate::util::analyses(f);
+    if p.private.iter().any(|&(b, from)| ana.cfg.preds(b) != [from]) {
         return false;
     }
     // A comparison or address in a removed arm must not have a

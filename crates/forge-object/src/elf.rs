@@ -26,8 +26,6 @@
 //!   `.gcc_except_table.<name>` and a CIE that names the personality routine.
 //! * `.note.GNU-stack` marks the stack non-executable.
 
-use std::borrow::Cow;
-
 use forge_codegen::{Arch, CompiledFunction, RelocKind, RelocTarget, Triple, UnwindInfo};
 use forge_ir::{DataDecl, DataId, DataKind, FuncDecl, FuncId, Linkage, ModuleDecls, Personality, Symbol as IrSymbol};
 use object::write::{Comdat, Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection, WritableBuffer};
@@ -70,6 +68,44 @@ fn scope_of(l: Linkage) -> (SymbolScope, bool) {
 /// rejects. It numbers the relocation section of a section right after it, so
 /// a section that has one is listed twice here, and [`fix_group_entries`] adds
 /// one to the second entry in the finished bytes.
+/// Tracks every symbol added to `obj` only when needed (streaming `write_to`).
+struct SymTracker {
+    enabled: bool,
+    set: rustc_hash::FxHashSet<SymbolId>,
+}
+
+impl SymTracker {
+    fn new(enabled: bool, cap: usize) -> Self {
+        Self {
+            enabled,
+            set: if enabled {
+                rustc_hash::FxHashSet::with_capacity_and_hasher(cap, Default::default())
+            } else {
+                Default::default()
+            },
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, sym: SymbolId) {
+        if self.enabled {
+            self.set.insert(sym);
+        }
+    }
+
+    #[inline]
+    fn extend(&mut self, iter: impl IntoIterator<Item = SymbolId>) {
+        if self.enabled {
+            self.set.extend(iter);
+        }
+    }
+}
+
+#[inline]
+fn section_suffix(no_unique: bool, name: &[u8]) -> &[u8] {
+    if no_unique { &[] } else { name }
+}
+
 #[derive(Default)]
 struct Groups {
     list: Vec<Group>,
@@ -103,7 +139,7 @@ impl Groups {
 
     /// Writes the groups in `obj`. Returns the size of their sections, which
     /// follow the header of the file.
-    fn finish(self, obj: &mut Object<'_>, all_syms: &mut rustc_hash::FxHashSet<SymbolId>) -> usize {
+    fn finish(self, obj: &mut Object<'_>, all_syms: &mut SymTracker) -> usize {
         let mut names: Vec<(usize, String)> = self.by_key.into_iter().map(|(key, i)| (i, key)).collect();
         names.sort_unstable();
         let mut size = 0;
@@ -207,6 +243,7 @@ fn build<'a>(
     decls: &'a ModuleDecls,
     funcs: &'a [(FuncId, CompiledFunction)],
     opts: &'a ObjectOptions,
+    track_all_syms: bool,
 ) -> Result<ElfBuilt<'a>, ObjectError> {
     let x86 = match triple.arch {
         Arch::Aarch64 => false,
@@ -226,8 +263,7 @@ fn build<'a>(
         obj.flags = object::FileFlags::Elf { os_abi: elf::ELFOSABI_GNU, abi_version: 0, e_flags: 0 };
     }
     let mut syms = Symbols::new(decls, SymbolScope::Unknown);
-    let mut all_syms: rustc_hash::FxHashSet<SymbolId> =
-        rustc_hash::FxHashSet::with_capacity_and_hasher(funcs.len() + decls.datas.len(), Default::default());
+    let mut all_syms = SymTracker::new(track_all_syms, funcs.len() + decls.datas.len());
 
     let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
     let (fcanon, dcanon) = fold_identical_tagged(
@@ -242,16 +278,15 @@ fn build<'a>(
     // `STT_FILE` symbol. When several objects have a local `f` (one copy per
     // codegen unit), BOLT needs it to find which one `f.cold.N` is from.
     if local_names.has_split() {
-        all_syms.insert(obj.add_file_symbol(b"forge".to_vec()));
+        let file_sym = obj.add_file_symbol(b"forge".to_vec());
+        all_syms.insert(file_sym);
     }
     // The suffix of a per-symbol section name (`.text.<name>`); empty names
     // the section after its kind alone (`.text`).
     // Without function sections every symbol of a kind shares one section,
     // so the suffix is never used (see `ObjectOptions::function_sections`).
     let split = opts.function_sections;
-    let unique = |name: &[u8]| -> Vec<u8> {
-        if opts.no_unique_section_names { Vec::new() } else { name.to_vec() }
-    };
+    let no_unique = opts.no_unique_section_names;
     // With `section_groups`, the set that each function, then each data
     // object, lives and dies with. Its definitions share their sections.
     // `None`: not worth sections, they stay in the ones of the object.
@@ -298,6 +333,7 @@ fn build<'a>(
     // Start of each function in its section (0: a section of its own).
     let mut func_off: Vec<u64> = Vec::with_capacity(funcs.len());
     let mut cold_text: rustc_hash::FxHashMap<Option<usize>, SectionId> = Default::default();
+    let mut jt_zeros: Vec<u8> = Vec::new();
     for (k, (id, cf)) in funcs.iter().enumerate() {
         let d = decls.func(*id);
         if syms.funcs[id.index()].is_some() {
@@ -371,15 +407,17 @@ fn build<'a>(
             (sec, obj.append_section_data(sec, cf.code.as_slice(), align))
         } else if own {
             let sec = if cf.cold {
-                let mut name = b".text.unlikely.".to_vec();
-                name.extend_from_slice(&unique(crate::parse_symbol_name(&d.name).0.as_bytes()));
+                let suffix = section_suffix(no_unique, crate::parse_symbol_name(&d.name).0.as_bytes());
+                let mut name = Vec::with_capacity(15 + suffix.len());
+                name.extend_from_slice(b".text.unlikely.");
+                name.extend_from_slice(suffix);
                 let sec = obj.add_section(Vec::new(), name, SectionKind::Text);
                 obj.section_mut(sec).flags = object::SectionFlags::Elf {
                     sh_flags: u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR),
                 };
                 sec
             } else {
-                obj.add_subsection(StandardSection::Text, &unique(crate::parse_symbol_name(&d.name).0.as_bytes()))
+                obj.add_subsection(StandardSection::Text, section_suffix(no_unique, crate::parse_symbol_name(&d.name).0.as_bytes()))
             };
             obj.set_section_data(sec, cf.code.as_slice(), align);
             (sec, 0)
@@ -416,7 +454,7 @@ fn build<'a>(
         }
         if !cf.jump_tables.is_empty() {
             let ro = if own {
-                obj.add_subsection(StandardSection::ReadOnlyData, &unique(crate::parse_symbol_name(&d.name).0.as_bytes()))
+                obj.add_subsection(StandardSection::ReadOnlyData, section_suffix(no_unique, crate::parse_symbol_name(&d.name).0.as_bytes()))
             } else {
                 // (The tables point back into the code: in a section of all
                 // the code, they would keep it all.)
@@ -433,7 +471,11 @@ fn build<'a>(
             all_syms.insert(tables);
             let flags = RelocationFlags::Elf { r_type: elf::R_X86_64_PC32 };
             for table in &cf.jump_tables {
-                let base = obj.append_section_data(ro, &vec![0; 4 * table.targets.len()], 4);
+                let need = 4 * table.targets.len();
+                if jt_zeros.len() < need {
+                    jt_zeros.resize(need, 0);
+                }
+                let base = obj.append_section_data(ro, &jt_zeros[..need], 4);
                 // The LEA's RIP is just past its four-byte field.
                 obj.add_relocation(sec, Relocation {
                     offset: off + u64::from(table.lea), symbol: tables, addend: base as i64 - 4, flags,
@@ -526,7 +568,7 @@ fn build<'a>(
                 DataKind::ReadOnly => StandardSection::ReadOnlyDataWithRel,
                 _ => StandardSection::Data,
             };
-            let sec = if split { obj.add_subsection(std, &unique(d.name.as_bytes())) } else { shared(&mut obj, std, data_set(i)) };
+            let sec = if split { obj.add_subsection(std, section_suffix(no_unique, d.name.as_bytes())) } else { shared(&mut obj, std, data_set(i)) };
             data_base[i] = if split {
                 obj.set_section_data(sec, d.bytes.as_slice(), align);
                 0
@@ -632,7 +674,7 @@ fn build<'a>(
             DataKind::ThreadLocal if all_zero => StandardSection::UninitializedTls,
             DataKind::ThreadLocal => StandardSection::Tls,
         };
-        let sec = if own { obj.add_subsection(std, &unique(raw_name.as_bytes())) } else { shared(&mut obj, std, data_set(i)) };
+        let sec = if own { obj.add_subsection(std, section_suffix(no_unique, raw_name.as_bytes())) } else { shared(&mut obj, std, data_set(i)) };
         if let Some(key) = group {
             groups.add(&mut obj, key, sec, !d.relocs.is_empty());
         }
@@ -715,7 +757,8 @@ fn build<'a>(
             }
         }
     }
-    all_syms.extend(syms.asked(&mut obj));
+    let asked = syms.asked(&mut obj);
+    all_syms.extend(asked);
 
     // The constants of the code. A relocation to a mergeable section must
     // name a symbol in it: a linker finds the merged entry from the symbol's
@@ -748,7 +791,7 @@ fn build<'a>(
         } else {
             let sec = if split {
                 let owner = &decls.func(funcs[c.owner].0).name;
-                obj.add_subsection(StandardSection::ReadOnlyData, &unique(crate::parse_symbol_name(owner).0.as_bytes()))
+                obj.add_subsection(StandardSection::ReadOnlyData, section_suffix(no_unique, crate::parse_symbol_name(owner).0.as_bytes()))
             } else {
                 shared(&mut obj, StandardSection::ReadOnlyData, None)
             };
@@ -777,45 +820,130 @@ fn build<'a>(
     let mut addrsig_syms: rustc_hash::FxHashSet<SymbolId> = Default::default();
 
     // Code relocations.
-    for (k, (id, cf)) in funcs.iter().enumerate() {
-        if fcanon[k] != k as u32 {
-            continue;
-        }
-        for r in &cf.relocs {
-            let at = r.offset as usize;
-            let word = cf.code.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-            let (r_type, addend) = if x86 {
-                // The 32-bit fields end their instruction: the value is
-                // relative to the address after the field.
-                (x86_64_reloc(r.kind, &cf.code, at), if matches!(r.kind, RelocKind::Abs64 | RelocKind::X86TpOff32) { r.addend } else { r.addend - 4 })
-            } else {
-                (aarch64_reloc(r.kind, word), r.addend)
-            };
-            let r_type = r_type
-                .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no ELF form", decls.func(*id).name, r.kind)))?;
-            let symbol = syms.target(&mut obj, r.target);
-            all_syms.insert(symbol);
-            // A data object named by its section symbol moves with the offset
-            // it has in the shared section.
-            let addend = match r.target {
-                RelocTarget::Data(d) if section_symbol_data[d.index()] => addend.wrapping_add(data_base[d.index()] as i64),
-                _ => addend,
-            };
-            // Calls and tail calls do not take the callee's address, direct or
-            // through its GOT slot. A load of the GOT slot does.
-            let call = match r.kind {
-                RelocKind::X86CallPc32 | RelocKind::Arm64Call26 => true,
-                RelocKind::X86GotPcRel32 => x86 && x86_64_got_call(&cf.code, at),
-                _ => false,
-            };
-            if !call {
-                addrsig_syms.insert(symbol);
+    #[derive(Clone, Copy)]
+    struct PreparedElfReloc {
+        func_idx: u32,
+        offset: u64,
+        target: RelocTarget,
+        addend: i64,
+        r_type: u32,
+        is_call: bool,
+    }
+    let reloc_threads = crate::parallel_limit(funcs.len(), crate::PAR_THRESHOLD);
+    if reloc_threads > 1 {
+        let chunk_size = (funcs.len() / (reloc_threads * 4)).max(64);
+        let chunks: Vec<Result<Vec<PreparedElfReloc>, ObjectError>> = crate::par_chunks(
+            funcs.len(),
+            chunk_size,
+            reloc_threads,
+            |_, range| {
+                let cap: usize = range
+                    .clone()
+                    .filter(|&k| fcanon[k] == k as u32)
+                    .map(|k| funcs[k].1.relocs.len())
+                    .sum();
+                let mut out = Vec::with_capacity(cap);
+                for k in range {
+                    if fcanon[k] != k as u32 {
+                        continue;
+                    }
+                    let (id, cf) = &funcs[k];
+                    for r in &cf.relocs {
+                        let at = r.offset as usize;
+                        let word = cf.code.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                        let (r_type, addend) = if x86 {
+                            (
+                                x86_64_reloc(r.kind, &cf.code, at),
+                                if matches!(r.kind, RelocKind::Abs64 | RelocKind::X86TpOff32) { r.addend } else { r.addend - 4 },
+                            )
+                        } else {
+                            (aarch64_reloc(r.kind, word), r.addend)
+                        };
+                        let r_type = r_type.ok_or_else(|| {
+                            ObjectError(format!("{}: relocation {:?} on {word:#010x} has no ELF form", decls.func(*id).name, r.kind))
+                        })?;
+                        let addend = match r.target {
+                            RelocTarget::Data(d) if section_symbol_data[d.index()] => addend.wrapping_add(data_base[d.index()] as i64),
+                            _ => addend,
+                        };
+                        let is_call = match r.kind {
+                            RelocKind::X86CallPc32 | RelocKind::Arm64Call26 => true,
+                            RelocKind::X86GotPcRel32 => x86 && x86_64_got_call(&cf.code, at),
+                            _ => false,
+                        };
+                        out.push(PreparedElfReloc {
+                            func_idx: k as u32,
+                            offset: func_off[k] + r.offset as u64,
+                            target: r.target,
+                            addend,
+                            r_type,
+                            is_call,
+                        });
+                    }
+                }
+                Ok(out)
+            },
+        );
+        for chunk in chunks {
+            for pr in chunk? {
+                let symbol = syms.target(&mut obj, pr.target);
+                all_syms.insert(symbol);
+                if !pr.is_call {
+                    addrsig_syms.insert(symbol);
+                }
+                obj.add_relocation(
+                    func_sec[pr.func_idx as usize],
+                    Relocation {
+                        offset: pr.offset,
+                        symbol,
+                        addend: pr.addend,
+                        flags: RelocationFlags::Elf { r_type: pr.r_type },
+                    },
+                )
+                .map_err(|e| ObjectError(e.to_string()))?;
             }
-            obj.add_relocation(
-                func_sec[k],
-                Relocation { offset: func_off[k] + r.offset as u64, symbol, addend, flags: RelocationFlags::Elf { r_type } },
-            )
-            .map_err(|e| ObjectError(e.to_string()))?;
+        }
+    } else {
+        for (k, (id, cf)) in funcs.iter().enumerate() {
+            if fcanon[k] != k as u32 {
+                continue;
+            }
+            for r in &cf.relocs {
+                let at = r.offset as usize;
+                let word = cf.code.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                let (r_type, addend) = if x86 {
+                    // The 32-bit fields end their instruction: the value is
+                    // relative to the address after the field.
+                    (x86_64_reloc(r.kind, &cf.code, at), if matches!(r.kind, RelocKind::Abs64 | RelocKind::X86TpOff32) { r.addend } else { r.addend - 4 })
+                } else {
+                    (aarch64_reloc(r.kind, word), r.addend)
+                };
+                let r_type = r_type
+                    .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no ELF form", decls.func(*id).name, r.kind)))?;
+                let symbol = syms.target(&mut obj, r.target);
+                all_syms.insert(symbol);
+                // A data object named by its section symbol moves with the offset
+                // it has in the shared section.
+                let addend = match r.target {
+                    RelocTarget::Data(d) if section_symbol_data[d.index()] => addend.wrapping_add(data_base[d.index()] as i64),
+                    _ => addend,
+                };
+                // Calls and tail calls do not take the callee's address, direct or
+                // through its GOT slot. A load of the GOT slot does.
+                let call = match r.kind {
+                    RelocKind::X86CallPc32 | RelocKind::Arm64Call26 => true,
+                    RelocKind::X86GotPcRel32 => x86 && x86_64_got_call(&cf.code, at),
+                    _ => false,
+                };
+                if !call {
+                    addrsig_syms.insert(symbol);
+                }
+                obj.add_relocation(
+                    func_sec[k],
+                    Relocation { offset: func_off[k] + r.offset as u64, symbol, addend, flags: RelocationFlags::Elf { r_type } },
+                )
+                .map_err(|e| ObjectError(e.to_string()))?;
+            }
         }
     }
 
@@ -929,7 +1057,7 @@ fn build<'a>(
     let addrsig_sec = obj.add_section(Vec::new(), b".llvm_addrsig".to_vec(), SectionKind::Elf(SHT_LLVM_ADDRSIG));
     obj.section_mut(addrsig_sec).flags = object::SectionFlags::Elf { sh_flags: u64::from(elf::SHF_EXCLUDE) };
 
-    Ok(ElfBuilt { obj, addrsig_syms, all_syms, dwarf_local_syms, groups_size })
+    Ok(ElfBuilt { obj, addrsig_syms, all_syms: all_syms.set, dwarf_local_syms, groups_size })
 }
 
 pub(crate) fn write(
@@ -938,7 +1066,7 @@ pub(crate) fn write(
     funcs: &[(FuncId, CompiledFunction)],
     opts: &ObjectOptions,
 ) -> Result<Vec<u8>, ObjectError> {
-    let built = build(triple, decls, funcs, opts)?;
+    let built = build(triple, decls, funcs, opts, false)?;
     let mut wanted_addrsig: rustc_hash::FxHashSet<(&[u8], u8, bool)> =
         rustc_hash::FxHashSet::with_capacity_and_hasher(built.addrsig_syms.len(), Default::default());
     for &sym_id in &built.addrsig_syms {
@@ -969,7 +1097,7 @@ pub(crate) fn write_to<W: std::io::Write>(
     opts: &ObjectOptions,
     writer: &mut W,
 ) -> Result<(), ObjectError> {
-    let built = build(triple, decls, funcs, opts)?;
+    let built = build(triple, decls, funcs, opts, true)?;
     let (payload, predicted_num_local, predicted_num_total) =
         compute_addrsig_payload(&built.obj, &built.addrsig_syms, built.all_syms, built.dwarf_local_syms)?;
     let mut stream = ElfAddrsigStream::new(writer, payload, predicted_num_local, predicted_num_total, built.groups_size);
@@ -1647,20 +1775,25 @@ fn cfa_advance_loc(out: &mut Vec<u8>, units: u32) {
 /// prologue instruction gets its own row, so the tables are exact at every
 /// instruction but the epilogue (which compact unwind does not describe
 /// either).
-fn aarch64_cfi(enc: u32, prologue_offset: u32) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+fn aarch64_cfi_into(enc: u32, prologue_offset: u32, out: &mut Vec<u8>) -> bool {
     match enc & 0x0f00_0000 {
         // Frameless leaf with no stack: the CIE's `CFA = sp` holds throughout.
-        0x0200_0000 if enc & 0x00ff_f000 == 0 => return Some(out),
+        0x0200_0000 if enc & 0x00ff_f000 == 0 => return true,
         0x0400_0000 => {}
-        _ => return None,
+        _ => return false,
     }
     if !prologue_offset.is_multiple_of(CODE_ALIGN as u32) {
-        return None;
+        return false;
     }
-    cfa_advance_loc(&mut out, prologue_offset / CODE_ALIGN as u32);
-    let pairs: Vec<u8> = PAIRS.iter().filter(|(bit, _)| enc & bit != 0).map(|&(_, r)| r).collect();
-    let n = pairs.len() as u32;
+    cfa_advance_loc(out, prologue_offset / CODE_ALIGN as u32);
+    let mut pairs = [0u8; 9];
+    let mut n = 0u32;
+    for &(bit, r) in &PAIRS {
+        if enc & bit != 0 {
+            pairs[n as usize] = r;
+            n += 1;
+        }
+    }
     let cs = 16 * n;
     let save_pair = |out: &mut Vec<u8>, k: u32| {
         let a = pairs[k as usize];
@@ -1674,24 +1807,30 @@ fn aarch64_cfi(enc: u32, prologue_offset: u32) -> Option<Vec<u8>> {
     // After the first instruction: sp moved by the whole register area.
     out.push(DW_CFA_ADVANCE_LOC | 1);
     out.push(DW_CFA_DEF_CFA_OFFSET);
-    uleb(&mut out, (16 + cs) as u64);
+    uleb(out, (16 + cs) as u64);
     if n == 0 {
-        save_fp_lr(&mut out);
+        save_fp_lr(out);
     } else {
-        save_pair(&mut out, n - 1);
+        save_pair(out, n - 1);
         for k in 0..n - 1 {
             out.push(DW_CFA_ADVANCE_LOC | 1);
-            save_pair(&mut out, k);
+            save_pair(out, k);
         }
         out.push(DW_CFA_ADVANCE_LOC | 1);
-        save_fp_lr(&mut out);
+        save_fp_lr(out);
     }
     // After `add x29, sp, #cs`.
     out.push(DW_CFA_ADVANCE_LOC | 1);
     out.push(DW_CFA_DEF_CFA);
-    uleb(&mut out, DW_FP as u64);
-    uleb(&mut out, 16);
-    Some(out)
+    uleb(out, DW_FP as u64);
+    uleb(out, 16);
+    true
+}
+
+#[cfg(test)]
+fn aarch64_cfi(enc: u32, prologue_offset: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    aarch64_cfi_into(enc, prologue_offset, &mut out).then_some(out)
 }
 
 /// x86-64 DWARF register numbers.
@@ -1712,28 +1851,27 @@ const DW_X86_RA: u8 = 16;
 /// `r_j` is saved at rbp - 8(j + 1). The encoding lists the registers last
 /// pushed first. Each prologue instruction gets its own row; the epilogue
 /// is not described (as in compact unwind).
-fn x86_64_cfi(enc: u32, prologue_offset: u32) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+fn x86_64_cfi_into(enc: u32, prologue_offset: u32, out: &mut Vec<u8>) -> bool {
     match enc & 0x0f00_0000 {
         // Frameless, nothing but the return address on the stack: the
         // CIE's `CFA = rsp + 8` holds throughout.
-        0x0200_0000 if enc & 0x00ff_ffff == 0x0001_0000 => return Some(out),
+        0x0200_0000 if enc & 0x00ff_ffff == 0x0001_0000 => return true,
         0x0100_0000 => {}
-        _ => return None,
+        _ => return false,
     }
-    cfa_advance_loc(&mut out, prologue_offset);
+    cfa_advance_loc(out, prologue_offset);
     // After `push rbp`.
     out.push(DW_CFA_ADVANCE_LOC | 1);
     out.push(DW_CFA_DEF_CFA_OFFSET);
-    uleb(&mut out, 16);
-    cfa_offset(&mut out, DW_X86_RBP, 16);
+    uleb(out, 16);
+    cfa_offset(out, DW_X86_RBP, 16);
     // After `mov rbp, rsp`.
     out.push(DW_CFA_ADVANCE_LOC | 3);
     out.push(DW_CFA_DEF_CFA_REGISTER);
-    uleb(&mut out, DW_X86_RBP as u64);
+    uleb(out, DW_X86_RBP as u64);
     let n = (enc >> 16) & 0xff;
     if n > 5 {
-        return None;
+        return false;
     }
     for j in 0..n {
         let (reg, push_len) = match (enc >> (3 * (n - 1 - j))) & 7 {
@@ -1742,12 +1880,18 @@ fn x86_64_cfi(enc: u32, prologue_offset: u32) -> Option<Vec<u8>> {
             3 => (13, 2),
             4 => (14, 2),
             5 => (15, 2),
-            _ => return None,
+            _ => return false,
         };
         out.push(DW_CFA_ADVANCE_LOC | push_len);
-        cfa_offset(&mut out, reg, 16 + 8 * (j + 1));
+        cfa_offset(out, reg, 16 + 8 * (j + 1));
     }
-    Some(out)
+    true
+}
+
+#[cfg(test)]
+fn x86_64_cfi(enc: u32, prologue_offset: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    x86_64_cfi_into(enc, prologue_offset, &mut out).then_some(out)
 }
 
 /// Pads `out` with `DW_CFA_NOP` until its `.eh_frame` section offset is a
@@ -1821,7 +1965,7 @@ fn eh_frame<'a>(
     obj: &mut Object<'a>,
     decls: &ModuleDecls,
     syms: &mut Symbols<'_>,
-    all_syms: &mut rustc_hash::FxHashSet<SymbolId>,
+    all_syms: &mut SymTracker,
     groups: &mut Groups,
     funcs: &'a [(FuncId, CompiledFunction)],
     func_sec: &[SectionId],
@@ -1852,69 +1996,200 @@ fn eh_frame<'a>(
     // (offset in .eh_frame, section the 32-bit pc-relative field points to,
     // the function's offset in it)
     let mut relocs: Vec<(u64, SectionId, i64)> = Vec::with_capacity(funcs.len());
-    for (k, (id, cf)) in funcs.iter().enumerate() {
-        if fcanon[k] != k as u32 {
-            // Folded: the representative's FDE covers it.
-            continue;
+    let threads = crate::parallel_limit(funcs.len(), crate::PAR_THRESHOLD);
+    if threads > 1 {
+        struct FdeMeta {
+            local_start: u32,
+            func_idx: u32,
+            cie_at: u32,
+            has_lsda: bool,
         }
-        let cfi: Cow<'_, [u8]> = match &cf.unwind {
-            UnwindInfo::DwarfCfi(bytes) => Cow::Borrowed(bytes.as_slice()),
-            _ => {
-                let Some((enc, prologue_offset)) = cf.unwind.compact_unwind() else { continue };
-                let Some(cfi) = (if x86 { x86_64_cfi(enc, prologue_offset) } else { aarch64_cfi(enc, prologue_offset) }) else {
-                    return Err(ObjectError(format!("unwind encoding {enc:#x} has no DWARF form")));
-                };
-                Cow::Owned(cfi)
+        struct FdeChunk {
+            bytes: Vec<u8>,
+            entries: Vec<FdeMeta>,
+        }
+        let chunk_size = (funcs.len() / (threads * 4)).max(64);
+        let chunks: Vec<Result<FdeChunk, ObjectError>> = crate::par_chunks(
+            funcs.len(),
+            chunk_size,
+            threads,
+            |_, range| {
+                let mut bytes = Vec::with_capacity(range.len() * 36);
+                let mut entries = Vec::with_capacity(range.len());
+                for k in range {
+                    if fcanon[k] != k as u32 {
+                        continue;
+                    }
+                    let cf = &funcs[k].1;
+                    let is_dwarf = matches!(cf.unwind, UnwindInfo::DwarfCfi(_));
+                    let compact = if is_dwarf { None } else { cf.unwind.compact_unwind() };
+                    if !is_dwarf && compact.is_none() {
+                        continue;
+                    }
+                    let lsda = !cf.lsda.is_empty();
+                    let local_start = bytes.len();
+                    let cie_at = if lsda {
+                        personality_cies.iter().find(|c| c.0 == cf.personality).map_or(0, |c| c.1)
+                    } else {
+                        0
+                    };
+                    bytes.extend_from_slice(&0u32.to_le_bytes()); // length, patched below
+                    bytes.extend_from_slice(&0u32.to_le_bytes()); // CIE pointer, patched at stitch
+                    bytes.extend_from_slice(&0u32.to_le_bytes()); // pc begin (relocated)
+                    bytes.extend_from_slice(&(cf.code.len() as u32).to_le_bytes()); // pc range
+                    if lsda {
+                        bytes.push(4); // augmentation data length
+                        bytes.extend_from_slice(&0u32.to_le_bytes()); // LSDA (relocated)
+                    } else {
+                        bytes.push(0); // augmentation data length
+                    }
+                    match &cf.unwind {
+                        UnwindInfo::DwarfCfi(raw) => bytes.extend_from_slice(raw),
+                        _ => {
+                            let (enc, prologue_offset) = compact.unwrap();
+                            let ok = if x86 {
+                                x86_64_cfi_into(enc, prologue_offset, &mut bytes)
+                            } else {
+                                aarch64_cfi_into(enc, prologue_offset, &mut bytes)
+                            };
+                            if !ok {
+                                return Err(ObjectError(format!("unwind encoding {enc:#x} has no DWARF form")));
+                            }
+                        }
+                    }
+                    pad_eh_frame(&mut bytes, 4);
+                    let len = (bytes.len() - local_start - 4) as u32;
+                    bytes[local_start..local_start + 4].copy_from_slice(&len.to_le_bytes());
+                    entries.push(FdeMeta {
+                        local_start: local_start as u32,
+                        func_idx: k as u32,
+                        cie_at: cie_at as u32,
+                        has_lsda: lsda,
+                    });
+                }
+                Ok(FdeChunk { bytes, entries })
+            },
+        );
+        let mut ready = Vec::with_capacity(chunks.len());
+        let mut total_bytes = 0usize;
+        for chunk in chunks {
+            let chunk = chunk?;
+            total_bytes += chunk.bytes.len();
+            ready.push(chunk);
+        }
+        data.reserve(total_bytes + 8);
+        for mut chunk in ready {
+            let base = data.len();
+            for entry in &chunk.entries {
+                let off = entry.local_start as usize;
+                let start = base + off;
+                let cie_ptr = (start + 4 - entry.cie_at as usize) as u32;
+                chunk.bytes[off + 4..off + 8].copy_from_slice(&cie_ptr.to_le_bytes());
+                let k = entry.func_idx as usize;
+                relocs.push((start as u64 + 8, func_sec[k], func_off[k] as i64));
+                if entry.has_lsda {
+                    let (id, cf) = &funcs[k];
+                    let d = decls.func(*id);
+                    let mut new_table = |own: bool| {
+                        let mut name = b".gcc_except_table".to_vec();
+                        if own && unique_names {
+                            name.push(b'.');
+                            name.extend_from_slice(d.name.as_bytes());
+                        }
+                        let et = obj.add_section(Vec::new(), name, SectionKind::ReadOnlyData);
+                        obj.set_section_data(et, cf.lsda.as_slice(), crate::lsda_align(&cf.lsda));
+                        type_relocs.extend(cf.lsda_relocs.iter().map(|&(at, ty)| (et, u64::from(at), ty)));
+                        et
+                    };
+                    let et = match d.group() {
+                        Some(key) => {
+                            let et = new_table(true);
+                            groups.add(obj, crate::parse_symbol_name(key).0, et, false);
+                            et
+                        }
+                        None => *tables
+                            .entry((cf.lsda.as_slice(), cf.lsda_relocs.as_slice(), cf.personality))
+                            .or_insert_with(|| new_table(split)),
+                    };
+                    relocs.push((start as u64 + 17, et, 0));
+                }
+                last_record = start;
             }
-        };
-        let lsda = has_lsda(cf);
-        let start = data.len();
-        let cie_at = if lsda { personality_cies.iter().find(|c| c.0 == cf.personality).map_or(0, |c| c.1) } else { 0 };
-        data.extend_from_slice(&0u32.to_le_bytes()); // length, patched below
-        data.extend_from_slice(&((start + 4 - cie_at) as u32).to_le_bytes()); // distance back to the CIE
-        relocs.push((data.len() as u64, func_sec[k], func_off[k] as i64));
-        data.extend_from_slice(&0u32.to_le_bytes()); // pc begin (relocated)
-        data.extend_from_slice(&(cf.code.len() as u32).to_le_bytes()); // pc range
-        if lsda {
-            // Forge encodes call sites relative to their function. Equal tables
-            // have no function-specific relocation and can share one section.
-            let d = decls.func(*id);
-            let mut new_table = |own: bool| {
-                let mut name = b".gcc_except_table".to_vec();
-                if own && unique_names {
-                    name.push(b'.');
-                    name.extend_from_slice(d.name.as_bytes());
-                }
-                let et = obj.add_section(Vec::new(), name, SectionKind::ReadOnlyData);
-                obj.set_section_data(et, cf.lsda.as_slice(), crate::lsda_align(&cf.lsda));
-                type_relocs.extend(cf.lsda_relocs.iter().map(|&(at, ty)| (et, u64::from(at), ty)));
-                et
-            };
-            // The table of a grouped function goes with it, so nothing shares
-            // it.
-            let et = match d.group() {
-                Some(key) => {
-                    let et = new_table(true);
-                    groups.add(obj, crate::parse_symbol_name(key).0, et, false);
-                    et
-                }
-                // (Equal bytes with other types are another table.)
-                None => *tables.entry((cf.lsda.as_slice(), cf.lsda_relocs.as_slice(), cf.personality)).or_insert_with(|| new_table(split)),
-            };
-            data.push(4); // augmentation data length
-            relocs.push((data.len() as u64, et, 0));
-            data.extend_from_slice(&0u32.to_le_bytes()); // LSDA (relocated)
-        } else {
-            data.push(0); // augmentation data length
+            data.extend_from_slice(&chunk.bytes);
         }
-        data.extend_from_slice(&cfi);
-        // FDEs use 4-byte `DW_EH_PE_pcrel | DW_EH_PE_sdata4` pointers and a
-        // 4-byte length/CIE-pointer header, so 4-byte padding suffices for
-        // every non-final FDE (matching LLVM `MCDwarf::EmitFDE`).
-        pad_eh_frame(&mut data, 4);
-        let len = (data.len() - start - 4) as u32;
-        data[start..start + 4].copy_from_slice(&len.to_le_bytes());
-        last_record = start;
+    } else {
+        for (k, (id, cf)) in funcs.iter().enumerate() {
+            if fcanon[k] != k as u32 {
+                // Folded: the representative's FDE covers it.
+                continue;
+            }
+            let is_dwarf = matches!(cf.unwind, UnwindInfo::DwarfCfi(_));
+            let compact = if is_dwarf { None } else { cf.unwind.compact_unwind() };
+            if !is_dwarf && compact.is_none() {
+                continue;
+            }
+            let lsda = !cf.lsda.is_empty();
+            let start = data.len();
+            let cie_at = if lsda { personality_cies.iter().find(|c| c.0 == cf.personality).map_or(0, |c| c.1) } else { 0 };
+            data.extend_from_slice(&0u32.to_le_bytes()); // length, patched below
+            data.extend_from_slice(&((start + 4 - cie_at) as u32).to_le_bytes()); // distance back to the CIE
+            relocs.push((data.len() as u64, func_sec[k], func_off[k] as i64));
+            data.extend_from_slice(&0u32.to_le_bytes()); // pc begin (relocated)
+            data.extend_from_slice(&(cf.code.len() as u32).to_le_bytes()); // pc range
+            if lsda {
+                // Forge encodes call sites relative to their function. Equal tables
+                // have no function-specific relocation and can share one section.
+                let d = decls.func(*id);
+                let mut new_table = |own: bool| {
+                    let mut name = b".gcc_except_table".to_vec();
+                    if own && unique_names {
+                        name.push(b'.');
+                        name.extend_from_slice(d.name.as_bytes());
+                    }
+                    let et = obj.add_section(Vec::new(), name, SectionKind::ReadOnlyData);
+                    obj.set_section_data(et, cf.lsda.as_slice(), crate::lsda_align(&cf.lsda));
+                    type_relocs.extend(cf.lsda_relocs.iter().map(|&(at, ty)| (et, u64::from(at), ty)));
+                    et
+                };
+                // The table of a grouped function goes with it, so nothing shares
+                // it.
+                let et = match d.group() {
+                    Some(key) => {
+                        let et = new_table(true);
+                        groups.add(obj, crate::parse_symbol_name(key).0, et, false);
+                        et
+                    }
+                    // (Equal bytes with other types are another table.)
+                    None => *tables.entry((cf.lsda.as_slice(), cf.lsda_relocs.as_slice(), cf.personality)).or_insert_with(|| new_table(split)),
+                };
+                data.push(4); // augmentation data length
+                relocs.push((data.len() as u64, et, 0));
+                data.extend_from_slice(&0u32.to_le_bytes()); // LSDA (relocated)
+            } else {
+                data.push(0); // augmentation data length
+            }
+            match &cf.unwind {
+                UnwindInfo::DwarfCfi(bytes) => data.extend_from_slice(bytes),
+                _ => {
+                    let (enc, prologue_offset) = compact.unwrap();
+                    let ok = if x86 {
+                        x86_64_cfi_into(enc, prologue_offset, &mut data)
+                    } else {
+                        aarch64_cfi_into(enc, prologue_offset, &mut data)
+                    };
+                    if !ok {
+                        return Err(ObjectError(format!("unwind encoding {enc:#x} has no DWARF form")));
+                    }
+                }
+            }
+            // FDEs use 4-byte `DW_EH_PE_pcrel | DW_EH_PE_sdata4` pointers and a
+            // 4-byte length/CIE-pointer header, so 4-byte padding suffices for
+            // every non-final FDE.
+            pad_eh_frame(&mut data, 4);
+            let len = (data.len() - start - 4) as u32;
+            data[start..start + 4].copy_from_slice(&len.to_le_bytes());
+            last_record = start;
+        }
     }
     // `.eh_frame` has `sh_addralign = 8`. Its total size must be a multiple of
     // 8 so concatenating input `.eh_frame` sections never inserts 4 zero bytes
@@ -1938,7 +2213,7 @@ fn eh_frame<'a>(
     // One slot per object and symbol; the linker binds every reference to
     // one copy (weak, hidden), which also lets it merge the CIEs.
     let mut slots: rustc_hash::FxHashMap<SymbolId, SymbolId> = rustc_hash::FxHashMap::default();
-    let mut slot_of = |obj: &mut Object<'a>, all_syms: &mut rustc_hash::FxHashSet<SymbolId>, target: SymbolId| -> Result<SymbolId, ObjectError> {
+    let mut slot_of = |obj: &mut Object<'a>, all_syms: &mut SymTracker, target: SymbolId| -> Result<SymbolId, ObjectError> {
         if let Some(&slot) = slots.get(&target) {
             return Ok(slot);
         }

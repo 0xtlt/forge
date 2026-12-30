@@ -61,6 +61,9 @@ pub(super) fn fold(f: &mut Function, term: Inst, header: Block, uses: &[u32]) ->
             then_dest: again,
             else_dest: exit,
         };
+        if cc == IntCC::Eq {
+            crate::util::pipe_fast_mark_cfg_dirty();
+        }
     }
     matched
 }

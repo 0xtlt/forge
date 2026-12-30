@@ -76,7 +76,6 @@ fn tested_load(f: &Function, head: Block, cond: Value) -> Option<Inst> {
 
 pub(super) fn run(f: &mut Function) -> bool {
     let mut cfg = None;
-    let mut dom = None;
     let mut edits = SmallVec::<[_; 4]>::new();
     for &head in &f.layout {
         let Some(InstData::Brif {
@@ -103,13 +102,8 @@ pub(super) fn run(f: &mut Function) -> bool {
                 }
                 // This pass has already changed edges. Use the current CFG
                 // and exclude isolated cycles without an entry path.
-                let graph = cfg.get_or_insert_with(|| Cfg::compute(f));
-                if detour(f, graph, head, join)
-                    && dom
-                        .get_or_insert_with(|| forge_ir::analysis::DomTree::compute(f, graph))
-                        .idom(join)
-                        == Some(head)
-                {
+                let ana = cfg.get_or_insert_with(|| crate::util::analyses_dom(f));
+                if detour(f, &ana.cfg, head, join) && ana.dt().idom(join) == Some(head) {
                     edits.push((join, i, f.first_result(old)));
                 }
                 break;

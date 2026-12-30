@@ -29,6 +29,73 @@ mod retention;
 pub use payload::read_ir_payload;
 mod symbols;
 
+/// Minimum work-item count before dispatching parallel object-emission tasks.
+pub(crate) const PAR_THRESHOLD: usize = 256;
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_SINGLE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Number of worker threads to use for `items` independent object-emission work
+/// items (returns `1` below `threshold` or when running single-threaded).
+#[inline]
+pub(crate) fn parallel_limit(items: usize, threshold: usize) -> usize {
+    #[cfg(test)]
+    if FORCE_SINGLE_THREAD.with(|f| f.get()) {
+        return 1;
+    }
+    if items < threshold {
+        return 1;
+    }
+    let lim = forge_ir::threads::limit();
+    if lim <= 1 {
+        return 1;
+    }
+    lim.min((items / (threshold / 2).max(1)).max(1))
+}
+
+/// Runs `f(chunk_idx, start..end)` across chunks of `0..total` in parallel
+/// using Forge's worker pool, returning chunk outputs in deterministic chunk
+/// order.
+pub(crate) fn par_chunks<T: Send>(
+    total: usize,
+    chunk_size: usize,
+    threads: usize,
+    f: impl Fn(usize, std::ops::Range<usize>) -> T + Sync,
+) -> Vec<T> {
+    let chunk_size = chunk_size.max(1);
+    let num_chunks = total.div_ceil(chunk_size);
+    let slots: Vec<std::sync::Mutex<Option<T>>> = (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    forge_ir::threads::run(threads.min(num_chunks), || {
+        loop {
+            let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if c >= num_chunks {
+                break;
+            }
+            let start = c * chunk_size;
+            let end = (start + chunk_size).min(total);
+            let val = f(c, start..end);
+            *slots[c].lock().unwrap() = Some(val);
+        }
+    });
+    slots.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn with_single_thread<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FORCE_SINGLE_THREAD.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FORCE_SINGLE_THREAD.with(|c| c.replace(true));
+    let _g = Guard(prev);
+    f()
+}
+
 /// Splits a Forge IR symbol name into `(raw_name, is_verbatim)`.
 ///
 /// Rust/LLVM marks verbatim object symbol names (such as `bindgen`'s
@@ -260,44 +327,56 @@ fn check_bounds(triple: &Triple, decls: &ModuleDecls, funcs: &[(FuncId, Compiled
     let func_ok = |f: FuncId| f.index() < decls.funcs.len();
     let data_ok = |d: forge_ir::DataId| d.index() < decls.datas.len();
     let inside = |offset: u32, width: u64, len: usize| u64::from(offset) + width <= len as u64;
-    for (id, cf) in funcs {
-        if !func_ok(*id) {
-            return Err(ObjectError(format!("compiled function {} is not declared", id.index())));
+    let check_func_slice = |slice: &[(FuncId, CompiledFunction)]| -> Result<(), ObjectError> {
+        for (id, cf) in slice {
+            if !func_ok(*id) {
+                return Err(ObjectError(format!("compiled function {} is not declared", id.index())));
+            }
+            let name = &decls.func(*id).name;
+            for table in &cf.jump_tables {
+                if triple.format != BinaryFormat::Elf || triple.arch != forge_codegen::Arch::X86_64 {
+                    return Err(ObjectError(format!("{name}: out-of-line jump tables require x86-64 ELF")));
+                }
+                if !inside(table.lea, 4, cf.code.len()) || table.targets.iter().any(|&t| !inside(t, 1, cf.code.len())) {
+                    return Err(ObjectError(format!("{name}: jump table reference outside the function")));
+                }
+            }
+            for c in &cf.constants {
+                if triple.arch != forge_codegen::Arch::X86_64 {
+                    return Err(ObjectError(format!("{name}: out-of-line constants require x86-64")));
+                }
+                if c.bytes.is_empty() || !c.align.is_power_of_two() {
+                    return Err(ObjectError(format!("{name}: constant of {} bytes aligned to {}", c.bytes.len(), c.align)));
+                }
+                if c.refs.iter().any(|&at| !inside(at, 4, cf.code.len())) {
+                    return Err(ObjectError(format!("{name}: constant reference outside the function")));
+                }
+            }
+            for r in &cf.relocs {
+                let width = if r.kind == RelocKind::Abs64 { 8 } else { 4 };
+                if !inside(r.offset, width, cf.code.len()) {
+                    return Err(ObjectError(format!("{name}: relocation at {:#x} is outside the function ({} bytes)", r.offset, cf.code.len())));
+                }
+                let target_ok = match r.target {
+                    RelocTarget::Func(f) => func_ok(f),
+                    RelocTarget::Data(d) => data_ok(d),
+                    _ => true,
+                };
+                if !target_ok {
+                    return Err(ObjectError(format!("{name}: relocation at {:#x} names an undeclared symbol", r.offset)));
+                }
+            }
         }
-        let name = &decls.func(*id).name;
-        for table in &cf.jump_tables {
-            if triple.format != BinaryFormat::Elf || triple.arch != forge_codegen::Arch::X86_64 {
-                return Err(ObjectError(format!("{name}: out-of-line jump tables require x86-64 ELF")));
-            }
-            if !inside(table.lea, 4, cf.code.len()) || table.targets.iter().any(|&t| !inside(t, 1, cf.code.len())) {
-                return Err(ObjectError(format!("{name}: jump table reference outside the function")));
-            }
+        Ok(())
+    };
+    let threads = parallel_limit(funcs.len(), PAR_THRESHOLD);
+    if threads > 1 {
+        let chunk_size = (funcs.len() / (threads * 4)).max(64);
+        for res in par_chunks(funcs.len(), chunk_size, threads, |_, range| check_func_slice(&funcs[range])) {
+            res?;
         }
-        for c in &cf.constants {
-            if triple.arch != forge_codegen::Arch::X86_64 {
-                return Err(ObjectError(format!("{name}: out-of-line constants require x86-64")));
-            }
-            if c.bytes.is_empty() || !c.align.is_power_of_two() {
-                return Err(ObjectError(format!("{name}: constant of {} bytes aligned to {}", c.bytes.len(), c.align)));
-            }
-            if c.refs.iter().any(|&at| !inside(at, 4, cf.code.len())) {
-                return Err(ObjectError(format!("{name}: constant reference outside the function")));
-            }
-        }
-        for r in &cf.relocs {
-            let width = if r.kind == RelocKind::Abs64 { 8 } else { 4 };
-            if !inside(r.offset, width, cf.code.len()) {
-                return Err(ObjectError(format!("{name}: relocation at {:#x} is outside the function ({} bytes)", r.offset, cf.code.len())));
-            }
-            let target_ok = match r.target {
-                RelocTarget::Func(f) => func_ok(f),
-                RelocTarget::Data(d) => data_ok(d),
-                _ => true,
-            };
-            if !target_ok {
-                return Err(ObjectError(format!("{name}: relocation at {:#x} names an undeclared symbol", r.offset)));
-            }
-        }
+    } else {
+        check_func_slice(funcs)?;
     }
     for d in &decls.datas {
         for r in &d.relocs {
@@ -775,6 +854,414 @@ mod streaming_tests {
                     "{triple_str} fs={function_sections} unwind={unwind_info}: align=1 chunked output differed"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod determinism_tests {
+    use super::*;
+    use forge_codegen::{DebugFrameBase, JumpTable, Reloc, UnwindInfo};
+    use forge_ir::{DataKind, DataReloc, DebugFunc, DebugInfo, DebugLevel, DebugTypeKind, DebugVar, Linkage, ModuleDecls, Signature, Symbol as IrSymbol};
+
+    /// Builds a synthetic module large enough to exceed `PAR_THRESHOLD` across
+    /// ICF, local-name shortening, relocation preparation, unwind generation,
+    /// DWARF line/info encoding, and CodeView emission.
+    fn large_module(
+        triple: &Triple,
+        count: usize,
+        with_debug: bool,
+        with_lsda: bool,
+    ) -> (ModuleDecls, Vec<(FuncId, CompiledFunction)>) {
+        let mut decls = ModuleDecls::default();
+        let sig = Signature::new(&[], &[]);
+        let ext = decls.declare_func("ext_callee", sig.clone(), Linkage::Import);
+
+        // Anonymous constants: first half unique (for content_keys & canonical
+        // count), second half clustered (for multi-round data ICF folding).
+        let mut anon_datas = Vec::with_capacity(count);
+        for i in 0..count {
+            let d = decls.declare_data(&format!("__forge_alloc.{i}"), Linkage::Local, DataKind::ReadOnly);
+            let tag = if i < count / 2 { i } else { i % 16 };
+            let mut bytes = vec![0u8; 16];
+            bytes[0..4].copy_from_slice(&(tag as u32).to_le_bytes());
+            bytes[4..8].copy_from_slice(&((tag % 7) as u32).to_le_bytes());
+            let relocs = if i >= count / 2 + 16 && i.is_multiple_of(2) {
+                vec![DataReloc {
+                    offset: 8,
+                    target: IrSymbol::Data(anon_datas[count / 2 + (i % 16)]),
+                    addend: 0,
+                    rel32: false,
+                }]
+            } else {
+                Vec::new()
+            };
+            decls.define_data(d, 8, bytes, relocs);
+            anon_datas.push(d);
+        }
+
+        let mut func_ids = Vec::with_capacity(count);
+        for i in 0..count {
+            let linkage = match i % 7 {
+                0 => Linkage::Export,
+                1 => Linkage::Hidden,
+                2 if triple.format != BinaryFormat::Coff || triple.is_msvc() => Linkage::Weak,
+                _ => Linkage::Local,
+            };
+            // Mix short names and long mangled local names so `local_names`
+            // runs its parallel item-path shortening pass too.
+            let name = if linkage == Linkage::Local && i.is_multiple_of(3) {
+                format!("_ZN5crate4mod_{0}6detail8worker_{1}17h0123456789abcdefE", i % 11, i)
+            } else {
+                format!("fn_{i}")
+            };
+            func_ids.push(decls.declare_func(&name, sig.clone(), linkage));
+        }
+
+        let mut funcs = Vec::with_capacity(count);
+        let mut dfuncs = Vec::new();
+        let mut dvars = Vec::new();
+        let unique_half = count / 2;
+        for i in 0..count {
+            let id = func_ids[i];
+            // First half has distinct bodies (> PAR_THRESHOLD) so post-ICF
+            // emission stages (relocs, unwind, DWARF, CodeView, local_names)
+            // still exceed PAR_THRESHOLD; second half forms repeated clusters
+            // and mutual-call chains so ICF runs multi-round refinement.
+            let clustered = i >= unique_half;
+            let key = if clustered { i % 8 } else { i };
+            let cold = if clustered { key.is_multiple_of(4) } else { i.is_multiple_of(11) };
+            let variant = key;
+            let callee = if clustered && key < 4 {
+                // Mutual/chained calls among clustered functions for multi-round ICF.
+                let peer = unique_half + ((i - unique_half) ^ 1).min(count - unique_half - 1);
+                RelocTarget::Func(func_ids[peer])
+            } else if !clustered && i.is_multiple_of(6) {
+                RelocTarget::Func(func_ids[(i + 1) % unique_half])
+            } else {
+                RelocTarget::Func(ext)
+            };
+            let data_target = if clustered {
+                RelocTarget::Data(anon_datas[unique_half + (i % 16)])
+            } else {
+                RelocTarget::Data(anon_datas[i])
+            };
+
+            let (code, relocs, unwind, jump_tables) = match (triple.format, triple.arch) {
+                (BinaryFormat::Elf, forge_codegen::Arch::X86_64) => {
+                    // `push rbp; mov rbp, rsp; mov eax, imm; call rel32; lea rax, [rip+disp32]; pop rbp; ret`
+                    let mut code = vec![
+                        0x55, 0x48, 0x89, 0xe5,
+                        0xb8, (variant & 0xff) as u8, ((variant >> 8) & 0xff) as u8, 0, 0,
+                        0xe8, 0, 0, 0, 0,
+                        0x48, 0x8d, 0x05, 0, 0, 0, 0,
+                        0x5d, 0xc3, 0x90,
+                    ];
+                    let mut relocs = vec![
+                        Reloc { offset: 10, kind: RelocKind::X86CallPc32, target: callee, addend: 0 },
+                        Reloc { offset: 17, kind: RelocKind::X86PcRel32, target: data_target, addend: 0 },
+                    ];
+                    let mut jts = Vec::new();
+                    if !clustered && i.is_multiple_of(19) {
+                        // Add a second lea for a jump table.
+                        let lea_at = code.len() as u32 + 3;
+                        code.extend_from_slice(&[0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3]);
+                        jts.push(JumpTable { lea: lea_at, targets: vec![0, 4, 9, 21] });
+                    }
+                    if !clustered && i.is_multiple_of(17) {
+                        // `call [rip + disp32]` to exercise GOT-call detection.
+                        let got_at = code.len() as u32 + 2;
+                        code.extend_from_slice(&[0xff, 0x15, 0, 0, 0, 0, 0xc3]);
+                        relocs.push(Reloc {
+                            offset: got_at,
+                            kind: RelocKind::X86GotPcRel32,
+                            target: RelocTarget::Func(ext),
+                            addend: 0,
+                        });
+                    }
+                    let u = if clustered {
+                        UnwindInfo::CompactUnwind(0x0101_0001)
+                    } else if i.is_multiple_of(9) {
+                        UnwindInfo::DwarfCfi(vec![0x41, 0x0e, 0x10, 0x86, 0x02])
+                    } else if i.is_multiple_of(5) {
+                        UnwindInfo::CompactUnwind(0x0201_0000)
+                    } else {
+                        UnwindInfo::CompactUnwind(0x0101_0001)
+                    };
+                    (code, relocs, u, jts)
+                }
+                (BinaryFormat::Elf, forge_codegen::Arch::Aarch64) => {
+                    let mut code = Vec::with_capacity(20);
+                    code.extend_from_slice(&(0xd280_0000u32 | (((variant as u32) & 0xffff) << 5)).to_le_bytes()); // movz x0, #variant
+                    code.extend_from_slice(&0x9400_0000u32.to_le_bytes()); // bl
+                    code.extend_from_slice(&0x9000_0001u32.to_le_bytes()); // adrp x1, sym
+                    code.extend_from_slice(&0x9100_0021u32.to_le_bytes()); // add x1, x1, #0
+                    code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+                    let relocs = vec![
+                        Reloc { offset: 4, kind: RelocKind::Arm64Call26, target: callee, addend: 0 },
+                        Reloc { offset: 8, kind: RelocKind::Arm64Page21, target: data_target, addend: 0 },
+                        Reloc { offset: 12, kind: RelocKind::Arm64PageOff12, target: data_target, addend: 0 },
+                    ];
+                    let u = if !clustered && i.is_multiple_of(5) {
+                        UnwindInfo::CompactUnwind(0x0200_0000)
+                    } else {
+                        UnwindInfo::CompactUnwind(0x0400_0001)
+                    };
+                    (code, relocs, u, Vec::new())
+                }
+                (BinaryFormat::MachO, forge_codegen::Arch::X86_64) => {
+                    let code = vec![
+                        0x55, 0x48, 0x89, 0xe5,
+                        0xb8, (variant & 0xff) as u8, ((variant >> 8) & 0xff) as u8, 0, 0,
+                        0xe8, 0, 0, 0, 0,
+                        0x48, 0x8d, 0x05, 0, 0, 0, 0,
+                        0x5d, 0xc3, 0x90,
+                    ];
+                    let relocs = vec![
+                        Reloc { offset: 10, kind: RelocKind::X86CallPc32, target: callee, addend: 0 },
+                        Reloc { offset: 17, kind: RelocKind::X86PcRel32, target: data_target, addend: 0 },
+                    ];
+                    let u = if !clustered && i.is_multiple_of(13) {
+                        UnwindInfo::DwarfCfi(vec![0x41, 0x0e, 0x10, 0x86, 0x02])
+                    } else {
+                        UnwindInfo::CompactUnwind(0x0100_0000)
+                    };
+                    (code, relocs, u, Vec::new())
+                }
+                (BinaryFormat::MachO, forge_codegen::Arch::Aarch64) => {
+                    let mut code = Vec::with_capacity(20);
+                    code.extend_from_slice(&(0xd280_0000u32 | (((variant as u32) & 0xffff) << 5)).to_le_bytes());
+                    code.extend_from_slice(&0x9400_0000u32.to_le_bytes());
+                    code.extend_from_slice(&0x9000_0001u32.to_le_bytes());
+                    code.extend_from_slice(&0x9100_0021u32.to_le_bytes());
+                    code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+                    let relocs = vec![
+                        Reloc { offset: 4, kind: RelocKind::Arm64Call26, target: callee, addend: 0 },
+                        Reloc { offset: 8, kind: RelocKind::Arm64Page21, target: data_target, addend: 0 },
+                        Reloc { offset: 12, kind: RelocKind::Arm64PageOff12, target: data_target, addend: 0 },
+                    ];
+                    let u = if !clustered && i.is_multiple_of(13) {
+                        UnwindInfo::DwarfCfi(vec![0x41, 0x0e, 0x10])
+                    } else {
+                        UnwindInfo::CompactUnwind(0x0400_0001)
+                    };
+                    (code, relocs, u, Vec::new())
+                }
+                (BinaryFormat::Coff, forge_codegen::Arch::X86_64) => {
+                    let code = vec![
+                        0x55, 0x48, 0x89, 0xe5,
+                        0xb8, (variant & 0xff) as u8, ((variant >> 8) & 0xff) as u8, 0, 0,
+                        0xe8, 0, 0, 0, 0,
+                        0x48, 0x8d, 0x05, 0, 0, 0, 0,
+                        0x5d, 0xc3, 0x90,
+                    ];
+                    let relocs = vec![
+                        Reloc { offset: 10, kind: RelocKind::X86CallPc32, target: callee, addend: 0 },
+                        Reloc { offset: 17, kind: RelocKind::X86PcRel32, target: data_target, addend: 0 },
+                    ];
+                    let u = UnwindInfo::WindowsX64 {
+                        record: vec![1, 4, 1, 0, 1, 0x50, 0, 0],
+                        code_len: code.len() as u32,
+                        ranges: Vec::new(),
+                        cxx: None,
+                    };
+                    (code, relocs, u, Vec::new())
+                }
+                (BinaryFormat::Coff, forge_codegen::Arch::Aarch64) => {
+                    let mut code = Vec::with_capacity(24);
+                    code.extend_from_slice(&(0xd280_0000u32 | (((variant as u32) & 0xffff) << 5)).to_le_bytes());
+                    code.extend_from_slice(&0x9400_0000u32.to_le_bytes());
+                    code.extend_from_slice(&0x9000_0001u32.to_le_bytes());
+                    code.extend_from_slice(&0x9100_0021u32.to_le_bytes());
+                    code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+                    code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+                    let addend = if i.is_multiple_of(4) { 8 } else { 0 };
+                    let relocs = vec![
+                        Reloc { offset: 4, kind: RelocKind::Arm64Call26, target: callee, addend: 0 },
+                        Reloc { offset: 8, kind: RelocKind::Arm64Page21, target: data_target, addend },
+                        Reloc { offset: 12, kind: RelocKind::Arm64PageOff12, target: data_target, addend },
+                    ];
+                    let u = if !clustered && i.is_multiple_of(3) {
+                        UnwindInfo::WindowsArm64 {
+                            frame: 0x0400_0001,
+                            varargs_home: false,
+                            reset_sp: false,
+                            epilogues: vec![16].into(),
+                        }
+                    } else {
+                        UnwindInfo::CompactUnwind(0x0400_0000)
+                    };
+                    (code, relocs, u, Vec::new())
+                }
+                _ => unreachable!(),
+            };
+
+            let lsda = if with_lsda && ((!clustered && i.is_multiple_of(4)) || (clustered && key.is_multiple_of(4))) {
+                // Mix shared and distinct cleanup-only LSDAs.
+                vec![0xff, 0xff, 0x01, 0x02, (key % 19) as u8, 0x00]
+            } else {
+                Vec::new()
+            };
+            let base_line = 10 + (i as u32) * 3;
+            let file_idx = (i % 3) as u32;
+            let lines = vec![
+                (0, forge_ir::pack_loc(file_idx, base_line, 1)),
+                (4, forge_ir::pack_loc(file_idx, base_line + 1, 5)),
+                (8, forge_ir::pack_loc((file_idx + 1) % 3, base_line + 2, 9)),
+            ];
+            let debug_slots = if with_debug { vec![(0u32, -8i64), (1u32, -16i64)] } else { Vec::new() };
+            funcs.push((
+                id,
+                CompiledFunction {
+                    code,
+                    relocs,
+                    align: 16,
+                    unwind,
+                    num_insts: 5,
+                    lsda,
+                    lines,
+                    cold,
+                    debug_frame_base: DebugFrameBase::FramePointer,
+                    debug_slots,
+                    debug_slot_ranges: None,
+                    jump_tables,
+                    ..Default::default()
+                },
+            ));
+
+            if with_debug {
+                let dname = decls.func(id).name.clone();
+                dfuncs.push(DebugFunc {
+                    func: id,
+                    name: format!("fn_{i}"),
+                    linkage_name: dname,
+                    file: file_idx,
+                    line: base_line,
+                });
+                if i.is_multiple_of(2) {
+                    dvars.push(DebugVar {
+                        func: id,
+                        name: "arg0".into(),
+                        type_name: "i64".into(),
+                        type_size: 8,
+                        type_kind: DebugTypeKind::Signed,
+                        file: file_idx,
+                        line: base_line,
+                        arg: true,
+                        slot: Some(0),
+                        offset: 0,
+                    });
+                    dvars.push(DebugVar {
+                        func: id,
+                        name: "local1".into(),
+                        type_name: "u64".into(),
+                        type_size: 8,
+                        type_kind: DebugTypeKind::Unsigned,
+                        file: file_idx,
+                        line: base_line + 1,
+                        arg: false,
+                        slot: Some(1),
+                        offset: 0,
+                    });
+                }
+            }
+        }
+
+        if with_debug {
+            decls.debug = Some(Box::new(DebugInfo {
+                producer: "forge".into(),
+                name: "unit.rs".into(),
+                comp_dir: "/src".into(),
+                files: vec!["unit.rs".into(), "helper.rs".into(), "detail.rs".into()],
+                funcs: dfuncs,
+                vars: dvars,
+                level: DebugLevel::Full,
+            }));
+        }
+
+        (decls, funcs)
+    }
+
+    #[test]
+    fn parallel_object_emission_is_byte_for_byte_deterministic() {
+        // Above PAR_THRESHOLD (256) so every parallel code path executes.
+        const N: usize = 640;
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) > 1 && forge_ir::threads::limit() > 1 {
+            assert!(parallel_limit(N, PAR_THRESHOLD) > 1);
+            assert_eq!(with_single_thread(|| parallel_limit(N, PAR_THRESHOLD)), 1);
+        }
+
+        let cases = [
+            // (triple, with_debug, with_lsda, function_sections, fold_identical)
+            ("x86_64-unknown-linux-gnu", true, true, true, true),
+            ("x86_64-unknown-linux-gnu", true, true, false, false),
+            ("aarch64-unknown-linux-gnu", true, true, true, true),
+            ("aarch64-unknown-linux-gnu", false, false, false, true),
+            ("x86_64-apple-darwin", true, true, true, true),
+            ("x86_64-apple-darwin", true, false, true, false),
+            ("aarch64-apple-darwin", true, true, true, true),
+            ("x86_64-pc-windows-msvc", true, false, true, true),
+            ("x86_64-pc-windows-gnu", false, true, true, true),
+            ("aarch64-pc-windows-msvc", true, false, true, false),
+        ];
+
+        for (triple_str, with_debug, with_lsda, function_sections, fold_identical) in cases {
+            let triple = Triple::parse(triple_str).unwrap();
+            let (decls, funcs) = large_module(&triple, N, with_debug, with_lsda);
+            let opts = ObjectOptions {
+                unwind_info: true,
+                fold_identical,
+                function_sections,
+                ..Default::default()
+            };
+
+            let single = with_single_thread(|| write_object(&triple, &decls, &funcs, &opts))
+                .unwrap_or_else(|e| panic!("{triple_str}: single-thread write_object failed: {e}"));
+            let multi = write_object(&triple, &decls, &funcs, &opts)
+                .unwrap_or_else(|e| panic!("{triple_str}: multi-thread write_object failed: {e}"));
+            assert_eq!(
+                single, multi,
+                "{triple_str} debug={with_debug} lsda={with_lsda} fs={function_sections} fold={fold_identical}: multi-thread object bytes differed from single-thread"
+            );
+
+            let mut streamed = Vec::with_capacity(multi.len());
+            write_object_to(&triple, &decls, &funcs, &opts, &mut streamed)
+                .unwrap_or_else(|e| panic!("{triple_str}: multi-thread write_object_to failed: {e}"));
+            assert_eq!(
+                streamed, single,
+                "{triple_str}: multi-thread write_object_to differed from single-thread write_object"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_icf_and_content_keys_are_deterministic() {
+        const N: usize = 768;
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let (decls, funcs) = large_module(&triple, N, false, true);
+        let tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
+
+        let (single_f, single_d) =
+            with_single_thread(|| fold::fold_identical_tagged(&decls, &funcs, true, false, &tags));
+        let (multi_f, multi_d) = fold::fold_identical_tagged(&decls, &funcs, true, false, &tags);
+        assert_eq!(single_f, multi_f, "ICF function canonical map differed");
+        assert_eq!(single_d, multi_d, "ICF data canonical map differed");
+        // Ensure folding actually folded duplicates in our synthetic fixture.
+        assert!(multi_f.iter().enumerate().any(|(i, &c)| c as usize != i));
+        assert!(multi_d.iter().enumerate().any(|(i, &c)| c as usize != i));
+
+        let single_keys = with_single_thread(|| fold::content_keys(&decls, &single_d));
+        let multi_keys = fold::content_keys(&decls, &multi_d);
+        assert_eq!(single_keys, multi_keys, "content_keys differed between 1-thread and N-thread");
+        assert!(multi_keys.iter().any(Option::is_some));
+
+        let mut single_shared = funcs.clone();
+        let mut multi_shared = funcs;
+        with_single_thread(|| share_bodies(&triple, &decls, &mut single_shared));
+        share_bodies(&triple, &decls, &mut multi_shared);
+        for (a, b) in single_shared.iter().zip(&multi_shared) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.code, b.1.code);
         }
     }
 }

@@ -489,12 +489,13 @@ fn dce_inner<const RESOLVED: bool>(
         }
     }
     if has_dead_params {
-        let mut incoming = None;
+        let mut ana = None;
         for &b in &sc.param_blocks {
             let params = &f.blocks[b.index()].params;
             if params.iter().any(|p| !has_bit(&sc.live_val, p.index())) {
                 let keep: SmallVec<[bool; 8]> = params.iter().map(|p| has_bit(&sc.live_val, p.index())).collect();
-                let edges = incoming.get_or_insert_with(|| incoming_edges(f));
+                let a = ana.get_or_insert_with(|| analyses_incoming(f));
+                let edges = a.incoming(f);
                 remove_block_params(f, b, &keep, &edges[b.index()]);
                 changed = true;
             }

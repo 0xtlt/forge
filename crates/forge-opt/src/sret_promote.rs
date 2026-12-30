@@ -24,7 +24,6 @@
 //! storing whatever the private slot held is as good as keeping them.
 //! `forge-wasm` returns several results on the operand stack for local
 //! functions (`abi::multivalue_returns`).
-use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -69,7 +68,7 @@ type Group = (u32, u32, SmallVec<[Access; 4]>);
 /// masks.
 fn plan_callee(f: &Function, p: Value) -> Result<Plan, &'static str> {
     let mut accesses: SmallVec<[Access; 16]> = SmallVec::new();
-    let mut dom: Option<(DomTree, Vec<(Block, u32)>)> = None;
+    let mut dom = None;
     for (_, i) in f.layout_insts() {
         let mut uses_p = false;
         f.for_each_arg(i, |v| uses_p |= f.resolve(v) == p);
@@ -146,16 +145,17 @@ fn plan_callee(f: &Function, p: Value) -> Result<Plan, &'static str> {
         // A load may only read bytes a store wrote before it: the private
         // slot starts empty while the caller's `sret` memory may not be.
         if acc.iter().any(|a| !a.3) {
-            let (dt, at) = dom.get_or_insert_with(|| {
-                let dt = DomTree::compute(f, &Cfg::compute(f));
+            let (ana, at) = dom.get_or_insert_with(|| {
+                let ana = crate::util::analyses_dom(f);
                 let mut at = vec![(Block::INVALID, 0u32); f.insts.len()];
                 for &b in &f.layout {
                     for (k, &i) in f.blocks[b.index()].insts.iter().enumerate() {
                         at[i.index()] = (b, k as u32);
                     }
                 }
-                (dt, at)
+                (ana, at)
             });
+            let dt = ana.dt();
             for l in acc.iter().filter(|a| !a.3) {
                 let (lb, lp) = at[l.4.index()];
                 for byte in l.0..l.0 + l.1.bytes() {
