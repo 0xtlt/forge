@@ -261,6 +261,44 @@ sys.exit(subprocess.call([runner, sys.executable, "-c",
                 self.assertNotIn(key, runtime)
             self.assertEqual(runtime["PATH"], env["PATH"])
 
+    def test_nextest_keeps_the_build_toolchain_outside_the_checkout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            tools = root / "bin"
+            tools.mkdir()
+            for name, script in {
+                "forge": "exit 1",
+                "rustup": 'test "$*" = "show active-toolchain" && echo "nightly-test (directory override)"',
+                "rustc": """if [ "$1" = -V ]; then
+    echo "${RUSTUP_TOOLCHAIN:-stable}"
+else
+    unset RUSTUP_TOOLCHAIN
+    PATH=$HOST_PATH exec rustc "$@"
+fi""",
+                "cargo-nextest": """cd "$RUNNER_TEMP"
+export NEXTEST=1 RUSTC=build-rustc
+exec "$(printenv "$CI_FORGE_RUNNER_VAR")" sh -c 'exec "${RUSTC:-rustc}" -V'
+""",
+            }.items():
+                tool = tools / name
+                tool.write_text("#!/bin/sh\nset -eu\n" + script + "\n")
+                tool.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", HOST_PATH=os.environ["PATH"],
+                       RUNNER_TEMP=temp, CI_FORGE_HOME=temp, CI_FORGE_STORE=str(root / "store"))
+            env.pop("RUSTUP_TOOLCHAIN", None)
+            for args, settings, expected in [
+                ([], {}, "nightly-test"),
+                ([], {"RUSTUP_TOOLCHAIN": "inherited"}, "inherited"),
+                (["+explicit"], {"RUSTUP_TOOLCHAIN": "inherited"}, "explicit"),
+            ]:
+                with self.subTest(expected=expected):
+                    result = subprocess.run([HERE / "forge.sh", *args, "nextest", "run"], cwd=checkout,
+                                            env=dict(env, **settings), text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+
     def test_failed_compilers_do_not_stop_the_matrix(self):
         # xargs normally stops launching work when a child exits with 255.
         with tempfile.TemporaryDirectory() as temp:
@@ -279,6 +317,25 @@ sys.exit(subprocess.call([runner, sys.executable, "-c",
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(len(log.read_text().splitlines()), calls)
                     self.assertEqual(result.stderr.count("FAIL  "), 4)
+
+    def test_wasm_xargs_records_have_no_empty_fields(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            compiler = root / "rustc"
+            compiler.write_text('#!/bin/sh\necho "$@" >> "$TMPDIR/calls"\nexit 1\n')
+            compiler.chmod(0o755)
+            env = dict(os.environ, RUSTC_BIN=str(compiler), JOBS="1", TMPDIR=temp,
+                       OUT=str(root / "out"), OPTS="3", PROGRAMS="arith.rs")
+            result = subprocess.run([HERE.parents[1] / "tests/run_wasm.sh"], env=env, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            fields = (root / "out/tasks").read_bytes().split(b"\0")
+            self.assertEqual(fields.pop(), b"")
+            self.assertNotIn(b"", fields)
+            calls = (root / "calls").read_text().splitlines()
+            self.assertEqual(len(fields), 4 * len(calls))
+            self.assertNotIn("-Ctarget-feature", calls[0])
+            for feature in ("+simd128", "-simd128"):
+                self.assertTrue(any(f"-Ctarget-feature={feature}" in call for call in calls))
 
     def test_nextest_must_produce_fresh_xml(self):
         with tempfile.TemporaryDirectory() as temp:

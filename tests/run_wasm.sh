@@ -107,6 +107,7 @@ if [ "${1:-}" = --case ]; then
     opt=$3
     entry=$4
     feature=$5
+    [ "$feature" = - ] && feature=
     exec > "$OUT/log" 2>&1
     case $entry in
         exports) exports ;;
@@ -128,7 +129,8 @@ queue() {
     count=$((count + 1))
     mkdir "$OUT/$count"
     printf 'wasm %s O%s %s\n' "$1" "$opt" "$2" > "$OUT/$count/name"
-    printf '%s\0%s\0%s\0%s\0' "$count" "$opt" "$1" "$2" >> "$OUT/tasks"
+    # BSD xargs -0 skips empty fields. Keep four arguments per case.
+    printf '%s\0%s\0%s\0%s\0' "$count" "$opt" "$1" "${2:--}" >> "$OUT/tasks"
 }
 for opt in ${OPTS:-0 3}; do
     for entry in ${PROGRAMS:-$WASI} exports bin-main; do queue "$entry" ""; done

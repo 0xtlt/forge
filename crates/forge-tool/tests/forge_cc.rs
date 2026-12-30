@@ -1461,8 +1461,9 @@ fn make_keeps_its_dependency_graph() {
     assert_eq!(fs::read_to_string(f.src("main.d")).unwrap(), deps);
     assert_eq!(run(&f, "app"), (String::new(), Some(9)));
     // A header changes: what includes it, and only that.
-    for object in ["main.o", "add.o", "mul.o"] {
-        backdate(f.src(object), 4);
+    // Make 3.81 must see the rebuilt objects as newer than the executable.
+    for output in ["main.o", "add.o", "mul.o", "app"] {
+        backdate(f.src(output), 4);
     }
     fs::write(f.src("ops.h"), "#define SCALE 4\nint add(int, int);\nint mul(int, int);\n").unwrap();
     backdate(f.src("ops.h"), 2);

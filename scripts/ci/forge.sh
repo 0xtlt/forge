@@ -82,6 +82,14 @@ if [ "$1" = nextest ]; then
     fi
     proxy=$tools/nextest-cargo$suffix
     compile nextest_cargo "$proxy"
+    # Starting nextest directly keeps our CARGO proxy but bypasses rustup's
+    # cargo proxy. Keep its toolchain for tests that run Cargo in a temp dir,
+    # where rustc would otherwise pick rustup's default.
+    if [ -n "$toolchain" ]; then
+        export RUSTUP_TOOLCHAIN="${toolchain#+}"
+    elif [ -z "${RUSTUP_TOOLCHAIN:-}" ] && active=$(rustup show active-toolchain 2>/dev/null); then
+        export RUSTUP_TOOLCHAIN="${active%% *}"
+    fi
     CARGO="$proxy" exec cargo-nextest "$@"
 fi
 CI_FORGE_PATH=$PATH
