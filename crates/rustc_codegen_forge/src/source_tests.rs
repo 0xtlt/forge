@@ -7813,7 +7813,11 @@ fn main() {
             for place in ["local", "keep"] {
                 let name = format!("elem_{place}_{elem}");
                 for (pass, last) in [("loop_vectorize", false), ("compact", true)] {
-                    let (stores, body) = vector_fill_stores(&dumps, &name, pass, last);
+                    // The path that allocates and fills may be a function of
+                    // its own at the end (`fastpath`).
+                    let slow = format!("{name}.slow");
+                    let split = last && dumps.contains(&format!("func @{slow}("));
+                    let (stores, body) = vector_fill_stores(&dumps, if split { &slow } else { &name }, pass, last);
                     // Newer versions of std fill with equal bytes themselves.
                     let bytes = elem == "max" && body.contains("  memset ");
                     assert!(stores >= 2 || bytes, "{what}: {name} is filled word by word after {pass}:\n{body}");
