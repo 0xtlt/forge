@@ -45,8 +45,8 @@ pub(super) fn ingest(plan: &Plan, inv: &EligibleInvocation, target: &Path, binar
         let objects = s.spawn(|| each(&files, MAX_THREADS, |path| blob(&store, path)));
         let bytes = read_capped(binary, 64 << 20).ok()?;
         let dep = binary.with_extension("d");
-        if !relocatable(&bytes, &inv.cwd, target, &dep)
-            || target != plan.target && !relocatable(&bytes, &plan.seal.cwd, &plan.target, &dep)
+        if checkout_local_reason(&bytes, &inv.cwd, target, &dep).is_some()
+            || target != plan.target && checkout_local_reason(&bytes, &plan.seal.cwd, &plan.target, &dep).is_some()
         {
             return None;
         }
@@ -114,6 +114,7 @@ impl Edit {
             fs::rename(dir.path(), &published).ok()?;
             retained = Some(published);
         }
+        #[cfg(target_os = "macos")]
         objects::archives(plan, target, staged.path())?;
         invalidate(target, &plan.fingerprint)?;
         staged.publish().ok()?;
