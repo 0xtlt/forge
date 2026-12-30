@@ -5106,11 +5106,9 @@ fn udiv_const(c: &mut Cx, a: Value, k: u128, max: u128) -> Option<Value> {
         let cmp = c.ins(InstData::Icmp { cc: IntCC::Uge, args: [a, kv] }, Type::I8);
         return Some(if ty == Type::I8 { cmp } else { c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: cmp }, ty) });
     }
-    // Under `-Oz` (`MinSize`), keep scalar division/remainder by a
-    // non-power-of-two constant as a hardware div (or libcall for `i128`)
-    // instead of expanding into a larger magic-multiply sequence (matching
-    // LLVM's `isIntDivCheap` under `MinSize`).
-    if c.f.opt_size == OptSize::MinSize {
+    // A 128-bit reciprocal expands to several word-sized products, far
+    // larger than a helper call. At -Oz also keep narrower hardware divides.
+    if c.f.opt_size == OptSize::MinSize || (w == 128 && c.f.opt_size == OptSize::Size) {
         return None;
     }
     if w < 32 {
@@ -11313,7 +11311,7 @@ block0(p: i64, out_f: i64):
     }
 
     #[test]
-    fn minsize_keeps_non_pow2_const_div_rem_and_folds_pow2() {
+    fn size_modes_keep_expensive_const_div_rem_and_fold_pow2() {
         let src = r#"
 func @udiv10_i64(i64) -> i64 export {
 block0(x: i64):
@@ -11375,6 +11373,19 @@ block0(x: i128):
   r = udiv x, k
   return r
 }
+func @urem10_i128(i128) -> i128 export {
+block0(x: i128):
+  k = iconst.i128 10
+  r = urem x, k
+  return r
+}
+func @pow2_i128(i128) -> i128, i128 export {
+block0(x: i128):
+  k = iconst.i128 8
+  q = udiv x, k
+  r = urem x, k
+  return q, r
+}
 func @pow2_ops(i64, i64) -> i64, i64, i64, i64 export {
 block0(u: i64, s: i64):
   k8 = iconst.i64 8
@@ -11418,6 +11429,7 @@ block2:
             ("srem_neg3_i32", BinaryOp::Srem),
             ("udiv10_i8", BinaryOp::Udiv),
             ("udiv10_i128", BinaryOp::Udiv),
+            ("urem10_i128", BinaryOp::Urem),
         ];
 
         let has_binop = |f: &Function, target: BinaryOp| -> bool {
@@ -11431,11 +11443,9 @@ block2:
 
         let orig = parse_module(src).unwrap();
 
-        // Under OptSize::None and OptSize::Size, non-power-of-two constant
-        // division and remainder still expand to magic multiply.
-        for opt_size in [OptSize::None, OptSize::Size] {
+        let run = |level, opt_size| {
             let mut m = orig.clone();
-            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            let cx = PassCtx { decls: &m.decls, level, attrs: None };
             for f in m.bodies.iter_mut().flatten() {
                 f.opt_size = opt_size;
                 crate::run_passes(&["instcombine", "dce"], f, &cx);
@@ -11444,41 +11454,22 @@ block2:
             for (name, op) in non_pow2 {
                 let id = m.decls.func_by_name(name).unwrap();
                 let f = m.body(id).unwrap();
-                let ir = forge_ir::print::function_to_string(f, None);
-                assert!(
-                    !has_binop(f, op),
-                    "{name} at {opt_size:?} must expand {op:?} to magic multiply:\n{ir}"
-                );
-                assert!(
-                    has_mul(f),
-                    "{name} at {opt_size:?} must emit multiply sequence:\n{ir}"
-                );
+                let keep = match opt_size {
+                    OptSize::None => false,
+                    OptSize::Size => f.sig.params[0].ty == Type::I128,
+                    OptSize::MinSize => true,
+                };
+                assert_eq!(has_binop(f, op), keep, "{name} at {level:?} {opt_size:?}:\n{f}");
+                assert_eq!(has_mul(f), !keep, "{name} at {level:?} {opt_size:?}:\n{f}");
             }
-        }
-
-        // Under OptSize::MinSize (-Oz), non-power-of-two constant div/rem stays
-        // as div/rem while power-of-two and trivial identities still fold.
-        let mut m = orig.clone();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
-        for f in m.bodies.iter_mut().flatten() {
-            f.opt_size = OptSize::MinSize;
-            crate::run_passes(&["instcombine", "dce"], f, &cx);
-        }
-        verify_module(&m).unwrap();
-
-        for (name, op) in non_pow2 {
-            let id = m.decls.func_by_name(name).unwrap();
-            let f = m.body(id).unwrap();
-            let ir = forge_ir::print::function_to_string(f, None);
-            assert!(
-                has_binop(f, op),
-                "{name} at MinSize must keep {op:?}:\n{ir}"
-            );
-            assert!(
-                !has_mul(f),
-                "{name} at MinSize must not expand to multiply:\n{ir}"
-            );
-        }
+            let f = m.body(m.decls.func_by_name("pow2_i128").unwrap()).unwrap();
+            assert!(has_binop(f, BinaryOp::Ushr) && has_binop(f, BinaryOp::Band), "{level:?} {opt_size:?}:\n{f}");
+            m
+        };
+        run(crate::OptLevel::O2, OptSize::None);
+        run(crate::OptLevel::O3, OptSize::None);
+        run(crate::OptLevel::O2, OptSize::Size);
+        let m = run(crate::OptLevel::O2, OptSize::MinSize);
 
         let pow2_id = m.decls.func_by_name("pow2_ops").unwrap();
         let pow2_f = m.body(pow2_id).unwrap();

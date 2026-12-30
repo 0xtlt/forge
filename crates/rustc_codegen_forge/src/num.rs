@@ -118,10 +118,14 @@ pub(crate) fn codegen_int_binop<'tcx>(
     // definition (invalid IR in compiler_builtins itself, or once LTO
     // merges it).
     let wasm = fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32;
+    // Keep constant divisors visible to instcombine so that, for example,
+    // a widened midpoint calculation can use a shift. Legalization calls
+    // the same helper for divisions that survive optimization.
     if !crate::is_win64(&fx.tcx.sess.target)
         && !wasm
         && ty == Type::I128
         && matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem)
+        && fx.bcx.func.iconst_value(b).is_none()
     {
         let name = match op {
             BinaryOp::Sdiv => "__divti3",
