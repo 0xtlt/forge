@@ -11,6 +11,7 @@
 //! <store>/v2/incr.gc                    when the last opportunistic incremental LRU sweep ran
 //! <store>/v2/inflight/ab/<K1>.lock      in-flight single-flight compilation lock
 //! <store>/v2/keys/<blake3(pkg)>/<K1>    opt-in: what went into K1 (see `explain.rs`)
+//! <store>/v2/test-verdicts/ab/<key>.verdict  opt-in passing test verdicts (and `.list` test discovery)
 //! <store>/v2/stats.log                  one line per hit / stored unit
 //! <store>/v2/gc.lock                    shared by writers, exclusive for gc
 //! <store>/v2/gc.auto                    when the last automatic collection started
@@ -251,7 +252,7 @@ mod reflink_cache {
 /// high-resolution `CLOCK_REALTIME` ahead of Linux's `CLOCK_REALTIME_COARSE`
 /// filesystem clock (which can otherwise make a restored artifact appear up to
 /// 4 ms newer than Cargo's `.fingerprint` file created immediately afterward).
-fn touch_file_now(file: &fs::File) -> io::Result<()> {
+pub(crate) fn touch_file_now(file: &fs::File) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -6956,6 +6957,17 @@ impl Store {
         for len in self.incr_pack_entries().filter_map(|e| entry_size(&e)) {
             st.incr_bytes += len;
         }
+        for entry in shard_entries(&self.root.join("test-verdicts")) {
+            let Some(len) = record_size(&entry) else { continue };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            if name_str.ends_with(".verdict") {
+                st.test_verdicts += 1;
+                st.test_verdict_bytes += len;
+            } else if name_str.ends_with(".list") {
+                st.test_verdict_bytes += len;
+            }
+        }
         // Not followed: a quarantined entry may be a link.
         for entry in root_entries(&self.quarantine_dir()) {
             if let Ok(md) = fs::symlink_metadata(entry.path())
@@ -7590,7 +7602,7 @@ impl Store {
                     non_blob_bytes = non_blob_bytes.saturating_add(len);
                 }
             }
-            for entry in root_entries(&self.quarantine_dir()) {
+            for entry in root_entries(&self.quarantine_dir()).into_iter().chain(shard_entries(&self.root.join("test-verdicts"))) {
                 let Ok(md) = fs::symlink_metadata(entry.path()) else { continue };
                 if !md.is_file() {
                     continue;
@@ -7866,6 +7878,24 @@ impl Store {
                 }
             }
             if md.is_file() {
+                report.bytes_left += len;
+                objects.push((path, len, mtime, false));
+            }
+        }
+        // Test verdict cache entries (`v2/test-verdicts/`): evicted by age,
+        // `--all`, and under `max_bytes` in LRU order alongside units.
+        for entry in shard_entries(&self.root.join("test-verdicts")) {
+            let path = entry.path();
+            let Ok(md) = fs::symlink_metadata(&path) else { continue };
+            if !md.is_file() {
+                continue;
+            }
+            let mtime = md.modified().unwrap_or(UNIX_EPOCH);
+            let len = md.len();
+            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+            if (opts.all || opts.older_than.is_some_and(|limit| age >= limit)) && fs::remove_file(&path).is_ok() {
+                report.bytes_freed += len;
+            } else {
                 report.bytes_left += len;
                 objects.push((path, len, mtime, false));
             }
@@ -8213,12 +8243,16 @@ impl Store {
             }
             let _ = fs::remove_dir(&dir);
         }
+        for shard in root_entries(&self.root.join("test-verdicts")).into_iter().filter(is_directory) {
+            let _ = fs::remove_dir(shard.path());
+        }
         self.sweep_inflight();
         if opts.all {
             let _ = fs::remove_dir(self.quarantine_dir());
             let _ = fs::remove_dir(self.root.join("direct"));
             let _ = fs::remove_dir(self.root.join("incr"));
             let _ = fs::remove_dir(self.root.join("incr-packs"));
+            let _ = fs::remove_dir(self.root.join("test-verdicts"));
             let _ = fs::remove_file(self.root.join("incr.gc"));
             let _ = fs::remove_dir_all(self.root.join("llvm-only"));
             let _ = fs::remove_file(self.root.join("stats.log"));
@@ -8541,6 +8575,9 @@ pub struct Status {
     /// bytes (`v2/incr-packs/`).
     pub incr_sessions: u64,
     pub incr_bytes: u64,
+    /// Cached passing test verdicts (`v2/test-verdicts/`).
+    pub test_verdicts: u64,
+    pub test_verdict_bytes: u64,
     /// What verification moved to `quarantine/` (see [`Store::quarantine`]).
     pub quarantine_bytes: u64,
     /// Files of an older Forge's `v1/` layout beside `v2/`, which `gc`
@@ -8567,7 +8604,7 @@ pub struct Status {
 impl Status {
     /// What `gc --max-size` (and `store.max_size`) holds to its budget.
     pub fn bytes(&self) -> u64 {
-        self.manifest_bytes + self.blob_bytes + self.incr_bytes + self.quarantine_bytes
+        self.manifest_bytes + self.blob_bytes + self.incr_bytes + self.quarantine_bytes + self.test_verdict_bytes
     }
 }
 
@@ -13278,6 +13315,36 @@ mod tests {
         assert!(!bad_name.exists(), "malformed .zst name must be quarantined");
         assert!(live.quarantined >= 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_gc_counts_live_verdicts_before_stopping_compression() {
+        let dir = test_dir("cold-zstd-verdicts");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let cold = SystemTime::now() - COLD_BLOB_AGE - Duration::from_secs(120);
+        let (manifest, sha) = put_bytes_unit(&store, &"1".repeat(64), &"2".repeat(64), "lib.rlib", &[7; 128 * 1024]);
+        set_mtime(&manifest, cold);
+        set_mtime(&store.blob_path(&sha), cold);
+        let verdict = store.root.join("test-verdicts/ab").join(format!("ab{}.verdict", "0".repeat(62)));
+        fs::create_dir_all(verdict.parent().unwrap()).unwrap();
+        fs::write(&verdict, [1; 64 * 1024]).unwrap();
+
+        // An expired verdict will already be gone at the size pass.
+        let now = SystemTime::now();
+        set_mtime(&verdict, now - 3 * COLD_BLOB_AGE);
+        let opts = GcOpts { older_than: Some(2 * COLD_BLOB_AGE), max_bytes: Some(150 * 1024), all: false };
+        let mut report = GcReport::default();
+        store.compress_cold_blobs_unlocked(&opts, now, true, &mut report).unwrap();
+        assert_eq!(report.blobs_compressed, 0);
+        set_mtime(&verdict, now);
+
+        // The raw blob fits by itself. With the verdict, it must be
+        // compressed before the LRU pass to avoid dropping the older unit.
+        assert_eq!(store.auto_gc(160 * 1024).unwrap(), AutoGc::Collected);
+        assert!(store.compressed_blob_path(&sha).is_file());
+        assert!(manifest.is_file() && verdict.is_file());
+        assert!(store.status().bytes() <= auto_gc_target(160 * 1024));
         let _ = fs::remove_dir_all(&dir);
     }
 

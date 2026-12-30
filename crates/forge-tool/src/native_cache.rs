@@ -789,7 +789,7 @@ fn host_linux_multiarch() -> Option<&'static str> {
     }
 }
 
-fn ld_so_conf_dirs() -> Vec<PathBuf> {
+pub(super) fn ld_so_conf_dirs() -> Vec<PathBuf> {
     fn collect_from(path: &Path, depth: u8, out: &mut Vec<PathBuf>) {
         if depth > 2 {
             return;
@@ -1410,6 +1410,9 @@ pub(super) fn run(argv0: &OsStr, args: &mut impl Iterator<Item = OsString>) -> O
 
 
 #[cfg(test)]
+pub(super) use tests::build_synthetic_macho64;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1711,7 +1714,7 @@ mod tests {
         img
     }
 
-    fn build_synthetic_macho64(dylibs: &[&str], rpaths: &[&str]) -> Vec<u8> {
+    pub(crate) fn build_synthetic_macho64(dylibs: &[&str], rpaths: &[&str]) -> Vec<u8> {
         let mut cmds = Vec::new();
         let mut ncmds = 0u32;
         for &name in dylibs {
