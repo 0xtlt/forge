@@ -84,6 +84,21 @@ pub fn func_id_libcall(id: FuncId) -> Option<LibCall> {
     if k < LIBCALLS.len() { Some(LIBCALLS[k]) } else { QuadCall::ALL.get(k - LIBCALLS.len()).copied().map(LibCall::Quad) }
 }
 
+/// The function an indirect call of `callee` calls when that is the address of
+/// a symbol: with another signature than the declared one (`objc_msgSend`, or a
+/// C function without a prototype), or the call would be direct already. Not a
+/// pseudo-function, which the code generators expand.
+pub fn called_symbol(f: &Function, decls: &ModuleDecls, callee: Value) -> Option<FuncId> {
+    match f.value_inst(f.resolve(callee)).map(|i| f.inst(i)) {
+        Some(&InstData::SymbolAddr { sym: Symbol::Func(id), offset: 0 })
+            if func_id_libcall(id).is_none() && !decls.func(id).name.starts_with("__forge_") && !decls.func(id).name.starts_with("llvm.") =>
+        {
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
 /// C signature of a runtime-library function.
 pub fn libcall_signature(lc: LibCall) -> Signature {
     use Type::*;
@@ -134,6 +149,8 @@ pub fn legalize_i128(f: &Function, decls: &ModuleDecls, s: &mut LegalizeScratch)
     l.new.aarch64_fp16 = f.aarch64_fp16;
     l.new.stack_protector = f.stack_protector;
     l.new.opt_size = f.opt_size;
+    l.new.opt_speed = f.opt_speed;
+    l.new.eh = f.eh.clone();
     let r = l.run();
     // Instruction selection sees the full-width register class, including
     // the upper halves of live values across calls and on spill edges.
@@ -1013,10 +1030,10 @@ impl Legalizer<'_> {
             InstData::Trap { code } => {
                 self.add(b, InstData::Trap { code }, &[]);
             }
-            InstData::Invoke { normal, unwind, catch } => {
+            InstData::Invoke { normal, unwind, action } => {
                 let normal = self.block_call(&normal);
                 let unwind = self.block_call(&unwind);
-                self.add(b, InstData::Invoke { normal, unwind, catch }, &[]);
+                self.add(b, InstData::Invoke { normal, unwind, action }, &[]);
             }
             _ => return Err(format!("i128 operand of `{}` is not supported", d.opcode_name())),
         }
@@ -1059,6 +1076,7 @@ impl Legalizer<'_> {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
             | InstData::VariadicStart
+            | InstData::ReturnAddress
             | InstData::StackAddr { .. }
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
@@ -1094,7 +1112,7 @@ impl Legalizer<'_> {
             InstData::MemOp { args, .. } => args.iter_mut().for_each(m),
             // Vector instructions never take i128 operands (`bitcast`
             // v128 <-> i128 is a `Unary` handled above).
-            InstData::Vconst { .. } | InstData::LandingPad => {}
+            InstData::Vconst { .. } | InstData::LandingPad | InstData::EhTypeId { .. } => {}
             InstData::Splat { arg, .. }
             | InstData::ExtractLane { arg, .. }
             | InstData::VUnary { arg, .. }
@@ -1380,6 +1398,29 @@ mod tests {
         let i = f.terminator(f.layout[0]).unwrap();
         let InstData::Return { args } = *f.inst(i) else { panic!("expected return") };
         f.list(args)
+    }
+
+    /// `objc_msgSend` has no prototype: each call has its own signature, and
+    /// the address for callee.
+    #[test]
+    fn a_call_of_a_symbol_is_direct() {
+        let called = |decl: &str, callee: &str| {
+            let src = format!("{decl}\nfunc @f(i64) -> i64 export {{\n  sig0 = (i64) -> i64\nblock0(x: i64):\n  p = {callee}\n  r = call_indirect sig0, p(x)\n  return r\n}}\n");
+            let m = forge_ir::parse::parse_module(&src).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let callee = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+                InstData::CallIndirect { callee, .. } => Some(callee),
+                _ => None,
+            });
+            called_symbol(f, &m.decls, callee.unwrap()).map(|id| m.decls.func(id).name.clone())
+        };
+        let send = "decl @objc_msgSend(i64, i64) import";
+        assert_eq!(called(send, "symbol_addr @objc_msgSend").as_deref(), Some("objc_msgSend"));
+        assert_eq!(called(send, "symbol_addr @objc_msgSend+4"), None);
+        assert_eq!(called(send, "load.i64 x"), None);
+        assert_eq!(called("data @table export rodata align 8 = \"\\00\"", "symbol_addr @table"), None);
+        // What the code generators expand is no function.
+        assert_eq!(called("decl @__forge_x86_pause() import", "symbol_addr @__forge_x86_pause"), None);
     }
 
     #[test]

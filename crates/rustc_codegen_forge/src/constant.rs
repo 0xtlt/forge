@@ -291,7 +291,7 @@ fn weak_import_cell<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, na
         // The loader initializes this slot to zero when the weak reference is unresolved.
         let align = tcx.data_layout.pointer_align().bytes() as u32;
         let bytes = vec![0; tcx.data_layout.pointer_size().bytes() as usize];
-        mcx.module.decls.anon_data(DataKind::Writable, align, bytes, vec![DataReloc { offset: 0, target, addend: 0 }])
+        mcx.module.decls.anon_data(DataKind::Writable, align, bytes, vec![DataReloc { offset: 0, target, addend: 0, rel32: false }])
     })
 }
 
@@ -447,7 +447,7 @@ pub(crate) fn define_all_allocs(mcx: &mut ModuleCx<'_>) {
                     let name = format!("__imp_{}", decl.name);
                     // An rlib fixes this pointer at link time, including for a mutable pointee.
                     let cell = mcx.module.declare_data(&name, decl.linkage, DataKind::ReadOnly);
-                    let reloc = DataReloc { offset: 0, target: IrSym::Data(id), addend: 0 };
+                    let reloc = DataReloc { offset: 0, target: IrSym::Data(id), addend: 0, rel32: false };
                     mcx.module.decls.define_data(cell, 8, vec![0; 8], vec![reloc]);
                 }
                 (id, alloc)
@@ -480,7 +480,7 @@ pub(crate) fn define_all_allocs(mcx: &mut ModuleCx<'_>) {
                 }
             };
             bytes[off..off + ptr_size.bytes() as usize].fill(0);
-            relocs.push(DataReloc { offset: off as u32, target, addend: addend as i64 });
+            relocs.push(DataReloc { offset: off as u32, target, addend: addend as i64, rel32: false });
         }
         let kind = mcx.module.decls.data(data_id).kind;
         if kind == DataKind::Writable && relocs.is_empty() && bytes.iter().all(|&b| b == 0) {

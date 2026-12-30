@@ -1,0 +1,11 @@
+[package]
+name = "forge-rt"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.85"
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
+keywords = ["string", "inline", "utf8"]
+categories = ["data-structures", "text-processing"]
+license = "MIT OR Apache-2.0"
+description = "Small, format-independent types for Forge libraries"

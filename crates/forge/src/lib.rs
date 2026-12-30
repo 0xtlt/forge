@@ -7,10 +7,11 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub use forge_opt::simplify_c_output;
 pub use forge_codegen as codegen;
 pub use forge_codegen::{CodegenError, CompiledFunction, FramePointers, TargetIsa, TlsModel, TlsOptions, Triple};
 pub use forge_ir as ir;
-pub use forge_object::neutralize_unlinked_elf_addrsig;
+pub use forge_object::{coalesce_elf_relro, neutralize_unlinked_elf_addrsig, read_ir_payload};
 pub use forge_opt::{InlinePolicy, OptLevel};
 pub use forge_wasm::features as wasm_features;
 
@@ -44,6 +45,8 @@ pub struct CompileOptions {
     /// Mach-O every object uses `MH_SUBSECTIONS_VIA_SYMBOLS`, which gives
     /// the same effect, so this flag is currently a no-op there.
     pub function_sections: bool,
+    /// See [`forge_object::ObjectOptions::section_groups`].
+    pub section_groups: bool,
     /// `(wrapper, target)` symbol names: calls of the imported `wrapper`
     /// go straight to `target` (after optimization, which knows the
     /// wrappers by name). For wrappers the caller knows to only forward,
@@ -53,6 +56,9 @@ pub struct CompileOptions {
     /// allocator: calls whose alignment is known to be small enough (after
     /// optimization) call the C function directly.
     pub system_alloc: Option<SystemAlloc>,
+    /// Private Forge allocator lowering configuration when the final executable's
+    /// resolved global allocator domain is Forge. Exclusive with `system_alloc`.
+    pub forge_alloc: Option<ForgeAlloc>,
     /// Rust statics visible to other input modules but private to the final
     /// executable. Resolve them after optimization to preserve its inlining
     /// decisions for code that remains live.
@@ -61,6 +67,9 @@ pub struct CompileOptions {
     pub inline_policy: InlinePolicy,
     /// ELF thread-local models the output allows (the default, general dynamic, is always valid).
     pub tls: TlsOptions,
+    /// Use a single call encoding for imported functions on eagerly bound
+    /// x86-64 ELF targets. Leave false when the link policy is unknown.
+    pub eager_binding: bool,
     /// Which functions keep a frame record (rustc's frame-pointer policy).
     pub frame_pointers: FramePointers,
     /// Disables the System V x86-64 128-byte red zone (`-C no-redzone` /
@@ -78,6 +87,9 @@ pub struct CompileOptions {
     /// Nothing folds at `OptLevel::O0`, and only constants at `OptLevel::O1`:
     /// rustc runs MergeFunctions from `opt-level=2` (and at `s` and `z`).
     pub fold_identical: bool,
+    /// Above `OptLevel::O0`, functions with the same machine code share one
+    /// body and each keeps its address: the others jump to it (AArch64).
+    pub share_bodies: bool,
     /// Native Forge PGO mode (`FORGE_PGO_GEN` / `FORGE_PGO_USE`).
     pub pgo: PgoMode,
     /// Enable the fast `-O0` backend codegen path (ignored above `OptLevel::O0`).
@@ -90,6 +102,10 @@ pub struct CompileOptions {
     /// Follows `rustc`'s `must_emit_unwind_tables()` so `-Cforce-unwind-tables=no`
     /// under `panic = "abort"` omits `.eh_frame`.
     pub unwind_info: bool,
+    /// Bytes the object carries in a section that is never loaded and that
+    /// the linker leaves out of the image, for tools that optimize across
+    /// objects (see [`read_ir_payload`]). Not supported for WebAssembly.
+    pub ir_payload: Option<Vec<u8>>,
 }
 
 /// Allocator entry points that end in the C allocator the way Rust's
@@ -107,6 +123,21 @@ pub struct SystemAlloc {
     pub malloc_align: u64,
 }
 
+/// Private Forge allocator lowering configuration for an executable whose
+/// resolved global allocator domain is Forge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeAlloc {
+    /// Mangled symbol names of `__rust_alloc`, `__rust_alloc_zeroed`,
+    /// `__rust_dealloc`, and `__rust_realloc`.
+    pub names: [String; 4],
+    /// Frozen layout identity from `forge_allocator_core::LAYOUT_ID`.
+    pub layout_id: u64,
+    /// Redirect remaining dynamic/large calls straight to `__forge_v1_*`.
+    pub allow_redirect: bool,
+    /// Lower constant small `alloc`/`dealloc` calls to `__forge_v1_alloc_class` / `__forge_v1_free_class`.
+    pub allow_fast_path: bool,
+}
+
 impl Default for CompileOptions {
     fn default() -> Self {
         CompileOptions {
@@ -115,20 +146,25 @@ impl Default for CompileOptions {
             verify: false,
             threads: 0,
             function_sections: true,
+            section_groups: false,
             import_redirects: Vec::new(),
             private_statics: Vec::new(),
             inline_policy: InlinePolicy::Default,
             system_alloc: None,
+            forge_alloc: None,
             tls: TlsOptions::default(),
+            eager_binding: false,
             frame_pointers: FramePointers::default(),
             disable_redzone: false,
             static_reloc: false,
             no_unique_section_names: false,
             fold_identical: true,
+            share_bodies: false,
             pgo: PgoMode::Off,
             fast_o0: false,
             relocatable_jump_tables: false,
             unwind_info: true,
+            ir_payload: None,
         }
     }
 }
@@ -201,6 +237,16 @@ pub fn lookup_isa_with_redzone(
     frame_pointers: FramePointers,
     disable_redzone: bool,
 ) -> Result<Box<dyn TargetIsa>, Error> {
+    lookup_isa_for_link(triple, tls, frame_pointers, disable_redzone, false)
+}
+
+fn lookup_isa_for_link(
+    triple: &str,
+    tls: TlsOptions,
+    frame_pointers: FramePointers,
+    disable_redzone: bool,
+    eager: bool,
+) -> Result<Box<dyn TargetIsa>, Error> {
     use codegen::{Arch, OperatingSystem as Os};
     let t = Triple::parse(triple).map_err(Error)?;
     let ra = codegen::regalloc::RaOptions::from_env();
@@ -212,7 +258,13 @@ pub fn lookup_isa_with_redzone(
         (Arch::X86_64, Os::Darwin | Os::Linux) => {
             // `FORGE_RBP_GPR=1`: see `X64Isa::with_rbp_gpr`.
             let rbp_gpr = std::env::var_os("FORGE_RBP_GPR").is_some();
-            Ok(Box::new(forge_x86_64::X64Isa::new(t).with_tls(tls).with_frame_pointers(frame_pointers).with_disable_redzone(disable_redzone).with_rbp_gpr(rbp_gpr).with_ra_options(ra)))
+            Ok(Box::new(forge_x86_64::X64Isa::new(t)
+                .with_tls(tls)
+                .with_eager_binding(eager)
+                .with_frame_pointers(frame_pointers)
+                .with_disable_redzone(disable_redzone)
+                .with_rbp_gpr(rbp_gpr)
+                .with_ra_options(ra)))
         }
         (Arch::Wasm32, Os::Unknown | Os::Wasi) => Ok(forge_wasm::isa(t)),
         (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
@@ -277,12 +329,65 @@ pub struct CompileStats {
     pub machine_insts: usize,
     pub code_bytes: usize,
     pub threads_used: usize,
+    /// Results from the actual instrumentation or profile matching pass.
+    pub instrumented: Option<forge_opt::pgo::PgoInstrumentStats>,
+    pub applied: Option<forge_opt::pgo::PgoApplyStats>,
 }
 
 /// Optimizes and compiles `module`, returning the bytes of a relocatable
 /// object file for `opts.triple`.
 pub fn compile_module(module: ir::Module, opts: &CompileOptions) -> Result<Vec<u8>, Error> {
     compile_module_with_stats(module, opts).map(|(o, _)| o)
+}
+
+/// Per-definition controls for frontends compiling large translation units.
+#[derive(Default)]
+pub struct FunctionOptions {
+    /// Explicit target section specifications keyed by linker name.
+    pub sections: std::collections::BTreeMap<String, String>,
+    /// Above this CFG size, use bounded local passes and fast register allocation.
+    pub block_budget: Option<usize>,
+    /// Leave out the local functions and objects that nothing refers to, at
+    /// O0 too. A library may define what only an unused function calls.
+    pub remove_unused: bool,
+}
+
+/// Compile with explicit function placement or a limit on optimization work.
+pub fn compile_module_with_functions(
+    module: ir::Module,
+    opts: &CompileOptions,
+    functions: FunctionOptions,
+) -> Result<Vec<u8>, Error> {
+    compile_module_inner(
+        module,
+        opts,
+        functions,
+        None,
+        |triple, decls, funcs, object_opts| {
+            forge_object::write_object(triple, decls, funcs, &object_opts)
+        },
+    )
+    .map(|(object, _)| object)
+}
+
+/// [`compile_module`] without unwind tables in the object: only for code that
+/// nothing unwinds through, such as C compiled without `uwtable`.
+pub fn compile_module_without_unwind_tables(
+    module: ir::Module,
+    opts: &CompileOptions,
+) -> Result<Vec<u8>, Error> {
+    compile_module_without_unwind_tables_with_stats(module, opts).map(|(object, _)| object)
+}
+
+/// Like [`compile_module_with_stats`] for targets omitting unwind tables.
+pub fn compile_module_without_unwind_tables_with_stats(
+    module: ir::Module,
+    opts: &CompileOptions,
+) -> Result<(Vec<u8>, CompileStats), Error> {
+    compile_module_inner(module, opts, FunctionOptions::default(), None, |triple, decls, funcs, mut object_opts| {
+        object_opts.unwind_info = false;
+        forge_object::write_object(triple, decls, funcs, &object_opts)
+    })
 }
 
 pub fn compile_module_with_stats(module: ir::Module, opts: &CompileOptions) -> Result<(Vec<u8>, CompileStats), Error> {
@@ -296,9 +401,15 @@ pub fn compile_module_hooked(
     opts: &CompileOptions,
     after_inline: Option<&mut dyn FnMut(&ir::Module)>,
 ) -> Result<(Vec<u8>, CompileStats), Error> {
-    compile_module_inner(module, opts, after_inline, |triple, decls, funcs, object_opts| {
-        forge_object::write_object(triple, decls, funcs, object_opts)
-    })
+    compile_module_inner(
+        module,
+        opts,
+        FunctionOptions::default(),
+        after_inline,
+        |triple, decls, funcs, object_opts| {
+            forge_object::write_object(triple, decls, funcs, &object_opts)
+        },
+    )
 }
 
 /// Optimizes and compiles `module`, streaming the relocatable object file
@@ -320,41 +431,54 @@ pub fn compile_module_hooked_to<W: std::io::Write>(
     after_inline: Option<&mut dyn FnMut(&ir::Module)>,
     writer: &mut W,
 ) -> Result<CompileStats, Error> {
-    compile_module_inner(module, opts, after_inline, |triple, decls, funcs, object_opts| {
-        forge_object::write_object_to(triple, decls, funcs, object_opts, writer)
-    })
+    compile_module_inner(
+        module,
+        opts,
+        FunctionOptions::default(),
+        after_inline,
+        |triple, decls, funcs, object_opts| {
+            forge_object::write_object_to(triple, decls, funcs, &object_opts, writer)
+        },
+    )
     .map(|((), stats)| stats)
 }
 
-/// Propagates a size-focused [`InlinePolicy`] onto every defined function body,
-/// preserving any stricter per-function [`ir::OptSize`] (e.g. from LTO deps).
+/// Applies a size-focused [`InlinePolicy`] to bodies without an explicit
+/// speed preference, preserving stricter sizes (e.g. from LTO deps).
 /// `InlinePolicy::Default` and `InlinePolicy::ShareCallees` leave existing
 /// per-function settings untouched.
-fn propagate_opt_size(module: &mut ir::Module, policy: InlinePolicy) {
+/// Returns the policy for the whole module. As for mixed-profile LTO,
+/// one speed override leaves size decisions to the stamped bodies.
+fn propagate_opt_size(module: &mut ir::Module, policy: InlinePolicy) -> InlinePolicy {
     let size = match policy {
         InlinePolicy::Size => ir::OptSize::Size,
         InlinePolicy::MinSize => ir::OptSize::MinSize,
         _ => ir::OptSize::None,
     };
-    if size != ir::OptSize::None {
-        for f in module.bodies.iter_mut().flatten() {
-            f.opt_size = f.opt_size.max(size);
-        }
+    if size == ir::OptSize::None {
+        return policy;
     }
+    let mut mixed = false;
+    for f in module.bodies.iter_mut().flatten() {
+        f.inherit_opt_size(size);
+        mixed |= f.opt_speed;
+    }
+    if mixed { InlinePolicy::Default } else { policy }
 }
 
 fn compile_module_inner<T>(
     mut module: ir::Module,
     opts: &CompileOptions,
+    functions: FunctionOptions,
     after_inline: Option<&mut dyn FnMut(&ir::Module)>,
     emit_object: impl FnOnce(
         &Triple,
         &ir::ModuleDecls,
         &[(ir::FuncId, CompiledFunction)],
-        &forge_object::ObjectOptions,
+        forge_object::ObjectOptions,
     ) -> Result<T, forge_object::ObjectError>,
 ) -> Result<(T, CompileStats), Error> {
-    let isa = lookup_isa_with_redzone(&opts.triple, opts.tls, opts.frame_pointers, opts.disable_redzone)?;
+    let isa = lookup_isa_for_link(&opts.triple, opts.tls, opts.frame_pointers, opts.disable_redzone, opts.eager_binding)?;
     // `FORGE_TIME=1`: the wall time of each phase (see `ir::time`).
     let time = ir::time::enabled();
     let mut clock = std::time::Instant::now();
@@ -378,6 +502,8 @@ fn compile_module_inner<T>(
     let is_pgo_gen = matches!(opts.pgo, PgoMode::Gen { .. });
     let pre_opt_pgo = after_inline.is_none() && !matches!(opts.pgo, PgoMode::Off);
     let mut pgo_apply_stats = None;
+    let mut instrumented = None;
+    let mut applied = None;
     if pre_opt_pgo {
         if module.decls.whole_program
             && opts.opt_level != OptLevel::O0
@@ -395,6 +521,7 @@ fn compile_module_inner<T>(
             PgoMode::Gen { output_path, atomic } => {
                 if let Some(target) = pgo_target {
                     let pgo_stats = forge_opt::pgo::instrument_module(&mut module, target, output_path, *atomic);
+                    instrumented = Some(pgo_stats.clone());
                     if opts.verify {
                         ir::verify::verify_module(&module).map_err(|e| Error(format!("after PGO instrumentation: {e}")))?;
                     }
@@ -418,17 +545,64 @@ fn compile_module_inner<T>(
     // (instcombine, muldiv, cfg_simplify, sink, fastpath, etc.) and any
     // `after_inline` hook see the module's size policy, while preserving
     // stricter per-crate settings imported by LTO.
-    propagate_opt_size(&mut module, opts.inline_policy);
+    let policy = propagate_opt_size(&mut module, opts.inline_policy);
     module.decls.dot_product = isa.dot_product();
     let started = phase_start();
-    forge_opt::optimize_module_hooked_for_target_pgo(
-        &mut module,
-        opts.opt_level,
-        after_inline,
-        &opts.triple,
-        opts.inline_policy,
-        pre_opt_pgo && is_pgo_gen,
-    );
+    let budget = functions.block_budget.unwrap_or(usize::MAX);
+    // Keep explicitly placed bodies intact. Do not copy an oversized CFG into
+    // callers, or construct quadratic dataflow sets for it.
+    let alone = |name: &str, f: &ir::Function| f.layout.len() > budget || functions.sections.contains_key(name);
+    let optimize = |module: &mut ir::Module, after_inline| {
+        forge_opt::optimize_module_hooked_for_target_pgo(
+            module,
+            opts.opt_level,
+            after_inline,
+            &opts.triple,
+            policy,
+            pre_opt_pgo && is_pgo_gen,
+        );
+    };
+    let picked: Vec<ir::FuncId> =
+        module.defined_funcs().filter(|&(id, f)| alone(&module.decls.func(id).name, f)).map(|(id, _)| id).collect();
+    if picked.is_empty() {
+        optimize(&mut module, after_inline);
+    } else if opts.opt_level != OptLevel::O0
+        && after_inline.is_none()
+        && let Some(held) = forge_opt::hold::hold(&mut module, |id, _| picked.contains(&id))
+    {
+        optimize(&mut module, None);
+        for id in held.restore(&mut module) {
+            let f = module.bodies[id.index()].as_mut().unwrap();
+            if f.layout.len() > budget {
+                forge_opt::compact::compact(f);
+            } else if !f.has_returns_twice {
+                forge_opt::optimize_function(f, &module.decls, opts.opt_level);
+            }
+        }
+        forge_opt::inline::remove_dead_functions(&mut module);
+    } else {
+        module.decls.x86_64 = opts.triple.starts_with("x86_64-");
+        module.decls.aarch64 =
+            opts.triple.starts_with("aarch64-") || opts.triple.starts_with("arm64-");
+        for f in module.bodies.iter_mut().flatten() {
+            if opts.opt_level == OptLevel::O0 || f.has_returns_twice {
+                continue;
+            }
+            if f.layout.len() > budget {
+                forge_opt::compact::compact(f);
+            } else {
+                forge_opt::optimize_function(f, &module.decls, opts.opt_level);
+            }
+        }
+        // Local passes skip the inliner's module-wide reachability sweep.
+        // Dead internal bodies may still refer to unresolved externs.
+        if opts.opt_level != OptLevel::O0 {
+            forge_opt::inline::remove_dead_functions(&mut module);
+        }
+    }
+    if functions.remove_unused && opts.opt_level == OptLevel::O0 {
+        forge_opt::inline::remove_dead_functions(&mut module);
+    }
     add_phase_time(&OPT_NANOS, started);
     lap("optimize");
     if opts.verify {
@@ -437,9 +611,18 @@ fn compile_module_inner<T>(
     if module.decls.unwind {
         for body in module.bodies.iter_mut().flatten() {
             ir::unwind::split_unwind_edges(body);
+            // Catch clauses whose calls are gone need no type table entry
+            // (nor their `typeinfo` at link time).
+            body.prune_eh();
         }
+        ir::unwind::declare_unwind_resume(&mut module);
     }
-    if let Some(sa) = &opts.system_alloc {
+    if let Some(fa) = &opts.forge_alloc {
+        lower_forge_allocator(&mut module, fa);
+        if opts.verify {
+            ir::verify::verify_module(&module).map_err(|e| Error(format!("after forge allocator lowering: {e}")))?;
+        }
+    } else if let Some(sa) = &opts.system_alloc {
         call_system_allocator(&mut module, sa, &opts.import_redirects);
     }
     for (from, to) in &opts.import_redirects {
@@ -463,6 +646,7 @@ fn compile_module_inner<T>(
                 && let Some(target) = pgo_target
             {
                 let pgo_stats = forge_opt::pgo::instrument_module(&mut module, target, output_path, *atomic);
+                instrumented = Some(pgo_stats.clone());
                 if opts.verify {
                     ir::verify::verify_module(&module).map_err(|e| Error(format!("after PGO instrumentation: {e}")))?;
                 }
@@ -506,6 +690,7 @@ fn compile_module_inner<T>(
                     pgo_stats.matched, pgo_stats.total, pgo_stats.hot, pgo_stats.cold, pgo_stats.mismatched
                 ));
             }
+            applied = Some(pgo_stats);
             Some(layout)
         }
     };
@@ -546,14 +731,20 @@ fn compile_module_inner<T>(
     lap("prepare");
     let started = phase_start();
     let fast = opts.opt_level == OptLevel::O0 && opts.fast_o0 && !fast_o0_disabled();
-    let (funcs, mut stats) = compile_functions_with_layout_consuming(
+    let (mut funcs, mut stats) = compile_functions_with_layout_consuming(
         &*isa,
         &mut module,
         opts.threads,
         pgo_layout.as_ref(),
         fast,
         opts.relocatable_jump_tables,
+        budget,
     )?;
+    if opts.opt_level != OptLevel::O0 && opts.share_bodies {
+        forge_object::share_bodies(isa.triple(), &module.decls, &mut funcs);
+    }
+    stats.instrumented = instrumented;
+    stats.applied = applied;
     lap("codegen");
     let object_opts = forge_object::ObjectOptions {
         unwind_info: opts.unwind_info,
@@ -562,8 +753,11 @@ fn compile_module_inner<T>(
         static_reloc: opts.static_reloc,
         no_unique_section_names: opts.no_unique_section_names,
         function_sections: opts.function_sections,
+        section_groups: opts.section_groups,
+        function_section_names: functions.sections,
+        ir_payload: opts.ir_payload.clone(),
     };
-    let obj = emit_object(isa.triple(), &module.decls, &funcs, &object_opts)
+    let obj = emit_object(isa.triple(), &module.decls, &funcs, object_opts)
         .map_err(|e| Error(e.to_string()))?;
     add_phase_time(&CODEGEN_NANOS, started);
     lap("object");
@@ -619,8 +813,8 @@ pub fn compile_module_deferred_with_marker(
     module.decls.aarch64 = opts.triple.starts_with("aarch64-") || opts.triple.starts_with("arm64-");
     module.decls.msvc_eh = opts.triple.ends_with("-windows-msvc");
     module.decls.dot_product = isa.dot_product();
-    propagate_opt_size(&mut module, opts.inline_policy);
-    forge_opt::optimize_module_early_with_policy(&mut module, opts.opt_level, opts.inline_policy, &mut |m| marker = after_inline(m));
+    let policy = propagate_opt_size(&mut module, opts.inline_policy);
+    forge_opt::optimize_module_early_with_policy(&mut module, opts.opt_level, policy, &mut |m| marker = after_inline(m));
     add_phase_time(&OPT_NANOS, started);
     stub_object(&*isa, &marker.map_err(Error)?)
 }
@@ -664,6 +858,341 @@ pub fn stub_object(isa: &dyn TargetIsa, marker: &str) -> Result<Vec<u8>, Error> 
 fn shift_meets_align(bits: u32, shift: u64, align: u64) -> bool {
     debug_assert!(bits.is_power_of_two() && align.is_power_of_two());
     (shift & u64::from(bits - 1)) >= u64::from(align.trailing_zeros())
+}
+
+/// See [`CompileOptions::forge_alloc`].
+///
+/// Runs after optimization (`heapfwd`, `heap2stack`, `dse`, constant propagation)
+/// so dead or stack-promotable allocations are already gone. Lowers constant small
+/// allocator calls directly to `__forge_v1_alloc_class`,
+/// `__forge_v1_alloc_zeroed_class`, `__forge_v1_free_class`, and
+/// `__forge_v1_realloc_class` (using `forge_allocator_core::size_class`), elides
+/// same-class small `realloc` calls, and redirects remaining global allocator
+/// calls directly to `__forge_v1_*` when allowed.
+fn lower_forge_allocator(module: &mut ir::Module, fa: &ForgeAlloc) {
+    use ir::{FuncId, Inst, InstData, Linkage, Signature, Type};
+
+    let is_fast = fa.layout_id == forge_allocator_core::LAYOUT_ID_FAST;
+    let is_hardened = fa.layout_id == forge_allocator_core::LAYOUT_ID_HARDENED;
+    if module.decls.ptr_32 || (!is_fast && !is_hardened) {
+        return;
+    }
+    let allow_fast_path = fa.allow_fast_path && is_fast;
+    if !fa.allow_redirect && !allow_fast_path {
+        return;
+    }
+
+    const GENERIC: [&str; 4] = [
+        "__forge_v1_alloc",
+        "__forge_v1_zalloc",
+        "__forge_v1_free_sized",
+        "__forge_v1_realloc",
+    ];
+    const CLASS_ALLOC: &str = "__forge_v1_alloc_class";
+    const CLASS_ZALLOC: &str = "__forge_v1_alloc_zeroed_class";
+    const CLASS_FREE: &str = "__forge_v1_free_class";
+    const CLASS_REALLOC: &str = "__forge_v1_realloc_class";
+
+    let generic_sig = |k: usize| match k {
+        0 | 1 => Signature::new(&[Type::PTR; 2], &[Type::PTR]),
+        2 => Signature::new(&[Type::PTR; 3], &[]),
+        _ => Signature::new(&[Type::PTR; 4], &[Type::PTR]),
+    };
+    let class_alloc_sig = Signature::new(&[Type::PTR], &[Type::PTR]);
+    let class_zalloc_sig = Signature::new(&[Type::PTR, Type::PTR], &[Type::PTR]);
+    let class_free_sig = Signature::new(&[Type::PTR, Type::PTR], &[]);
+    let class_realloc_sig = Signature::new(&[Type::PTR; 4], &[Type::PTR]);
+
+    let can_import = |d: &ir::ModuleDecls, name: &str, sig: &Signature| -> bool {
+        d.data_by_name(name).is_none()
+            && d.func_by_name(name).is_none_or(|id| {
+                let f = d.func(id);
+                f.linkage == Linkage::Import && f.sig == *sig
+            })
+    };
+
+    let d = &module.decls;
+    let wrapper_ids: [Option<FuncId>; 4] = std::array::from_fn(|k| {
+        d.func_by_name(&fa.names[k])
+            .filter(|&id| d.func(id).sig == generic_sig(k))
+    });
+    let generic_existing: [Option<FuncId>; 4] = std::array::from_fn(|k| {
+        d.func_by_name(GENERIC[k])
+            .filter(|&id| d.func(id).linkage == Linkage::Import && d.func(id).sig == generic_sig(k))
+    });
+    if wrapper_ids.iter().all(Option::is_none) && generic_existing.iter().all(Option::is_none) {
+        return;
+    }
+
+    let can_generic: [bool; 4] = std::array::from_fn(|k| can_import(d, GENERIC[k], &generic_sig(k)));
+    let can_class_alloc = allow_fast_path && can_import(d, CLASS_ALLOC, &class_alloc_sig);
+    let can_class_zalloc = allow_fast_path && can_import(d, CLASS_ZALLOC, &class_zalloc_sig);
+    let can_class_free = allow_fast_path && can_import(d, CLASS_FREE, &class_free_sig);
+    let can_class_realloc = allow_fast_path && can_import(d, CLASS_REALLOC, &class_realloc_sig);
+
+    #[derive(Clone, Copy)]
+    enum Rewrite {
+        AllocClass(usize),
+        AllocZeroedClass(usize),
+        FreeClass(usize),
+        ReallocElide,
+        ReallocClass {
+            old_class: usize,
+            new_class: usize,
+            copy_bytes: usize,
+        },
+        Generic(usize),
+    }
+
+    let mut generic_ids: [Option<FuncId>; 4] = generic_existing;
+    let mut class_alloc_id: Option<FuncId> = None;
+    let mut class_zalloc_id: Option<FuncId> = None;
+    let mut class_free_id: Option<FuncId> = None;
+    let mut class_realloc_id: Option<FuncId> = None;
+    let decls = &mut module.decls;
+    let mut todo: Vec<(ir::Block, Inst, Rewrite)> = Vec::new();
+
+    for (func_idx, slot) in module.bodies.iter_mut().enumerate() {
+        let Some(body) = slot.as_mut() else { continue };
+        let self_id = FuncId::new(func_idx);
+        // Never rewrite the exported shim wrappers themselves (in fat LTO).
+        if wrapper_ids.contains(&Some(self_id)) {
+            continue;
+        }
+        todo.clear();
+        for (block, inst) in body.layout_insts() {
+            let InstData::Call { callee, args } = *body.inst(inst) else { continue };
+            let (op, is_wrapper) = if let Some(k) = wrapper_ids.iter().position(|&x| x == Some(callee)) {
+                (k, true)
+            } else if let Some(k) = generic_existing.iter().position(|&x| x == Some(callee)) {
+                (k, false)
+            } else {
+                continue;
+            };
+
+            let a = body.list(args);
+            let cst = |v: ir::Value| match body.value_inst_data(body.resolve(v)) {
+                Some(&InstData::Iconst { imm, .. }) => Some(imm as u64),
+                _ => None,
+            };
+            let is_invoke_call = matches!(
+                body.block_insts(block),
+                [.., c, t] if *c == inst && matches!(body.inst(*t), InstData::Invoke { .. })
+            );
+
+            if op == 0
+                && can_class_alloc
+                && a.len() == 2
+                && body.num_results(inst) == 1
+                && let (Some(size), Some(align)) = (cst(a[0]), cst(a[1]))
+                && size > 0
+                && align.is_power_of_two()
+                && let Ok(size_u) = usize::try_from(size)
+                && let Ok(align_u) = usize::try_from(align)
+                && let Some(class) = forge_allocator_core::size_class(size_u, align_u)
+            {
+                todo.push((block, inst, Rewrite::AllocClass(class)));
+            } else if op == 1
+                && can_class_zalloc
+                && a.len() == 2
+                && body.num_results(inst) == 1
+                && let (Some(size), Some(align)) = (cst(a[0]), cst(a[1]))
+                && size > 0
+                && align.is_power_of_two()
+                && let Ok(size_u) = usize::try_from(size)
+                && let Ok(align_u) = usize::try_from(align)
+                && let Some(class) = forge_allocator_core::size_class(size_u, align_u)
+            {
+                todo.push((block, inst, Rewrite::AllocZeroedClass(class)));
+            } else if op == 2
+                && can_class_free
+                && a.len() == 3
+                && body.num_results(inst) == 0
+                && let (Some(size), Some(align)) = (cst(a[1]), cst(a[2]))
+                && size > 0
+                && align.is_power_of_two()
+                && let Ok(size_u) = usize::try_from(size)
+                && let Ok(align_u) = usize::try_from(align)
+                && let Some(class) = forge_allocator_core::size_class(size_u, align_u)
+            {
+                todo.push((block, inst, Rewrite::FreeClass(class)));
+            } else if op == 3
+                && allow_fast_path
+                && a.len() == 4
+                && body.num_results(inst) == 1
+                && let (Some(old_size), Some(align), Some(new_size)) = (cst(a[1]), cst(a[2]), cst(a[3]))
+                && old_size > 0
+                && new_size > 0
+                && align.is_power_of_two()
+                && let Ok(old_u) = usize::try_from(old_size)
+                && let Ok(align_u) = usize::try_from(align)
+                && let Ok(new_u) = usize::try_from(new_size)
+                && let (Some(old_class), Some(new_class)) = (
+                    forge_allocator_core::size_class(old_u, align_u),
+                    forge_allocator_core::size_class(new_u, align_u),
+                )
+            {
+                if old_class == new_class && !is_invoke_call {
+                    todo.push((block, inst, Rewrite::ReallocElide));
+                } else if new_class > old_class && can_class_realloc {
+                    todo.push((
+                        block,
+                        inst,
+                        Rewrite::ReallocClass {
+                            old_class,
+                            new_class,
+                            copy_bytes: old_u.min(new_u),
+                        },
+                    ));
+                } else if is_wrapper && fa.allow_redirect && can_generic[op] {
+                    todo.push((block, inst, Rewrite::Generic(op)));
+                }
+            } else if is_wrapper && fa.allow_redirect && can_generic[op] {
+                todo.push((block, inst, Rewrite::Generic(op)));
+            }
+        }
+
+        if todo.is_empty() {
+            continue;
+        }
+
+        let mut elided = false;
+        for &(block, inst, rewrite) in &todo {
+            let InstData::Call { callee: old, args } = *body.inst(inst) else { unreachable!() };
+            let old_nounwind = decls.func(old).nounwind;
+            match rewrite {
+                Rewrite::AllocClass(class) => {
+                    let target = *class_alloc_id.get_or_insert_with(|| {
+                        let id = decls.declare_func(CLASS_ALLOC, class_alloc_sig.clone(), Linkage::Import);
+                        decls.funcs[id.index()].nounwind = true;
+                        id
+                    });
+                    let k_inst = body.make_inst(
+                        InstData::Iconst { ty: Type::PTR, imm: class as i64 },
+                        &[Type::PTR],
+                    );
+                    body.copy_loc(inst, k_inst);
+                    let k_val = body.first_result(k_inst);
+                    let pos = body.blocks[block.index()]
+                        .insts
+                        .iter()
+                        .position(|&x| x == inst)
+                        .expect("call instruction present in block");
+                    body.blocks[block.index()].insts.insert(pos, k_inst);
+                    let new_args = body.make_list(&[k_val]);
+                    body.insts[inst.index()] = InstData::Call { callee: target, args: new_args };
+                }
+                Rewrite::AllocZeroedClass(class) => {
+                    let target = *class_zalloc_id.get_or_insert_with(|| {
+                        let id = decls.declare_func(CLASS_ZALLOC, class_zalloc_sig.clone(), Linkage::Import);
+                        decls.funcs[id.index()].nounwind = true;
+                        id
+                    });
+                    let size_val = body.list(args)[0];
+                    let k_inst = body.make_inst(
+                        InstData::Iconst { ty: Type::PTR, imm: class as i64 },
+                        &[Type::PTR],
+                    );
+                    body.copy_loc(inst, k_inst);
+                    let k_val = body.first_result(k_inst);
+                    let pos = body.blocks[block.index()]
+                        .insts
+                        .iter()
+                        .position(|&x| x == inst)
+                        .expect("call instruction present in block");
+                    body.blocks[block.index()].insts.insert(pos, k_inst);
+                    let new_args = body.make_list(&[k_val, size_val]);
+                    body.insts[inst.index()] = InstData::Call { callee: target, args: new_args };
+                }
+                Rewrite::FreeClass(class) => {
+                    let target = *class_free_id.get_or_insert_with(|| {
+                        let id = decls.declare_func(CLASS_FREE, class_free_sig.clone(), Linkage::Import);
+                        decls.funcs[id.index()].nounwind = true;
+                        id
+                    });
+                    let ptr_val = body.list(args)[0];
+                    let k_inst = body.make_inst(
+                        InstData::Iconst { ty: Type::PTR, imm: class as i64 },
+                        &[Type::PTR],
+                    );
+                    body.copy_loc(inst, k_inst);
+                    let k_val = body.first_result(k_inst);
+                    let pos = body.blocks[block.index()]
+                        .insts
+                        .iter()
+                        .position(|&x| x == inst)
+                        .expect("call instruction present in block");
+                    body.blocks[block.index()].insts.insert(pos, k_inst);
+                    let new_args = body.make_list(&[ptr_val, k_val]);
+                    body.insts[inst.index()] = InstData::Call { callee: target, args: new_args };
+                }
+                Rewrite::ReallocElide => {
+                    let ptr_val = body.list(args)[0];
+                    let res_val = body.first_result(inst);
+                    body.replace_uses(res_val, ptr_val);
+                    let pos = body.blocks[block.index()]
+                        .insts
+                        .iter()
+                        .position(|&x| x == inst)
+                        .expect("call instruction present in block");
+                    body.blocks[block.index()].insts.remove(pos);
+                    elided = true;
+                }
+                Rewrite::ReallocClass {
+                    old_class,
+                    new_class,
+                    copy_bytes,
+                } => {
+                    let target = *class_realloc_id.get_or_insert_with(|| {
+                        let id = decls.declare_func(CLASS_REALLOC, class_realloc_sig.clone(), Linkage::Import);
+                        decls.funcs[id.index()].nounwind = true;
+                        id
+                    });
+                    let ptr_val = body.list(args)[0];
+                    let old_k_inst = body.make_inst(
+                        InstData::Iconst { ty: Type::PTR, imm: old_class as i64 },
+                        &[Type::PTR],
+                    );
+                    let new_k_inst = body.make_inst(
+                        InstData::Iconst { ty: Type::PTR, imm: new_class as i64 },
+                        &[Type::PTR],
+                    );
+                    let copy_inst = body.make_inst(
+                        InstData::Iconst { ty: Type::PTR, imm: copy_bytes as i64 },
+                        &[Type::PTR],
+                    );
+                    body.copy_loc(inst, old_k_inst);
+                    body.copy_loc(inst, new_k_inst);
+                    body.copy_loc(inst, copy_inst);
+                    let old_k_val = body.first_result(old_k_inst);
+                    let new_k_val = body.first_result(new_k_inst);
+                    let copy_val = body.first_result(copy_inst);
+                    let pos = body.blocks[block.index()]
+                        .insts
+                        .iter()
+                        .position(|&x| x == inst)
+                        .expect("call instruction present in block");
+                    body.blocks[block.index()]
+                        .insts
+                        .splice(pos..pos, [old_k_inst, new_k_inst, copy_inst]);
+                    let new_args = body.make_list(&[ptr_val, old_k_val, new_k_val, copy_val]);
+                    body.insts[inst.index()] = InstData::Call { callee: target, args: new_args };
+                }
+                Rewrite::Generic(op) => {
+                    let target = *generic_ids[op].get_or_insert_with(|| {
+                        let id = decls.declare_func(GENERIC[op], generic_sig(op), Linkage::Import);
+                        decls.funcs[id.index()].nounwind |= old_nounwind;
+                        id
+                    });
+                    body.insts[inst.index()] = InstData::Call { callee: target, args };
+                }
+            }
+        }
+        if elided {
+            body.resolve_all_aliases();
+        }
+        forge_opt::dce::dce(body);
+    }
 }
 
 /// See [`CompileOptions::system_alloc`].
@@ -817,7 +1346,7 @@ pub fn compile_functions_consuming(
     module: &mut ir::Module,
     threads: usize,
 ) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
-    compile_functions_with_layout_consuming(isa, module, threads, None, false, false)
+    compile_functions_with_layout_consuming(isa, module, threads, None, false, false, usize::MAX)
 }
 
 /// Whether function `id` is placed in a cold section under `layout`.
@@ -999,8 +1528,10 @@ fn compile_functions_with_layout_consuming(
     layout: Option<&forge_opt::pgo::PgoLayout>,
     fast: bool,
     relocatable_jump_tables: bool,
+    budget: usize,
 ) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
-    let cache = if layout.is_some() {
+    let cache = if layout.is_some() || module.defined_funcs().any(|(_, f)| f.layout.len() > budget)
+    {
         None
     } else {
         isa.cache_features().and_then(|features| {
@@ -1023,6 +1554,7 @@ fn compile_functions_with_layout_consuming(
     };
     let sizes: Vec<_> = work.iter().map(|(_, slot)| slot.as_ref().unwrap().num_live_insts()).collect();
     let result = compile_scheduled(work, &sizes, threads, fast, |id, slot, ctx| {
+        ctx.fast = fast || slot.as_ref().unwrap().layout.len() > budget;
         let compiled = compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, id, slot.as_ref().unwrap(), ctx);
         *slot = None;
         let mut cf = compiled?;
@@ -1037,6 +1569,21 @@ fn compile_functions_with_layout_consuming(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn objects_carry_the_ir_payload() {
+        let src = "func @f(i64) -> i64 export {\nblock0(x: i64):\n  return x\n}\n";
+        let module = || ir::parse::parse_module(src).unwrap();
+        let payload: Vec<u8> = (0..=255).cycle().take(1000).collect();
+        for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let plain = CompileOptions { triple: triple.into(), ..Default::default() };
+            assert_eq!(read_ir_payload(&compile_module(module(), &plain).unwrap()), None);
+            let with = CompileOptions { ir_payload: Some(payload.clone()), ..plain };
+            for object in [compile_module(module(), &with), compile_module_without_unwind_tables(module(), &with)] {
+                assert_eq!(read_ir_payload(&object.unwrap()), Some(&payload[..]), "{triple}");
+            }
+        }
+    }
 
     #[test]
     fn apple_ld_requires_a_native_driver_without_a_linker_override() {
@@ -1102,6 +1649,37 @@ mod tests {
                 assert!((0..text.size() as i64).contains(&(r.addend() - offset as i64)));
             }
         }
+        // The table points back into the code. With `section_groups` it goes
+        // with the one function it is for, or it would keep the others.
+        let opts = CompileOptions {
+            triple: "x86_64-unknown-linux-gnu".into(),
+            function_sections: false,
+            section_groups: true,
+            relocatable_jump_tables: true,
+            fold_identical: false,
+            ..Default::default()
+        };
+        let two = format!("{src}\n{}", src.replace("dispatch", "other"));
+        let bytes = compile_module(ir::parse::parse_module(&two).unwrap(), &opts).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let targets = |section: &object::Section| {
+            let mut to: Vec<_> = section
+                .relocations()
+                .map(|(_, r)| match r.target() {
+                    object::RelocationTarget::Symbol(s) => obj.symbol_by_index(s).unwrap().section_index().unwrap(),
+                    t => panic!("{t:?}"),
+                })
+                .collect();
+            to.dedup();
+            to
+        };
+        for name in ["dispatch", "other"] {
+            let text = obj.symbol_by_name(name).unwrap().section_index().unwrap();
+            let [table] = targets(&obj.section_by_index(text).unwrap())[..] else { panic!("{name}") };
+            let table = obj.section_by_index(table).unwrap();
+            assert_eq!((table.name(), table.size()), (Ok(".rodata"), 12 * 4), "{name}");
+            assert_eq!(targets(&table), [text], "{name}");
+        }
     }
 
     /// `syn` 2's `PrivateIter::advance_back_by` after inlining: `promote`
@@ -1158,20 +1736,25 @@ block7:
                     verify: true,
                     threads: 1,
                     function_sections: false,
+                    section_groups: false,
                     import_redirects: Vec::new(),
                     system_alloc: None,
+                    forge_alloc: None,
                     private_statics: Vec::new(),
                     inline_policy: Default::default(),
                     tls: Default::default(),
+                    eager_binding: false,
                     frame_pointers: Default::default(),
                     disable_redzone: false,
                     static_reloc: false,
                     no_unique_section_names: false,
                     fold_identical: true,
+                    share_bodies: false,
                     pgo: PgoMode::Off,
                     fast_o0: false,
                     relocatable_jump_tables: false,
                     unwind_info: true,
+                    ir_payload: None,
                 };
                 let object = compile_module(module, &opts).unwrap_or_else(|e| panic!("{triple} {opt_level:?}: {e}"));
                 assert!(!object.is_empty());
@@ -1277,6 +1860,235 @@ block0:
             _ => None,
         }).collect();
         assert_eq!(calls, ["malloc", "malloc", "alloc"]);
+    }
+
+    #[test]
+    fn forge_allocator_static_size_class_and_kill_switches() {
+        let source = r#"
+decl @__rust_alloc(i64, i64) -> i64 import nounwind
+decl @__rust_alloc_zeroed(i64, i64) -> i64 import nounwind
+decl @__rust_dealloc(i64, i64, i64) import nounwind
+decl @__rust_realloc(i64, i64, i64, i64) -> i64 import nounwind
+func @f(i64) -> i64 export {
+block0(dyn_n: i64):
+  c0 = iconst.i64 0
+  c28 = iconst.i64 28
+  c32 = iconst.i64 32
+  c8 = iconst.i64 8
+  c792 = iconst.i64 792
+  c65536 = iconst.i64 65536
+  c131072 = iconst.i64 131072
+  p0 = call @__rust_alloc(c32, c8)
+  p1 = call @__rust_alloc(c792, c8)
+  p2 = call @__rust_alloc(dyn_n, c8)
+  p3 = call @__rust_alloc(c65536, c8)
+  p4 = call @__rust_alloc_zeroed(c32, c8)
+  p4_dyn = call @__rust_alloc_zeroed(dyn_n, c8)
+  p4_big = call @__rust_alloc_zeroed(c65536, c8)
+  p0_same = call @__rust_realloc(p0, c32, c8, c28)
+  p5 = call @__rust_realloc(p0_same, c28, c8, c792)
+  p5_shrunk = call @__rust_realloc(p5, c792, c8, c32)
+  p3_big = call @__rust_realloc(p3, c65536, c8, c131072)
+  p_zero = call @__rust_realloc(p4, c0, c8, c32)
+  call @__rust_dealloc(p5_shrunk, c32, c8)
+  call @__rust_dealloc(p1, dyn_n, c8)
+  call @__rust_dealloc(p3_big, c131072, c8)
+  call @__rust_dealloc(p2, c32, c8)
+  call @__rust_dealloc(p4_dyn, dyn_n, c8)
+  call @__rust_dealloc(p4_big, c65536, c8)
+  return p_zero
+}
+"#;
+        let names = [
+            "__rust_alloc",
+            "__rust_alloc_zeroed",
+            "__rust_dealloc",
+            "__rust_realloc",
+        ]
+        .map(str::to_owned);
+
+        // Full lowering: constant small alloc/zalloc/dealloc/realloc -> *_class,
+        // same-class small realloc -> elided, others -> __forge_v1_*.
+        let fa = ForgeAlloc {
+            names: names.clone(),
+            layout_id: forge_allocator_core::LAYOUT_ID,
+            allow_redirect: true,
+            allow_fast_path: true,
+        };
+        let mut m = ir::parse::parse_module(source).unwrap();
+        lower_forge_allocator(&mut m, &fa);
+        ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let calls: Vec<(&str, Vec<Option<i64>>)> = f
+            .layout_insts()
+            .filter_map(|(_, inst)| match *f.inst(inst) {
+                ir::InstData::Call { callee, args } => {
+                    let const_args = f
+                        .list(args)
+                        .iter()
+                        .map(|&v| match f.value_inst_data(f.resolve(v)) {
+                            Some(&ir::InstData::Iconst { imm, .. }) => Some(imm),
+                            _ => None,
+                        })
+                        .collect();
+                    Some((m.decls.func(callee).name.as_str(), const_args))
+                }
+                _ => None,
+            })
+            .collect();
+        let c32_class = forge_allocator_core::size_class(32, 8).unwrap() as i64;
+        let c792_class = forge_allocator_core::size_class(792, 8).unwrap() as i64;
+        assert_eq!(calls[0], ("__forge_v1_alloc_class", vec![Some(c32_class)]));
+        assert_eq!(calls[1], ("__forge_v1_alloc_class", vec![Some(c792_class)]));
+        assert_eq!(calls[2].0, "__forge_v1_alloc");
+        assert_eq!(calls[3].0, "__forge_v1_alloc");
+        assert_eq!(calls[4], ("__forge_v1_alloc_zeroed_class", vec![Some(c32_class), Some(32)]));
+        assert_eq!(calls[5].0, "__forge_v1_zalloc");
+        assert_eq!(calls[6].0, "__forge_v1_zalloc");
+        // Same-class realloc (32 -> 28, both class 3) was elided, so calls[7] is the cross-class growth.
+        assert_eq!(
+            calls[7],
+            ("__forge_v1_realloc_class", vec![None, Some(c32_class), Some(c792_class), Some(28)])
+        );
+        // Cross-class shrink (792 -> 32) stays on generic __forge_v1_realloc so in-place shrink
+        // and OOM-safe shrink fallback are preserved.
+        assert_eq!(calls[8].0, "__forge_v1_realloc");
+        // Large -> large (both None) and zero-sized realloc must never be elided.
+        assert_eq!(calls[9].0, "__forge_v1_realloc");
+        assert_eq!(calls[10].0, "__forge_v1_realloc");
+        assert_eq!(calls[11], ("__forge_v1_free_class", vec![None, Some(c32_class)]));
+        assert_eq!(calls[12].0, "__forge_v1_free_sized");
+        assert_eq!(calls[13].0, "__forge_v1_free_sized");
+        assert_eq!(calls[14], ("__forge_v1_free_class", vec![None, Some(c32_class)]));
+        assert_eq!(calls[15].0, "__forge_v1_free_sized");
+        assert_eq!(calls[16].0, "__forge_v1_free_sized");
+        assert_eq!(calls.len(), 17);
+
+        // FORGE_NO_ALLOC_FAST_PATH=1 disables *_class AND same-class realloc elision while keeping
+        // direct __forge_v1_* redirects.
+        let fa_no_fast = ForgeAlloc {
+            names: names.clone(),
+            layout_id: forge_allocator_core::LAYOUT_ID,
+            allow_redirect: true,
+            allow_fast_path: false,
+        };
+        let mut m2 = ir::parse::parse_module(source).unwrap();
+        lower_forge_allocator(&mut m2, &fa_no_fast);
+        ir::verify::verify_module(&m2).unwrap();
+        let f2 = m2.body(m2.decls.func_by_name("f").unwrap()).unwrap();
+        let names2: Vec<_> = f2
+            .layout_insts()
+            .filter_map(|(_, inst)| match *f2.inst(inst) {
+                ir::InstData::Call { callee, .. } => Some(m2.decls.func(callee).name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names2.len(), 18, "same-class realloc must not be elided when fast path is off");
+        assert!(!names2.iter().any(|n| n.contains("_class")));
+        assert!(names2.iter().all(|n| n.starts_with("__forge_v1_")));
+
+        // Hardened layout disables all *_class bypasses AND same-class realloc elision even if
+        // allow_fast_path were set, keeping direct __forge_v1_* redirects so every operation goes
+        // through full hardened validation.
+        let fa_hardened = ForgeAlloc {
+            names: names.clone(),
+            layout_id: forge_allocator_core::LAYOUT_ID_HARDENED,
+            allow_redirect: true,
+            allow_fast_path: true,
+        };
+        let mut mh = ir::parse::parse_module(source).unwrap();
+        lower_forge_allocator(&mut mh, &fa_hardened);
+        ir::verify::verify_module(&mh).unwrap();
+        let fh = mh.body(mh.decls.func_by_name("f").unwrap()).unwrap();
+        let names_h: Vec<_> = fh
+            .layout_insts()
+            .filter_map(|(_, inst)| match *fh.inst(inst) {
+                ir::InstData::Call { callee, .. } => Some(mh.decls.func(callee).name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            names_h.len(),
+            18,
+            "hardened profile must not elide same-class realloc"
+        );
+        assert!(
+            !names_h.iter().any(|n| n.contains("_class")),
+            "hardened profile must not emit *_class bypasses: {names_h:?}"
+        );
+        assert!(names_h.iter().all(|n| n.starts_with("__forge_v1_")));
+
+        // FORGE_NO_ALLOC_REDIRECT=1 keeps everything going through __rust_*.
+        let fa_no_redir = ForgeAlloc {
+            names,
+            layout_id: forge_allocator_core::LAYOUT_ID,
+            allow_redirect: false,
+            allow_fast_path: false,
+        };
+        let mut m3 = ir::parse::parse_module(source).unwrap();
+        lower_forge_allocator(&mut m3, &fa_no_redir);
+        ir::verify::verify_module(&m3).unwrap();
+        let f3 = m3.body(m3.decls.func_by_name("f").unwrap()).unwrap();
+        let names3: Vec<_> = f3
+            .layout_insts()
+            .filter_map(|(_, inst)| match *f3.inst(inst) {
+                ir::InstData::Call { callee, .. } => Some(m3.decls.func(callee).name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names3.len(), 18);
+        assert!(names3.iter().all(|n| n.starts_with("__rust_")));
+    }
+
+    #[test]
+    fn forge_allocator_same_class_realloc_under_invoke_is_not_elided() {
+        let source = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_alloc_zeroed(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+decl @__rust_realloc(i64, i64, i64, i64) -> i64 import
+func @f(i64) -> i64 export {
+block0(p: i64):
+  c32 = iconst.i64 32
+  c8 = iconst.i64 8
+  c28 = iconst.i64 28
+  p_same = call @__rust_realloc(p, c32, c8, c28)
+  invoke block1, unwind block2
+block1:
+  return p_same
+block2:
+  lp = landingpad
+  return lp
+}
+"#;
+        let fa = ForgeAlloc {
+            names: [
+                "__rust_alloc",
+                "__rust_alloc_zeroed",
+                "__rust_dealloc",
+                "__rust_realloc",
+            ]
+            .map(str::to_owned),
+            layout_id: forge_allocator_core::LAYOUT_ID,
+            allow_redirect: true,
+            allow_fast_path: true,
+        };
+        let mut m = ir::parse::parse_module(source).unwrap();
+        lower_forge_allocator(&mut m, &fa);
+        ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let calls: Vec<&str> = f
+            .layout_insts()
+            .filter_map(|(_, inst)| match *f.inst(inst) {
+                ir::InstData::Call { callee, .. } => Some(m.decls.func(callee).name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec!["__forge_v1_realloc"],
+            "same-class realloc preceding an Invoke must not be elided"
+        );
     }
 
     #[test]
@@ -2153,7 +2965,7 @@ block0(p: ptr):
         let profile = forge_opt::pgo::PgoLayout { order, is_cold };
         let isa = lookup_isa("aarch64-apple-darwin").unwrap();
         let (expected, _) = compile_functions_with_layout(&*isa, &m, 1, Some(&profile), false, false).unwrap();
-        let (actual, stats) = compile_functions_with_layout_consuming(&*isa, &mut m, 2, Some(&profile), false, false).unwrap();
+        let (actual, stats) = compile_functions_with_layout_consuming(&*isa, &mut m, 2, Some(&profile), false, false, usize::MAX).unwrap();
         assert!(m.bodies.is_empty());
         assert_eq!(stats.threads_used, 2);
         assert_eq!(actual.len(), expected.len());
@@ -2386,7 +3198,7 @@ block0(x: i64):
             (has_udiv, has_umulh)
         };
 
-        let run_hooked = |inline_policy: InlinePolicy| {
+        let run_hooked = |inline_policy: InlinePolicy, speed: bool| {
             let opts = CompileOptions {
                 triple: "aarch64-unknown-linux-gnu".to_string(),
                 opt_level: OptLevel::O2,
@@ -2401,7 +3213,10 @@ block0(x: i64):
                 plain_ir = Some(inspect_fn(m, "udiv_plain"));
                 minsize_ir = Some(inspect_fn(m, "udiv_minsize"));
             };
-            let (obj_bytes, _) = compile_module_hooked(base_mod.clone(), &opts, Some(&mut hook)).unwrap();
+            let mut m = base_mod.clone();
+            let id = m.decls.func_by_name("udiv_plain").unwrap();
+            m.bodies[id.index()].as_mut().unwrap().opt_speed = speed;
+            let (obj_bytes, _) = compile_module_hooked(m, &opts, Some(&mut hook)).unwrap();
             (
                 plain_ir.unwrap(),
                 minsize_ir.unwrap(),
@@ -2413,7 +3228,7 @@ block0(x: i64):
         // InlinePolicy::MinSize (-Oz): stamps MinSize before optimize(), so
         // instcombine keeps scalar `udiv` by 10 instead of expanding to magic
         // multiply (in both early IR and final machine code).
-        let (plain_ir, minsize_ir, plain_mc, minsize_mc) = run_hooked(InlinePolicy::MinSize);
+        let (plain_ir, minsize_ir, plain_mc, minsize_mc) = run_hooked(InlinePolicy::MinSize, false);
         assert_eq!(plain_ir, (ir::OptSize::MinSize, true, false), "MinSize must keep udiv in early IR");
         assert_eq!(minsize_ir, (ir::OptSize::MinSize, true, false));
         assert_eq!(plain_mc, (true, false), "MinSize must emit hardware udiv instead of umulh");
@@ -2422,7 +3237,7 @@ block0(x: i64):
         // InlinePolicy::Default: leaves per-function opt_size untouched, so
         // `udiv_plain` expands to magic multiply (`umulhi` / `umulh`) while
         // `udiv_minsize` preserves its per-function `MinSize` and keeps `udiv`.
-        let (plain_ir, minsize_ir, plain_mc, minsize_mc) = run_hooked(InlinePolicy::Default);
+        let (plain_ir, minsize_ir, plain_mc, minsize_mc) = run_hooked(InlinePolicy::Default, false);
         assert_eq!(plain_ir, (ir::OptSize::None, false, true), "Default must expand udiv by 10 to umulhi");
         assert_eq!(minsize_ir, (ir::OptSize::MinSize, true, false), "Default must preserve per-function MinSize");
         assert_eq!(plain_mc, (false, true), "Default must emit magic multiply umulh for udiv_plain");
@@ -2430,11 +3245,18 @@ block0(x: i64):
 
         // InlinePolicy::Size (-Os): upgrades `None` to `Size` while preserving
         // stricter per-function `MinSize` (`max(Size, MinSize) == MinSize`).
-        let (plain_ir, minsize_ir, plain_mc, minsize_mc) = run_hooked(InlinePolicy::Size);
+        let (plain_ir, minsize_ir, plain_mc, minsize_mc) = run_hooked(InlinePolicy::Size, false);
         assert_eq!(plain_ir, (ir::OptSize::Size, false, true), "Size upgrades None to Size and keeps magic multiply");
         assert_eq!(minsize_ir, (ir::OptSize::MinSize, true, false), "Size must preserve stricter per-function MinSize");
         assert_eq!(plain_mc, (false, true));
         assert_eq!(minsize_mc, (true, false));
+
+        // An explicit speed override survives both propagation points in an
+        // -Oz module. The other body still gets the size pipeline.
+        let (fast_ir, small_ir, fast_mc, small_mc) = run_hooked(InlinePolicy::MinSize, true);
+        assert_eq!(fast_ir, (ir::OptSize::None, false, true));
+        assert_eq!(small_ir, (ir::OptSize::MinSize, true, false));
+        assert_eq!((fast_mc, small_mc), ((false, true), (true, false)));
 
         // Deferred library compilation must also propagate `InlinePolicy::MinSize`
         // before early optimization so serialized LTO bitcode keeps `udiv`.

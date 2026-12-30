@@ -30,6 +30,8 @@
 //! * Unguarded ranges that would require `umax`/`smax` (`cmov`) in the preheader
 //!   are skipped to avoid preheader bloat on short/tail loops.
 
+mod latch;
+
 use forge_ir::*;
 use crate::PassCtx;
 use crate::util::*;
@@ -614,9 +616,19 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             stay_true,
         });
     }
+    let mut folded = false;
+    if cx.level >= crate::OptLevel::O2 && (cx.decls.aarch64 || cx.decls.x86_64) {
+        for l in &li.loops {
+            for &(term, _) in &edge_list[l.header.index()] {
+                if dt.dominates(l.header, iblock[term.index()]) {
+                    folded |= latch::fold(f, term, l.header, &uses);
+                }
+            }
+        }
+    }
     drop(ana);
     if plans.is_empty() {
-        return false;
+        return folded;
     }
     for p in plans {
         let mut pre_insts: SmallVec<[Inst; 2]> = SmallVec::new();

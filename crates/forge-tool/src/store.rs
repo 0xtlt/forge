@@ -107,7 +107,7 @@ pub fn link_mode() -> LinkMode {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
 pub enum RestorePolicy {
-    /// Allow read-only (`0444`) hardlinking of non-empty `.rlib` and `.forge-lto`
+    /// Allow read-only (`0444`) hardlinking of non-empty `.rlib` and IR sidecar
     /// outputs, including sharing an already-linked (`nlink > 1`) blob when the
     /// unit also writes a fresh `.rmeta` for Cargo's freshness check.
     AllowSharedHardlink,
@@ -131,7 +131,7 @@ pub enum RestorePolicy {
 #[cfg_attr(not(unix), allow(dead_code))]
 pub enum IngestPolicy {
     /// Allow read-only (`0444`) hard-link-back on non-reflink filesystems for
-    /// non-empty, non-executable `.rlib` and `.forge-lto` outputs, including
+    /// non-empty, non-executable `.rlib` and IR sidecar outputs, including
     /// atomically replacing the worktree output with an existing shared store
     /// blob when the unit also writes a fresh `.rmeta`.
     AllowSharedHardlink,
@@ -152,20 +152,29 @@ pub enum IngestPolicy {
     NoHardlink,
 }
 
+/// The extensions of the modules the Forge plugin writes next to an rlib for
+/// whole-program LTO: the crate's own, and the C and C++ its build script
+/// compiled with `FORGE_CC=forge` and `FORGE_CXX=forge`.
+pub(crate) const IR_EXTENSIONS: [&str; 2] = ["forge-lto", "forge-c-ir"];
+
+/// Whether `path` is one of those modules ([`IR_EXTENSIONS`]).
+pub(crate) fn is_ir_sidecar(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| IR_EXTENSIONS.iter().any(|ir| ext.eq_ignore_ascii_case(ir)))
+}
+
 /// Strict allowlist of output extensions eligible for read-only (`0444`)
 /// hardlinking on non-reflink filesystems.
 ///
-/// Only `.rlib` archives and `.forge-lto` IR sidecars use `0444` hardlinking:
+/// Only `.rlib` archives and IR sidecars ([`IR_EXTENSIONS`]) use `0444`
+/// hardlinking:
 /// - Plain `cargo` always unlinks `.rlib` files before invoking `rustc`,
-///   `.forge-lto` sidecars are written via temp-file + atomic rename (and
+///   the sidecars are written via temp-file + atomic rename (and
 ///   proactively unlinked by Forge before recompiling), and post-processing
 ///   tools (`strip`, `objcopy`, `patchelf`) never mutate either format.
 /// - Every Cargo library unit writes a copied `.rmeta` (`0644`) beside the
 ///   `.rlib`, keeping downstream freshness checks accurate across worktrees.
 pub(crate) fn hardlink_eligible_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib") || ext.eq_ignore_ascii_case("forge-lto"))
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rlib")) || is_ir_sidecar(path)
 }
 
 /// Defense-in-depth allowlist of output paths eligible for opt-in read-only
@@ -2961,8 +2970,8 @@ impl Drop for FileLock {
 ///
 /// Any process holding a read-only descriptor to a hardlink of the blob (or a
 /// suspended `forge` process) could otherwise stall restores indefinitely. On
-/// timeout — or on filesystems that reject `LOCK_EX` on `O_RDONLY` descriptors
-/// (such as Linux NFS or illumos/Solaris) — returns `None` so the caller
+/// timeout - or on filesystems that reject `LOCK_EX` on `O_RDONLY` descriptors
+/// (such as Linux NFS or illumos/Solaris) - returns `None` so the caller
 /// safely falls back to copying.
 #[cfg(unix)]
 fn try_lock_blob_bounded(file: fs::File, timeout: Duration) -> Option<FileLock> {
@@ -2970,7 +2979,7 @@ fn try_lock_blob_bounded(file: fs::File, timeout: Duration) -> Option<FileLock> 
 }
 
 /// Try once even for a zero timeout. Only contention is retryable.
-fn try_lock_bounded(file: fs::File, timeout: Duration) -> io::Result<Option<FileLock>> {
+pub(crate) fn try_lock_bounded(file: fs::File, timeout: Duration) -> io::Result<Option<FileLock>> {
     try_lock_bounded_with(file, timeout, std::thread::sleep)
 }
 
@@ -3289,6 +3298,17 @@ fn escape_toml_basic_string(s: &str) -> String {
     out
 }
 
+fn parse_max_size(item: &toml_edit::Item) -> Result<u64, String> {
+    let bytes = match (item.as_str(), item.as_integer()) {
+        (Some(text), _) => parse_size(text),
+        (_, Some(n)) => u64::try_from(n).ok(),
+        _ => None,
+    };
+    bytes.filter(|&bytes| bytes > 0).ok_or_else(|| {
+        "`store.max_size` must be a size above 0 such as \"8G\", \"500M\" or a number of bytes".to_string()
+    })
+}
+
 impl StoreConfig {
     pub fn parse(text: &str) -> Result<StoreConfig, String> {
         let doc = toml_edit::Document::parse(text).map_err(|e| format!("invalid TOML: {e}"))?;
@@ -3343,15 +3363,7 @@ impl StoreConfig {
             }
         }
         if let Some(item) = store_table.get("max_size") {
-            let bytes = match (item.as_str(), item.as_integer()) {
-                (Some(text), _) => parse_size(text),
-                (_, Some(n)) => u64::try_from(n).ok(),
-                _ => None,
-            };
-            match bytes {
-                Some(bytes) if bytes > 0 => cfg.max_size = Some(bytes),
-                _ => return Err("`store.max_size` must be a size above 0 such as \"8G\", \"500M\" or a number of bytes".to_string()),
-            }
+            cfg.max_size = Some(parse_max_size(item)?);
         }
         if let Some(item) = store_table.get("incr_max_size") {
             let bytes = match (item.as_str(), item.as_integer()) {
@@ -3535,6 +3547,31 @@ fn read_trusted_config_for(path: &Path, #[cfg(unix)] writers: &crate::trust::Wri
 /// Ignores `config.toml` when `home` is a relative path (e.g. `FORGE_HOME=.forge`)
 /// so a relative `FORGE_HOME` can never pick up a repo-local `./.forge/config.toml`.
 pub fn load_trusted_config_strict(home: &Path) -> Result<Option<(String, StoreConfig)>, String> {
+    let Some(text) = load_trusted_config_text(home)? else {
+        return Ok(None);
+    };
+    let cfg = StoreConfig::parse(&text).map_err(|e| format!("ignoring {}: {e}", config_path(home).display()))?;
+    Ok(Some((text, cfg)))
+}
+
+/// Loads only `store.max_size` from `$FORGE_HOME/config.toml`, even if
+/// unrelated `[store]` keys such as `incr_max_size` are invalid. Returns `Err`
+/// if the file may have one that cannot be known, and `Ok(None)` if it has none.
+#[cfg(unix)]
+pub fn load_trusted_max_size(home: &Path) -> Result<Option<u64>, String> {
+    let Some(text) = load_trusted_config_text(home)? else {
+        return Ok(None);
+    };
+    let ignoring = |e: String| format!("ignoring {}: {e}", config_path(home).display());
+    let doc = toml_edit::Document::parse(&text).map_err(|e| ignoring(format!("invalid TOML: {e}")))?;
+    let Some(store) = doc.get("store") else {
+        return Ok(None);
+    };
+    let store = store.as_table_like().ok_or_else(|| ignoring("`[store]` must be a table".to_string()))?;
+    store.get("max_size").map(parse_max_size).transpose().map_err(ignoring)
+}
+
+fn load_trusted_config_text(home: &Path) -> Result<Option<String>, String> {
     let path = config_path(home);
     if !home.is_absolute() {
         return match fs::symlink_metadata(&path) {
@@ -3546,11 +3583,7 @@ pub fn load_trusted_config_strict(home: &Path) -> Result<Option<(String, StoreCo
             )),
         };
     }
-    let Some(text) = read_trusted_config(&path)? else {
-        return Ok(None);
-    };
-    let cfg = StoreConfig::parse(&text).map_err(|e| format!("ignoring {}: {e}", path.display()))?;
-    Ok(Some((text, cfg)))
+    read_trusted_config(&path)
 }
 
 /// Loads only `[store.s3]` from `$FORGE_HOME/config.toml` when the file is
@@ -5824,7 +5857,7 @@ impl Store {
             //    `FORGE_STORE_LINK_MODE=hardlink`).
             //    Strict allowlist:
             //    - `0444` (`auto` and `hardlink`): non-empty, non-executable
-            //      `.rlib` and `.forge-lto` files
+            //      `.rlib` and IR sidecar files
             //    - `0555` (`hardlink` ONLY): non-empty, executable build-script
             //      binaries and proc-macro shared libraries (`.so`/`.dylib`)
             //    In `auto` mode, skip hardlinking as root (`euid == 0`) because root
@@ -9680,7 +9713,7 @@ mod tests {
         let target = dir.join("target/debug/deps");
         fs::create_dir_all(&target).unwrap();
 
-        // 1. Non-exec `.rlib` and `.forge-lto` -> 0444 hardlink sharing blob inode.
+        // 1. Non-exec `.rlib` and IR sidecars -> 0444 hardlink sharing blob inode.
         let rlib_bytes = b"rlib payload bytes for hardlink test";
         let rlib_sha = store.ingest_bytes(rlib_bytes).unwrap();
         let rlib_dest = target.join("libfoo.rlib");
@@ -9692,16 +9725,18 @@ mod tests {
         assert_eq!(rlib_md.permissions().mode() & 0o777, 0o444);
         assert_eq!(blob_md.permissions().mode() & 0o777, 0o444);
 
-        let lto_bytes = b"forge-lto sidecar payload bytes for hardlink test";
-        let lto_sha = store.ingest_bytes(lto_bytes).unwrap();
-        let lto_dest = target.join("libfoo.forge-lto");
-        assert_eq!(materialize(&store, &lto_sha, &lto_dest, false).unwrap(), Method::Hardlink);
-        let lto_md = fs::symlink_metadata(&lto_dest).unwrap();
-        let lto_blob_md = fs::symlink_metadata(store.blob_path(&lto_sha)).unwrap();
-        assert_eq!(lto_md.ino(), lto_blob_md.ino());
-        assert_eq!(lto_md.nlink(), 2);
-        assert_eq!(lto_md.permissions().mode() & 0o777, 0o444);
-        assert_eq!(lto_blob_md.permissions().mode() & 0o777, 0o444);
+        let sidecar_bytes = |ext: &str| format!("{ext} sidecar payload bytes for hardlink test").into_bytes();
+        for ext in IR_EXTENSIONS {
+            let lto_sha = store.ingest_bytes(&sidecar_bytes(ext)).unwrap();
+            let lto_dest = target.join(format!("libfoo.{ext}"));
+            assert_eq!(materialize(&store, &lto_sha, &lto_dest, false).unwrap(), Method::Hardlink);
+            let lto_md = fs::symlink_metadata(&lto_dest).unwrap();
+            let lto_blob_md = fs::symlink_metadata(store.blob_path(&lto_sha)).unwrap();
+            assert_eq!(lto_md.ino(), lto_blob_md.ino());
+            assert_eq!(lto_md.nlink(), 2);
+            assert_eq!(lto_md.permissions().mode() & 0o777, 0o444);
+            assert_eq!(lto_blob_md.permissions().mode() & 0o777, 0o444);
+        }
 
         // 2. Shared-blob guard (`nlink > 1`): `AllowSharedHardlink` shares the
         //    `0444` inode across worktrees, while `ExclusiveHardlinkOnly` (used
@@ -9765,14 +9800,15 @@ mod tests {
         // 5. `store.verify`, `store.gc`, and `rm -rf target` all work cleanly on `0444` blobs.
         let report = store.verify(false);
         assert!(report.problems.is_empty(), "{:?}", report.problems);
-        assert_eq!(report.blobs_ok, 3);
+        assert_eq!(report.blobs_ok, 4);
         let gc = store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
-        assert_eq!(gc.blobs_removed, 3);
+        assert_eq!(gc.blobs_removed, 4);
         assert!(!store.blob_path(&rlib_sha).exists());
-        assert!(!store.blob_path(&lto_sha).exists());
         // Hardlinked targets remain intact after GC unlinks the store copy.
         assert_eq!(fs::read(&rlib_dest).unwrap(), rlib_bytes);
-        assert_eq!(fs::read(&lto_dest).unwrap(), lto_bytes);
+        for ext in IR_EXTENSIONS {
+            assert_eq!(fs::read(target.join(format!("libfoo.{ext}"))).unwrap(), sidecar_bytes(ext));
+        }
         assert_eq!(fs::read(&shared_dest).unwrap(), rlib_bytes);
         fs::remove_dir_all(&target).unwrap();
         assert!(!target.exists());

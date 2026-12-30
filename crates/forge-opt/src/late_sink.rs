@@ -52,7 +52,8 @@ fn movable(d: &InstData) -> bool {
     }
 }
 
-fn nca(dt: &DomTree, mut a: Block, mut b: Block) -> Option<Block> {
+/// The nearest block that dominates both.
+pub(crate) fn nca(dt: &DomTree, mut a: Block, mut b: Block) -> Option<Block> {
     while a != b {
         let (ra, rb) = (dt.rpo_index[a.index()], dt.rpo_index[b.index()]);
         if ra == u32::MAX || rb == u32::MAX {

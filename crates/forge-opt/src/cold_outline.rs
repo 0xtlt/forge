@@ -74,10 +74,12 @@ fn cold_callee(fid: FuncId, f: &Function, b: Block, decls: &ModuleDecls, error_f
         match *f.inst(inst) {
             InstData::Call { callee, .. } => {
                 let d = decls.func(callee);
-                if d.name == "_Unwind_Resume"
+                if Some(callee) == decls.frame_address()
+                    || forge_ir::unwind::is_resume_name(&d.name)
                     || d.name.starts_with("__forge_cold_")
                     || d.name.starts_with("forge_cold_return_")
                     || crate::util::is_inline_asm_call(decls, callee)
+                    || crate::util::is_swift_async_call(decls, callee)
                 {
                     return None;
                 }
@@ -97,9 +99,13 @@ fn cold_callee(fid: FuncId, f: &Function, b: Block, decls: &ModuleDecls, error_f
                 }
                 return None;
             }
+            // (A selector's type number is the function's own: see
+            // `Function::eh`.)
             InstData::CallIndirect { .. }
             | InstData::LandingPad
+            | InstData::EhTypeId { .. }
             | InstData::VariadicStart
+            | InstData::ReturnAddress
             | InstData::Trap { .. } => return None,
             _ => {}
         }
@@ -141,15 +147,18 @@ fn candidate(fid: FuncId, f: &Function, b: Block, call_pos: usize, callee: FuncI
         let bad_call = match *f.inst(i) {
             InstData::Call { callee: c, .. } => {
                 let d = decls.func(c);
-                (decls.unwind && !d.nounwind)
+                Some(c) == decls.frame_address()
+                    || (decls.unwind && !d.nounwind)
                     || d.sig.variadic_from.is_some()
+                    || d.sig.has_swift_error()
                     || crate::util::is_inline_asm_call(decls, c)
+                    || crate::util::is_swift_async_call(decls, c)
             }
             InstData::CallIndirect { .. } => true,
             _ => false,
         };
         bad_call
-            || matches!(f.inst(i), InstData::LandingPad | InstData::VariadicStart | InstData::Lifetime { .. })
+            || matches!(f.inst(i), InstData::LandingPad | InstData::EhTypeId { .. } | InstData::VariadicStart | InstData::ReturnAddress | InstData::Lifetime { .. })
             || (!matches!(f.inst(i), InstData::StackAddr { .. }) && f.inst_results(i).any(|v| outside[v.index()]))
     }).map_or(first, |i| first + i + 1);
     if insts.len() - start < MIN_INSTS {
@@ -187,6 +196,7 @@ fn candidate(fid: FuncId, f: &Function, b: Block, call_pos: usize, callee: FuncI
     helper.stack_protector = f.stack_protector;
     helper.opt_cap = f.opt_cap;
     helper.opt_size = f.opt_size;
+    helper.opt_speed = f.opt_speed;
     let mut slot_map: SmallVec<[(StackSlot, StackSlot); 2]> = SmallVec::new();
     for &slot in &private_slots {
         let sd = f.slots[slot.index()];
@@ -374,7 +384,7 @@ pub fn run(m: &mut Module) -> bool {
         let mut cleanup = None;
         let blocks: SmallVec<[_; 4]> = f.layout.iter().filter_map(|&b| {
             let (call_pos, callee) = cold_callee(fid, f, b, decls, &error_funcs, &mut cleanup)?;
-            Some((b, call_pos, callee))
+            (!crate::util::reads_return_address(m, callee)).then_some((b, call_pos, callee))
         }).collect();
         if blocks.is_empty() {
             return Vec::new();
@@ -490,9 +500,7 @@ pub fn run(m: &mut Module) -> bool {
         decl.nounwind = nounwind;
         decl.noreturn = noreturn;
         decl.target_features = g.target_features;
-        let (opt_cap, opt_size) = crate::util::combine_opt_meta(g.sites.iter().filter_map(|s| m.body(s.func)));
-        g.body.opt_cap = opt_cap;
-        g.body.opt_size = opt_size;
+        (g.body.opt_cap, g.body.opt_size, g.body.opt_speed) = crate::util::combine_opt_meta(g.sites.iter().filter_map(|s| m.body(s.func)));
         g.body.name = name;
         m.define_func(id, g.body);
         for site in g.sites {

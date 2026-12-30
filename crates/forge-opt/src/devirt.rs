@@ -31,6 +31,8 @@
 //! starts: anything else leaves the load alone. The call keeps its place, its
 //! arguments and its results, so an invoking call keeps its unwind edge.
 
+use std::cell::RefCell;
+
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -46,64 +48,122 @@ pub(crate) enum Slot {
     Bits(u128),
 }
 
-/// The contents a load of `ty` at `off` in `d` always sees, when `d` is
-/// non-preemptible read-only data defined here and the load stays inside it.
-/// A relocation is only read whole.
-pub(crate) fn read_slot(decls: &ModuleDecls, ptr_32: bool, d: DataId, off: i64, ty: Type) -> Option<Slot> {
-    let dd = decls.datas.get(d.index())?;
-    // Only non-preemptible definitions: `Weak` can be overridden at link time,
-    // and `Export` can be interposed across ELF shared objects.
-    if dd.kind != DataKind::ReadOnly || !matches!(dd.linkage, Linkage::Local | Linkage::Hidden) {
-        return None;
-    }
-    let size = ty.bytes() as i64;
-    if size > 16 {
-        return None;
-    }
-    let end = off.checked_add(size)?;
-    if off < 0 || end > dd.bytes.len() as i64 {
-        return None;
-    }
-    let ptr_ty = if ptr_32 { Type::I32 } else { Type::I64 };
-    let ptr_size = ptr_ty.bytes() as i64;
-    let mut matched: Option<Slot> = None;
-    for r in &dd.relocs {
-        let ro = r.offset as i64;
-        if ro < end && off < ro + ptr_size {
-            if matched.is_some() || ro != off || ty != ptr_ty {
-                return None;
-            }
-            // A wasm function "address" is a table index: no arithmetic on it.
-            if ptr_32 && matches!(r.target, Symbol::Func(_)) && r.addend != 0 {
-                return None;
-            }
-            matched = Some(Slot::Addr(r.target, i32::try_from(r.addend).ok()?));
-        }
-    }
-    if let Some(slot) = matched {
-        return Some(slot);
-    }
-    let mut buf = [0u8; 16];
-    buf[..size as usize].copy_from_slice(&dd.bytes[off as usize..end as usize]);
-    Some(Slot::Bits(u128::from_le_bytes(buf)))
+/// Reads read-only data for one pass over a function, during which the
+/// declarations cannot change. The relocations of a table come in any order,
+/// so this remembers how to find those of a large one by offset, instead of
+/// looking at every one of them for each read.
+pub(crate) struct DataReader<'a> {
+    decls: &'a ModuleDecls,
+    orders: RefCell<FxHashMap<DataId, Order>>,
 }
 
-/// The `len` bytes at `off` in the read-only data `d`, if the definition
-/// is final (as for [`read_slot`]) and no relocation writes any of them.
-pub(crate) fn read_plain_bytes(decls: &ModuleDecls, ptr_32: bool, d: DataId, off: i64, len: usize) -> Option<&[u8]> {
-    let dd = decls.datas.get(d.index())?;
-    if dd.kind != DataKind::ReadOnly || !matches!(dd.linkage, Linkage::Local | Linkage::Hidden) {
-        return None;
+/// How the relocations of a table are found by offset.
+enum Order {
+    /// They are in the order of their offsets.
+    Sorted,
+    /// They are not, and this many reads looked at all of them.
+    Unsorted(u32),
+    /// Their indices, in the order of their offsets.
+    Indices(Vec<u32>),
+}
+
+/// Up to this many relocations are always looked at one by one.
+const SMALL_TABLE: usize = 32;
+/// Reads of an unsorted table before its relocations are sorted: by then,
+/// sorting adds little to the time these reads took.
+const UNSORTED_READS: u32 = 64;
+/// Most bytes a relocation fills ([`DataReloc::size`]).
+const MAX_RELOC_SIZE: i64 = 8;
+
+impl<'a> DataReader<'a> {
+    pub(crate) fn new(decls: &'a ModuleDecls) -> Self {
+        Self { decls, orders: RefCell::default() }
     }
-    let end = off.checked_add(len as i64)?;
-    if off < 0 || end > dd.bytes.len() as i64 {
-        return None;
+
+    /// The definition of `d`, when it is non-preemptible read-only data
+    /// defined here with `off..end` inside it.
+    fn table(&self, d: DataId, off: i64, end: i64) -> Option<&'a DataDecl> {
+        let dd = self.decls.datas.get(d.index())?;
+        // Only non-preemptible definitions: `Weak` can be overridden at link time,
+        // and `Export` can be interposed across ELF shared objects. What replaces
+        // an ODR one (a C++ vtable) has the same contents.
+        let known = dd.kind == DataKind::ReadOnly && dd.linkage.has_final_contents();
+        (known && off >= 0 && end <= dd.bytes.len() as i64).then_some(dd)
     }
-    let ptr_size = if ptr_32 { 4 } else { 8 };
-    if dd.relocs.iter().any(|r| (r.offset as i64) < end && off < r.offset as i64 + ptr_size) {
-        return None;
+
+    /// The relocation of `d` that writes into `off..end`, or two of them when
+    /// there are several.
+    fn relocs_in(&self, d: DataId, dd: &'a DataDecl, ptr_size: u32, off: i64, end: i64) -> [Option<&'a DataReloc>; 2] {
+        fn two<'r>(mut found: impl Iterator<Item = &'r DataReloc>) -> [Option<&'r DataReloc>; 2] {
+            [found.next(), found.next()]
+        }
+        let relocs = &dd.relocs[..];
+        let starts_before_end = |r: &&DataReloc| i64::from(r.offset) < end;
+        let overlaps = |r: &&DataReloc| starts_before_end(r) && off < i64::from(r.offset) + i64::from(r.size(ptr_size));
+        if relocs.len() <= SMALL_TABLE {
+            return two(relocs.iter().filter(overlaps));
+        }
+        let mut orders = self.orders.borrow_mut();
+        let order =
+            orders.entry(d).or_insert_with(|| if relocs.is_sorted_by_key(|r| r.offset) { Order::Sorted } else { Order::Unsorted(0) });
+        if let Order::Unsorted(reads) = order {
+            if *reads < UNSORTED_READS {
+                *reads += 1;
+                return two(relocs.iter().filter(overlaps));
+            }
+            let mut indices: Vec<u32> = (0..relocs.len() as u32).collect();
+            indices.sort_unstable_by_key(|&i| relocs[i as usize].offset);
+            *order = Order::Indices(indices);
+        }
+        // From the first one that can reach `off`.
+        let too_early = |r: &DataReloc| i64::from(r.offset) + MAX_RELOC_SIZE <= off;
+        if let Order::Indices(indices) = order {
+            let first = indices.partition_point(|&i| too_early(&relocs[i as usize]));
+            let near = indices[first..].iter().map(|&i| &relocs[i as usize]);
+            return two(near.take_while(starts_before_end).filter(overlaps));
+        }
+        let near = relocs[relocs.partition_point(too_early)..].iter();
+        two(near.take_while(starts_before_end).filter(overlaps))
     }
-    Some(&dd.bytes[off as usize..end as usize])
+
+    /// The contents a load of `ty` at `off` in `d` always sees, when `d` is
+    /// non-preemptible read-only data defined here and the load stays inside it.
+    /// A relocation is only read whole.
+    pub(crate) fn read_slot(&self, ptr_32: bool, d: DataId, off: i64, ty: Type) -> Option<Slot> {
+        let size = ty.bytes() as i64;
+        if size > 16 {
+            return None;
+        }
+        let end = off.checked_add(size)?;
+        let dd = self.table(d, off, end)?;
+        let ptr_ty = if ptr_32 { Type::I32 } else { Type::I64 };
+        match self.relocs_in(d, dd, ptr_ty.bytes(), off, end) {
+            [None, _] => {
+                let mut buf = [0u8; 16];
+                buf[..size as usize].copy_from_slice(&dd.bytes[off as usize..end as usize]);
+                Some(Slot::Bits(u128::from_le_bytes(buf)))
+            }
+            // (With `rel32` it is a distance the linker knows, and not an address.)
+            [Some(r), None] if !r.rel32 && i64::from(r.offset) == off && ty == ptr_ty => {
+                // A wasm function "address" is a table index: no arithmetic on it.
+                if ptr_32 && matches!(r.target, Symbol::Func(_)) && r.addend != 0 {
+                    return None;
+                }
+                Some(Slot::Addr(r.target, i32::try_from(r.addend).ok()?))
+            }
+            _ => None,
+        }
+    }
+
+    /// The `len` bytes at `off` in the read-only data `d`, if the definition
+    /// is final (as for [`Self::read_slot`]) and no relocation writes any of them.
+    pub(crate) fn read_plain_bytes(&self, ptr_32: bool, d: DataId, off: i64, len: usize) -> Option<&'a [u8]> {
+        let end = off.checked_add(len as i64)?;
+        let dd = self.table(d, off, end)?;
+        let ptr_size = if ptr_32 { 4 } else { 8 };
+        let [reloc, _] = self.relocs_in(d, dd, ptr_size, off, end);
+        reloc.is_none().then(|| &dd.bytes[off as usize..end as usize])
+    }
 }
 
 /// A symbol's address plus a constant.
@@ -117,6 +177,7 @@ const MAX_VISITS: u32 = 512;
 
 struct Walk<'a> {
     decls: &'a ModuleDecls,
+    data: &'a DataReader<'a>,
     entry: Option<Block>,
     /// Incoming edges, built for the first block parameter followed.
     edges: Option<IncomingEdges>,
@@ -237,7 +298,7 @@ impl Walk<'_> {
                     let mut set = Targets::new();
                     for (sym, o) in tables {
                         let Symbol::Data(d) = sym else { return None };
-                        let Slot::Addr(t, addend) = read_slot(self.decls, f.ptr_32, d, norm(o.wrapping_add(i64::from(offset))), ty)? else {
+                        let Slot::Addr(t, addend) = self.data.read_slot(f.ptr_32, d, norm(o.wrapping_add(i64::from(offset))), ty)? else {
                             return None;
                         };
                         if !add(&mut set, (t, i64::from(addend))) {
@@ -292,7 +353,7 @@ fn joined_slot(w: &mut Walk, f: &Function, ty: Type, addr: Value, offset: i32) -
     for (sym, o) in tables {
         let Symbol::Data(d) = sym else { return None };
         let at = o.wrapping_add(off);
-        let s = read_slot(w.decls, f.ptr_32, d, if f.ptr_32 { i64::from(at as i32) } else { at }, ty)?;
+        let s = w.data.read_slot(f.ptr_32, d, if f.ptr_32 { i64::from(at as i32) } else { at }, ty)?;
         if slot.is_some_and(|prev| prev != s) {
             return None;
         }
@@ -303,9 +364,9 @@ fn joined_slot(w: &mut Walk, f: &Function, ty: Type, addr: Value, offset: i32) -
 
 /// Folds the loads and calls whose table or callee is known through a
 /// join. Returns whether `f` changed.
-pub(crate) fn run(f: &mut Function, decls: &ModuleDecls) -> bool {
+pub(crate) fn run(f: &mut Function, data: &DataReader) -> bool {
     let entry = f.entry_block();
-    let mut w = Walk { decls, entry, edges: None, memo: FxHashMap::default(), open: SmallVec::new(), visits: 0 };
+    let mut w = Walk { decls: data.decls, data, entry, edges: None, memo: FxHashMap::default(), open: SmallVec::new(), visits: 0 };
     let mut changed = false;
     let mut aliased = false;
     // A block parameter that is one address on every edge is that address
@@ -427,7 +488,8 @@ pub(crate) fn speculate_two_way(
         }
         drop(ana);
         let entry = f.entry_block();
-        let mut w = Walk { decls, entry, edges: None, memo: FxHashMap::default(), open: SmallVec::new(), visits: 0 };
+        let data = DataReader::new(decls);
+        let mut w = Walk { decls, data: &data, entry, edges: None, memo: FxHashMap::default(), open: SmallVec::new(), visits: 0 };
         let mut found: Option<(Block, usize, Inst, Value, ValueList, FuncId, FuncId)> = None;
         'scan: for &b in &f.layout {
             if !in_loop.contains(b.index()) {
@@ -524,7 +586,7 @@ pub(crate) fn speculate_two_way(
                     return None;
                 };
                 let at = if f.ptr_32 { i64::from(o as i32) } else { o };
-                match read_slot(decls, f.ptr_32, d, at, ty)? {
+                match data.read_slot(f.ptr_32, d, at, ty)? {
                     Slot::Addr(Symbol::Func(g), 0) => Some(g),
                     _ => None,
                 }
@@ -624,4 +686,181 @@ pub(crate) fn speculate_two_way(
         changed = true;
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`DataReader::read_slot`] with a look at every relocation.
+    fn scan_slot(decls: &ModuleDecls, ptr_32: bool, d: DataId, off: i64, ty: Type) -> Option<Slot> {
+        let dd = decls.datas.get(d.index())?;
+        if dd.kind != DataKind::ReadOnly || !dd.linkage.has_final_contents() {
+            return None;
+        }
+        let size = ty.bytes() as i64;
+        if size > 16 {
+            return None;
+        }
+        let end = off.checked_add(size)?;
+        if off < 0 || end > dd.bytes.len() as i64 {
+            return None;
+        }
+        let ptr_ty = if ptr_32 { Type::I32 } else { Type::I64 };
+        let ptr_size = ptr_ty.bytes() as i64;
+        let mut matched: Option<Slot> = None;
+        for r in &dd.relocs {
+            let ro = r.offset as i64;
+            if ro < end && off < ro + i64::from(r.size(ptr_size as u32)) {
+                if r.rel32 {
+                    return None;
+                }
+                if matched.is_some() || ro != off || ty != ptr_ty {
+                    return None;
+                }
+                if ptr_32 && matches!(r.target, Symbol::Func(_)) && r.addend != 0 {
+                    return None;
+                }
+                matched = Some(Slot::Addr(r.target, i32::try_from(r.addend).ok()?));
+            }
+        }
+        if let Some(slot) = matched {
+            return Some(slot);
+        }
+        let mut buf = [0u8; 16];
+        buf[..size as usize].copy_from_slice(&dd.bytes[off as usize..end as usize]);
+        Some(Slot::Bits(u128::from_le_bytes(buf)))
+    }
+
+    /// [`DataReader::read_plain_bytes`] with a look at every relocation.
+    fn scan_plain_bytes(decls: &ModuleDecls, ptr_32: bool, d: DataId, off: i64, len: usize) -> Option<&[u8]> {
+        let dd = decls.datas.get(d.index())?;
+        if dd.kind != DataKind::ReadOnly || !dd.linkage.has_final_contents() {
+            return None;
+        }
+        let end = off.checked_add(len as i64)?;
+        if off < 0 || end > dd.bytes.len() as i64 {
+            return None;
+        }
+        let ptr_size = if ptr_32 { 4 } else { 8 };
+        if dd.relocs.iter().any(|r| (r.offset as i64) < end && off < r.offset as i64 + i64::from(r.size(ptr_size))) {
+            return None;
+        }
+        Some(&dd.bytes[off as usize..end as usize])
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as usize % n
+        }
+        fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+            of[self.below(of.len())]
+        }
+    }
+
+    fn table(decls: &mut ModuleDecls, relocs: Vec<DataReloc>, bytes: Vec<u8>) -> DataId {
+        let d = decls.declare_data(&format!("t{}", decls.datas.len()), Linkage::Local, DataKind::ReadOnly);
+        decls.define_data(d, 1, bytes, relocs);
+        d
+    }
+
+    /// Relocations of both widths that touch, overlap, repeat, and leave the
+    /// table, in any order.
+    fn random_table(r: &mut Rng, decls: &mut ModuleDecls) -> DataId {
+        let n = r.pick(&[0, 1, 5, SMALL_TABLE - 1, SMALL_TABLE, SMALL_TABLE + 1, 60, 150]);
+        let len = r.pick(&[8, 100, 400, 1300]);
+        let step = r.pick(&[0, 4, 8, 9, 12]);
+        let rel32 = r.pick(&[0, 1, 4]);
+        let mut relocs: Vec<DataReloc> = (0..n)
+            .map(|i| DataReloc {
+                offset: if step == 0 { r.below(len + 12) } else { i * step + r.below(8) / 7 } as u32,
+                target: if r.below(2) == 0 { Symbol::Func(FuncId::new(i)) } else { Symbol::Data(DataId::new(i)) },
+                addend: r.pick(&[0, 0, 1, -8, i32::MAX.into(), i32::MIN.into(), i64::from(i32::MAX) + 1, i64::MIN]),
+                rel32: r.below(4) < rel32,
+            })
+            .collect();
+        match r.below(4) {
+            0 => relocs.sort_by_key(|r| r.offset),
+            1 => relocs.reverse(),
+            2 => (1..n).for_each(|i| relocs.swap(i, r.below(i + 1))),
+            _ => {}
+        }
+        let bytes = (0..len).map(|_| r.below(256) as u8).collect();
+        let d = table(decls, relocs, bytes);
+        if r.below(20) == 0 {
+            decls.datas[d.index()].linkage = r.pick(&Linkage::ALL);
+        }
+        d
+    }
+
+    #[test]
+    fn reads_as_with_a_look_at_every_relocation() {
+        use Type::*;
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        let (mut addrs, mut plain, mut refused, mut sorted, mut indices) = (0, 0, 0, 0, 0);
+        for round in 0..150 {
+            let mut decls = ModuleDecls::default();
+            let tables: Vec<DataId> = (0..3).map(|_| random_table(&mut r, &mut decls)).collect();
+            let ptr_32 = round % 3 == 0;
+            let data = DataReader::new(&decls);
+            for _ in 0..6000 {
+                let d = r.pick(&tables);
+                let DataDecl { bytes, relocs, .. } = decls.data(d);
+                let mut ty = r.pick(&[I8, I16, I32, I64, I128, F16, F32, F64, V128, V256, V512]);
+                let off = match r.below(50) {
+                    0 => r.pick(&[i64::MIN, -1, i64::MAX, i64::MAX - 8, u32::MAX.into()]),
+                    1..20 if !relocs.is_empty() => {
+                        ty = if ptr_32 { I32 } else { I64 };
+                        relocs[r.below(relocs.len())].offset.into()
+                    }
+                    _ => r.below(bytes.len() + 20) as i64 - 10,
+                };
+                let slot = data.read_slot(ptr_32, d, off, ty);
+                assert_eq!(slot, scan_slot(&decls, ptr_32, d, off, ty), "{off} {ty:?} ptr_32 {ptr_32} {:?}", decls.data(d));
+                match slot {
+                    Some(Slot::Addr(..)) => addrs += 1,
+                    Some(Slot::Bits(_)) => plain += 1,
+                    None => refused += 1,
+                }
+                let n = r.pick(&[0, 1, 2, 3, 7, 8, 9, 32, 64]);
+                let bytes = data.read_plain_bytes(ptr_32, d, off, n);
+                assert_eq!(bytes, scan_plain_bytes(&decls, ptr_32, d, off, n), "{off} {n} ptr_32 {ptr_32} {:?}", decls.data(d));
+            }
+            for order in data.orders.borrow().values() {
+                match order {
+                    Order::Sorted => sorted += 1,
+                    Order::Indices(_) => indices += 1,
+                    Order::Unsorted(_) => panic!("still not sorted"),
+                }
+            }
+        }
+        assert!(addrs > 5_000 && plain > 50_000 && refused > 50_000, "{addrs} {plain} {refused}");
+        assert!(sorted > 40 && indices > 40, "{sorted} {indices}");
+    }
+
+    /// With a look at every relocation, these are 20,000 million looks.
+    #[test]
+    fn every_slot_of_a_large_table() {
+        const N: usize = 100_000;
+        let reloc =
+            |i: usize| DataReloc { offset: (9 * i + 1) as u32, target: Symbol::Data(DataId::new(0)), addend: i as i64, rel32: false };
+        let mut decls = ModuleDecls::default();
+        let up = table(&mut decls, (0..N).map(reloc).collect(), vec![7; 9 * N]);
+        let down = table(&mut decls, (0..N).rev().map(reloc).collect(), vec![7; 9 * N]);
+        let data = DataReader::new(&decls);
+        for d in [up, down] {
+            for i in 0..N {
+                let at = 9 * i as i64;
+                assert_eq!(data.read_slot(false, d, at, Type::I8), Some(Slot::Bits(7)));
+                assert_eq!(data.read_slot(false, d, at + 1, Type::I64), Some(Slot::Addr(Symbol::Data(DataId::new(0)), i as i32)));
+            }
+        }
+        let orders = data.orders.borrow();
+        assert!(matches!(orders[&up], Order::Sorted) && matches!(orders[&down], Order::Indices(_)));
+    }
 }

@@ -363,7 +363,9 @@ fn opt_size_of(policy: crate::backend::InlinePolicy) -> crate::backend::ir::OptS
         crate::backend::InlinePolicy::MinSize => crate::backend::ir::OptSize::MinSize,
         crate::backend::InlinePolicy::Default
         | crate::backend::InlinePolicy::ShareCallees
-        | crate::backend::InlinePolicy::SmallCallees => crate::backend::ir::OptSize::None,
+        | crate::backend::InlinePolicy::WholeProgramSpeed
+        | crate::backend::InlinePolicy::SmallCallees
+        | crate::backend::InlinePolicy::FewCopies => crate::backend::ir::OptSize::None,
     }
 }
 
@@ -438,7 +440,7 @@ fn apply_mixed_lto_profiles(
                     b.opt_cap = if b.opt_cap == 0 { crate_level } else { b.opt_cap.min(crate_level) };
                 }
                 if set_size {
-                    b.opt_size = b.opt_size.max(crate_size);
+                    b.inherit_opt_size(crate_size);
                 }
             }
         }
@@ -516,16 +518,20 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         // `1 + insts / 2000` threshold.
         threads: 0,
         function_sections: tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections),
+        section_groups: false,
         import_redirects: allocator_redirects(tcx),
         private_statics: Vec::new(),
         inline_policy: size_policy(tcx),
         system_alloc: system_alloc(tcx),
+        forge_alloc: forge_alloc(tcx),
         tls: tls_options(tcx),
+        eager_binding: false,
         frame_pointers: frame_pointers(tcx),
         disable_redzone: tcx.sess.opts.cg.no_redzone.unwrap_or(tcx.sess.target.disable_redzone),
         static_reloc: tcx.sess.relocation_model() == rustc_target::spec::RelocModel::Static,
         no_unique_section_names: tcx.sess.opts.unstable_opts.no_unique_section_names,
         fold_identical: merge_functions_enabled(tcx),
+        share_bodies: false,
         pgo: pgo_mode(tcx),
         fast_o0: fast_o0_for(opt, is_proc_macro_crate(tcx)),
         // Post-link optimizers need relocations for both the dispatch and
@@ -534,6 +540,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
             arg.strip_prefix("-Wl,").unwrap_or(arg).split(',').any(|s| matches!(s, "--emit-relocs" | "-q"))
         }),
         unwind_info: tcx.sess.must_emit_unwind_tables(),
+        ir_payload: None,
     }
 }
 
@@ -566,11 +573,227 @@ fn tls_options(tcx: TyCtxt<'_>) -> crate::backend::TlsOptions {
     crate::backend::TlsOptions { shared: reloc == RelocModel::Pic && !all_exe, local_definitions: all_exe || reloc == RelocModel::Pie, model }
 }
 
+/// Requested allocator policy from `__FORGE_ALLOC_MODE` (set by `forge-tool`)
+/// or `FORGE_ALLOCATOR` (for standalone `rustc -Zcodegen-backend=...` runs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AllocatorRequest {
+    System,
+    Forge,
+    ForgeHardened,
+    Auto,
+}
+
+/// Session-wide allocator decision shared across every CGU, the allocator shim,
+/// and whole-program LTO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedAllocator {
+    Existing,
+    Forge {
+        layout_id: u64,
+        allow_redirect: bool,
+        allow_fast_path: bool,
+    },
+}
+
+static SESSION_ALLOCATOR: std::sync::Mutex<Option<ResolvedAllocator>> = std::sync::Mutex::new(None);
+
+fn parse_allocator_request(raw: Option<&str>) -> Result<AllocatorRequest, String> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(AllocatorRequest::System);
+    };
+    match val {
+        "system" => Ok(AllocatorRequest::System),
+        "forge" => Ok(AllocatorRequest::Forge),
+        "forge-hardened" => Ok(AllocatorRequest::ForgeHardened),
+        "auto" => Ok(AllocatorRequest::Auto),
+        other => Err(format!(
+            "invalid allocator mode `{other}` (expected system, forge, forge-hardened, or auto)"
+        )),
+    }
+}
+
+fn is_eligible_allocator_target(sess: &Session) -> bool {
+    use rustc_target::spec::{Arch, Env, Os};
+    let t = &sess.target;
+    if t.pointer_width != 64 {
+        return false;
+    }
+    matches!(
+        (&t.arch, &t.os, &t.env),
+        (Arch::X86_64 | Arch::AArch64, Os::Linux, Env::Musl | Env::Gnu)
+            | (Arch::X86_64 | Arch::AArch64, Os::MacOs, _)
+            | (Arch::X86_64, Os::Windows, Env::Gnu | Env::Msvc)
+    )
+}
+
+fn resolve_allocator_for_session(tcx: TyCtxt<'_>) -> ResolvedAllocator {
+    use rustc_ast::expand::allocator::{ALLOCATOR_METHODS, AllocatorKind, SpecialAllocatorMethod};
+    use rustc_middle::middle::dependency_format::Linkage as DepLinkage;
+    use rustc_span::sym;
+
+    let from_wrapper = std::env::var("__FORGE_ALLOC_MODE")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let has_alloc_lint_guard = tcx
+        .sess
+        .opts
+        .lint_opts
+        .iter()
+        .any(|(name, _)| name.starts_with("clippy::forge_alloc_"));
+    let is_standalone = from_wrapper.is_none() || !has_alloc_lint_guard;
+    let raw = from_wrapper.or_else(|| std::env::var("FORGE_ALLOCATOR").ok());
+    let req = match parse_allocator_request(raw.as_deref()) {
+        Ok(req) => req,
+        Err(msg) => tcx.dcx().fatal(format!("forge allocator: {msg}")),
+    };
+    if matches!(req, AllocatorRequest::System | AllocatorRequest::Auto) {
+        return ResolvedAllocator::Existing;
+    }
+    let is_hardened = req == AllocatorRequest::ForgeHardened;
+    let mode_label = if is_hardened { "forge-hardened" } else { "forge" };
+    let expected_layout_id = if is_hardened {
+        forge_allocator_core::LAYOUT_ID_HARDENED
+    } else {
+        forge_allocator_core::LAYOUT_ID_FAST
+    };
+    let fail_or_keep = |reason: &str| -> ResolvedAllocator {
+        if matches!(req, AllocatorRequest::Forge | AllocatorRequest::ForgeHardened) {
+            tcx.dcx().fatal(format!("forge allocator: {reason}"));
+        }
+        ResolvedAllocator::Existing
+    };
+
+    if is_standalone && tcx.sess.opts.incremental.is_some() {
+        return fail_or_keep(&format!(
+            "standalone FORGE_ALLOCATOR={mode_label} cannot be used with -C incremental (use `forge build --allocator={mode_label}` or disable incremental compilation)"
+        ));
+    }
+
+    let crate_types = tcx.crate_types();
+    if !crate_types.contains(&crate::CrateType::Executable) {
+        return ResolvedAllocator::Existing;
+    }
+    if crate_types != [crate::CrateType::Executable] {
+        return fail_or_keep(&format!(
+            "mixed crate types are not supported with --allocator={mode_label}"
+        ));
+    }
+
+    // `tcx.allocator_kind(())` inspects the full crate graph after macro expansion
+    // and `cfg_attr` evaluation, including transitive dependencies.
+    if tcx.allocator_kind(()) == Some(AllocatorKind::Global) {
+        return fail_or_keep(&format!(
+            "cannot use --allocator={mode_label} because this crate graph defines a custom #[global_allocator]"
+        ));
+    }
+
+    if rustc_codegen_ssa::base::allocator_kind_for_codegen(tcx) != Some(AllocatorKind::Default) {
+        return fail_or_keep(
+            "executable does not generate the default Rust allocator shim (dynamic std or no_std)",
+        );
+    }
+
+    if tcx.sess.opts.cg.prefer_dynamic {
+        return fail_or_keep(&format!(
+            "dynamic Rust std (-C prefer-dynamic) is not supported with --allocator={mode_label}"
+        ));
+    }
+    if !tcx.crates(()).iter().any(|&c| tcx.crate_name(c) == sym::std) {
+        return fail_or_keep(&format!(
+            "executable does not link std; --allocator={mode_label} requires static std"
+        ));
+    }
+    let formats = tcx.dependency_formats(());
+    if let Some(list) = formats.get(&crate::CrateType::Executable)
+        && tcx.crates(()).iter().any(|&cnum| {
+            matches!(list.get(cnum), Some(DepLinkage::Dynamic | DepLinkage::IncludedFromDylib))
+        })
+    {
+        return fail_or_keep(&format!(
+            "executable links a dynamic Rust dependency (dynamic std is not supported with --allocator={mode_label})"
+        ));
+    }
+
+    if !is_eligible_allocator_target(tcx.sess) {
+        let triple = tcx.sess.opts.target_triple.tuple();
+        return fail_or_keep(&format!(
+            "target `{triple}` is not supported by --allocator={mode_label}"
+        ));
+    }
+
+    if let Ok(expected_hex) = std::env::var("__FORGE_ALLOC_LAYOUT_ID")
+        && !expected_hex.is_empty()
+    {
+        let parsed = u64::from_str_radix(expected_hex.trim_start_matches("0x"), 16).ok();
+        if parsed != Some(expected_layout_id) {
+            return fail_or_keep(&format!(
+                "allocator archive layout_id mismatch (expected {expected_layout_id:016x}, got `{expected_hex}`)"
+            ));
+        }
+    }
+
+    let mut mask = 0u8;
+    for m in ALLOCATOR_METHODS {
+        match m.special {
+            Some(SpecialAllocatorMethod::Alloc) => mask |= 1,
+            Some(SpecialAllocatorMethod::AllocZeroed) => mask |= 2,
+            Some(SpecialAllocatorMethod::Dealloc) => mask |= 4,
+            Some(SpecialAllocatorMethod::Realloc) => mask |= 8,
+            None => {}
+        }
+    }
+    if mask != 0b1111 {
+        return fail_or_keep("unsupported rustc allocator method schema");
+    }
+
+    let allow_redirect = !crate::env_flag("FORGE_NO_ALLOC_REDIRECT");
+    // Hardened mode disables static class fast-paths and same-class realloc elision so every
+    // allocation, resize, and free goes through full hardened validation.
+    let allow_fast_path =
+        !is_hardened && allow_redirect && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH");
+    ResolvedAllocator::Forge {
+        layout_id: expected_layout_id,
+        allow_redirect,
+        allow_fast_path,
+    }
+}
+
+/// Resolves the allocator domain once for the current `codegen_crate` session.
+pub(crate) fn init_session_allocator(tcx: TyCtxt<'_>) -> ResolvedAllocator {
+    let resolved = resolve_allocator_for_session(tcx);
+    *SESSION_ALLOCATOR.lock().unwrap() = Some(resolved);
+    resolved
+}
+
+/// Returns the session-wide resolved allocator domain.
+pub(crate) fn resolved_allocator(tcx: TyCtxt<'_>) -> ResolvedAllocator {
+    if let Some(resolved) = *SESSION_ALLOCATOR.lock().unwrap() {
+        return resolved;
+    }
+    init_session_allocator(tcx)
+}
+
+fn forge_alloc(tcx: TyCtxt<'_>) -> Option<crate::backend::ForgeAlloc> {
+    use rustc_ast::expand::allocator::global_fn_name;
+    use rustc_span::sym;
+    use rustc_symbol_mangling::mangle_internal_symbol;
+
+    let ResolvedAllocator::Forge { layout_id, allow_redirect, allow_fast_path } = resolved_allocator(tcx) else {
+        return None;
+    };
+    let names = [sym::alloc, sym::alloc_zeroed, sym::dealloc, sym::realloc]
+        .map(|m| mangle_internal_symbol(tcx, &global_fn_name(m)));
+    Some(crate::backend::ForgeAlloc { names, layout_id, allow_redirect, allow_fast_path })
+}
+
 /// Does std's `System` allocator end in `malloc`/`free`/`realloc` for
 /// alignments up to 16 on this target (`library/std/src/sys/alloc/unix.rs`)?
 /// Only enabled where it is tested: 64-bit Apple targets, whose `malloc`
 /// aligns every block to 16 bytes (`malloc(3)`), whatever its size.
 pub(crate) fn system_malloc_fast_path(tcx: TyCtxt<'_>) -> bool {
+    if matches!(resolved_allocator(tcx), ResolvedAllocator::Forge { .. }) {
+        return false;
+    }
     let t = &tcx.sess.target;
     t.is_like_darwin && t.pointer_width == 64 && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
 }
@@ -578,6 +801,9 @@ pub(crate) fn system_malloc_fast_path(tcx: TyCtxt<'_>) -> bool {
 /// Use the process heap only for the ordinary allocator supplied by std
 /// when this crate generates the allocator shim itself.
 pub(crate) fn windows_heap_shim(tcx: TyCtxt<'_>) -> bool {
+    if matches!(resolved_allocator(tcx), ResolvedAllocator::Forge { .. }) {
+        return false;
+    }
     crate::is_win64(&tcx.sess.target)
         && tcx.crate_types() == [crate::CrateType::Executable]
         && rustc_codegen_ssa::base::allocator_kind_for_codegen(tcx)
@@ -594,6 +820,9 @@ fn system_alloc(tcx: TyCtxt<'_>) -> Option<crate::backend::SystemAlloc> {
     use rustc_ast::expand::allocator::global_fn_name;
     use rustc_span::sym;
     use rustc_symbol_mangling::mangle_internal_symbol;
+    if matches!(resolved_allocator(tcx), ResolvedAllocator::Forge { .. }) {
+        return None;
+    }
     // On glibc/musl targets preserve std's size >= alignment test, including
     // when a different malloc is interposed. An alignment of one always
     // passes because the allocation contract requires nonzero size.
@@ -632,7 +861,9 @@ fn system_alloc(tcx: TyCtxt<'_>) -> Option<crate::backend::SystemAlloc> {
 fn allocator_redirects(tcx: TyCtxt<'_>) -> Vec<(String, String)> {
     use rustc_ast::expand::allocator::{ALLOCATOR_METHODS, AllocatorKind, default_fn_name, global_fn_name};
     use rustc_symbol_mangling::mangle_internal_symbol;
-    if crate::env_flag("FORGE_NO_ALLOC_REDIRECT") || windows_heap_shim(tcx)
+    if matches!(resolved_allocator(tcx), ResolvedAllocator::Forge { .. })
+        || crate::env_flag("FORGE_NO_ALLOC_REDIRECT")
+        || windows_heap_shim(tcx)
         || rustc_codegen_ssa::base::allocator_kind_for_codegen(tcx) != Some(AllocatorKind::Default)
         || tcx.crate_types().iter().any(|t| *t != crate::CrateType::Executable)
     {
@@ -672,7 +903,9 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     let mut lto_private: Vec<String> = Vec::new();
     let lto = lto_role(tcx);
     let mut has_global_asm = false;
-    let mut is_naked: Vec<bool> = vec![false; mono_items.len()];
+    // Keep the optimization attribute from the declaration query until
+    // lowering. Naked functions have assembly instead of a Forge body.
+    let mut body_attrs = vec![None; mono_items.len()];
     let mut fn_aliases: Vec<(forge_ir::FuncId, forge_ir::FuncId)> = Vec::new();
     let aarch64 = tcx.sess.target.arch == rustc_target::spec::Arch::AArch64;
     let opts = compile_options(tcx);
@@ -704,9 +937,9 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
             }
             // A naked function is defined by the module's assembly.
             let id = if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
-                is_naked[idx] = true;
                 mcx.declare_instance_with_attrs(instance, crate::backend::ir::Linkage::Import, &attrs)
             } else {
+                body_attrs[idx] = Some(attrs.optimize);
                 let linkage = linkage_for(data.linkage, data.visibility, is_compiler_builtins);
                 let id = mcx.declare_instance_with_attrs(instance, linkage, &attrs);
                 if links_units && data.linkage == RLinkage::External && !is_compiler_builtins
@@ -747,10 +980,10 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
 
     for (idx, (item, data)) in mono_items.into_iter().enumerate() {
         match item {
-            MonoItem::Fn(instance) if is_naked[idx] => {
-                crate::asm::codegen_naked_fn(&mut mcx, instance, data.linkage, data.visibility)
-            }
-            MonoItem::Fn(instance) => crate::base::codegen_fn(&mut mcx, instance),
+            MonoItem::Fn(instance) => match body_attrs[idx] {
+                Some(optimize) => crate::base::codegen_fn(&mut mcx, instance, optimize),
+                None => crate::asm::codegen_naked_fn(&mut mcx, instance, data.linkage, data.visibility),
+            },
             MonoItem::Static(def_id) => {
                 crate::constant::codegen_static(&mut mcx, def_id);
                 // Statics only this crate names: the whole-program step
@@ -866,6 +1099,7 @@ fn debuginfo_tag(level: rustc_session::config::DebugInfo) -> u8 {
 }
 
 /// Opt-in per-CGU O1+ function opt/codegen cache mode (`FORGE_CGU_CACHE`).
+/// `verify` also checks the whole-program step's function cache.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum CguCacheMode {
     Off,
@@ -931,6 +1165,8 @@ fn cgu_body_cache_key(cache_id: &[u8], module: &ForgeModule, name: &str) -> Stri
         InlinePolicy::Size => 2,
         InlinePolicy::MinSize => 3,
         InlinePolicy::SmallCallees => 4,
+        InlinePolicy::FewCopies => 5,
+        InlinePolicy::WholeProgramSpeed => 6,
     };
     let fp_tag: u8 = match o.frame_pointers {
         FramePointers::Always => 0,
@@ -957,9 +1193,11 @@ fn cgu_body_cache_key(cache_id: &[u8], module: &ForgeModule, name: &str) -> Stri
             u8::from(d.no_trap_after_noreturn),
             u8::from(d.commute_float_nans),
             u8::from(d.unordered_float_zeros),
+            u8::from(d.join_loads),
             u8::from(d.ptr_32),
             u8::from(d.msvc_eh),
             d.wasm_features.bits(),
+            u8::from(o.eager_binding),
             u8::from(o.tls.shared),
             u8::from(o.tls.local_definitions),
             tls_model_tag,
@@ -968,8 +1206,10 @@ fn cgu_body_cache_key(cache_id: &[u8], module: &ForgeModule, name: &str) -> Stri
             u8::from(o.static_reloc),
             u8::from(o.relocatable_jump_tables),
             u8::from(o.function_sections),
+            u8::from(o.section_groups),
             u8::from(o.no_unique_section_names),
             u8::from(o.fold_identical),
+            u8::from(o.share_bodies),
             u8::from(o.verify),
             u8::from(o.unwind_info),
         ],
@@ -982,6 +1222,14 @@ fn cgu_body_cache_key(cache_id: &[u8], module: &ForgeModule, name: &str) -> Stri
             for n in &sa.names {
                 hash_cgu_field(&mut h, n.as_bytes());
             }
+        }
+    }
+    if let Some(fa) = &o.forge_alloc {
+        hash_cgu_field(&mut h, b"forge-alloc-v1");
+        hash_cgu_field(&mut h, &fa.layout_id.to_le_bytes());
+        hash_cgu_field(&mut h, &[u8::from(fa.allow_redirect), u8::from(fa.allow_fast_path)]);
+        for n in &fa.names {
+            hash_cgu_field(&mut h, n.as_bytes());
         }
     }
     hash_cgu_field(&mut h, &(o.import_redirects.len() as u64).to_le_bytes());
@@ -1220,7 +1468,19 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
     }
     let o = &module.opts;
     k.field(&[o.relocatable_jump_tables as u8, o.unwind_info as u8]);
-    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names, o.fold_identical, o.fast_o0)).as_bytes());
+    if let Some(payload) = &o.ir_payload {
+        k.field(payload);
+    }
+    k.field(&[u8::from(o.eager_binding)]);
+    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, (o.function_sections, o.section_groups), &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names, (o.fold_identical, o.share_bodies), o.fast_o0)).as_bytes());
+    if let Some(fa) = &o.forge_alloc {
+        k.field(b"forge-alloc-v1");
+        k.field(&fa.layout_id.to_le_bytes());
+        k.field(&[u8::from(fa.allow_redirect), u8::from(fa.allow_fast_path)]);
+        for n in &fa.names {
+            k.field(n.as_bytes());
+        }
+    }
     crate::lto::key_pgo_into(&o.pgo, &mut k);
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
         k.field(&(list.len() as u64).to_le_bytes());
@@ -1416,7 +1676,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             // Debugging aid (with FORGE_LTO_NO_INTERNALIZE=1): link only the
             // dependencies whose path contains one of these words.
             let only: Option<Vec<String>> = std::env::var("FORGE_LTO_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect());
-            let paths: Vec<_> = paths.iter().filter(|p| only.as_ref().is_none_or(|o| o.iter().any(|w| p.to_string_lossy().contains(w.as_str())))).cloned().collect();
+            let mut paths: Vec<_> = paths.iter().filter(|p| only.as_ref().is_none_or(|o| o.iter().any(|w| p.to_string_lossy().contains(w.as_str())))).cloned().collect();
             // A module this plugin cannot read (written by another version,
             // into a target directory cargo considers up to date): when the
             // mode was not asked for by name, the executable is linked the
@@ -1426,12 +1686,21 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             // images can (the walk's roots, and so in the key of the
             // pruned selection, see `lto::pruned::root_key`).
             let decls = &module.module.decls;
-            let mut own = decls.funcs.iter().map(|d| d.name.as_str())
+            let own: Vec<&str> = decls.funcs.iter().map(|d| d.name.as_str())
                 .chain(decls.datas.iter().map(|d| d.name.as_str()))
                 .chain(decls.data_aliases.iter().map(|a| a.name.as_str()))
+                .chain(decls.func_aliases.iter().map(|a| a.name.as_str()))
                 .chain(module.asm_syms.iter().map(String::as_str))
-                .chain(exports.iter().flat_map(|e| e.names()).map(String::as_str));
-            let (loaded, actual_key) = match crate::lto::take_or_read(&paths, &mut own) {
+                .chain(exports.iter().flat_map(|e| e.names()).map(String::as_str))
+                .collect();
+            let mut read = crate::lto::take_or_read(&paths, &mut own.iter().copied());
+            if read.is_err() && paths.iter().any(|p| crate::lto::c_ir::is_c(p)) {
+                // A library's C is also in its rlib: a module of it that
+                // cannot be read stops nothing.
+                paths.retain(|p| !crate::lto::c_ir::is_c(p) || crate::lto::c_ir::readable(p));
+                read = crate::lto::take_or_read(&paths, &mut own.iter().copied());
+            }
+            let (loaded, actual_key) = match read {
                 Ok(loaded) => loaded,
                 Err(e) if crate::lto::lenient() => {
                     if forge_ir::time::enabled() {
@@ -1465,14 +1734,23 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 asm_syms.extend(l.asm_syms);
                 parts.push(l.module);
             }
-            let n = parts.len();
+            let c: Vec<bool> = std::iter::once(false).chain(paths.iter().map(|p| crate::lto::c_ir::is_c(p))).collect();
+            let has_c = c.contains(&true);
+            let n = c.iter().filter(|c| !**c).count();
+            let settled = if has_c { crate::lto::c_ir::settle_definitions(&mut parts, &c) } else { Default::default() };
             let mut m = crate::backend::ir::try_merge_modules(parts)?;
-            if !crate::env_flag("FORGE_NO_CONST_MERGE") {
-                if module.opts.opt_level != crate::backend::OptLevel::O0 {
-                    crate::backend::ir::merge_identical_consts_with_statics(&mut m);
-                } else {
-                    crate::backend::ir::merge_identical_consts(&mut m);
+            let optimized = module.opts.opt_level != crate::backend::OptLevel::O0;
+            let merge_consts = |m: &mut crate::backend::ir::Module| {
+                if !crate::env_flag("FORGE_NO_CONST_MERGE") {
+                    if optimized {
+                        crate::backend::ir::merge_identical_consts_with_statics(m);
+                    } else {
+                        crate::backend::ir::merge_identical_consts(m);
+                    }
                 }
+            };
+            if !has_c {
+                merge_consts(&mut m);
             }
             let mut internalized = 0;
             let mut dropped_linked = Vec::new();
@@ -1515,6 +1793,13 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 dropped_linked.dedup();
                 module.dropped_linked_symbols = dropped_linked;
             }
+            let c_stats = has_c.then(|| {
+                let stats = crate::lto::c_ir::link(&mut m, &c, settled, |name| asm_syms.contains(name) || exports.is_some_and(|e| e.contains(name)));
+                // (Not before: a constant of Rust's that is merged into a
+                // static of C's would make the program reach that C.)
+                merge_consts(&mut m);
+                stats
+            });
             // (Not with `FORGE_LTO_ONLY`: the dependencies left out may
             // write them.)
             let frozen = if internalize && only.is_none() {
@@ -1536,6 +1821,9 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                     let pins = exports.map_or(0, |e| e.opaque_pin_count());
                     let noun = if *opaque_crates == 1 { "crate" } else { "crates" };
                     let _ = write!(kind, ", {opaque_crates} opaque {noun} pinning {pins} boundary symbols");
+                }
+                if let Some(c) = c_stats {
+                    let _ = write!(kind, ", C: {} fns from {} crates, {} Rust->C calls kept indirect", c.funcs, c.crates, c.indirect);
                 }
                 forge_ir::time::print(format_args!(
                     "{name}: whole program of {n} crates ({} fns, {internalized} made local, {frozen} statics read-only{kind}): read {t1:?}, linked {:?}",
@@ -2132,20 +2420,25 @@ fn cgu_body_cache_key_distinguishes_every_option() {
             verify: false,
             threads: 0,
             function_sections: true,
+            section_groups: false,
             import_redirects: Vec::new(),
             private_statics: Vec::new(),
             inline_policy: InlinePolicy::Default,
             system_alloc: None,
+            forge_alloc: None,
             tls: Default::default(),
+            eager_binding: false,
             frame_pointers: FramePointers::NonLeaf,
             disable_redzone: false,
             static_reloc: false,
             no_unique_section_names: false,
             fold_identical: true,
+            share_bodies: false,
             pgo: Default::default(),
             fast_o0: false,
             relocatable_jump_tables: false,
             unwind_info: true,
+            ir_payload: None,
         };
         opts.tls.model = TlsModel::GeneralDynamic;
         let mut fm = ForgeModule::new(crate::backend::ir::Module::new(), opts);
@@ -2166,6 +2459,7 @@ fn cgu_body_cache_key_distinguishes_every_option() {
         ("stable_crate_id", |m| m.stable_crate_id ^= 1),
         ("opt_level", |m| m.opts.opt_level = OptLevel::O2),
         ("inline_policy", |m| m.opts.inline_policy = InlinePolicy::Size),
+        ("whole_program_speed", |m| m.opts.inline_policy = InlinePolicy::WholeProgramSpeed),
         ("whole_crate", |m| m.whole_crate = true),
         ("debuginfo", |m| m.debuginfo = 4),
         ("target_cpu", |m| m.target_cpu = "native".into()),
@@ -2173,6 +2467,7 @@ fn cgu_body_cache_key_distinguishes_every_option() {
         ("decls.debug", |m| m.module.decls.debug = Some(Default::default())),
         ("decls.unwind", |m| m.module.decls.unwind = true),
         ("decls.no_builtins", |m| m.module.decls.no_builtins = true),
+        ("eager_binding", |m| m.opts.eager_binding = !m.opts.eager_binding),
         ("tls.shared", |m| m.opts.tls.shared = !m.opts.tls.shared),
         ("tls.local_definitions", |m| m.opts.tls.local_definitions = !m.opts.tls.local_definitions),
         ("tls.model", |m| m.opts.tls.model = TlsModel::InitialExec),
@@ -2181,10 +2476,20 @@ fn cgu_body_cache_key_distinguishes_every_option() {
         ("static_reloc", |m| m.opts.static_reloc = true),
         ("relocatable_jump_tables", |m| m.opts.relocatable_jump_tables = true),
         ("function_sections", |m| m.opts.function_sections = false),
+        ("section_groups", |m| m.opts.section_groups = true),
         ("no_unique_section_names", |m| m.opts.no_unique_section_names = true),
         ("fold_identical", |m| m.opts.fold_identical = false),
+        ("share_bodies", |m| m.opts.share_bodies = true),
         ("verify", |m| m.opts.verify = true),
         ("unwind_info", |m| m.opts.unwind_info = false),
+        ("forge_alloc", |m| {
+            m.opts.forge_alloc = Some(crate::backend::ForgeAlloc {
+                names: ["a", "z", "d", "r"].map(str::to_owned),
+                layout_id: forge_allocator_core::LAYOUT_ID,
+                allow_redirect: true,
+                allow_fast_path: true,
+            });
+        }),
     ];
     for (label, mutate) in mutations {
         let mut fm = make_base();
@@ -2192,6 +2497,37 @@ fn cgu_body_cache_key_distinguishes_every_option() {
         let key = cgu_body_cache_key(b"cache-id-1", &fm, "cgu.0");
         assert_ne!(base, key, "mutating {label} must change per-CGU cache scope key");
     }
+    let mut fm_full = make_base();
+    fm_full.opts.forge_alloc = Some(crate::backend::ForgeAlloc {
+        names: ["a", "z", "d", "r"].map(str::to_owned),
+        layout_id: forge_allocator_core::LAYOUT_ID,
+        allow_redirect: true,
+        allow_fast_path: true,
+    });
+    let mut fm_no_fast = make_base();
+    fm_no_fast.opts.forge_alloc = Some(crate::backend::ForgeAlloc {
+        names: ["a", "z", "d", "r"].map(str::to_owned),
+        layout_id: forge_allocator_core::LAYOUT_ID,
+        allow_redirect: true,
+        allow_fast_path: false,
+    });
+    let mut fm_hardened = make_base();
+    fm_hardened.opts.forge_alloc = Some(crate::backend::ForgeAlloc {
+        names: ["a", "z", "d", "r"].map(str::to_owned),
+        layout_id: forge_allocator_core::LAYOUT_ID_HARDENED,
+        allow_redirect: true,
+        allow_fast_path: false,
+    });
+    assert_ne!(
+        cgu_body_cache_key(b"cache-id-1", &fm_full, "cgu.0"),
+        cgu_body_cache_key(b"cache-id-1", &fm_no_fast, "cgu.0"),
+        "forge_alloc fast-path switch must change per-CGU cache scope key"
+    );
+    assert_ne!(
+        cgu_body_cache_key(b"cache-id-1", &fm_no_fast, "cgu.0"),
+        cgu_body_cache_key(b"cache-id-1", &fm_hardened, "cgu.0"),
+        "forge-hardened layout_id must change per-CGU cache scope key"
+    );
 }
 
 /// The whole-program snapshots are keyed by compiler, mode, target, crate
@@ -2982,6 +3318,10 @@ fn main() {
             .arg(&rs_path)
             .arg("-o")
             .arg(&exe);
+        if cfg!(all(windows, target_env = "msvc")) {
+            // Keep the linker from folding functions after code generation.
+            cmd.arg("-Clink-arg=/OPT:NOICF");
+        }
         if let Some(flag) = flag {
             cmd.arg(flag);
         }
@@ -3354,6 +3694,25 @@ fn apply_mixed_lto_profiles_preserves_hot_deps_under_size_root() {
     assert_eq!(opts.opt_level, OptLevel::O3);
     assert_eq!(opts.inline_policy, InlinePolicy::Default);
     assert_eq!(body_meta(&own), (1, ir::OptSize::MinSize));
+
+    // Explicit speed wins over size inherited from either crate, including
+    // raw bitcode that gets the root's policy. The level cap still applies.
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![
+        make_dep("dep_os", 2, ir::OptSize::Size),
+        make_dep("raw", 0, ir::OptSize::None),
+        make_dep("hot", 3, ir::OptSize::None),
+    ];
+    own.bodies[0].as_mut().unwrap().opt_speed = true;
+    for dep in &mut deps[..2] {
+        dep.module.bodies[0].as_mut().unwrap().opt_speed = true;
+    }
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::MinSize);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    for m in [&own, &deps[0].module, &deps[1].module] {
+        assert_eq!(body_meta(m), (2, ir::OptSize::None));
+        assert!(m.bodies[0].as_ref().unwrap().opt_speed);
+    }
 }
 
 #[test]
@@ -3548,15 +3907,61 @@ fn finish_assembly(
     Ok(None)
 }
 
+#[test]
+fn whole_program_speed_only_for_optimized_rust_lto() {
+    use crate::backend::{CompileOptions, InlinePolicy, OptLevel, PgoMode};
+    let opts = CompileOptions {
+        triple: "x86_64-unknown-linux-gnu".into(),
+        opt_level: OptLevel::O3,
+        ..CompileOptions::default()
+    };
+    let mut m = ForgeModule::new(crate::backend::ir::Module::new(), opts);
+    assert!(matches!(inline_policy(&m), InlinePolicy::Default));
+    m.whole_crate = true;
+    assert!(matches!(inline_policy(&m), InlinePolicy::Default));
+    m.lto = Box::leak(Box::new(crate::lto::Role::Write("lib.forge-lto".into())));
+    assert!(matches!(inline_policy(&m), InlinePolicy::WholeProgramSpeed));
+    m.module.decls.unwind = true;
+    assert!(matches!(inline_policy(&m), InlinePolicy::WholeProgramSpeed));
+    m.whole_crate = false;
+    assert!(matches!(inline_policy(&m), InlinePolicy::Default));
+    m.module.decls.whole_program = true;
+    assert!(matches!(inline_policy(&m), InlinePolicy::WholeProgramSpeed));
+    m.module.decls.unwind = false;
+    assert!(matches!(inline_policy(&m), InlinePolicy::WholeProgramSpeed));
+    m.opts.inline_policy = InlinePolicy::MinSize;
+    assert!(matches!(inline_policy(&m), InlinePolicy::MinSize));
+    m.opts.inline_policy = InlinePolicy::Default;
+    m.opts.opt_level = OptLevel::O2;
+    assert!(matches!(inline_policy(&m), InlinePolicy::Default));
+    m.opts.opt_level = OptLevel::O3;
+    m.opts.pgo = PgoMode::Gen { output_path: "profile".into(), atomic: false };
+    assert!(matches!(inline_policy(&m), InlinePolicy::Default));
+    m.opts.pgo = PgoMode::Off;
+    m.opts.triple = "aarch64-unknown-linux-gnu".into();
+    assert!(matches!(inline_policy(&m), InlinePolicy::Default));
+}
+
+/// Choose the policy after linking so the final module can see shared callees.
 /// The CGUs of an optimized crate that stay separate (`lto = "off"`) each
 /// copy the bodies they share, which makes a large unwinding program much
-/// larger for hardly any speed. Only where this is measured: AArch64 macOS.
+/// larger for hardly any speed on AArch64 macOS.
 fn inline_policy(module: &ForgeModule) -> crate::backend::InlinePolicy {
     if matches!(module.opts.inline_policy, crate::backend::InlinePolicy::Size | crate::backend::InlinePolicy::MinSize) {
         return module.opts.inline_policy;
     }
     let decls = &module.module.decls;
     let triple = &module.opts.triple;
+    // Specializing shared wrappers can remove their stack slots and
+    // temporary allocations. Apply the policy when writing the sidecar
+    // too: the linker reuses its pre-optimized bodies.
+    if triple == "x86_64-unknown-linux-gnu"
+        && (decls.whole_program || (module.whole_crate && matches!(module.lto, crate::lto::Role::Write(_))))
+        && matches!(module.opts.opt_level, crate::backend::OptLevel::O3)
+        && matches!(module.opts.pgo, crate::backend::PgoMode::Off)
+    {
+        return crate::backend::InlinePolicy::WholeProgramSpeed;
+    }
     let measured = (triple.starts_with("arm64") || triple.starts_with("aarch64")) && triple.contains("-apple-macosx");
     if measured
         && !module.whole_crate
@@ -4046,7 +4451,8 @@ fn emit_module(
                             store_object(bytes);
                         }
                         // Overlap writing the object file to disk with any
-                        // background FunctionCache publish threads.
+                        // background FunctionCache publish threads. `verify`
+                        // writes nothing before the comparison.
                         if overlap_write {
                             match std::fs::write(&tmp_file, bytes) {
                                 Ok(()) => obj_written = true,

@@ -200,7 +200,9 @@ fn rewrite_pre_inst(
         | MInst::Crc32Mem { mem, .. }
         | MInst::ImulMemImm { mem, .. }
         | MInst::CmpMemImm { mem, .. }
-        | MInst::CmpMem { mem, .. } | MInst::CmpMemRev { mem, .. }
+        | MInst::CmpMem { mem, .. }
+        | MInst::CmpMemRev { mem, .. }
+        | MInst::CmpMemReg { mem, .. }
         | MInst::FCmpMem { mem, .. }
         | MInst::TestMem { mem, .. }
         | MInst::TestMemImm { mem, .. }
@@ -686,7 +688,9 @@ fn block_ret_candidate(
             | MInst::Crc32Mem { mem, .. }
             | MInst::ImulMemImm { mem, .. }
             | MInst::CmpMemImm { mem, .. }
-            | MInst::CmpMem { mem, .. } | MInst::CmpMemRev { mem, .. }
+            | MInst::CmpMem { mem, .. }
+            | MInst::CmpMemRev { mem, .. }
+            | MInst::CmpMemReg { mem, .. }
             | MInst::FCmpMem { mem, .. }
             | MInst::TestMem { mem, .. }
             | MInst::TestMemImm { mem, .. }
@@ -904,7 +908,9 @@ fn plan_inner(
                 | MInst::Crc32Mem { mem, .. }
                 | MInst::ImulMemImm { mem, .. }
                 | MInst::CmpMemImm { mem, .. }
-                | MInst::CmpMem { mem, .. } | MInst::CmpMemRev { mem, .. }
+                | MInst::CmpMem { mem, .. }
+                | MInst::CmpMemRev { mem, .. }
+                | MInst::CmpMemReg { mem, .. }
                 | MInst::FCmpMem { mem, .. }
                 | MInst::TestMem { mem, .. }
                 | MInst::TestMemImm { mem, .. }
@@ -1562,6 +1568,7 @@ mod tests {
         Frame {
             win64: false,
             win64_abi: false,
+            go: false,
             msvc: false,
             avx: false,
             avx2: false,
@@ -1967,7 +1974,7 @@ mod tests {
         //     must keep `Invoke` and landing pad strictly in `post_blocks`.
         let slow_invoke = [
             MInst::Call { target: RelocTarget::Func(FuncId::new(0)), info: 1 },
-            MInst::Invoke { normal: 1, pad: 3, catch: true, noreturn: false },
+            MInst::Invoke { normal: 1, pad: 3, action: 1, noreturn: false },
         ];
         let lpad = [MInst::Ret { info: 0 }];
         let (lc_lsda, fwd_l, live_l) = build_lc(&[(0, &guard), (1, &fast_ret), (2, &slow_invoke), (3, &lpad)]);

@@ -56,6 +56,23 @@ impl<'a> Symbols<'a> {
         s
     }
 
+    /// The undefined symbols the module asks for although nothing in the
+    /// object uses them ([`ModuleDecls::undefined`]).
+    pub(crate) fn asked(&mut self, obj: &mut Object<'_>) -> Vec<SymbolId> {
+        let decls = self.decls;
+        let mut symbols = Vec::with_capacity(decls.undefined.len());
+        for name in &decls.undefined {
+            symbols.push(if let Some(f) = decls.func_by_name(name) {
+                self.func(obj, f)
+            } else if let Some(d) = decls.data_by_name(name) {
+                self.data(obj, d)
+            } else {
+                obj.add_symbol(self.undefined(name, SymbolKind::Text, false))
+            });
+        }
+        symbols
+    }
+
     pub(crate) fn data(&mut self, obj: &mut Object<'_>, d: DataId) -> SymbolId {
         if let Some(s) = self.datas[d.index()] {
             return s;

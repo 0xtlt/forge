@@ -1,5 +1,5 @@
 //! Encoding, disassembly, and native execution tests for x86-64 SIMD shifts,
-//! rotates, and baseline 128-bit `i64x2` multiply — verifying zero `lanewise`
+//! rotates, and baseline 128-bit `i64x2` multiply, verifying zero `lanewise`
 //! scratch stack spills and bit-exact results across SSE2, AVX, AVX2, and
 //! AVX-512F/VL/BW.
 

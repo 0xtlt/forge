@@ -8,6 +8,7 @@
 #   OPTS="3" tests/run_torture.sh int switch
 #   TARGET=x86_64-apple-darwin tests/run_torture.sh   # x86-64 backend under Rosetta 2
 #   FORGE_VERIFY_EACH_PASS=1 tests/run_torture.sh
+#   EXTRA="--cfg own_allocator" tests/run_torture.sh dead_buffers bounded_slots
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
@@ -15,7 +16,7 @@ TARGET=${TARGET:-}
 OUT=${OUT:-$ROOT/target-tests/torture${TARGET:+-$TARGET}}
 OPTS=${OPTS:-0 1 2 3}
 # The plugin links against the pinned nightly's rustc (rust-toolchain.toml).
-RUSTC="$HOME/.cargo/bin/rustc --edition=2021 -Cdebuginfo=0 -Coverflow-checks=on"
+RUSTC="$HOME/.cargo/bin/rustc --edition=2021 -Cdebuginfo=0 -Coverflow-checks=on ${EXTRA:-}"
 [ -n "$TARGET" ] && RUSTC="$RUSTC --target $TARGET"
 export RUSTC_ICE=0
 [ -f "$PLUGIN" ] || { echo "no plugin at $PLUGIN (cargo build --release -p rustc_codegen_forge --target-dir target-plugin)"; exit 2; }

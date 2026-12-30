@@ -585,14 +585,15 @@ fn publish(
             })?;
             inputs.push(Input { path: rel.to_owned(), hash, dir: inv.cwd.join(rel).is_dir() });
         } else {
-            // Only the identity of what is outside the checkout is kept. A
-            // change since the start may have come after the compiler read
-            // the file, and would pass for what the executable contains.
+            // Keep the entire external entry, including any digest. A change
+            // since the start may have come after the compiler read the file
+            // and would pass for what the executable contains.
             let settled = match entry.expect {
                 EntryExpect::Absent => true,
-                EntryExpect::Present(id) | EntryExpect::PresentUplift(id) | EntryExpect::PresentDir(id) => {
-                    id.settled(ctx.run_started)
-                }
+                EntryExpect::Present(id)
+                | EntryExpect::PresentUplift(id)
+                | EntryExpect::PresentDir(id)
+                | EntryExpect::PresentHashed(id, _) => id.settled(ctx.run_started),
             };
             if !settled && !written(&entry.path) {
                 noop_trace(format!("test dependency changed during the build: {}", entry.path.display()));

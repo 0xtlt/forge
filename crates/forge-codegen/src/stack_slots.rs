@@ -138,7 +138,8 @@ pub fn color_stack_slots(
     let nb = f.blocks.len();
     let max_words = MAX_BLOCK_WORDS / nb.max(1);
     let slot_cap = MAX_SLOTS.min(max_words.saturating_mul(64));
-    if !slot_color_enabled()
+    if f.has_returns_twice
+        || !slot_color_enabled()
         || nslots < 2
         || nslots >= ORIG_MULTI as usize
         || f.layout.is_empty()
@@ -1083,6 +1084,10 @@ mod tests {
         let c = color_stack_slots(&f, &make_decls(), None, &[16, 16], &[8, 8]);
         assert_eq!(c.groups.len(), 1);
         assert_eq!(c.group_of[0], c.group_of[1]);
+
+        f.has_returns_twice = true;
+        let c = color_stack_slots(&f, &make_decls(), None, &[16, 16], &[8, 8]);
+        assert_ne!(c.group_of[0], c.group_of[1]);
     }
 
     #[test]

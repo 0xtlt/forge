@@ -3799,6 +3799,258 @@ fn large_function_2000_blocks_4000_vregs_completes_fast() {
     );
 }
 
+/// A random interpreter: a loop whose header takes `fuel`, a `pc` and `k`
+/// state values, a chain of tests that picks one of the arms by `pc`, arms
+/// that change a few of the state values and leave the others alone, and a
+/// latch most arms go through on their way back to the header.
+fn gen_interpreter(seed: u64, nregs: usize) -> Prog {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let k = 2 + rng.below(7) as usize;
+    let arms = 2 + rng.below(6) as usize;
+    let nconst = rng.below(5) as usize;
+    // B0 entry, B1 header, then the tests B2.., the arms, the latch, the exit.
+    let (tests, first_arm) = (2, 2 + arms - 1);
+    let (latch, exit) = (first_arm + arms, first_arm + arms + 1);
+    let mut nv = 0;
+    let mut new = || {
+        nv += 1;
+        VReg(nv - 1)
+    };
+    let mut blocks = Vec::new();
+    let list = |new: &mut dyn FnMut() -> VReg, n: usize| -> Vec<VReg> { (0..n).map(|_| new()).collect() };
+    let consts = list(&mut new, nconst);
+    let (one, init, head, at_latch, out) = (new(), list(&mut new, k + 2), list(&mut new, k + 2), list(&mut new, k + 2), list(&mut new, k));
+
+    let mut insts: Vec<(TI, u8)> = consts.iter().map(|&c| (TI::Const(c, rng.next()), 0)).collect();
+    insts.push((TI::Const(one, u64::MAX), 0));
+    insts.push((TI::Const(init[0], 3 + rng.below(40)), 0));
+    insts.push((TI::Const(init[1], rng.below(arms as u64)), 0));
+    insts.extend(init[2..].iter().map(|&v| (TI::Const(v, rng.next()), 0)));
+    insts.push((TI::Jump, 0));
+    blocks.push(blk(&[], insts, &[1], &init));
+
+    let left = new();
+    let mut insts = vec![(TI::Op(left, head[0], one, 0), 0)];
+    if rng.below(3) == 0 {
+        insts.push((TI::Out(head[2]), 0));
+    }
+    insts.push((TI::CondBr(left), 0));
+    // (A block of its own on the way to the exit, which takes arguments.)
+    blocks.push(blk(&head, insts, &[tests as u32, exit as u32], &[]));
+    for a in 0..arms - 1 {
+        let (n, t) = (new(), new());
+        let next = if a + 2 == arms { first_arm + a + 1 } else { tests + a + 1 };
+        let insts = vec![(TI::Const(n, (a as u64).wrapping_neg()), 0), (TI::Op(t, head[1], n, 0), 0), (TI::CondBr(t), 0)];
+        blocks.push(blk(&[], insts, &[next as u32, (first_arm + a) as u32], &[]));
+    }
+    for _ in 0..arms {
+        let mut avail: Vec<VReg> = head[2..].iter().chain(&consts).copied().collect();
+        let mut insts = Vec::new();
+        for _ in 0..rng.below(9) {
+            let a = avail[rng.below(avail.len() as u64) as usize];
+            let b = avail[rng.below(avail.len() as u64) as usize];
+            match rng.below(6) {
+                0 => insts.push((TI::Call, 0)),
+                1 => insts.push((TI::CallR(a), 0)),
+                2 => insts.push((TI::Out(a), 0)),
+                _ => {
+                    let d = new();
+                    insts.push((TI::Op(d, a, b, rng.next() as u8 % 4), 0));
+                    avail.push(d);
+                }
+            }
+        }
+        let pc = new();
+        insts.push((TI::Const(pc, rng.below(arms as u64)), 0));
+        insts.push((TI::Jump, 0));
+        let mut args = vec![left, pc];
+        args.extend((2..k + 2).map(|i| if rng.below(4) == 0 { avail[rng.below(avail.len() as u64) as usize] } else { head[i] }));
+        blocks.push(blk(&[], insts, &[if rng.below(4) == 0 { 1 } else { latch as u32 }], &args));
+    }
+    let mut args = at_latch.clone();
+    let mut insts = Vec::new();
+    if rng.below(2) == 0 {
+        let (i, d) = (2 + rng.below(k as u64) as usize, new());
+        insts.push((TI::Op(d, at_latch[i], one, 0), 0));
+        args[i] = d;
+    }
+    if rng.below(4) == 0 {
+        // Swapped on the way.
+        args.swap(2, k + 1);
+    }
+    if rng.below(4) == 0 {
+        insts.push((TI::Call, 0));
+    }
+    insts.push((TI::Jump, 0));
+    blocks.push(blk(&at_latch, insts, &[1], &args));
+    blocks.push(blk(&[], vec![(TI::Jump, 0)], &[exit as u32 + 1], &head[2..]));
+    let mut insts: Vec<(TI, u8)> = out.iter().map(|&v| (TI::Out(v), 0)).collect();
+    insts.push((TI::Ret, 0));
+    blocks.push(blk(&out, insts, &[], &[]));
+
+    let mut p = build(nv as usize, nregs, blocks);
+    if seed % 4 != 0 {
+        p.f.cheap_remat = seed % 3 == 1;
+        p.f.remat = vec![false; nv as usize];
+        for t in &p.insts {
+            if let TI::Const(d, _) = t {
+                p.f.remat[d.index()] = true;
+            }
+        }
+    }
+    p
+}
+
+#[test]
+fn random_interpreters() {
+    let mut ra = RegAllocator::new();
+    let mut o = RaOutput::default();
+    for seed in 1..seeds(5000) {
+        let nregs = 4 + (seed % 7) as usize;
+        let p = gen_interpreter(seed, nregs);
+        let p = if seed % 5 == 0 { shuffle(&p, seed) } else { p };
+        let e = env(nregs);
+        ra.set_branching_loop_heuristics(seed % 8 != 0);
+        if let Err(err) = ra.run(&p.f, &e, &mut o) {
+            panic!("seed {seed}: {err}\n{:?}\nblocks {:?}\n{}", p.insts, p.f.blocks, ra.dump());
+        }
+        assert_eq!(run_ref(&p), run_alloc(&p, &o, &e, seed), "seed {seed} nregs {nregs}\nprog {:?}\nallocs {:?}\nedits {:?}", p.insts, o.allocs, o.edits);
+    }
+}
+
+/// An interpreter of three arms over the values `a`, `b`, `c` and `d`, for
+/// 5 registers:
+///
+/// B0: n = 9; a, b, c, d, k = ..; m1 = -1; jump B1(n, a, b, c, d)
+/// B1(i, pa, pb, pc, pd): t = i + m1; brif t, B2, B7
+/// B2: brif pa, B3, B4
+/// B3: call; x = pa + pb; jump B6(x, pb, pc, pd)
+/// B4: brif pb, B5, B8
+/// B5: call; y = pc + k; jump B6(pa, pb, y, pd)
+/// B8: z = pd + k; jump B6(pa, pb, pc, z)
+/// B6(la, lb, lc, ld): jump B1(t, la, lb, lc, ld)
+/// B7: out pa; out pb; out pc; out pd; ret
+///
+/// Returns it with the latch B6.
+fn small_interpreter() -> (Prog, usize) {
+    let v = vregs(21);
+    let [n, a, b, c, d, k, m1, i, pa, pb, pc, pd, t, x, y, z, la, lb, lc, ld, _] = v[..] else { unreachable!() };
+    let con = |v, n| (TI::Const(v, n), 0);
+    let p = build(21, 5, vec![
+        blk(&[], vec![con(k, 77), con(m1, u64::MAX), con(n, 9), con(a, 1), con(b, 2), con(c, 3), con(d, 4), (TI::Jump, 0)], &[1], &[n, a, b, c, d]),
+        blk(&[i, pa, pb, pc, pd], vec![(TI::Op(t, i, m1, 0), 0), (TI::CondBr(t), 0)], &[2, 8], &[]),
+        blk(&[], vec![(TI::CondBr(pa), 0)], &[3, 4], &[]),
+        blk(&[], vec![(TI::Call, 0), (TI::Op(x, pa, pb, 0), 0), (TI::Jump, 0)], &[7], &[x, pb, pc, pd]),
+        blk(&[], vec![(TI::CondBr(pb), 0)], &[5, 6], &[]),
+        blk(&[], vec![(TI::Call, 0), (TI::Op(y, pc, k, 0), 0), (TI::Jump, 0)], &[7], &[pa, pb, y, pd]),
+        blk(&[], vec![(TI::Op(z, pd, k, 0), 0), (TI::Jump, 0)], &[7], &[pa, pb, pc, z]),
+        blk(&[la, lb, lc, ld], vec![(TI::Jump, 0)], &[1], &[t, la, lb, lc, ld]),
+        blk(&[], vec![(TI::Out(pa), 0), (TI::Out(pb), 0), (TI::Out(pc), 0), (TI::Out(pd), 0), (TI::Ret, 0)], &[], &[]),
+    ]);
+    (p, 7)
+}
+
+/// [`alloc_checked`] for a target with the heuristics for branching loops.
+fn alloc_interpreter(p: &Prog, e: &RegEnv) -> (RegAllocator, RaOutput) {
+    let (mut ra, mut o) = (RegAllocator::new(), RaOutput::default());
+    ra.set_branching_loop_heuristics(true);
+    ra.run(&p.f, e, &mut o).unwrap();
+    assert_eq!(run_alloc(p, &o, e, 7), run_ref(p), "edits {:?}\n{}", o.edits, ra.dump());
+    (ra, o)
+}
+
+#[test]
+fn values_an_arm_leaves_alone_stay_in_their_slot_around_the_loop() {
+    let (p, latch) = small_interpreter();
+    let (ra, o) = alloc_interpreter(&p, &env(5));
+    // `pc` and `pd` start in slots; on the way through the latch their
+    // values wait there, instead of being loaded and stored back.
+    let params = p.f.block_params(1);
+    let passed = p.f.block_params(latch);
+    for at in [3, 4] {
+        let slot = ra.spill_slot[params[at].index()];
+        assert_ne!(slot, NONE, "{}", ra.dump());
+        assert_eq!(ra.spill_slot[passed[at - 1].index()], slot, "{}", ra.dump());
+        // The first arm changes neither.
+        let arm = p.f.blocks[3];
+        let moved = |l: Loc| l == Loc::Stack(slot);
+        assert!(!o.edits.iter().any(|e| (arm.inst_start..arm.inst_end).contains(&e.gap) && (moved(e.from) || moved(e.to))), "{:?}", o.edits);
+    }
+}
+
+#[test]
+fn a_value_the_latch_reads_does_not_wait_in_the_slot() {
+    // The same with an instruction of the latch that reads `lc`.
+    let (p, latch) = small_interpreter();
+    let lc = p.f.block_params(latch)[2];
+    let mut f = RaFunc::default();
+    f.vreg_class = p.f.vreg_class.clone();
+    f.clobbers = p.f.clobbers.clone();
+    let mut insts = Vec::new();
+    for b in 0..p.f.blocks.len() {
+        let bl = p.f.blocks[b];
+        f.begin_block();
+        p.f.block_params(b).iter().for_each(|&v| f.add_param(v));
+        if b == latch {
+            let s = f.operands.len() as u32;
+            f.operands.push(Operand::new(Reg::vreg(lc), OperandKind::Use));
+            f.add_inst(s, 0, NO_CLOBBER);
+            insts.push(TI::Out(lc));
+        }
+        for i in bl.inst_start..bl.inst_end {
+            let s = f.operands.len() as u32;
+            f.operands.extend_from_slice(p.f.inst_operands(i as usize));
+            f.add_inst(s, p.f.insts[i as usize].flags, p.f.insts[i as usize].clobber);
+            insts.push(p.insts[i as usize].clone());
+        }
+        p.f.block_succs(b).iter().for_each(|&s| f.add_succ(s));
+        p.f.block_args(b).iter().for_each(|&a| f.add_arg(a));
+    }
+    alloc_interpreter(&Prog { f, insts }, &env(5));
+}
+
+#[test]
+fn going_back_to_a_dispatch_loop_makes_no_constant() {
+    // A constant that only the arms read is made in those: left in a
+    // register at the header, an arm that needed the register would make it
+    // again for the next turn.
+    for seed in 1..400 {
+        for nregs in [6, 8, 12] {
+            let p = gen_interpreter(seed, nregs);
+            if p.f.remat.is_empty() {
+                continue;
+            }
+            let (ra, o) = alloc_interpreter(&p, &env(nregs));
+            let header = &p.f.blocks[1];
+            let read: Vec<Reg> = (header.inst_start..header.inst_end).flat_map(|i| p.f.inst_operands(i as usize)).map(|o| o.reg).collect();
+            for b in (1..p.f.blocks.len()).filter(|&b| p.f.block_succs(b) == [1]) {
+                let made = |e: &&Edit| {
+                    e.gap == p.f.blocks[b].inst_end - 1
+                        && matches!(e.from, Loc::Remat(v) if !read.contains(&Reg::vreg(VReg(v))) && !p.f.block_args(b).contains(&VReg(v)))
+                };
+                assert_eq!(o.edits.iter().find(made), None, "seed {seed} nregs {nregs} block {b}: {:?}\n{}", p.insts, ra.dump());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_hoisted_reload_does_not_bring_back_the_definition_of_a_constant() {
+    // B0: v0 = .. (p3); [store p3 -> s0]; v1 = const (p0); brif B1, B2
+    // B1: jump B3     B2: v2 = .. (p3); jump B3
+    // B3: [reload s0 -> p3]; [v1 -> p4]; ret
+    let (mut f, allocs) = edit_func(&[(&[(Some(3), &[]), (Some(0), &[]), N], &[1, 2]), (&[N], &[3]), (&[(Some(3), &[]), N], &[3]), (&[N], &[])]);
+    f.remat = vec![false, true, false];
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (p3, p4, s0) = (Loc::Reg(PReg(3)), Loc::Reg(PReg(4)), Loc::Stack(0));
+    let edits = vec![mv(1, p3, s0), mv(6, s0, p3), mv(6, Loc::Remat(1), p4)];
+    let mut o = RaOutput { allocs, edits, dead_remat_defs: vec![(1, 1)], ..Default::default() };
+    forward_reloads(&f, &env(5), &mut o);
+    // Only B2 needs the reload, and takes it. Nothing reads p0.
+    assert_eq!(o.edits, vec![mv(1, p3, s0), mv(5, s0, p3), mv(6, Loc::Remat(1), p4)]);
+    assert_eq!(o.dead_remat_defs, vec![(1, 1)]);
+}
+
 #[test]
 fn sink_spill_stores_preserves_edit_order_for_forward_and_backward_multi_sinks() {
     let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
@@ -4119,21 +4371,20 @@ fn regalloc_large_cfg_and_many_spill_slots_stress() {
         o.num_spill_slots
     );
 }
-
 /// The loop of [`loop_values_a_call_evicts_are_reloaded_after_it`].
 fn rare_call_loop() -> (Prog, u32, u32) {
     // a, b, d and i live around the loop; the call in B2 takes the three
     // caller-saved registers, so two of them lose theirs there.
     //
-    // B0: a = 5; b = 6; d = 7; n = 4; m1 = -1; jump B1(n)
-    // B1(i): t = a op i; u = b op t; w = d op u; out w; c = i op a; brif c, B2, B3
+    // B0: a = 5; b = 6; d0 = 7; n = 4; m1 = -1; jump B1(n, d0)
+    // B1(i, d): t = a op i; u = b op t; w = d op u; out w; c = i op a; brif c, B2, B3
     // B2: call; jump B4         B3: jump B4
     // B4: i2 = i + m1; brif i2, B5, B6
-    // B5: jump B1(i2)
+    // B5: jump B1(i2, d)
     // B6: out a; out b; out d; ret
     let mut f = RaFunc::default();
     let v: Vec<VReg> = (0..12).map(|_| f.new_vreg(RegClass::Int)).collect();
-    let (a, b, d, n, m1, i, t, u, w, c, i2) = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]);
+    let (a, b, d0, n, m1, i, d, t, u, w, c, i2) = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]);
     let mut insts: Vec<TI> = Vec::new();
     let caller: PRegSet = PRegSet::EMPTY.with(PReg(0)).with(PReg(1)).with(PReg(2));
     let mut emit = |f: &mut RaFunc, t: TI| {
@@ -4154,13 +4405,15 @@ fn rare_call_loop() -> (Prog, u32, u32) {
         insts.push(t);
     };
     f.begin_block();
-    for t in [TI::Const(a, 5), TI::Const(b, 6), TI::Const(d, 7), TI::Const(n, 4), TI::Const(m1, u64::MAX), TI::Jump] {
+    for t in [TI::Const(a, 5), TI::Const(b, 6), TI::Const(d0, 7), TI::Const(n, 4), TI::Const(m1, u64::MAX), TI::Jump] {
         emit(&mut f, t);
     }
     f.add_succ(1);
     f.add_arg(n);
+    f.add_arg(d0);
     f.begin_block();
     f.add_param(i);
+    f.add_param(d);
     for t in [TI::Op(t, a, i, 0), TI::Op(u, b, t, 1), TI::Op(w, d, u, 2), TI::Out(w), TI::Op(c, i, a, 2), TI::CondBr(c)] {
         emit(&mut f, t);
     }
@@ -4184,6 +4437,7 @@ fn rare_call_loop() -> (Prog, u32, u32) {
     emit(&mut f, TI::Jump);
     f.add_succ(1);
     f.add_arg(i2);
+    f.add_arg(d);
     f.begin_block();
     for t in [TI::Out(a), TI::Out(b), TI::Out(d), TI::Ret] {
         emit(&mut f, t);
@@ -4247,4 +4501,75 @@ fn reload_after_call_without_its_guard_miscompiles() {
     }
     RAC_IGNORE_BLOCKED.with(|c| c.set(false));
     assert!(broken.is_some(), "the guard must be load-bearing");
+}
+
+/// The searches for the next and the last register use against a walk over
+/// every use: lists with several uses at one position, runs of copies that
+/// need no register, and positions before, between and after the uses.
+#[test]
+fn register_use_searches_match_a_walk() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let (mut found, mut none) = (0, 0);
+    for _ in 0..4000 {
+        let (n, step, copies) = (rng.below(40), 1 + rng.below(4), rng.below(4));
+        let mut pos = rng.below(6) as u32;
+        let uses: Vec<UsePos> = (0..n)
+            .map(|_| {
+                pos += rng.below(step) as u32;
+                pos << 1 | u32::from(rng.below(4) >= copies)
+            })
+            .collect();
+        for at in 0..pos + 3 {
+            let next = uses.iter().find(|&&u| u & 1 != 0 && (u >> 1) >= at).map(|&u| u >> 1);
+            let last = uses.iter().rev().filter(|&&u| u & 1 != 0).map(|&u| u >> 1).find(|&u| u < at);
+            assert_eq!((first_reg_use(&uses, at), last_reg_use(&uses, at)), (next, last), "at {at} in {uses:?}");
+            found += u32::from(next.is_some()) + u32::from(last.is_some());
+            none += u32::from(next.is_none()) + u32::from(last.is_none());
+        }
+    }
+    assert!(found > 10_000 && none > 10_000, "{found} {none}");
+}
+
+/// How many uses the allocator looks at per instruction of `p`.
+fn use_reads(p: &Prog, e: &RegEnv) -> u64 {
+    USES_READ.set(0);
+    alloc_checked(p, e);
+    USES_READ.get() / p.insts.len() as u64
+}
+
+/// `n` groups of temporaries that need every register, all made from one
+/// value: it stays in its register, and its whole list of uses is asked for
+/// the next one at each eviction of a temporary.
+fn one_value_read_everywhere(n: u32) -> Prog {
+    let v = vregs(1 + 6 * n);
+    let p = v[0];
+    let mut insts = vec![(TI::Const(p, 3), 0)];
+    for t in v[1..].chunks(6) {
+        insts.extend((0..4).map(|k| (TI::AddImm(t[k], p, k as u64), 0)));
+        insts.extend([(TI::Op(t[4], t[0], p, 0), 0), (TI::Op(t[5], t[1], p, 1), 0)]);
+        insts.extend([4, 5, 2, 3].map(|k| (TI::Out(t[k]), 0)));
+    }
+    insts.push((TI::Ret, 0));
+    build(v.len(), 4, vec![blk(&[], insts, &[], &[])])
+}
+
+/// Two values more than there are registers, read in turn `n` times: each
+/// one is evicted again and again with most of its uses still to come.
+fn values_read_in_turn(n: u32) -> Prog {
+    let v = vregs(6);
+    let mut insts: Vec<(TI, u8)> = v.iter().map(|&x| (TI::Const(x, u64::from(x.0)), 0)).collect();
+    insts.extend((0..n as usize).map(|k| (TI::Out(v[k % 6]), 0)));
+    insts.push((TI::Ret, 0));
+    build(6, 4, vec![blk(&[], insts, &[], &[])])
+}
+
+/// Evictions look at a number of uses that does not grow with the function.
+#[test]
+fn evictions_do_not_walk_long_use_lists() {
+    let e = env(4);
+    for (name, prog) in [("read everywhere", one_value_read_everywhere as fn(u32) -> Prog), ("read in turn", values_read_in_turn)] {
+        let (small, large) = (use_reads(&prog(500), &e), use_reads(&prog(8000), &e));
+        assert!(small >= 2, "{name}: {small} uses read per instruction, no eviction to measure");
+        assert!(large <= 2 * small, "{name}: {small} uses read per instruction, {large} in a function 16 times as long");
+    }
 }

@@ -528,7 +528,7 @@ mod tests {
         let dir = store::test_dir("toolchain-named");
         let known = read(&installation(&dir, "stable-aarch64-apple-darwin")).unwrap();
         for text in [
-            "/home/me/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/src/rust/library/core/src/x.rs",
+            "/accounts/me/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/src/rust/library/core/src/x.rs",
             r"C:\Users\me\.rustup\toolchains\stable-aarch64-apple-darwin\lib",
             r"C:\\Users\\me\\.rustup\\toolchains\\stable-aarch64-apple-darwin\\lib",
             "../toolchains/stable-aarch64-apple-darwin/bin/rustc",

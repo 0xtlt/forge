@@ -11,7 +11,14 @@ use std::process::Command;
 use forge_codegen::{CompiledFunction, Triple};
 
 fn compile(ir: &str) -> CompiledFunction {
-    let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+    compile_with(ir, false)
+}
+
+/// `trap 1` is a promise that the block is never reached if
+/// `unreachable_traps`.
+fn compile_with(ir: &str, unreachable_traps: bool) -> CompiledFunction {
+    let mut module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+    module.decls.unreachable_traps = unreachable_traps;
     forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
     let (_, body) = module.defined_funcs().next().unwrap();
     let isa = forge_x86_64::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
@@ -100,6 +107,29 @@ fn probes(bits: u32, keys: impl Iterator<Item = u64>) -> Vec<u64> {
     v.sort_unstable();
     v.dedup();
     v
+}
+
+#[test]
+fn dense_byte_table_preserves_arguments_on_holes_and_both_tails() {
+    let mut runs = Runs::new();
+    for bits in [8, 16] {
+        let hit = |x: u64| (17..=211).contains(&x) && !x.is_multiple_of(5);
+        let cases = (0..256).filter(|&x| hit(x)).map(|x| format!("{x}: block1(v{})", x % 4)).collect::<Vec<_>>();
+        let mut ir = format!("func @f(i64) -> i64 export {{\nblock0(a: i64):\n x = trunc.i{bits} a\n");
+        for k in 0..4 {
+            writeln!(ir, " k{k} = iconst.i64 {}\n v{k} = iadd a, k{k}", k + 1).unwrap();
+        }
+        writeln!(ir, " switch x, block1(a) [{}]\nblock1(r: i64):\n return r\n}}", cases.join(", ")).unwrap();
+        let f = compile(&ir);
+        assert!(has_jump_table(&f));
+        let probes = (0..512).chain([0x7fff, 0x8000, 0xffff, u64::MAX]).map(|x| {
+            let low = x & ((1 << bits) - 1);
+            let a = dirty(bits, x);
+            (a, if hit(low) { a.wrapping_add(low % 4 + 1) } else { a })
+        });
+        runs.push((f, probes.collect()));
+    }
+    run("dense-byte", &runs);
 }
 
 /// A selector in a register whose bits above the type are garbage.
@@ -237,6 +267,132 @@ fn distant_switch_arms_keep_wide_offsets() {
     assert!(f.code.len() > i16::MAX as usize && has_jump_table(&f));
     assert!(!has(&f.code, &[0x0f, 0xbf]));
     run("wide_offsets", &vec![(f, vec![(0, 100), (4, 500), (31, 200), (32, 600)])]);
+}
+
+/// An interpreter of the octal digits of its argument, last one first.
+fn interpreter_ir() -> String {
+    let mut ir = String::from(
+        "func @f(i64) -> i64 export {\nblock0(p: i64):\n z = iconst.i64 5\n jump block1(p, z)\n\
+         block1(c: i64, acc: i64):\n m = iconst.i64 7\n op = band c, m\n three = iconst.i64 3\n rest = ushr c, three\n \
+         switch op, block9 [0: block2",
+    );
+    for op in 1..7 {
+        write!(ir, ", {op}: block{}", op + 2).unwrap();
+    }
+    ir += "]\nblock2:\n return acc\n";
+    for op in 1..8 {
+        let b = op + 2;
+        let k = [3, 29, 17, 1000, 77, 13, 9][op - 1];
+        let how = ["iadd", "imul", "bxor", "isub"][op % 4];
+        writeln!(ir, "block{b}:\n k{b} = iconst.i64 {k}\n t{b} = {how} acc, k{b}\n u{b} = iadd t{b}, rest\n jump block1(rest, u{b})").unwrap();
+    }
+    ir + "}\n"
+}
+
+fn interpret(mut c: u64) -> u64 {
+    let mut acc = 5u64;
+    loop {
+        let op = (c & 7) as usize;
+        c >>= 3;
+        if op == 0 {
+            return acc;
+        }
+        let k = [3, 29, 17, 1000, 77, 13, 9][op - 1];
+        acc = match op % 4 {
+            0 => acc.wrapping_add(k),
+            1 => acc.wrapping_mul(k),
+            2 => acc ^ k,
+            _ => acc.wrapping_sub(k),
+        }
+        .wrapping_add(c);
+    }
+}
+
+fn indirect_jumps(f: &CompiledFunction) -> usize {
+    f.code.windows(2).filter(|w| w[0] == 0xff && w[1] & 0xf8 == 0xe0).count()
+}
+
+/// The jumps back to a `switch` in a loop are copies of its dispatch, which
+/// all read one table.
+#[test]
+fn dispatch_copies_share_one_table() {
+    let ir = interpreter_ir();
+    let f = compile(&ir);
+    assert!(indirect_jumps(&f) >= 6, "{:02x?}", f.code);
+    // lea r64, [rip + table]
+    let tables: std::collections::BTreeSet<i64> = (0..f.code.len() - 7)
+        .filter(|&i| f.code[i] & 0xfb == 0x48 && f.code[i + 1] == 0x8d && f.code[i + 2] & 0xc7 == 5)
+        .map(|i| i as i64 + 7 + i64::from(i32::from_le_bytes(f.code[i + 3..i + 7].try_into().unwrap())))
+        .collect();
+    assert_eq!(tables.len(), 1, "{:02x?}", f.code);
+    let programs = [0u64, 1, 2, 0o1234567, 0o7654321, 0o1111111, 0o7070, 0o777777777777777777777, 0o352617, u64::MAX, u64::MAX / 5];
+    run("dispatch_copies", &vec![(f, programs.map(|p| (p, interpret(p))).to_vec())]);
+
+    // One in another section has one relocation: one dispatch.
+    let module = forge_ir::parse::parse_module(&ir).unwrap();
+    let (_, body) = module.defined_funcs().next().unwrap();
+    let isa = forge_x86_64::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+    let mut ctx = forge_codegen::CodegenContext::default();
+    ctx.relocatable_jump_tables = true;
+    let f = isa.compile_function(&module.decls, body, &mut ctx).unwrap();
+    assert_eq!((indirect_jumps(&f), f.jump_tables.len()), (1, 1), "{:02x?}", f.code);
+}
+
+/// A test before the dispatch goes back to itself on its other side. Both
+/// blocks are short enough to copy, but a copy of one must not go on with one
+/// of the other for ever, whichever side of the branch that is.
+#[test]
+fn dispatch_copies_end_where_blocks_repeat() {
+    let interpret = |mut c: u64| {
+        let mut acc = 5u64;
+        loop {
+            let (skip, op) = (c & 1, (c >> 1 & 7) as usize);
+            c >>= 1;
+            if skip == 1 {
+                acc = acc.wrapping_add(11);
+                continue;
+            }
+            c >>= 3;
+            if op == 0 {
+                return acc;
+            }
+            acc = acc.wrapping_mul([3, 29, 17, 1000, 77, 13, 9][op - 1]).wrapping_add(c);
+        }
+    };
+    let mut funcs = Runs::new();
+    for sides in ["block2, block3", "block3, block2"] {
+        for steps in 1..3 {
+            // The test, the other side in one or two blocks, the dispatch.
+            let test = if sides.starts_with("block2") { "skip = band c, one" } else { "bit = band c, one\n skip = bxor bit, one" };
+            let mut ir = format!(
+                "func @f(i64) -> i64 export {{\nblock0(p: i64):\n z = iconst.i64 5\n jump block1(p, z)\n\
+                 block1(c: i64, acc: i64):\n one = iconst.i64 1\n {test}\n rest = ushr c, one\n brif skip, {sides}\n\
+                 block2:\n eleven = iconst.i64 11\n more = iadd acc, eleven\n"
+            );
+            ir += if steps == 1 {
+                " jump block1(rest, more)\n"
+            } else {
+                " seven = iconst.i64 7\n big = icmp ugt more, seven\n brif big, block12, block13\n\
+                 block12:\n jump block1(rest, more)\nblock13:\n jump block1(rest, more)\n"
+            };
+            ir += "block3:\n m = iconst.i64 7\n op = band rest, m\n three = iconst.i64 3\n after = ushr rest, three\n switch op, block14 [0: block4";
+            for op in 1..8 {
+                write!(ir, ", {op}: block{}", op + 4).unwrap();
+            }
+            ir += "]\nblock14:\n trap 1\nblock4:\n return acc\n";
+            for op in 1..8 {
+                let (b, k) = (op + 4, [3, 29, 17, 1000, 77, 13, 9][op - 1]);
+                writeln!(ir, "block{b}:\n k{b} = iconst.i64 {k}\n t{b} = imul acc, k{b}\n u{b} = iadd t{b}, after\n jump block1(after, u{b})").unwrap();
+            }
+            ir += "}\n";
+            let f = compile_with(&ir, true);
+            assert!(indirect_jumps(&f) >= 6, "{sides}: {:02x?}", f.code);
+            assert!(f.code.len() < 1500, "{sides}: {} bytes", f.code.len());
+            let programs = [0u64, 1, 2, 3, 0x5a5a_5a5a, 0x1234_5678_9abc_def0, 0o1234567, 0xffff, u64::MAX, u64::MAX / 5, u64::MAX / 3];
+            funcs.push((f, programs.map(|p| (p, interpret(p))).to_vec()));
+        }
+    }
+    run("dispatch_repeat", &funcs);
 }
 
 /// Arms that jump to a join with a constant (or return it), by case.

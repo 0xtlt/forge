@@ -3,19 +3,24 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-forge-ir = { path = "crates/forge-ir" }
-forge-opt = { path = "crates/forge-opt" }
-forge-codegen = { path = "crates/forge-codegen" }
-forge-aarch64 = { path = "crates/forge-aarch64" }
-forge-x86_64 = { path = "crates/forge-x86_64" }
-forge-wasm = { path = "crates/forge-wasm" }
-forge-object = { path = "crates/forge-object" }
-forge = { path = "crates/forge" }
+forge-iface = { version = "=0.3.0", path = "crates/forge-iface" }
+forge-ir = { version = "=0.3.0", path = "crates/forge-ir" }
+forge-llvm-ir = { version = "=0.3.0", path = "crates/forge-llvm-ir" }
+forge-opt = { version = "=0.3.0", path = "crates/forge-opt" }
+forge-codegen = { version = "=0.3.0", path = "crates/forge-codegen" }
+forge-aarch64 = { version = "=0.3.0", path = "crates/forge-aarch64" }
+forge-x86_64 = { version = "=0.3.0", path = "crates/forge-x86_64" }
+forge-wasm = { version = "=0.3.0", path = "crates/forge-wasm" }
+forge-object = { version = "=0.3.0", path = "crates/forge-object" }
+forge-lto = { version = "=0.3.0", path = "crates/forge-lto" }
+forge = { version = "=0.3.0", path = "crates/forge" }
+forge-allocator-core = { version = "=0.3.0", path = "crates/forge-allocator-core" }
+forge-allocator-abi = { version = "=0.3.0", path = "crates/forge-allocator-abi" }
 object = { version = "0.37", default-features = false, features = ["std", "write", "macho", "elf", "coff"] }
 rustc-hash = "2.1"
 smallvec = { version = "1.15", features = ["union", "const_generics"] }

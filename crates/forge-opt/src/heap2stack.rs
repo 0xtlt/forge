@@ -42,19 +42,47 @@
 //! pointer does not outlive the call, so the leak is not observable.
 //! `__rust_realloc` is an unknown use: growable buffers are the matter of
 //! [`crate::growbuf`].
+//!
+//! [`run_bounded`] does the same for an allocation whose size is only known
+//! when the program runs (`vec![x; n]`), with both places to choose from:
+//!
+//! ```text
+//!                                       brif size <= 1024, here, there
+//! p = call __rust_alloc(size, 8)        here:  jump on(stack_addr ss)
+//! brif p, on(p), oom               =>   there: p = call __rust_alloc(size, 8)
+//!                                              brif p, on(p), oom
+//! call __rust_dealloc(p, size, 8)       brif p == stack_addr ss, done, free
+//! ```
+//! The heap is used as before by a larger request, with its test for a
+//! failed allocation. Only a pointer that is not the slot's is freed, on
+//! every path: the test is on the pointer, so it holds in the cleanup after
+//! a panic as well.
 
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::PassCtx;
+use crate::{OptLevel, PassCtx};
+use crate::fnattr::AttrView;
 use crate::heapfwd::callee_is;
+use crate::heapweb::{AllocKind, Uses, Web, alloc_call, freed_by, web_base};
 use crate::util::*;
 
 /// Largest allocation moved to the stack.
 pub const MAX_ONE: u32 = 512;
 /// Bytes of allocations moved to the stack per function.
 pub const MAX_TOTAL: u32 = 4096;
+/// Size of the slot for an allocation of a size not known here: what is
+/// larger goes to the heap.
+pub const BOUNDED_SLOT: u32 = 1024;
+/// Such slots per function.
+const BOUNDED_SLOTS: u32 = 2;
+/// Allocations that may meet in one.
+const BOUNDED_GROUP: usize = 4;
+/// Their alignment, and the largest one a request may have.
+const BOUNDED_ALIGN: u32 = 16;
+/// Largest function that gets one.
+const BOUNDED_FUNCTION: usize = 8000;
 
 #[derive(Default)]
 pub(crate) struct Users {
@@ -114,7 +142,8 @@ pub(crate) fn build_users(f: &Function, users: &mut Users) {
                 | InstData::Trap { .. }
                 | InstData::LandingPad
                 | InstData::Fence { .. }
-                | InstData::VariadicStart => {}
+                | InstData::VariadicStart
+                | InstData::ReturnAddress => {}
                 InstData::Unary { arg, .. }
                 | InstData::Load { addr: arg, .. }
                 | InstData::AtomicLoad { addr: arg, .. }
@@ -2161,6 +2190,20 @@ fn guarded_cm_plan(
 /// No allocation of the group runs while a pointer of the group may still
 /// be used: one slot can then hold whichever of them was made last.
 fn group_is_exclusive(f: &Function, us: &Users, set: &FxHashMap<Value, Origin>, params: &[(Value, Block)], group: &[AllocSite]) -> bool {
+    let allocs: SmallVec<[Inst; 4]> = group.iter().map(|g| g.1).collect();
+    made_while_dead(f, set.keys().copied(), |v| us.get(v), params, &allocs)
+}
+
+/// None of `allocs` runs while one of `members`, the pointers into what they
+/// made before (`params`: those that are block parameters), may still be
+/// used.
+fn made_while_dead<'a, I: Iterator<Item = (Block, Inst)> + 'a>(
+    f: &Function,
+    members: impl Iterator<Item = Value>,
+    uses: impl Fn(Value) -> I,
+    params: &[(Value, Block)],
+    allocs: &[Inst],
+) -> bool {
     let ana = crate::util::analyses(f);
     let cfg = &ana.cfg;
     let mut pos: FxHashMap<Inst, (Block, usize)> = Default::default();
@@ -2169,8 +2212,8 @@ fn group_is_exclusive(f: &Function, us: &Users, set: &FxHashMap<Value, Origin>, 
             pos.insert(i, (b, k));
         }
     }
-    let allocs: SmallVec<[(Block, usize); 4]> = group.iter().map(|g| pos[&g.1]).collect();
-    for &v in set.keys() {
+    let allocs: SmallVec<[(Block, usize); 4]> = allocs.iter().map(|i| pos[i]).collect();
+    for v in members {
         // Definition point: after instruction `dk` of `db` (params: before
         // everything, encoded as position 0 with `param` set).
         let (db, dk, param) = match f.value_inst(v) {
@@ -2188,7 +2231,7 @@ fn group_is_exclusive(f: &Function, us: &Users, set: &FxHashMap<Value, Origin>, 
         let mut live_out_def = false;
         let mut last_use_in_def = None::<usize>;
         let mut work: Vec<Block> = Vec::new();
-        for (ub, ui) in us.get(v) {
+        for (ub, ui) in uses(v) {
             let Some(&(_, uk)) = pos.get(&ui) else { return false };
             if ub == db && after_def(uk) {
                 last_use_in_def = Some(last_use_in_def.map_or(uk, |x: usize| x.max(uk)));
@@ -2228,6 +2271,389 @@ fn group_is_exclusive(f: &Function, us: &Users, set: &FxHashMap<Value, Origin>, 
 pub(crate) fn is_mem_compare(decls: &ModuleDecls, callee: FuncId) -> bool {
     callee_is(decls, callee, "memcmp") || callee_is(decls, callee, "bcmp")
 }
+
+/// What runs on a function that got a slot. (No `instcombine`: it would take
+/// back what the last passes made of the loops, such as the old value of a
+/// counter computed from the new one to save a copy.)
+const BOUNDED_CLEANUP: &[&str] = &["cfg_simplify", "dce", "layout", "compact"];
+
+/// The functions of `m` that may be called while they run: through calls
+/// among the bodies at hand, or from code that is not (an indirect call, a
+/// function of another object) by one whose address somebody took.
+fn reentrant(m: &Module) -> Vec<bool> {
+    let nf = m.decls.funcs.len();
+    let outside = FuncId::new(nf);
+    let mut calls: Vec<Vec<FuncId>> = vec![Vec::new(); nf + 1];
+    let mut taken = vec![false; nf];
+    let mut itself = vec![false; nf];
+    // What has no reason to call back.
+    let quiet = |g: FuncId| {
+        let d = m.decls.func(g);
+        let allocator = ["__rust_alloc", "__rust_alloc_zeroed", "__rust_realloc", "__rust_dealloc", "__rust_no_alloc_shim_is_unstable_v2"];
+        d.noreturn
+            || allocator.iter().any(|name| callee_is(&m.decls, g, name))
+            || is_mem_compare(&m.decls, g)
+            || is_backend_intrinsic(d)
+            || is_pure_math_libcall(&m.decls, g)
+            || matches!(d.name.as_str(), "memcpy" | "memmove" | "memset" | "strlen" | "_Unwind_Resume")
+    };
+    for (g, f) in m.bodies.iter().enumerate().filter_map(|(g, b)| Some((g, b.as_ref()?))) {
+        // The C `main` hands the program's own to the runtime, which calls
+        // it once.
+        let start = m.decls.funcs[g].name == "main";
+        let mut leaves = false;
+        for (_, i) in f.layout_insts() {
+            match *f.inst(i) {
+                InstData::Call { callee, .. } if m.bodies.get(callee.index()).is_some_and(Option::is_some) => {
+                    itself[g] |= callee.index() == g;
+                    calls[g].push(callee);
+                }
+                InstData::Call { callee, .. } => leaves |= !quiet(callee),
+                InstData::CallIndirect { .. } => leaves = true,
+                InstData::SymbolAddr { sym: Symbol::Func(t), .. } if !start => taken[t.index()] = true,
+                _ => {}
+            }
+        }
+        if leaves {
+            calls[g].push(outside);
+        }
+        calls[g].sort_unstable();
+        calls[g].dedup();
+    }
+    for r in m.decls.datas.iter().flat_map(|d| &d.relocs) {
+        if let Symbol::Func(t) = r.target {
+            taken[t.index()] = true;
+        }
+    }
+    calls[nf] = (0..nf).filter(|&g| taken[g]).map(FuncId::new).collect();
+    let family = crate::inline::sccs(nf + 1, &calls);
+    let mut size = vec![0u32; nf + 1];
+    family.iter().for_each(|&c| size[c as usize] += 1);
+    (0..nf).map(|g| itself[g] || size[family[g] as usize] > 1).collect()
+}
+
+/// [`run_bounded`] on the functions of `m` that cannot be entered again
+/// before they return: each level of a recursion would pay for the slot.
+/// Runs when the loops are done: what fills the buffer and reads it was
+/// optimized for a block of its own, which it still is.
+pub(crate) fn run_bounded_module(m: &mut Module, level: OptLevel, attrs: Option<AttrView<'_>>) {
+    let wants = |f: &Function| crate::capped(level, f) >= OptLevel::O2 && f.opt_size == OptSize::None && has_bounded(f, &m.decls);
+    let cands: Vec<usize> = m.bodies.iter().enumerate().filter(|(_, b)| b.as_ref().is_some_and(wants)).map(|(g, _)| g).collect();
+    if cands.is_empty() {
+        return;
+    }
+    let again = reentrant(m);
+    let decls = &m.decls;
+    for g in cands {
+        if again[g] {
+            continue;
+        }
+        let f = m.bodies[g].as_mut().expect("a body");
+        let cx = PassCtx { decls, level: crate::capped(level, f), attrs };
+        resolve_aliases(f);
+        if run_bounded(f, &cx) {
+            crate::run_passes(BOUNDED_CLEANUP, f, &cx);
+        }
+    }
+}
+
+/// Moves allocations of a size only known at run time to the stack when they
+/// are small enough (see the module's comment).
+fn run_bounded(f: &mut Function, cx: &PassCtx) -> bool {
+    let mut changed = false;
+    let mut tried: SmallVec<[Inst; 8]> = SmallVec::new();
+    for _ in 0..BOUNDED_SLOTS {
+        if f.heap_promoted + BOUNDED_SLOT > MAX_TOTAL || !bounded_once(f, cx, &mut tried) {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// Cheap test: `f` has an allocation for [`run_bounded`].
+fn has_bounded(f: &Function, decls: &ModuleDecls) -> bool {
+    f.layout_insts().any(|(b, i)| !f.blocks[b.index()].cold && is_bounded(f, decls, i))
+}
+
+fn is_bounded(f: &Function, decls: &ModuleDecls, i: Inst) -> bool {
+    alloc_call(f, decls, i).is_some_and(|(kind, size, align)| {
+        kind != AllocKind::Realloc
+            && iconst_of(f, size).is_none()
+            && iconst_of(f, align).is_none_or(|(_, a)| a.is_power_of_two() && a <= BOUNDED_ALIGN as u128)
+    })
+}
+
+fn bounded_once(f: &mut Function, cx: &PassCtx, tried: &mut SmallVec<[Inst; 8]>) -> bool {
+    if f.num_live_insts() > BOUNDED_FUNCTION {
+        return false;
+    }
+    let cands: SmallVec<[Inst; 4]> =
+        f.layout_insts().filter(|&(b, i)| !f.blocks[b.index()].cold && is_bounded(f, cx.decls, i) && !tried.contains(&i)).map(|(_, i)| i).collect();
+    if cands.is_empty() {
+        return false;
+    }
+    let uses = Uses::new(f);
+    let incoming = incoming_edges(f);
+    for i in cands {
+        if tried.contains(&i) {
+            continue;
+        }
+        tried.push(i);
+        let is_root = |i: Inst| alloc_call(f, cx.decls, i).is_some();
+        let Some(web) = Web::of(f, &uses, &incoming, f.first_result(i), &is_root) else { continue };
+        // (`vec![x; n]` asks for zeroed memory when `x` is zero: two
+        // allocations, of which one runs.)
+        tried.extend(web.roots.iter().copied());
+        if web.roots.len() > BOUNDED_GROUP || !web.roots.iter().all(|&r| is_bounded(f, cx.decls, r)) {
+            continue;
+        }
+        let Some(frees) = private(f, cx, &uses, &web) else { continue };
+        // Freed where it matters, and never made again while it is in use.
+        if frees.iter().all(|&(b, _)| f.blocks[b.index()].cold)
+            || !made_while_dead(f, web.order.iter().copied(), |v| uses.of(v).iter().copied(), &web.params, &web.roots)
+        {
+            continue;
+        }
+        let slot = f.create_stack_slot(BOUNDED_SLOT, BOUNDED_ALIGN);
+        f.heap_promoted += BOUNDED_SLOT;
+        for &r in &web.roots {
+            split_alloc(f, cx.decls, r, slot);
+        }
+        for &(_, i) in &frees {
+            free_unless_slot(f, cx.decls, i, slot);
+        }
+        return true;
+    }
+    false
+}
+
+/// The calls that free the allocations of `web`, if all that happens to them
+/// is in sight: loads and stores through their pointers, comparisons of
+/// these, and calls that do not keep them.
+fn private(f: &Function, cx: &PassCtx, uses: &Uses, web: &Web) -> Option<Vec<(Block, Inst)>> {
+    let decls = cx.decls;
+    let mut frees: Vec<(Block, Inst)> = Vec::new();
+    for &v in &web.order {
+        for &(b, i) in uses.of(v) {
+            match *f.inst(i) {
+                InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Binary { op: BinaryOp::Iadd, .. } | InstData::Select { .. } | InstData::Icmp { .. } => {}
+                // A difference of two offsets from the same base says nothing
+                // about where they are.
+                InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
+                    if web.is_distance(i) {
+                        if web_base(f, web, x) != web_base(f, web, y) {
+                            return None;
+                        }
+                    } else if web.has(f, y) {
+                        return None;
+                    }
+                }
+                InstData::Load { flags, .. } if !flags.contains(MemFlags::VOLATILE) => {}
+                InstData::Store { flags, value, .. } if !flags.contains(MemFlags::VOLATILE) && !web.has(f, value) => {}
+                InstData::MemOp { kind, args: [_, src, n] } if !web.has(f, n) && (kind != MemOpKind::Set || !web.has(f, src)) => {}
+                InstData::Call { callee, args } => {
+                    let a = f.list(args);
+                    if let Some(p) = freed_by(f, decls, i) {
+                        if p != v || a[1..].iter().any(|&x| web.has(f, x)) {
+                            return None;
+                        }
+                        if !frees.contains(&(b, i)) {
+                            frees.push((b, i));
+                        }
+                    } else if is_mem_compare(decls, callee) {
+                        if a.len() != 3 || web.has(f, a[2]) {
+                            return None;
+                        }
+                    } else {
+                        let s = crate::fnattr::summary_of(cx, callee)?;
+                        let keeps = |k: usize, x: Value| {
+                            web.has(f, x) && (!s.arg_nocapture(k) || (s.arg_null_tested(k) && !web.roots.iter().any(|&r| f.resolve(x) == f.first_result(r))))
+                        };
+                        if is_musttail_call(f, decls, i) || a.iter().enumerate().any(|(k, &x)| keeps(k, x)) {
+                            return None;
+                        }
+                    }
+                }
+                InstData::Brif { .. } | InstData::Jump { .. } | InstData::Invoke { .. } => {}
+                InstData::Switch { arg, .. } if !web.has(f, arg) => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(frees)
+}
+
+/// Takes small requests of the allocation `i` from `slot`.
+fn split_alloc(f: &mut Function, decls: &ModuleDecls, i: Inst, slot: StackSlot) {
+    let (b, at) = place_of(f, i);
+    let ptr_ty = f.ptr_ty();
+    let (kind, size, align) = alloc_call(f, decls, i).expect("an allocation");
+    let p = f.first_result(i);
+    let tested = null_test(f, &Uses::new(f), b, at, p);
+    let rest: Vec<Inst> = f.blocks[b.index()].insts.split_off(at + 1);
+    f.blocks[b.index()].insts.pop();
+    let here = new_arm_of(f, b);
+    let there = new_arm_of(f, b);
+    // Small enough?
+    let (li, limit) = make_const(f, ptr_ty, BOUNDED_SLOT as u128).expect("a pointer-sized constant");
+    let (ci, mut small) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [size, limit] }, Type::I8);
+    let mut head: SmallVec<[Inst; 6]> = SmallVec::from_slice(&[li, ci]);
+    if iconst_of(f, align).is_none() {
+        let (li, limit) = make_const(f, ptr_ty, BOUNDED_ALIGN as u128).expect("a pointer-sized constant");
+        let (ci, fits) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [align, limit] }, Type::I8);
+        let (ai, both) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [small, fits] }, Type::I8);
+        head.extend([li, ci, ai]);
+        small = both;
+    }
+    let (then_dest, else_dest) = (f.block_call(here, &[]), f.block_call(there, &[]));
+    head.push(f.make_inst(InstData::Brif { cond: small, then_dest, else_dest }, &[]));
+    for &x in &head {
+        f.copy_loc(i, x);
+    }
+    f.blocks[b.index()].insts.extend(head);
+    // The slot, with the bytes asked for cleared.
+    let (si, s) = make1(f, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
+    f.append_inst(here, si);
+    if kind == AllocKind::Zeroed {
+        let (zi, zero) = make_const(f, Type::I8, 0).expect("a constant");
+        let set = f.make_inst(InstData::MemOp { kind: MemOpKind::Set, args: [s, zero, size] }, &[]);
+        f.copy_loc(i, set);
+        f.append_inst(here, zi);
+        f.append_inst(here, set);
+    }
+    // The heap, as before. The two meet behind the test for a failed
+    // allocation when that is what comes next: the slot needs none.
+    f.append_inst(there, i);
+    let mut placed: SmallVec<[Block; 3]> = SmallVec::from_slice(&[here, there]);
+    let (on, mut vals, used) = match tested {
+        Some((t, used)) => {
+            let to = edge(f, t, 0);
+            f.append_inst(there, t);
+            let vals: SmallVec<[Value; 4]> = f.list(to.args).iter().map(|&v| f.resolve(v)).collect();
+            (to.block, vals, used)
+        }
+        None => {
+            let on = new_block_like(f, b);
+            placed.push(on);
+            f.blocks[on.index()].insts = rest;
+            let dest = f.block_call(on, &[]);
+            let jump = f.make_inst(InstData::Jump { dest }, &[]);
+            f.append_inst(there, jump);
+            (on, SmallVec::new(), true)
+        }
+    };
+    place_after(f, b, &placed);
+    for v in &mut vals {
+        if *v == p {
+            *v = s;
+        }
+    }
+    if used {
+        let last = *f.block_insts(there).last().expect("a branch");
+        let q = f.append_block_param(on, ptr_ty);
+        replace_everywhere(f, p, q, last);
+        append_edge_args(f, last, 0, &[p]);
+        vals.push(s);
+    }
+    let dest = f.block_call(on, &vals);
+    let jump = f.make_inst(InstData::Jump { dest }, &[]);
+    f.append_inst(here, jump);
+}
+
+/// The block of the instruction `i` and its place there.
+fn place_of(f: &Function, i: Inst) -> (Block, usize) {
+    let at = |&b: &Block| f.block_insts(b).iter().position(|&x| x == i).map(|k| (b, k));
+    f.layout.iter().find_map(at).expect("the instruction is in the function")
+}
+
+/// The branch that tests the allocation `p` at `at` in block `b` right after
+/// it, and whether `p` is used anywhere else: only behind that test then,
+/// where nothing but it leads.
+fn null_test(f: &Function, uses: &Uses, b: Block, at: usize, p: Value) -> Option<(Inst, bool)> {
+    let &[t] = &f.block_insts(b)[at + 1..] else { return None };
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { return None };
+    if f.resolve(cond) != p || then_dest.block == else_dest.block {
+        return None;
+    }
+    if uses.of(p).iter().all(|&(_, u)| u == t) {
+        return Some((t, false));
+    }
+    let ana = analyses_dom(f);
+    let behind = ana.cfg.preds(then_dest.block) == [b] && uses.of(p).iter().all(|&(ub, u)| u == t || ana.dt().dominates(then_dest.block, ub));
+    behind.then_some((t, true))
+}
+
+/// Frees with the call `i` only what is not in `slot`.
+fn free_unless_slot(f: &mut Function, decls: &ModuleDecls, i: Inst, slot: StackSlot) {
+    let (b, at) = place_of(f, i);
+    let p = freed_by(f, decls, i).expect("a call that frees");
+    let rest: Vec<Inst> = f.blocks[b.index()].insts.split_off(at + 1);
+    f.blocks[b.index()].insts.pop();
+    let free = new_arm_of(f, b);
+    let on = new_block_like(f, b);
+    let (si, s) = make1(f, InstData::StackAddr { slot, offset: 0 }, f.ptr_ty());
+    let (ci, heap) = make1(f, InstData::Icmp { cc: IntCC::Ne, args: [p, s] }, Type::I8);
+    let (then_dest, else_dest) = (f.block_call(free, &[]), f.block_call(on, &[]));
+    let branch = f.make_inst(InstData::Brif { cond: heap, then_dest, else_dest }, &[]);
+    for x in [si, ci, branch] {
+        f.copy_loc(i, x);
+        f.append_inst(b, x);
+    }
+    let dest = f.block_call(on, &[]);
+    let jump = f.make_inst(InstData::Jump { dest }, &[]);
+    f.append_inst(free, i);
+    f.append_inst(free, jump);
+    f.blocks[on.index()].insts = rest;
+    place_after(f, b, &[free, on]);
+}
+
+fn place_after(f: &mut Function, b: Block, new: &[Block]) {
+    let k = f.layout.iter().position(|&x| x == b).expect("the block is laid out");
+    f.layout.splice(k + 1..k + 1, new.iter().copied());
+    f.emit_order.clear();
+}
+
+/// Uses `new` for `old` in every instruction but `except`.
+fn replace_everywhere(f: &mut Function, old: Value, new: Value, except: Inst) {
+    for b in f.layout.clone() {
+        for k in 0..f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[k];
+            if i != except {
+                f.map_args(i, |v| if v == old { new } else { v });
+            }
+        }
+    }
+}
+
+/// A block as cold, and as often run, as `b`.
+fn new_block_like(f: &mut Function, b: Block) -> Block {
+    let n = f.create_block();
+    f.blocks[n.index()].cold = f.blocks[b.index()].cold;
+    f.blocks[n.index()].pgo_trust = f.blocks[b.index()].pgo_trust;
+    if !f.pgo_block_counts.is_empty() {
+        let count = f.pgo_block_counts.get(b.index()).copied().unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+        f.pgo_block_counts.resize(f.blocks.len(), crate::pgo::PGO_COUNT_UNKNOWN);
+        f.pgo_block_counts[n.index()] = count;
+    }
+    n
+}
+
+/// A side of a branch made in `b`: as cold, but nothing counted how often
+/// control takes it. With the whole count of `b` on it, `cfg_simplify` would
+/// take that count from the other side when it duplicates the return behind
+/// them, and leave 0 on the side that runs. `pgo::repair_block_counts` shares
+/// the count of `b` out instead.
+fn new_arm_of(f: &mut Function, b: Block) -> Block {
+    let n = new_block_like(f, b);
+    // A block that never ran has no side that did.
+    if let Some(count) = f.pgo_block_counts.get_mut(n.index()).filter(|c| **c != 0) {
+        *count = crate::pgo::PGO_COUNT_UNKNOWN;
+        f.blocks[n.index()].pgo_trust = PgoTrust::Guess;
+    }
+    n
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -3512,5 +3938,41 @@ block0:
 }
 "#;
         assert!(!run_h2s(oob_nonnull_read, "oob_nonnull_read").1, "must reject negative-offset NonNull on real-slot promotion");
+    }
+
+    #[test]
+    fn new_blocks_keep_the_source_count_and_trust() {
+        for trust in [PgoTrust::Exact, PgoTrust::Rounded, PgoTrust::Guess] {
+            let mut f = Function::default();
+            let b = f.append_block();
+            f.pgo_block_counts.push(17);
+            f.blocks[b.index()].pgo_trust = trust;
+            let copy = new_block_like(&mut f, b);
+            assert_eq!((f.pgo_block_counts[copy.index()], f.blocks[copy.index()].pgo_trust), (17, trust));
+        }
+    }
+
+    #[test]
+    fn new_arms_do_not_claim_the_source_count() {
+        use crate::pgo::PGO_COUNT_UNKNOWN;
+        for (count, arm) in [
+            (17, (PGO_COUNT_UNKNOWN, PgoTrust::Guess)),
+            (0, (0, PgoTrust::Exact)),
+        ] {
+            let mut f = Function::default();
+            let b = f.append_block();
+            f.pgo_block_counts.push(count);
+            let n = new_arm_of(&mut f, b);
+            assert_eq!(
+                (f.pgo_block_counts[n.index()], f.blocks[n.index()].pgo_trust),
+                arm
+            );
+        }
+        // Without a profile there is no count to leave open.
+        let mut f = Function::default();
+        let b = f.append_block();
+        let n = new_arm_of(&mut f, b);
+        assert!(f.pgo_block_counts.is_empty());
+        assert_eq!(f.blocks[n.index()].pgo_trust, PgoTrust::Exact);
     }
 }

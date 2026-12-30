@@ -806,7 +806,7 @@ fn reassemble(o: &Outlined, decls: &ModuleDecls) -> Function {
             g.append_inst(pad, t);
             let normal = g.block_call(nb, &[]);
             let unwind = g.block_call(pad, &[]);
-            let iv = g.make_inst(InstData::Invoke { normal, unwind, catch: false }, &[]);
+            let iv = g.make_inst(InstData::Invoke { normal, unwind, action: forge_ir::ACTION_CLEANUP }, &[]);
             g.append_inst(cur, iv);
             if terminate {
                 g.layout.push(pad);

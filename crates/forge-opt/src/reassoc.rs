@@ -42,6 +42,12 @@
 //! the outermost operand, where the passes before put it and where an
 //! address or an immediate form takes it (`base + index * 8 + 16`).
 //!
+//! On x86-64 `(x + y) + k` of `i32` is one `lea k(x, y)`, which on Zen 4 has
+//! its result one cycle after the index and two after the base: the operand
+//! that arrives last goes second, where the index comes from (MD5 waits for
+//! one such sum in each of its 64 steps). A sum of `i64` keeps its order: it
+//! may be an address, and a load takes base and index alike.
+//!
 //! The new nodes take the place of the root: every leaf is computed before
 //! it, and the old inner nodes, which only it used, are removed. Integer
 //! arithmetic wraps, so the result is the same bit for bit.
@@ -108,7 +114,23 @@ fn latency(f: &Function, i: Inst) -> u32 {
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let stepped = loop_steps(f, two_operand_lanes(cx, f));
-    stepped | trees(f)
+    stepped | trees(f, cx.decls.x86_64)
+}
+
+/// The inner addition of `(x + y) + k`, an `i32` sum for one `lea`.
+fn lea_sum(f: &Function, i: Inst) -> Option<(Inst, [Value; 2])> {
+    let InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = *f.inst(i) else { return None };
+    // (`cse` puts a constant with more uses first.)
+    let sum = match (f.iconst_value(a), f.iconst_value(b)) {
+        (None, Some(_)) => a,
+        (Some(_), None) => b,
+        _ => return None,
+    };
+    if f.value_type(sum) != Type::I32 {
+        return None;
+    }
+    let inner = f.value_inst(sum)?;
+    chain_op(f, inner).filter(|c| c.0 == BinaryOp::Iadd).map(|(_, args)| (inner, args))
 }
 
 /// Whether lane operations take SSE's two-operand forms, which overwrite
@@ -603,12 +625,16 @@ fn computed_from(f: &Function, v: Value, p: Value) -> bool {
     false
 }
 
-fn trees(f: &mut Function) -> bool {
+fn trees(f: &mut Function, x86_64: bool) -> bool {
     // Three leaves take two nodes of one operation in one block.
     let mut any = false;
     'scan: for &b in &f.layout {
         let mut seen = [false; 8];
         for &i in f.block_insts(b) {
+            if x86_64 && lea_sum(f, i).is_some() {
+                any = true;
+                break 'scan;
+            }
             if let Some((op, _)) = chain_op(f, i) {
                 let k = match op {
                     BinaryOp::Iadd => 0,
@@ -651,6 +677,7 @@ fn trees(f: &mut Function) -> bool {
         let mut trees = false;
         for &i in &insts {
             home[i.index()] = tag;
+            trees |= x86_64 && lea_sum(f, i).is_some();
             let Some((op, args)) = chain_op(f, i) else { continue };
             for a in args {
                 if uses[a.index()] == 1
@@ -711,6 +738,14 @@ fn trees(f: &mut Function) -> bool {
                 }
             }
             let Some((op, args)) = chain_op(f, i).filter(|_| !inner[i.index()]) else {
+                if x86_64
+                    && let Some((n, [x, y])) = lea_sum(f, i)
+                    && home[n.index()] == tag
+                    && depth[x.index()] > depth[y.index()]
+                {
+                    *f.inst_mut(n) = InstData::Binary { op: BinaryOp::Iadd, args: [y, x] };
+                    changed = true;
+                }
                 out.push(i);
                 continue;
             };
@@ -911,6 +946,57 @@ block0(e: i64, a: i64, f: i64, w: i64):
   return u2
 }
 "#;
+
+    /// The step of MD5: the sum of the logic, the word and the constant is
+    /// one `lea`, with the logic (which arrives last) as the index.
+    #[test]
+    fn the_operand_that_arrives_last_is_the_index_of_a_lea() {
+        for ty in ["i32", "i64"] {
+            for (swapped, first) in [(false, false), (true, false), (false, true)] {
+                let sum = if swapped { "w, l2" } else { "l2, w" };
+                let with_k = if first { "k, t0" } else { "t0, k" };
+                let src = format!(
+                    r#"
+func @step({ty}, {ty}, {ty}, {ty}, {ty}) -> {ty} export {{
+block0(a: {ty}, b: {ty}, c: {ty}, d: {ty}, w: {ty}):
+  l0 = bxor c, d
+  l1 = band l0, b
+  l2 = bxor l1, d
+  t0 = iadd {sum}
+  k = iconst.{ty} 1163531501
+  t1 = iadd {with_k}
+  t2 = iadd a, t1
+  seven = iconst.{ty} 7
+  r = rotl t2, seven
+  n = iadd r, b
+  return n
+}}
+"#
+                );
+                for x86_64 in [true, false] {
+                    let orig = parse_module(&src).unwrap();
+                    let mut m = orig.clone();
+                    m.decls.x86_64 = x86_64;
+                    let mut f = m.bodies[0].take().unwrap();
+                    run(&mut f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
+                    let index = f.layout_insts().find_map(|(_, i)| lea_sum(&f, i)).map(|(_, args)| f.value_inst(args[1]).is_some());
+                    m.bodies[0] = Some(f);
+                    verify_module(&m).unwrap();
+                    if ty == "i32" {
+                        assert_eq!(index, Some(x86_64 || swapped), "x86_64 {x86_64}\n{m}");
+                    } else {
+                        assert!(body(&m, "step").contains("iadd") && index.is_none(), "{m}");
+                    }
+                    let id = orig.decls.func_by_name("step").unwrap();
+                    let vals: Vec<Val> = [3u128, 0x8000_0001, 77, 0xffff_fffe, 12345].iter().map(|&v| Val::new(if ty == "i32" { Type::I32 } else { Type::I64 }, v)).collect();
+                    check_refines(&run_outcome(&orig, id, &vals, 1000), &run_outcome(&m, id, &vals, 1000)).unwrap();
+                    if ty == "i64" {
+                        assert_eq!(m.to_string(), orig.to_string());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_operand_that_arrives_last_is_added_last() {

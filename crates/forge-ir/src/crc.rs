@@ -5,7 +5,26 @@ use crate::{BinaryOp, Function, InstData, UnaryOp, Value};
 /// The caller specifies which integer constants it can fold.
 pub fn reflected_byte(
     f: &Function,
+    xor: [Value; 2],
+    constant: impl Fn(Value) -> Option<u64>,
+) -> Option<(Value, u32)> {
+    reflected(f, xor, 8, constant)
+}
+
+/// A single feedback step with both the shift and bit test reading the
+/// same state. The unroller uses it to recognize a loop over one byte.
+pub fn reflected_bit(
+    f: &Function,
+    xor: [Value; 2],
+    constant: impl Fn(Value) -> Option<u64>,
+) -> Option<(Value, u32)> {
+    reflected(f, xor, 1, constant)
+}
+
+fn reflected(
+    f: &Function,
     mut xor: [Value; 2],
+    steps: usize,
     constant: impl Fn(Value) -> Option<u64>,
 ) -> Option<(Value, u32)> {
     let binary = |v, op| match *f.value_inst_data(v)? {
@@ -20,7 +39,7 @@ pub fn reflected_byte(
     };
     let mut polynomial = None;
     let mut required_shift = None;
-    for step in 0..8 {
+    for step in 0..steps {
         let (shift, feedback) = if binary(xor[0], BinaryOp::Ushr).is_some() {
             (xor[0], xor[1])
         } else {
@@ -52,7 +71,7 @@ pub fn reflected_byte(
         // Both polynomials are even. The preceding shift and its XOR
         // have identical low bits, so either may supply this bit test.
         required_shift = (bit_source != state).then_some(bit_source);
-        if step == 7 {
+        if step + 1 == steps {
             return required_shift.is_none().then_some((state, poly as u32));
         }
         xor = binary(state, BinaryOp::Bxor)?;

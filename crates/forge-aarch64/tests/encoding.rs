@@ -338,6 +338,12 @@ fn cases() -> Vec<(String, Vec<u32>)> {
             c(&format!("uaddlp v1.{w}, v2.{t}"), enc_vec_rr(VecOp2::Uaddlp, sz, 1, 2));
             c(&format!("saddlp v31.{w}, v2.{t}"), enc_vec_rr(VecOp2::Saddlp, sz, 31, 2));
             c(&format!("xtn v1.{h}, v30.{w}"), enc_vec_rr(VecOp2::Xtn, sz, 1, 30));
+            c(&format!("sxtl v1.{w}, v30.{h}"), enc_vec_rr(VecOp2::Sxtl, sz, 1, 30));
+            c(&format!("sxtl2 v31.{w}, v2.{t}"), enc_vec_rr(VecOp2::Sxtl2, sz, 31, 2));
+            c(&format!("saddw v1.{w}, v2.{w}, v30.{h}"), enc_vec_rrr(VecOp3::Saddw, sz, 1, 2, 30));
+            c(&format!("saddw2 v31.{w}, v2.{w}, v3.{t}"), enc_vec_rrr(VecOp3::Saddw2, sz, 31, 2, 3));
+            c(&format!("uaddw v1.{w}, v30.{w}, v3.{h}"), enc_vec_rrr(VecOp3::Uaddw, sz, 1, 30, 3));
+            c(&format!("uaddw2 v1.{w}, v2.{w}, v31.{t}"), enc_vec_rrr(VecOp3::Uaddw2, sz, 1, 2, 31));
         }
         c("udot v1.4s, v2.16b, v3.16b", enc_vec_dot(false, 1, 2, 3));
         c("sdot v31.4s, v2.16b, v30.16b", enc_vec_dot(true, 31, 2, 30));

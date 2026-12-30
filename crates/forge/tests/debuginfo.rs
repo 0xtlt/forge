@@ -175,15 +175,23 @@ fn line_program(triple: &str, section: &[u8]) -> (Vec<String>, Vec<Vec<Row>>) {
     let min_inst = u64::from(min_inst);
     let (line_base, line_range, opcode_base) = (c.u8() as i8, c.u8(), c.u8());
     let lengths: Vec<u8> = (1..opcode_base).map(|_| c.u8()).collect();
-    assert_eq!(c.u8(), 0, "no include directories");
+    let mut dirs = Vec::new();
+    loop {
+        match c.string() {
+            end if end.is_empty() => break,
+            dir => dirs.push(dir),
+        }
+    }
     let mut files = Vec::new();
     loop {
         let name = c.string();
         if name.is_empty() {
             break;
         }
-        assert_eq!((c.leb(false), c.leb(false), c.leb(false)), (0, 0, 0));
-        files.push(name);
+        let dir = c.leb(false) as usize;
+        assert_eq!((c.leb(false), c.leb(false)), (0, 0));
+        assert!(dir != 0 || !name.starts_with('/'), "{name} has its directory in the table");
+        files.push(if dir == 0 { name } else { format!("{}/{name}", dirs[dir - 1]) });
     }
     assert_eq!(section.len() - c.0.len(), program_at, "header_length");
     let mut sequences = Vec::new();
@@ -727,5 +735,22 @@ fn line_tables_only_emits_compact_dwarf_and_deduplicates_debug_str() {
                 );
             }
         }
+    }
+}
+
+/// An absolute file name (zig's, and those of the standard library) has its
+/// directory in the program's table, each directory once.
+#[test]
+fn absolute_file_names_have_their_directory_in_the_table() {
+    let mut m = module(true);
+    let names = ["lib.rs", "/zig/lib/std/mem.zig", "/zig/lib/std/fmt.zig", "src/a.rs", "/src/other.rs"];
+    m.decls.debug.as_mut().unwrap().files = names.iter().map(|n| n.to_string()).collect();
+    for triple in TRIPLES {
+        let object = forge::compile_module(m.clone(), &forge::CompileOptions { triple: triple.into(), ..Default::default() }).unwrap();
+        let file = object::File::parse(&object[..]).unwrap();
+        let section = file.section_by_name(".debug_line").or_else(|| file.section_by_name("__debug_line")).unwrap();
+        let data = section.data().unwrap();
+        assert_eq!(line_program(triple, data).0, names, "{triple}");
+        assert_eq!(data.windows(12).filter(|w| w == b"/zig/lib/std").count(), 1, "{triple}");
     }
 }

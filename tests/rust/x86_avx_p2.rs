@@ -18,8 +18,8 @@ mod x86 {
         fn i32(&mut self, v: i32) {
             self.u64(v as u32 as u64);
         }
-        fn bytes(&mut self, bs: &[u8]) {
-            for &b in bs {
+        fn bytes(&mut self, bytes: &[u8]) {
+            for &b in bytes {
                 self.0 = self.0.rotate_left(5) ^ u64::from(b);
             }
         }

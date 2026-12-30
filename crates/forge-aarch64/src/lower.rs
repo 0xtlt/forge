@@ -157,6 +157,24 @@ pub struct LowerCtx {
     pub vreg_class: Vec<RegClass>,
     pub num_mblock_ids: u32,
     pub outgoing_size: u32,
+    /// The callee-saved registers the calls of this function pass something
+    /// in (`regs::SWIFT_SELF`, `regs::SWIFT_ERROR`): the frame saves them.
+    pub swift_regs: PRegSet,
+    /// `swifttailcc` ([`forge_ir::CallConv::SwiftTail`]): the function takes
+    /// `stack_in` bytes of stack arguments with it, whichever way it leaves.
+    pub swift_tail: bool,
+    pub stack_in: u32,
+    /// The function has an asynchronous context: a frame says so to whoever
+    /// walks the stack (`emit::Frame::context`).
+    pub async_context: bool,
+    /// The function asked for the place of that context, so it has a frame.
+    pub stores_context: bool,
+    /// The jumps to functions that take stack arguments: the number of the
+    /// `CallInfo` and the bytes.
+    pub tail_args: SmallVec<[(u32, u32); 2]>,
+    /// Some call takes the object that the call before it returned
+    /// (`forge_codegen::objc`).
+    pub takes_returned_object: bool,
     pub has_calls: bool,
     /// The function takes the address of a stack slot (no tail calls then:
     /// the callee could still use the slot after the frame is gone).
@@ -167,6 +185,12 @@ pub struct LowerCtx {
     /// already in the block of the normal edge.
     pub invoke_call: Option<Inst>,
     pub uses_incoming_stack: bool,
+    /// `return_address` reads the frame record: a leaf keeps its own too.
+    pub needs_record: bool,
+    /// `variadic_start` or `return_address` was lowered to a read of the
+    /// frame pointer. Operand visitors skip `x29`, so shrink-wrapping cannot
+    /// see that read.
+    pub reads_fp: bool,
     /// Register save area between the frame record and the caller's stack
     /// on Windows ARM64. With it the va_list cursor can cross x7 in memory.
     pub varargs_home: bool,
@@ -176,9 +200,14 @@ pub struct LowerCtx {
     pub ms_frame: bool,
     /// Apple arm64 target (16 KiB hardware guard pages).
     pub darwin: bool,
+    /// The program also runs on systems that do not know extended frames.
+    pub old_unwinders: bool,
     /// The stack-protector canary slot (`forge_codegen::stack_protect`):
     /// the frame layout puts it above every other slot.
     pub canary_slot: Option<u32>,
+    /// The register save area and `va_list` of an AAPCS64 variadic
+    /// definition ([`crate::abi::VA_AREA_SIZE`]).
+    pub va_area: Option<u32>,
     /// Fast `-O0` codegen mode: skip non-essential machine optimization passes.
     pub fast: bool,
     // scratch
@@ -399,8 +428,17 @@ impl<'a> Lower<'a> {
         c.pgo_entry_count = f.pgo_entry_count;
         c.pgo_ids.clear();
         c.outgoing_size = 0;
+        c.swift_regs = PRegSet::EMPTY;
+        c.swift_tail = f.sig.is_swift_tail();
+        c.stack_in = if c.swift_tail { classify(&f.sig, &[], self.platform)?.stack_size } else { 0 };
+        c.async_context = f.sig.params.iter().any(|p| p.purpose == ArgPurpose::SwiftAsync);
+        c.stores_context = false;
+        c.tail_args.clear();
+        c.takes_returned_object = false;
         c.has_calls = false;
         c.uses_incoming_stack = false;
+        c.needs_record = false;
+        c.reads_fp = false;
         c.varargs_home = self.platform == Platform::Windows && f.sig.variadic_from.is_some()
             && f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VariadicStart));
         c.tail_call = None;
@@ -489,6 +527,7 @@ impl<'a> Lower<'a> {
                     | InstData::TlsAddr { .. }
                     | InstData::Trap { .. }
                     | InstData::LandingPad
+                    | InstData::ReturnAddress
                     | InstData::Fence { .. } => {}
                     InstData::Unary { op, arg, .. } => {
                         let ra = res_v!(arg);
@@ -1244,7 +1283,12 @@ impl<'a> Lower<'a> {
                                 !lc.noreturn()
                             } else {
                                 let d = self.decls.func(*callee);
-                                !d.cold && !d.noreturn
+                                // These declarations lower to inline instructions.
+                                // They leave the caller-saved registers available.
+                                !d.cold
+                                    && !d.noreturn
+                                    && !d.name.starts_with(crate::A64_INTRINSIC_PREFIX)
+                                    && !d.name.starts_with("__forge_is_constant")
                             }
                         }
                         InstData::CallIndirect { .. } => true,
@@ -1371,6 +1415,16 @@ impl<'a> Lower<'a> {
             if let Some(pre) = call_free_pre {
                 self.c.block_hoist[b.index()] = pre.0;
             }
+            // In a large, branching loop a side path can be skipped on
+            // every trip. Pulling its single-use immediates to the preheader
+            // still executes all those moves and keeps the registers live
+            // along the common path. Leave cheap values on that side path.
+            let header = li.loops[l0 as usize].header;
+            let conditional = call_free_pre.is_some()
+                && !loop_small_enough[l0 as usize]
+                && b != header
+                && f.pgo_block_counts.is_empty()
+                && self.c.cfg.preds(header).iter().any(|&p| dt.dominates(header, p) && !dt.dominates(b, p));
             let b_cold = f.blocks[b.index()].cold;
             let sym_pre = if let Some(pre) = call_free_pre {
                 loop_small_enough[l0 as usize].then_some(pre)
@@ -1412,6 +1466,9 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 let r = f.first_result(inst);
+                if conditional && self.c.uses[r.index()] == 1 && self.is_cheap_const(r) {
+                    continue;
+                }
                 // Only truly expensive constants (literal-pool 64-bit ints with
                 // `const_cost >= 3`, or non-zero vector constants) are worth
                 // hoisting across hot calls into callee-saved registers. Cheap
@@ -2431,6 +2488,8 @@ impl<'a> Lower<'a> {
             }
             // The same register (`alias`).
             InstData::Unary { op: UnaryOp::Trunc, arg, .. } => w(arg),
+            // `rev16 w` swaps the bytes above the halfword among themselves.
+            InstData::Unary { op: UnaryOp::Bswap, arg, .. } if b == 16 && self.known_width(arg, false, depth - 1) <= 16 => 16,
             // The same register when `arg` is already zero-extended
             // (`alias`), else an extension of it (a `uxtb`, a `ldrb`).
             InstData::Unary { op: UnaryOp::Uext, arg, .. } => {
@@ -2806,6 +2865,9 @@ impl<'a> Lower<'a> {
     fn lower_params(&mut self) -> R<()> {
         let f = self.f;
         let abi = classify(&f.sig, &[], self.platform)?;
+        if let Some(slot) = self.c.va_area {
+            self.save_aapcs_varargs(abi.named, slot);
+        }
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
         let mismatch = || CodegenError::Invalid("entry block params do not match the signature".into());
@@ -2853,6 +2915,56 @@ impl<'a> Lower<'a> {
             return Err(mismatch());
         }
         Ok(())
+    }
+
+    /// AAPCS64 variadic definition: spills the argument registers the named
+    /// parameters leave free to the register save area, and builds the
+    /// `va_list` that `variadic_start` hands out (layout:
+    /// [`crate::abi::VA_AREA_SIZE`]). The offsets count up to zero, where
+    /// `va_arg` moves on to the stack.
+    ///
+    /// The vector registers are saved whatever the caller passes: AAPCS64
+    /// has no count of them (the `al` of x86-64).
+    fn save_aapcs_varargs(&mut self, named: crate::abi::NamedArgs, slot: u32) {
+        use crate::abi::{VA_LIST_OFFSET, VA_VR_OFFSET};
+        let at = |off: u32| AMode::Slot { slot, off: i64::from(off) };
+        for i in named.gprs..8 {
+            self.emit(MInst::Store { op: StoreOp::X64, rt: xr(i), mem: at(8 * u32::from(i)) });
+        }
+        for i in named.fprs..8 {
+            self.emit(MInst::Store { op: StoreOp::Q128, rt: Reg::preg(crate::regs::v(i)), mem: at(VA_VR_OFFSET + 16 * u32::from(i)) });
+        }
+        let stack = self.new_int();
+        self.incoming_stack_addr(stack, u64::from(named.stack.next_multiple_of(8)));
+        let [gr_top, vr_top] = [VA_VR_OFFSET, VA_LIST_OFFSET].map(|end| {
+            let rd = self.new_int();
+            self.emit(MInst::StackAddr { rd, slot, off: i64::from(end) });
+            rd
+        });
+        let [gr_offs, vr_offs] = [8 * (i32::from(named.gprs) - 8), 16 * (i32::from(named.fprs) - 8)]
+            .map(|off| if off == 0 { zr() } else { self.load_const(Size::W, u64::from(off as u32)) });
+        for (op, rt, field) in [
+            (StoreOp::X64, stack, 0),
+            (StoreOp::X64, gr_top, 8),
+            (StoreOp::X64, vr_top, 16),
+            (StoreOp::W32, gr_offs, 24),
+            (StoreOp::W32, vr_offs, 28),
+        ] {
+            self.emit(MInst::Store { op, rt, mem: at(VA_LIST_OFFSET + field) });
+        }
+    }
+
+    /// `rd` = address of byte `off` of the incoming stack arguments.
+    fn incoming_stack_addr(&mut self, rd: Reg, off: u64) {
+        let offset = off + 16; // saved fp and lr separate the arguments from fp
+        self.c.uses_incoming_stack = true;
+        self.c.reads_fp = true;
+        if let Some((imm, lsl12)) = imm12(offset) {
+            self.emit(MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd, rn: xr(29), imm, lsl12 });
+        } else {
+            let rm = self.load_const(Size::X, offset);
+            self.emit(MInst::AluRRR { op: AluOp::Add, sz: Size::X, rd, rn: xr(29), rm });
+        }
     }
 
     // ------------------------------------------------------- terminators
@@ -2963,7 +3075,7 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::Trap { code: code.0, after_noreturn });
                 Ok(none)
             }
-            InstData::Invoke { normal, unwind, catch } => {
+            InstData::Invoke { normal, unwind, action } => {
                 let b = Block::new(self.cur_block as usize);
                 let call = f.invoking_call(b).filter(|&c| match *f.inst(c) {
                     InstData::Call { callee, .. } => {
@@ -3005,7 +3117,7 @@ impl<'a> Lower<'a> {
                 // the trap that says so.
                 let to_unreachable = normal.args.is_empty() && matches!(*f.block_insts(normal.block), [t] if matches!(*f.inst(t), InstData::Trap { code } if code.0 == 1));
                 let noreturn = self.decls.no_trap_after_noreturn && self.never_returns(call, to_unreachable);
-                self.emit(MInst::Invoke { normal: id, pad, catch, noreturn });
+                self.emit(MInst::Invoke { normal: id, pad, action, noreturn });
                 Ok(none)
             }
             _ => Err(CodegenError::Invalid("block does not end in a terminator".into())),
@@ -3018,13 +3130,20 @@ impl<'a> Lower<'a> {
     /// and no stack slot address can outlive the frame.
     fn tail_call_candidate(&self, ret: Inst, ret_args: ValueList) -> Option<Inst> {
         let f = self.f;
-        if self.c.canary_slot.is_some() || crate::no_tail_calls() {
+        if f.has_returns_twice {
             return None;
         }
         let block = Block::new(self.cur_block as usize);
         let insts = f.block_insts(block);
         let k = insts.iter().position(|&i| i == ret)?;
         let mut call_pos = k.checked_sub(1)?;
+        if self.c.swift_tail && forge_codegen::tail_call::is_guaranteed(f, self.decls, insts[call_pos]) {
+            // (`lower_call` refuses the ones that do not get here.)
+            return self.c.hoisted[self.cur_block as usize].is_empty().then_some(insts[call_pos]);
+        }
+        if self.c.canary_slot.is_some() || crate::no_tail_calls() || self.c.stack_in != 0 || f.sig.call_conv == forge_ir::CallConv::Go {
+            return None;
+        }
         while matches!(*f.inst(insts[call_pos]), InstData::Unary { op: UnaryOp::NonNull, .. }) {
             call_pos = call_pos.checked_sub(1)?;
         }
@@ -3077,6 +3196,15 @@ impl<'a> Lower<'a> {
         if nflat != f.list(args).len() {
             return None;
         }
+        // The epilogue gives `x20` back as the function got it: the callee can
+        // only have the function's own `swiftself` there. (That of a
+        // `swifttailcc` function does not.)
+        if !self.c.swift_tail
+            && let Some(k) = sig.params.iter().position(|p| p.purpose == ArgPurpose::SwiftSelf)
+            && self.own_swift_self() != Some(f.resolve(f.list(args)[sig.flat_index(k)]))
+        {
+            return None;
+        }
         let abi = classify(sig, &[], self.platform).ok()?;
         let in_regs = |l: &ArgLoc| matches!(l, ArgLoc::Reg(_) | ArgLoc::RegPair(..));
         if abi.stack_size != 0 || !abi.args.iter().all(in_regs) || !abi.rets.iter().all(in_regs) {
@@ -3086,6 +3214,13 @@ impl<'a> Lower<'a> {
             return None;
         }
         Some(call)
+    }
+
+    /// The `swiftself` parameter of this function.
+    fn own_swift_self(&self) -> Option<Value> {
+        let sig = &self.f.sig;
+        let k = sig.params.iter().position(|p| p.purpose == ArgPurpose::SwiftSelf)?;
+        self.f.block_params(self.f.entry_block()?).get(sig.flat_index(k)).copied()
     }
 
     fn add_info(&mut self, ci: CallInfo) -> u32 {
@@ -3152,7 +3287,7 @@ impl<'a> Lower<'a> {
                 self.fuse(d);
                 d = cmp;
             }
-            if let Some(c) = self.boolean_compare_flags(d) {
+            if let Some(c) = self.compare_flags(d, true) {
                 self.fuse(d);
                 return CondBrKind::Cond(c);
             }
@@ -4050,6 +4185,10 @@ impl<'a> Lower<'a> {
     /// Combine two single-use scalar comparisons without materializing
     /// their booleans. Both comparisons already execute unconditionally.
     fn boolean_compare_flags(&mut self, inst: Inst) -> Option<Cond> {
+        self.compare_flags(inst, false)
+    }
+
+    fn compare_flags(&mut self, inst: Inst, zero_test: bool) -> Option<Cond> {
         let (a, b, or, invert, constant) = match *self.f.inst(inst) {
             InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor), args: [a, b] } => (a, b, op == BinaryOp::Bor, false, None),
             InstData::Select { cond, args: [a, b] } => match (self.iconst(a), self.iconst(b)) {
@@ -4083,25 +4222,25 @@ impl<'a> Lower<'a> {
                 std::mem::swap(&mut ia, &mut ib);
             }
         }
-        let first_cmp = match *self.f.inst(ia) {
-            InstData::Icmp { cc, args } => {
-                if self.ty(args[0]).bits() > 64 {
-                    return None;
-                }
-                Ok((cc, args))
+        let comparison = |i| match *self.f.inst(i) {
+            InstData::Icmp { cc, args } if self.ty(args[0]).bits() <= 64 => Some((cc, args)),
+            // Short equality tests often OR together the differences of
+            // two loads. Only a direct zero test can discard the other
+            // bits of the mask. Neither a live result nor XOR with 1 can.
+            InstData::Binary { op: BinaryOp::Bxor, args }
+                if zero_test && or && constant.is_none() && matches!(self.ty(args[0]), Type::I32 | Type::I64) =>
+            {
+                Some((IntCC::Ne, args))
             }
+            _ => None,
+        };
+        let first_cmp = match *self.f.inst(ia) {
             InstData::Fcmp { cc, args } => Err((cc, args)),
-            _ => return None,
+            _ => Ok(comparison(ia)?),
         };
         let second_cmp = match *self.f.inst(ib) {
-            InstData::Icmp { cc, args } => {
-                if self.ty(args[0]).bits() > 64 {
-                    return None;
-                }
-                Ok((cc, args))
-            }
             InstData::Fcmp { cc, args } => Err((cc, args)),
-            _ => return None,
+            _ => Ok(comparison(ib)?),
         };
         self.fuse(ia);
         self.fuse(ib);
@@ -4177,7 +4316,7 @@ impl<'a> Lower<'a> {
             return self.overflow_flags(d);
         }
         if let Some(d) = self.fusable(cond, user) {
-            if let Some(c) = self.boolean_compare_flags(d) {
+            if let Some(c) = self.compare_flags(d, true) {
                 self.fuse(d);
                 return c;
             }
@@ -4233,6 +4372,34 @@ impl<'a> Lower<'a> {
             match *self.f.inst(d) {
                 // A mask shared by several selects can reuse one TST too.
                 InstData::Binary { op: BinaryOp::Band, .. } if self.tst_of(cv, Some(user), true) => return Cond::Ne,
+                // A right shift is nonzero iff at least one of the source
+                // bits it retains is set. This holds for both shift kinds,
+                // including a sign bit shared by two field selections.
+                InstData::Binary {
+                    op: BinaryOp::Ushr | BinaryOp::Sshr,
+                    args: [x, shift],
+                } if self.ty(x).bits() <= 64 => {
+                    let ty = self.ty(x);
+                    let sz = size_of(ty);
+                    if let Some(k) = self.iconst(shift)
+                        && k > 0
+                        && k < u64::from(ty.bits())
+                    {
+                        let mask = ty.mask() & (u64::MAX << k);
+                        if let Some(bits) = logical_imm(mask, sz.bits()) {
+                            if self.fusable(cv, user) == Some(d) {
+                                self.fuse(d);
+                                self.consume(shift);
+                            } else {
+                                self.consume(cv);
+                                self.c.uses[self.f.resolve(x).index()] += 1;
+                            }
+                            let rn = self.reg_for_bits(x, mask);
+                            self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz, rd: zr(), rn, bits });
+                            return Cond::Ne;
+                        }
+                    }
+                }
                 InstData::Icmp { cc, args } if self.ty(args[0]).bits() <= 64 => {
                     self.recompare(cv, args);
                     return self.emit_icmp(cc, args[0], args[1], None);
@@ -4387,12 +4554,25 @@ impl<'a> Lower<'a> {
             })
         {
             self.switch_bitmap(sel, sz, &ranges, second, default, exhaustive);
-        } else if ranges.len() >= 4
+        } else if f.sig.call_conv != forge_ir::CallConv::Go
+            && ranges.len() >= 4
             && (ranges.len() >= MIN_JUMP_TABLE_RANGES || self.value_arms(&ranges))
             && span < 3 * n
             && span < 1 << 16
         {
-            self.switch_jump_table(sel, sz, &ranges, n, default, exhaustive);
+            // For a dense byte dispatch the selector is already zero
+            // extended. Fill the unrepresented entries with the default
+            // edge to avoid testing the range on every dispatch.
+            let bounds = if exhaustive {
+                Some((first.lo, ranges.last().unwrap().hi))
+            } else if ty == Type::I8 && pow2.is_none() && n >= 128 && ranges.len() >= 64
+                && f.opt_size == forge_ir::OptSize::None && !f.blocks[self.cur_block as usize].cold
+            {
+                Some((0, u64::from(u8::MAX)))
+            } else {
+                None
+            };
+            self.switch_jump_table(sel, sz, &ranges, n, default, bounds);
         } else {
             self.switch_tree(sel, sz, &ranges, default);
         }
@@ -4530,17 +4710,27 @@ impl<'a> Lower<'a> {
         self.finish_switch_guard(guard);
     }
 
-    fn switch_jump_table(&mut self, sel: Reg, sz: Size, ranges: &[SwitchRange], n: u64, default: BlockCall, exhaustive: bool) {
-        let min = ranges[0].lo;
-        let span = ranges.last().unwrap().hi - min;
+    fn switch_jump_table(
+        &mut self,
+        sel: Reg,
+        sz: Size,
+        ranges: &[SwitchRange],
+        n: u64,
+        default: BlockCall,
+        bounds: Option<(u64, u64)>,
+    ) {
+        let (min, max) = bounds.unwrap_or_else(|| (ranges[0].lo, ranges.last().unwrap().hi));
+        let span = max - min;
         let idx = self.switch_index(sel, sz, min);
         let holes = span + 1 != n;
-        let guard = (!exhaustive).then(|| self.switch_guard(idx, sz, span, default, holes));
+        let guard = bounds
+            .is_none()
+            .then(|| self.switch_guard(idx, sz, span, default, holes));
         let miss = if holes {
             if guard.is_some() { self.dup_args(default); }
             self.edge_target_ex(default, guard.is_some())
         } else {
-            if exhaustive { self.discard_switch_edge(default); }
+            if bounds.is_some() { self.discard_switch_edge(default); }
             NONE
         };
         let start = self.c.jt_targets.len();
@@ -4727,7 +4917,9 @@ impl<'a> Lower<'a> {
             }
             return;
         }
-        if let Some((a, b)) = self.find_dense_cluster(ranges) {
+        if self.f.sig.call_conv != CallConv::Go
+            && let Some((a, b)) = self.find_dense_cluster(ranges)
+        {
             if a == 0 && b == ranges.len() {
                 let hi = ranges[b - 1].hi;
                 let n: u128 = ranges.iter().map(|r| u128::from(r.hi - r.lo) + 1).sum();
@@ -6989,6 +7181,51 @@ block6:
         rotate_loops(f2, &mut ord2, &mut scratch);
         // Three latches back to block1: keep header-first for linear scan.
         assert_eq!(ord2, f2.layout);
+    }
+
+    #[test]
+    fn single_use_immediates_on_a_skippable_path_in_a_large_loop() {
+        let mut src = String::from(r#"
+func @scan(i64, i64) -> i64 export {
+block0(n: i64, select: i64):
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(i: i64, sum: i64):
+  shared = iconst.i64 12345
+  updated = imul sum, shared
+  branch = icmp eq select, i
+  brif branch, block2, block18(updated)
+block2:
+  extra = iconst.i64 23456
+  product = imul updated, extra
+  jump block3
+"#);
+        for id in 3..17 {
+            src.push_str(&format!("block{id}:\n  jump block{}\n", id + 1));
+        }
+        src.push_str(r#"
+block17:
+  jump block18(product)
+block18(next: i64):
+  one = iconst.i64 1
+  step = iadd i, one
+  more = icmp ult step, n
+  brif more, block1(step, next), block19
+block19:
+  return next
+}
+"#);
+        let m = forge_ir::parse::parse_module(&src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut lc = LowerCtx::default();
+        Lower {
+            f, decls: &m.decls, c: &mut lc, platform: Platform::Darwin,
+            lse: false, crc: false, dotprod: false, fp16: false, x18: false, cur_block: 0,
+        }.run().unwrap();
+        let hoist = |b| lc.hoist_to[f.block_insts(f.layout[b])[0].index()];
+        assert_eq!(hoist(1), f.layout[0].0);
+        assert_eq!(hoist(2), NONE);
     }
 
     #[test]

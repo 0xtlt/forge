@@ -1,0 +1,18 @@
+namespace checkffi;
+
+extern service Json {
+    fn version() -> u32 = "forge_std_json_abi_version";
+    fn member(input: [u8], key: [u8], expected: [u8]) -> i32 = "check_member";
+}
+
+pub fn main() -> u8 {
+    provide { Json } {
+        if Json.version() != 1 { return 1 }
+        let doc = "{\"type\":\"PullRequestReviewCommentEvent\",\"nested\":[false,1]}"
+        if Json.member(doc, "type", "PullRequestReviewCommentEvent") != 0 { return 2 }
+        if Json.member(doc, "absent", "") != 3 { return 3 }
+        if Json.member("{\"type\":\"x\",\"a\":01}", "type", "x") != 1 { return 4 }
+        if Json.member("{\"type\":\"A\\u0042\"}", "type", "AB") != 0 { return 5 }
+        0
+    }
+}

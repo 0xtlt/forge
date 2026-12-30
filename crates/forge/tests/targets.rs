@@ -784,6 +784,287 @@ fn wasm32_whole_program_body_cache_rebuild_keeps_ptr_32() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A program of functions that share callees, tables of functions, constants,
+/// thread-locals and panics. `front` comes first: what it declares moves the
+/// number of everything else. `edit` changes the text of the rest.
+fn cached_program(front: &str, back: &str, ptr_32: bool, edit: &dyn Fn(String) -> String) -> forge::ir::Module {
+    use std::fmt::Write as _;
+    let (word, ptr) = if ptr_32 { (4, "i32") } else { (8, "i64") };
+    let zeros = "\\00".repeat(4 * word);
+    let mut ir = String::from(
+        "decl @ext(i64) -> i64 import\ndecl @oops_a(i64) import noreturn cold\ndecl @oops_b(i64) import noreturn cold\n\
+         data @bias local rodata align 8 = \"\\29\\00\\00\\00\\00\\00\\00\\00\"\n\
+         data @state local data align 8 = \"\\01\\00\\00\\00\\00\\00\\00\\00\"\n\
+         data @counter local tls align 8 = \"\\07\\00\\00\\00\\00\\00\\00\\00\"\n",
+    );
+    for i in 0..4 {
+        writeln!(
+            ir,
+            "data @table{i} local rodata align 8 = \"{zeros}\" reloc 0 @bias reloc {word} @method{i} reloc {} @method{}",
+            2 * word,
+            (i + 1) % 4
+        )
+        .unwrap();
+        writeln!(
+            ir,
+            "func @method{i}(i64) -> i64 local noinline {{\nblock0(x: i64):\n  k = iconst.i64 {}\n  a = imul x, k\n  p = tls_addr @counter\n  \
+             l = load.i64 p\n  s = iadd a, l\n  store s, p\n  return s\n}}",
+            i * 2 + 3
+        )
+        .unwrap();
+        // Reads only: a caller may keep what it loaded across the call.
+        writeln!(
+            ir,
+            "func @shared{i}(i64) -> i64 local noinline {{\nblock0(x: i64):\n  p = symbol_addr @state\n  l = load.i64 p\n  \
+             k = iconst.i64 {}\n  a = imul x, k\n  s = bxor a, l\n  return s\n}}",
+            i * 6 + 5
+        )
+        .unwrap();
+    }
+    for i in 0..24 {
+        let (t, u, v) = (i % 4, (i + 1) % 4, (i + 2) % 4);
+        let bound = i * 3 + 100;
+        writeln!(
+            ir,
+            "func @work{i}(i64, i64) -> i64 export {{\n  sig0 = (i64) -> i64\n\
+             block0(x: i64, y: i64):\n  st = symbol_addr @state\n  s0 = load.i64 st\n  c0 = call @shared{t}(x)\n  s1 = load.i64 st\n  \
+             b = symbol_addr @bias\n  b0 = load.i64 b\n  tb = symbol_addr @table{u}\n  m = load.{ptr} tb+{word}\n  c1 = call_indirect sig0, m(c0)\n  \
+             tl = tls_addr @counter\n  t0 = load.i64 tl\n  e = call @ext(c1)\n  a0 = iadd s0, s1\n  a1 = iadd a0, b0\n  a2 = iadd a1, t0\n  \
+             a3 = bxor a2, e\n  k = iconst.i64 {bound}\n  big = icmp ugt a3, k\n  brif big, block1, block2\n\
+             block1:\n  odd = icmp ugt y, k\n  brif odd, block3, block4\n\
+             block3:\n  call @oops_a(k)\n  trap 1\n\
+             block4:\n  call @oops_b(k)\n  trap 1\n\
+             block2:\n  low = icmp ult y, b0\n  brif low, block5, block6\n\
+             block5:\n  call @oops_a(k)\n  trap 1\n\
+             block6:\n  c2 = call @shared{v}(a3)\n  c3 = call @method{v}(c2)\n  r = iadd c3, y\n  store r, st\n  return r\n}}"
+        )
+        .unwrap();
+    }
+    let ir = format!("{}{front}{}{back}", if ptr_32 { "ptr32\n" } else { "" }, edit(ir));
+    let mut m = forge::ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{e:?}\n{ir}"));
+    m.decls.whole_program = true;
+    m
+}
+
+const CACHE_ALL: forge::ir::body_cache::BodyCacheOptions =
+    forge::ir::body_cache::BodyCacheOptions { allow_non_whole_program: true, allow_debug: true, min_funcs: 1, min_insts: 1, verify: false };
+
+fn cached_compile(
+    m: forge::ir::Module,
+    triple: &str,
+    threads: usize,
+    cache: Option<&std::path::Path>,
+) -> (Vec<u8>, forge::ir::body_cache::BodyCacheStats) {
+    let opts = forge::CompileOptions {
+        triple: triple.to_string(),
+        opt_level: forge::OptLevel::O3,
+        verify: true,
+        threads,
+        ..Default::default()
+    };
+    forge::ir::body_cache::with_body_cache_opts(cache.map(Into::into), CACHE_ALL, || forge::compile_module(m, &opts).unwrap())
+}
+
+const CACHE_TRIPLES: [&str; 7] = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "wasm32-unknown-unknown",
+];
+
+/// A new function and a new static change no other function: all of them come
+/// from the cache, whatever their new numbers, and the object is the one a
+/// compile without a cache writes.
+#[test]
+fn a_new_function_leaves_the_others_in_the_body_cache() {
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_new_function_leaves_the_others_in_the_body_cache", "--nocapture"])
+            .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("body-cache-added-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let added = "data @added_table local rodata align 8 = \"\\01\\02\\03\\04\\05\\06\\07\\08\"\n\
+        decl @added_ext(i64) -> i64 import\n\
+        func @added(i64) -> i64 export {\nblock0(x: i64):\n  p = symbol_addr @added_table\n  l = load.i64 p\n  a = imul x, l\n  \
+        b = call @added_ext(a)\n  return b\n}\n";
+    for triple in CACHE_TRIPLES {
+        let ptr_32 = triple.starts_with("wasm32");
+        let build = |front: &str, back: &str| cached_program(front, back, ptr_32, &|ir| ir);
+        for (at, threads) in [("front", 1), ("back", 4)] {
+            let path = dir.join(format!("{triple}-{at}.bodies"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (_, cold) = cached_compile(build("", ""), triple, threads, Some(&path));
+            assert_eq!((cold.early.hits, cold.bodies.hits, cold.codegen.hits), (0, 0, 0), "{triple}");
+            let functions = cold.codegen.misses;
+            assert!(functions >= 32 && cold.bodies.misses >= 32 && cold.early.misses >= 24, "{triple}: {cold:?}");
+
+            let edited = || if at == "front" { build(added, "") } else { build("", added) };
+            let (cached, warm) = cached_compile(edited(), triple, threads, Some(&path));
+            let (fresh, _) = cached_compile(edited(), triple, threads, None);
+            assert!(cached == fresh, "{triple} {at}: the cached object differs");
+            // `added` is the only one to compile.
+            for (phase, warm, cold) in
+                [("early", warm.early, cold.early), ("bodies", warm.bodies, cold.bodies), ("codegen", warm.codegen, cold.codegen)]
+            {
+                assert_eq!((warm.hits, warm.misses), (cold.misses, 1), "{triple} {at} {phase}");
+            }
+
+            // The snapshot now has the new numbers. Back to the old ones.
+            let (cached, warm) = cached_compile(build("", ""), triple, threads, Some(&path));
+            let (fresh, _) = cached_compile(build("", ""), triple, threads, None);
+            assert!(cached == fresh, "{triple} {at}: the cached object differs after the removal");
+            assert_eq!((warm.codegen.hits, warm.codegen.misses), (functions, 0), "{triple} {at}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An edit that changes what the other functions can see of a symbol gives
+/// the object of a compile without a cache, from a cache full of the results
+/// of the program before it.
+#[test]
+fn an_edit_of_a_reached_symbol_never_serves_a_stale_body() {
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "an_edit_of_a_reached_symbol_never_serves_a_stale_body", "--nocapture"])
+            .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("body-cache-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let replace = |from: &'static str, to: &'static str| {
+        move |ir: String| {
+            assert!(ir.contains(from), "{from}");
+            ir.replace(from, to)
+        }
+    };
+    type Edit<'a> = (&'a str, Box<dyn Fn(String) -> String>);
+    // What the edit does, whether a caller of the symbol has to change.
+    let edits: [(Edit, bool); 9] = [
+        // `shared` writes what its callers load again after the call.
+        (("a callee that writes", Box::new(replace("  s = bxor a, l\n  return s", "  s = bxor a, l\n  store s, p\n  return s"))), true),
+        (("a callee that ends the program", Box::new(replace("decl @ext(i64) -> i64 import", "decl @ext(i64) -> i64 import noreturn cold"))), true),
+        (("a writable constant", Box::new(replace("@bias local rodata", "@bias local data"))), true),
+        (("another constant", Box::new(replace("\\29\\00", "\\2a\\00"))), true),
+        (("another thread-local", Box::new(replace("@counter local tls align 8 = \"\\07", "@counter local tls align 8 = \"\\08"))), false),
+        (("a table that others can replace", Box::new(replace("@table1 local rodata", "@table1 local data"))), true),
+        (("another method in a table", Box::new(replace("reloc 8 @method1 ", "reloc 8 @method3 "))), true),
+        (("an exported state", Box::new(replace("@state local data", "@state export data"))), false),
+        (("an inlined callee", Box::new(replace("(i64) -> i64 local noinline {", "(i64) -> i64 local {"))), true),
+    ];
+    for triple in CACHE_TRIPLES {
+        let ptr_32 = triple.starts_with("wasm32");
+        let path = dir.join(format!("{triple}.bodies"));
+        let keep = |ir: String| ir;
+        for ((what, edit), changes) in &edits {
+            // (The offsets in a table are other ones, and wasm32 code is the
+            // same after a call that does not return.)
+            if ptr_32 && (what.contains("method in a table") || what.contains("ends the program")) {
+                continue;
+            }
+            let (before, _) = cached_compile(cached_program("", "", ptr_32, &keep), triple, 1, Some(&path));
+            let edited = || cached_program("", "", ptr_32, edit);
+            let (cached, stats) = cached_compile(edited(), triple, 1, Some(&path));
+            let (fresh, _) = cached_compile(edited(), triple, 1, None);
+            assert!(cached == fresh, "{triple}: stale body after {what}");
+            assert!(fresh != before, "{triple}: {what} changes nothing");
+            if *changes {
+                assert!(stats.codegen.misses > 0, "{triple}: {what}: {stats:?}");
+            }
+        }
+        // Settings of the module.
+        for (what, set) in [
+            ("unwind", (|d| d.unwind = !d.unwind) as fn(&mut forge::ir::ModuleDecls)),
+            ("unreachable_traps", |d| d.unreachable_traps = !d.unreachable_traps),
+            ("no_trap_after_noreturn", |d| d.no_trap_after_noreturn = !d.no_trap_after_noreturn),
+        ] {
+            if ptr_32 && what == "unwind" {
+                continue;
+            }
+            cached_compile(cached_program("", "", ptr_32, &keep), triple, 1, Some(&path));
+            let edited = || {
+                let mut m = cached_program("", "", ptr_32, &keep);
+                set(&mut m.decls);
+                m
+            };
+            let (cached, stats) = cached_compile(edited(), triple, 1, Some(&path));
+            let (fresh, _) = cached_compile(edited(), triple, 1, None);
+            assert!(cached == fresh, "{triple}: stale body after {what}");
+            assert_eq!((stats.early.hits, stats.bodies.hits, stats.codegen.hits), (0, 0, 0), "{triple}: {what}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The late pipeline skips the passes that had nothing left to do at the end
+/// of the early one, but runs those that read the summary of a callee again
+/// when the early pipeline did not have it. A new function that takes the
+/// address of `shared` hides its summary from `user`: the same body gets
+/// other passes, and must not come from the cache.
+#[test]
+fn a_new_function_that_hides_a_callee_never_serves_a_stale_body() {
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_new_function_that_hides_a_callee_never_serves_a_stale_body", "--nocapture"])
+            .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    // `cse` sorts the operands of `s`, and `compact` then gives the inlined
+    // load a lower number than `l`: a second `cse` swaps them.
+    let build = |added: &str| {
+        let ir = format!(
+            "func @shared(i64) -> i64 export noinline {{\nblock0(x: i64):\n  k = iconst.i64 7\n  a = imul x, k\n  b = bxor a, x\n  return b\n}}\n\
+             func @get(i64) -> i64 local alwaysinline {{\nblock0(p: i64):\n  l = load.i64 p+8\n  return l\n}}\n\
+             func @user(i64) -> i64 export {{\nblock0(p: i64):\n  g = call @get(p)\n  l = load.i64 p\n  s = iadd g, l\n  \
+             c = call @shared(s)\n  return c\n}}\n{added}"
+        );
+        let mut m = forge::ir::parse::parse_module(&ir).unwrap();
+        m.decls.whole_program = true;
+        m
+    };
+    let added = "func @added() -> i64 export {\nblock0:\n  p = symbol_addr @shared\n  return p\n}\n";
+    let user = |mut m: forge::ir::Module| {
+        forge_opt::optimize_module(&mut m, forge::OptLevel::O3);
+        let id = m.decls.func_by_name("user").unwrap();
+        forge::ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls))
+    };
+    assert_ne!(user(build("")), user(build(added)), "the new function no longer changes the passes of `user`");
+
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("body-cache-hidden-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for triple in CACHE_TRIPLES.into_iter().filter(|t| !t.starts_with("wasm32")) {
+        let path = dir.join(format!("{triple}.bodies"));
+        let (_, cold) = cached_compile(build(""), triple, 1, Some(&path));
+        for (what, text) in [("the new function", added), ("its removal", "")] {
+            let (cached, stats) = cached_compile(build(text), triple, 1, Some(&path));
+            let (fresh, _) = cached_compile(build(text), triple, 1, None);
+            assert!(cached == fresh, "{triple}: stale body after {what}");
+            // `shared` is the same, `user` is not.
+            assert_eq!(stats.bodies.hits, cold.bodies.misses - 1, "{triple}: {what}: {stats:?}");
+            // Nothing changes: the same passes to skip find the same body.
+            let (again, stats) = cached_compile(build(text), triple, 1, Some(&path));
+            assert!(again == fresh && stats.bodies.misses == 0, "{triple}: {what}, again: {stats:?}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A whole program of `n` functions (`@w0` .. `@w<n-1>`), each with a
 /// table naming the next one and the next table, calling two others, after
 /// `@added` and its table when `added`: then every function and data ID of

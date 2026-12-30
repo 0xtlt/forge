@@ -1,0 +1,18 @@
+[package]
+name = "forge-llvm-ir"
+description = "Pure-Rust LLVM text IR parser, target datalayout engine, construct census, and lowering to Forge IR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
+
+[dependencies]
+forge-ir.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+forge.workspace = true
+forge-interp = { path = "../forge-interp" }
+forge-opt.workspace = true
+object.workspace = true

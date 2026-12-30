@@ -652,6 +652,33 @@ fn own_switch_tables(f: &mut Function) {
     }
 }
 
+/// A copy also knows the outcome of every other test of its invariant
+/// guard. Do not substitute an integer one for the condition itself: the
+/// true edge accepts any nonzero value.
+fn specialize_tests(f: &mut Function, b: Block, guard: Value, taken: bool) {
+    for k in (0..f.block_insts(b).len()).rev() {
+        let i = f.block_insts(b)[k];
+        match *f.inst(i) {
+            InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } if f.resolve(cond) == guard => {
+                let dest = if taken { then_dest } else { else_dest };
+                f.insts[i.index()] = InstData::Jump { dest };
+            }
+            InstData::Select {
+                cond,
+                args: [yes, no],
+            } if f.resolve(cond) == guard => {
+                f.replace_uses(f.first_result(i), if taken { yes } else { no });
+                f.blocks[b.index()].insts.remove(k);
+            }
+            _ => {}
+        }
+    }
+}
+
 // Wave29.unswitch_eq: dispatch once on the invariant, then follow the
 // selected edge (including its arguments) at each matching switch.
 fn unswitch(f: &mut Function, c: &Candidate) -> SmallVec<[Block; 4]> {
@@ -666,6 +693,7 @@ fn unswitch(f: &mut Function, c: &Candidate) -> SmallVec<[Block; 4]> {
     let orig = *f.inst(c.branch);
     let targets: SmallVec<[_; 4]> = c.edges.iter().map(|&e| edge(f, c.branch, e)).collect();
     let mut headers = SmallVec::<[Block; 4]>::new();
+    let mut cloned_blocks: SmallVec<[Vec<Block>; 3]> = SmallVec::new();
     headers.push(h);
     for (i, &arm) in c.edges.iter().enumerate().skip(1) {
         let blocks = c.arms.get(i).unwrap_or(&c.blocks);
@@ -677,6 +705,7 @@ fn unswitch(f: &mut Function, c: &Candidate) -> SmallVec<[Block; 4]> {
                 f.insts[t.index()] = InstData::Jump { dest: edge(f, t, arm) };
             }
         }
+        cloned_blocks.push(blocks.iter().map(|b| bmap[b]).collect());
     }
     for b in std::iter::once(&c.branch_block).chain(&c.repeats) {
         let t = f.terminator(*b).expect("original branch");
@@ -712,6 +741,24 @@ fn unswitch(f: &mut Function, c: &Candidate) -> SmallVec<[Block; 4]> {
         }
         _ => unreachable!(),
     };
+    if let InstData::Brif {
+        cond,
+        then_dest,
+        else_dest,
+    } = term
+        && then_dest.block != else_dest.block
+    {
+        let guard = f.resolve(cond);
+        let taken = then_dest.block == h;
+        for &b in &c.blocks {
+            specialize_tests(f, b, guard, taken);
+        }
+        if let Some(copy_blocks) = cloned_blocks.first() {
+            for &b in copy_blocks {
+                specialize_tests(f, b, guard, !taken);
+            }
+        }
+    }
     let j = f.make_inst(term, &[]);
     f.append_inst(ph, j);
     edge_mut(f, c.entry.0, c.entry.1).block = ph;

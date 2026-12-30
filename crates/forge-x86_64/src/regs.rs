@@ -113,6 +113,11 @@ pub(crate) fn call_clobbers(win64: bool) -> PRegSet {
     s
 }
 
+/// The context (`swiftself`) and error (`swifterror`) registers of the Swift
+/// calling convention. Every other convention has the callee save both.
+pub const SWIFT_SELF: PReg = R13;
+pub const SWIFT_ERROR: PReg = R12;
+
 /// Callee-saved GPRs in push order (rbp is the frame pointer).
 pub const CALLEE_SAVED: [PReg; 5] = [RBX, R12, R13, R14, R15];
 
@@ -205,6 +210,51 @@ pub fn win64_avx512_reg_env() -> RegEnv {
     env.vector_units = 8;
     env
 }
+
+/// Register environment for functions that run inside a Go function
+/// ([`forge_ir::CallConv::Go`]): they save no register, and leave alone
+/// those Go reserves: `R14` (`g`), `R15` (the GOT), `RBP` (frame pointer) and
+/// `XMM15` (zero). `XMM14` is the emitter's float scratch instead.
+pub fn go_reg_env(vector_units: u32) -> RegEnv {
+    let mut ints = vec![RAX, RCX, RDX];
+    ints.extend([RSI, RDI, R8, R9, R10, RBX, R12, R13]);
+    RegEnv {
+        allocatable: [ints, (0..GO_XSCRATCH).rev().map(xmm).collect()],
+        callee_saved: PRegSet::EMPTY,
+        partially_saved: PRegSet::EMPTY,
+        vector_units,
+    }
+}
+
+/// What a call between two functions of [`forge_ir::CallConv::Go`] changes:
+/// all of them, and the emitter's scratch registers.
+pub fn go_clobbers() -> PRegSet {
+    let mut s = call_clobbers(false);
+    for p in [RBX, R12, R13] {
+        s.insert(p);
+    }
+    s
+}
+
+/// What a call of a [`forge_ir::GO_LIGHT_PREFIX`] function changes, besides its
+/// result: Go's write barrier keeps every general register but for r11, and
+/// no vector register.
+pub fn go_light_clobbers() -> PRegSet {
+    let mut s = call_clobbers(false);
+    for p in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10] {
+        s.remove(p);
+    }
+    s
+}
+
+/// The registers Go-convention functions take integer arguments in and
+/// return integers in: those of Go's ABIInternal but for the emitter's
+/// scratch `R11`, then the other allocatable ones (the caller is Go's
+/// compiler, which can fill any).
+pub const GO_INTS: [PReg; 11] = [RAX, RBX, RCX, RDI, RSI, R8, R9, R10, RDX, R12, R13];
+/// The float scratch register of Go-convention functions; they use the SSE
+/// registers below it for arguments and results.
+pub const GO_XSCRATCH: u8 = 14;
 
 /// `env` with `xmm16..xmm31` after its other vector registers, for a
 /// function that allocates them (see [`crate::upper`]): every call

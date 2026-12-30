@@ -1,5 +1,7 @@
 # Cycle 4 Carnet verification
 
+This historical note covers the carnet application and related compiler work. See the [Forge 0.3.0 measurements](../docs/benchmarks.md) for the release comparisons.
+
 **Selection.** Keep the build cache in `4c98fa4`. Select zero size commits. The full stack saved 332,040 bytes on Windows and raised design-import cycles by 1.983% across six interleaved pairs. Every measured size configuration missed the +0.5% gate on at least one platform.
 
 On the quiet Windows PC, three interleaved cold pairs gave a 1.04% wall-time increase and a 0.89% CPU increase. Reverting the cache failed to make cold builds consistently faster and increased minimum edit CPU from 16.188 to 18.547 s.
@@ -44,9 +46,8 @@ On arm64, the baseline, padding-only and register-reuse prefix benchmarks had id
 
 | Target | Baseline bytes | Through register reuse | Full stack | Full-stack bytes saved |
 |---|---:|---:|---:|---:|
-| aarch64 | 13,172,208 | — | 13,129,056 | 43,152 |
+| aarch64 | 13,172,208 | - | 13,129,056 | 43,152 |
 | x86_64 | 15,880,496 | 15,831,344 | 15,799,248 | 81,248 |
-
 
 ## Mac build-cache comparison
 
@@ -76,13 +77,11 @@ A fourth adjacent baseline comparison during this later interval reversed direct
 
 An independent native Windows comparison checked the IR parser and printer changed earlier in P1. The three largest sidecars belonged to carnet-server, loro-internal and esquisse-render. Across four alternating pairs per file, the sum of the per-file CPU minima for parsing fell from 2.2500 to 2.2031 s. Printing fell from 1.1719 to 0.9375 s. Every printed file's SHA-256 matched across compilers. Neither operation showed a CPU increase on these inputs.
 
-Across seven more interleaved realworld no-op pairs, current and revert minima were 102.59 and 101.39 ms wall. Both used 78.125 ms minimum process-tree CPU. Their realworld stdout hashes both began with `a6eb2ed7`, matching the prior LLVM reference.
-
 ## Fixture checks
 
 The cumulative x86 compiler through `c9d2015` passed release tests for the touched backend and optimizer crates, the driver and the rustc plugin. It matched LLVM stdout and exit status for all 24 standalone Rust programs at O0 and O3 on both Macs and both glibc Linux targets. The Linux arm64 inline-assembly fixture used its required CRC feature. The x64 Linux atomic128 fixture used a CX16 target specification with 128-bit atomics, rebuilt standard libraries and libatomic. Both Linux end-to-end suites, both 40-case Linux unwind runs and the Intel Mac end-to-end suite passed. The exact cache-revert trial separately passed both the Forge Cargo and lazy-library integration suites.
 
-The standalone padding change passed the same Mac and Linux fixture, release, end-to-end and unwind checks as the register-reuse prefix. Both Linux workloads matched LLVM stdout. On x86_64 Linux, adding the prefix reduced realworld from 2,253,568 to 2,249,472 bytes and kept synbench at 1,278,064 bytes. On arm64 Linux, realworld stayed at 1,997,560 bytes and synbench at 1,214,416 bytes.
+The standalone padding change passed the same Mac and Linux fixture, release, end-to-end and unwind checks as the register-reuse prefix.
 
 ## Native Windows runtime bisection
 
@@ -102,7 +101,7 @@ The compact-only and compact-plus-padding stages already missed the Intel Mac ga
 
 | Compared with preceding stage | Complete pairs | Import change of minima | Median paired import change | Ordinary executable bytes | Bytes saved vs baseline |
 |---|---:|---:|---:|---:|---:|
-| Baseline | — | — | — | 19,787,413 | 0 |
+| Baseline | - | - | - | 19,787,413 | 0 |
 | `181b4ba` | 4 | -0.868% | -0.273% | 19,772,565 | 14,848 |
 | `42279c5` | 4 | -0.041% | +0.650% | 19,624,085 | 163,328 |
 | `c9d2015` | 4 | +0.278% | +0.066% | 19,575,553 | 211,860 |
@@ -133,7 +132,7 @@ Across 6 further alternating rounds, all three prefixes used the same serialized
 
 | Prefix | Design-import minimum cycles | Change vs previous minimum | Median paired change |
 |---|---:|---:|---:|
-| `c9d2015` | 3,527,415,843 | — | — |
+| `c9d2015` | 3,527,415,843 | - | - |
 | `1381b39` | 3,574,419,024 | +1.333% | +2.246% |
 | `f4e7206` | 3,630,154,234 | +1.559% | -1.835% |
 

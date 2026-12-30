@@ -29,13 +29,14 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 use crate::util::*;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
         return false;
     }
+    let bypass = cx.level >= crate::OptLevel::O3 && f.opt_size == OptSize::None && f.pgo_entry_count.is_none();
     let mut changed = false;
     for _ in 0..8 {
-        if !remove_one(f) && !fold_closed_form_loop(f) {
+        if !remove_one(f, bypass) && !fold_closed_form_loop(f) {
             break;
         }
         changed = true;
@@ -164,7 +165,93 @@ fn body_is_acyclic(f: &Function, header: Block, blocks: &[Block], in_loop: &BitS
     visited == blocks.len()
 }
 
-fn remove_one(f: &mut Function) -> bool {
+fn used_outside(f: &Function, in_loop: &BitSet, def: &BitSet) -> bool {
+    for &b in &f.layout {
+        if in_loop.contains(b.index()) {
+            continue;
+        }
+        let mut used = false;
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| used |= def.contains(f.resolve(v).index()));
+        }
+        if used {
+            return true;
+        }
+    }
+    false
+}
+
+/// An invariant branch at the start of each trip may skip all the work:
+/// while i < end { i += 1; if !enabled { continue } ... }. The skipped
+/// path terminates even at the unsigned maximum because it steps by one
+/// under a strict bound. Put the branch on the incoming edge, without
+/// cloning the working path (which may itself contain loops).
+fn bypass_idle_trips(
+    f: &mut Function,
+    h: Block,
+    cfg: &forge_ir::analysis::Cfg,
+    in_loop: &BitSet,
+    def: &BitSet,
+) -> Option<()> {
+    let &[iv] = f.block_params(h) else { return None };
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(f.terminator(h)?) else { return None };
+    let (body, exit, invert) = match (in_loop.contains(then_dest.block.index()), in_loop.contains(else_dest.block.index())) {
+        (true, false) => (then_dest.block, else_dest, false),
+        (false, true) => (else_dest.block, then_dest, true),
+        _ => return None,
+    };
+    let &InstData::Icmp { cc, args: [a, b] } = f.value_inst_data(f.resolve(cond))? else { return None };
+    let cc = if invert { cc.inverse() } else { cc };
+    let bound = match cc {
+        IntCC::Ult if f.resolve(a) == iv => b,
+        IntCC::Ugt if f.resolve(b) == iv => a,
+        _ => return None,
+    };
+    if def.contains(f.resolve(bound).index()) && iconst_of(f, bound).is_none() {
+        return None;
+    }
+    let test = f.terminator(body)?;
+    let InstData::Brif { cond: enabled, then_dest, else_dest } = *f.inst(test) else { return None };
+    let enabled = f.resolve(enabled);
+    if def.contains(enabled.index()) || iconst_of(f, enabled).is_some() {
+        return None;
+    }
+    let (skip, work) = match (then_dest.block == h, else_dest.block == h) {
+        (true, false) => (then_dest, else_dest),
+        (false, true) => (else_dest, then_dest),
+        _ => return None,
+    };
+    let &[next] = f.list(skip.args) else { return None };
+    let &InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = f.value_inst_data(f.resolve(next))? else { return None };
+    if ![(x, y), (y, x)].iter().any(|&(v, step)| f.resolve(v) == iv && iconst_of(f, step).is_some_and(|(_, k)| k == 1)) {
+        return None;
+    }
+    for block in [h, body] {
+        let (_, prefix) = f.block_insts(block).split_last()?;
+        if prefix.iter().any(|&i| !f.inst(i).is_pure() || matches!(f.inst(i), InstData::TlsAddr { .. })) {
+            return None;
+        }
+    }
+    let mut entries = cfg.preds(h).iter().copied().filter(|p| !in_loop.contains(p.index()));
+    let start = f.terminator(entries.next()?)?;
+    let InstData::Jump { dest } = *f.inst(start) else { return None };
+    if entries.next().is_some() || f.list(exit.args).iter().any(|&v| def.contains(f.resolve(v).index())) {
+        return None;
+    }
+    // A new edge to the exit cannot satisfy any use of a loop definition.
+    if used_outside(f, in_loop, def) {
+        return None;
+    }
+    let args = SmallVec::<[Value; 4]>::from_slice(f.list(exit.args));
+    let exit = f.block_call(exit.block, &args);
+    let (then_dest, else_dest) = if then_dest.block == h { (exit, dest) } else { (dest, exit) };
+    f.insts[start.index()] = InstData::Brif { cond: enabled, then_dest, else_dest };
+    f.insts[test.index()] = InstData::Jump { dest: work };
+    pipe_fast_mark_cfg_dirty();
+    Some(())
+}
+
+fn remove_one(f: &mut Function, bypass: bool) -> bool {
     let ana = crate::util::analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     'loops: for l in li.loops.iter().rev() {
@@ -184,6 +271,9 @@ fn remove_one(f: &mut Function) -> bool {
                     def.insert(r.index());
                 }
             }
+        }
+        if bypass && bypass_idle_trips(f, h, cfg, &in_loop, &def).is_some() {
+            return true;
         }
         // Side effects and exits.
         let mut exit: Option<(Block, SmallVec<[Value; 4]>)> = None;
@@ -221,14 +311,32 @@ fn remove_one(f: &mut Function) -> bool {
             }
         }
         let Some((eb, eargs)) = exit else { continue };
-        // No other use outside the loop.
+        // CSE can reuse the step constant or the fixed bound after
+        // the loop. Keep these operand-free definitions when bypassing
+        // it, without allowing any computed result to escape.
+        let mut keep = SmallVec::<[Inst; 4]>::new();
         for &b in &f.layout {
             if in_loop.contains(b.index()) {
                 continue;
             }
             let mut used = false;
             for &i in f.block_insts(b) {
-                f.for_each_arg(i, |v| used |= def.contains(f.resolve(v).index()));
+                f.for_each_arg(i, |v| {
+                    let v = f.resolve(v);
+                    if !def.contains(v.index()) {
+                        return;
+                    }
+                    if let Some(k) = f.value_inst(v)
+                        && matches!(f.inst(k), InstData::Iconst { .. } | InstData::StackAddr { .. })
+                        && keep.len() < 8
+                    {
+                        if !keep.contains(&k) {
+                            keep.push(k);
+                        }
+                    } else {
+                        used = true;
+                    }
+                });
             }
             if used {
                 continue 'loops;
@@ -352,8 +460,13 @@ fn remove_one(f: &mut Function) -> bool {
                     let v = strip(f, v);
                     v == p || step_of(f, v, p) == Some(step)
                 };
-                // A constant is the same on every turn wherever it is made.
-                let fixed = |v: Value| !def.contains(f.resolve(v).index()) || iconst_of(f, f.resolve(v)).is_some();
+                // Constants and fixed frame offsets are invariant even
+                // before LICM moves their definitions out of the loop.
+                let fixed = |v: Value| {
+                    let v = f.resolve(v);
+                    !def.contains(v.index())
+                        || matches!(f.value_inst_data(v), Some(InstData::Iconst { .. } | InstData::StackAddr { .. }))
+                };
                 let (stay_cc, bound) = if is_iv(x) && fixed(y) {
                     (stay_cc, f.resolve(y))
                 } else if is_iv(y) && fixed(x) {
@@ -378,6 +491,13 @@ fn remove_one(f: &mut Function) -> bool {
         });
         if !progress {
             continue;
+        }
+        if !keep.is_empty() {
+            let Some(parent) = dt.idom(h) else { continue };
+            for &b in &l.blocks {
+                f.blocks[b.index()].insts.retain(|i| !keep.contains(i));
+            }
+            f.blocks[parent.index()].insts.splice(..0, keep);
         }
         // Redirect the entry edges to the exit.
         let preds: SmallVec<[Block; 4]> = cfg.preds(h).iter().copied().filter(|p| !in_loop.contains(p.index())).collect();
@@ -1486,6 +1606,105 @@ block0:
         let proves = |cond, bound| cond_proves_rel(f, cond, true, zero, InvVal::Const(bound), Type::I8, GuardRel::Ult);
         assert!(!proves(other, 0));
         assert!(proves(same, 1) && !proves(same, 0));
+    }
+
+    #[test]
+    fn skip_only_a_finite_path_without_effects_or_live_results() {
+        let src = "func @f(i8, i8) -> i8 export {
+  ss0 = slot 1 align 1
+block0(n: i8, run: i8):
+  base = stack_addr ss0
+  z = iconst.i8 0
+  one = iconst.i8 1
+  store z, base
+  jump block1(z)
+block1(i: i8):
+  more = icmp ugt n, i
+  brif more, block2, block4
+block2:
+  j = iadd one, i
+  brif run, block3, block1(j)
+block3:
+  store volatile j, base
+  jump block1(j)
+block4:
+  out = load.i8 base
+  return out
+}";
+        for (src, skip) in [
+            (src.to_owned(), true),
+            (src.replace("brif run, block3, block1(j)", "brif run, block1(j), block3"), true),
+            (src.replace("icmp ugt n, i", "icmp ult i, n"), true),
+            (src.replace("iconst.i8 1", "iconst.i8 2"), false),
+            (src.replace("brif run", "brif i"), false),
+            (src.replace("icmp ugt", "icmp uge"), false),
+            (src.replace("return out", "return i"), false),
+            (src.replace("  j = iadd", "  store volatile one, base\n  j = iadd"), false),
+        ] {
+            let before = parse_module(&src).unwrap();
+            let mut after = before.clone();
+            let id = after.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &after.decls, level: OptLevel::O3, attrs: None };
+            let f = after.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(run(f, &cx), skip, "{src}\n{f}");
+            verify_module(&after).unwrap();
+            if skip {
+                for n in [0, 1, 5, 127, 255] {
+                    for flag in [0, 1, 7] {
+                        let args = [n, flag].map(|v| forge_interp::Val::new(Type::I8, v));
+                        forge_interp::check_refines(
+                            &forge_interp::run_outcome(&before, id, &args, 10_000),
+                            &forge_interp::run_outcome(&after, id, &args, 10_000),
+                        ).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn address_bound_in_the_loop_has_a_fixed_value() {
+        let src = r#"
+func @walk(i64) -> i64 export {
+  ss0 = slot 24 align 8
+block0(n: i64):
+  first = stack_addr ss0+17
+  jump block1(first)
+block1(p: i64):
+  one = iconst.i64 1
+  next = iadd p, one
+  end = stack_addr ss0+24
+  done = icmp eq next, end
+  brif done, block2, block1(next)
+block2:
+  return n
+}
+"#;
+        for arm in [true, false] {
+            for (s, remove) in [
+                (src.to_owned(), true),
+                (src.replace("return n", "z = iadd n, one\n  return z"), true),
+                (src.replace("return n", "z = isub end, first\n  return z"), true),
+                (src.replace("iconst.i64 1", "iconst.i64 2"), false),
+                (src.replace("stack_addr ss0+24", "iadd p, n"), false),
+                (src.replace("return n", "return next"), false),
+            ] {
+                let mut m = parse_module(&s).unwrap();
+                m.decls.aarch64 = arm;
+                m.decls.x86_64 = !arm;
+                verify_module(&m).unwrap();
+                let id = m.decls.func_by_name("walk").unwrap();
+                let cx = PassCtx {
+                    decls: &m.decls,
+                    level: OptLevel::O2,
+                    attrs: None,
+                };
+                let f = m.bodies[id.index()].as_mut().unwrap();
+                assert_eq!(run(f, &cx), remove, "{s}");
+                assert_eq!(may_have_loops(f), !remove, "{s}");
+                verify_module(&m).unwrap();
+            }
+        }
     }
 
     #[test]

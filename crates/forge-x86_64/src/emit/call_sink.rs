@@ -200,7 +200,7 @@ mod tests {
         lc.mblocks[2].cold = true;
         assert_eq!(place(lc), kept);
         let mut lc = build(Cc::E, 2, 3, &c);
-        lc.insts.push(MInst::Invoke { normal: 4, pad: 2, noreturn: false, catch: false });
+        lc.insts.push(MInst::Invoke { normal: 4, pad: 2, noreturn: false, action: 0 });
         lc.mblocks[4].end += 1;
         assert_eq!(place(lc), kept);
     }

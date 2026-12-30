@@ -17,10 +17,16 @@ mod constants;
 mod coff;
 mod dwarf;
 mod elf;
+mod relro;
+pub use relro::coalesce_elf_relro;
 pub use elf::neutralize_unlinked_addrsig as neutralize_unlinked_elf_addrsig;
 mod fold;
+pub use fold::share_bodies;
 mod local_names;
 mod macho;
+mod payload;
+mod retention;
+pub use payload::read_ir_payload;
 mod symbols;
 
 /// Splits a Forge IR symbol name into `(raw_name, is_verbatim)`.
@@ -77,6 +83,19 @@ pub struct ObjectOptions {
     /// unaffected: subsections via symbols delimit functions in one
     /// `__text` either way.
     pub function_sections: bool,
+    /// Without `function_sections` (ELF): definitions that a link with
+    /// `--gc-sections` keeps or drops together share their sections, rather
+    /// than all the definitions of the object. The link drops as much code as
+    /// with `function_sections`. The sections have the plain names.
+    pub section_groups: bool,
+    /// Explicit function placement takes precedence over hot/cold splitting.
+    pub function_section_names: std::collections::BTreeMap<String, String>,
+    /// Bytes to carry in a section of the object that is never loaded and
+    /// that the linker leaves out of the image: the module in a serialized
+    /// form, for tools that optimize across objects. [`read_ir_payload`]
+    /// gives them back. Not supported for WebAssembly.
+    /// `ld -r` concatenates these sections without framing, so a payload must be self-delimiting.
+    pub ir_payload: Option<Vec<u8>>,
 }
 
 impl Default for ObjectOptions {
@@ -88,6 +107,9 @@ impl Default for ObjectOptions {
             static_reloc: false,
             no_unique_section_names: false,
             function_sections: true,
+            section_groups: false,
+            function_section_names: Default::default(),
+            ir_payload: None,
         }
     }
 }
@@ -134,14 +156,35 @@ fn validate_object_inputs(
     decls: &ModuleDecls,
     funcs: &[(FuncId, CompiledFunction)],
 ) -> Result<(), ObjectError> {
-    if !matches!(triple.format, BinaryFormat::Elf | BinaryFormat::Wasm)
+    if triple.format == BinaryFormat::Coff
         && (decls.funcs.iter().any(|f| f.linkage == forge_ir::Linkage::WeakImport)
             || decls.datas.iter().any(|d| d.linkage == forge_ir::Linkage::WeakImport))
     {
-        return Err(ObjectError(format!("weak imports require ELF or Wasm (target format {:?})", triple.format)));
+        return Err(ObjectError(format!("weak imports require ELF, Mach-O or Wasm (target format {:?})", triple.format)));
+    }
+    // The optimizer drops those bodies: no object may define the symbol.
+    if let Some(f) = decls.funcs.iter().find(|f| f.linkage.is_available_externally()) {
+        return Err(ObjectError(format!("available_externally function {} reached the object writer", f.name)));
     }
     if triple.format != BinaryFormat::Wasm {
         check_bounds(triple, decls, funcs)?;
+    }
+    for (i, d) in decls
+        .datas
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.kind == forge_ir::DataKind::Common)
+    {
+        if !d.is_valid_common()
+            || !matches!(triple.format, BinaryFormat::MachO | BinaryFormat::Elf)
+            || (triple.format == BinaryFormat::MachO && d.align > (1 << 15))
+            || decls.data_aliases.iter().any(|a| a.target.index() == i)
+        {
+            return Err(ObjectError(format!(
+                "invalid common storage for {}",
+                d.name
+            )));
+        }
     }
     Ok(())
 }
@@ -152,6 +195,9 @@ fn write_wasm(
     funcs: &[(FuncId, CompiledFunction)],
     opts: &ObjectOptions,
 ) -> Result<Vec<u8>, ObjectError> {
+    if opts.ir_payload.is_some() {
+        return Err(ObjectError("an IR payload requires ELF, Mach-O or COFF".into()));
+    }
     let (fcanon, dcanon) = if opts.fold_identical {
         let tags = forge_wasm::object::func_type_tags(decls, funcs).map_err(ObjectError)?;
         let data_aligns: Vec<u32> = decls.datas.iter().map(|d| d.align).collect();
@@ -256,7 +302,7 @@ fn check_bounds(triple: &Triple, decls: &ModuleDecls, funcs: &[(FuncId, Compiled
     }
     for d in &decls.datas {
         for r in &d.relocs {
-            if !inside(r.offset, 8, d.bytes.len()) {
+            if !inside(r.offset, u64::from(r.size(8)), d.bytes.len()) {
                 return Err(ObjectError(format!("{}: relocation at {:#x} is outside the data ({} bytes)", d.name, r.offset, d.bytes.len())));
             }
             let target_ok = match r.target {
@@ -271,6 +317,14 @@ fn check_bounds(triple: &Triple, decls: &ModuleDecls, funcs: &[(FuncId, Compiled
     for alias in &decls.data_aliases {
         if !data_ok(alias.target) {
             return Err(ObjectError(format!("{}: data alias names an undeclared target", alias.name)));
+        }
+    }
+    if !decls.func_aliases.is_empty() {
+        let compiled: rustc_hash::FxHashSet<FuncId> = funcs.iter().map(|(id, _)| *id).collect();
+        for alias in &decls.func_aliases {
+            if !compiled.contains(&alias.target) {
+                return Err(ObjectError(format!("{}: function alias names a target this object does not define", alias.name)));
+            }
         }
     }
     Ok(())
@@ -441,7 +495,7 @@ mod streaming_tests {
             debug_slots: Vec::new(),
             debug_slot_ranges: None,
             jump_tables: Vec::new(),
-            constants: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -466,10 +520,10 @@ mod streaming_tests {
 
         let mut ro_relocs = Vec::new();
         if include_addrsig {
-            ro_relocs.push(forge_ir::DataReloc { offset: 0, target: IrSymbol::Func(f_hot), addend: 0 });
-            ro_relocs.push(forge_ir::DataReloc { offset: 8, target: IrSymbol::Func(f_cold), addend: 0 });
-            ro_relocs.push(forge_ir::DataReloc { offset: 16, target: IrSymbol::Func(f_ext), addend: 0 });
-            ro_relocs.push(forge_ir::DataReloc { offset: 24, target: IrSymbol::Data(d_ro), addend: 0 });
+            ro_relocs.push(forge_ir::DataReloc { offset: 0, target: IrSymbol::Func(f_hot), addend: 0, rel32: false });
+            ro_relocs.push(forge_ir::DataReloc { offset: 8, target: IrSymbol::Func(f_cold), addend: 0, rel32: false });
+            ro_relocs.push(forge_ir::DataReloc { offset: 16, target: IrSymbol::Func(f_ext), addend: 0, rel32: false });
+            ro_relocs.push(forge_ir::DataReloc { offset: 24, target: IrSymbol::Data(d_ro), addend: 0, rel32: false });
         }
         decls.define_data(d_ro, 8, vec![0u8; 32], ro_relocs);
         decls.define_data(d_anon, 1, b"hello\0".to_vec(), Vec::new());
@@ -481,6 +535,7 @@ mod streaming_tests {
                 name: "static_ro_alias".into(),
                 linkage: Linkage::Export,
                 target: d_ro,
+                offset: 0,
             });
         }
 
@@ -563,6 +618,42 @@ mod streaming_tests {
         }
 
         (decls, funcs)
+    }
+
+    #[test]
+    fn common_symbols_leave_storage_and_alignment_to_the_linker() {
+        use object::{Object as _, ObjectSymbol as _, SymbolFlags};
+        let m = forge_ir::parse::parse_module("data @counter export common align 32 zero 64\n")
+            .unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let wire = forge_ir::sidecar::encode_binary_module(&m).unwrap();
+        let m = forge_ir::sidecar::decode_binary_module(&wire).unwrap();
+        let text = forge_ir::print::module_to_string(&m);
+        assert!(text.contains("common align 32 zero 64"), "{text}");
+        for name in [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-gnu",
+        ] {
+            let triple = Triple::parse(name).unwrap();
+            let opts = ObjectOptions::default();
+            let bytes = write_object(&triple, &m.decls, &[], &opts).unwrap();
+            let file = object::File::parse(&*bytes).unwrap();
+            let s = file
+                .symbols()
+                .find(|s| matches!(s.name(), Ok("counter" | "_counter")))
+                .unwrap();
+            assert!(s.is_global() && !s.is_weak());
+            if triple.format == BinaryFormat::MachO {
+                assert!(s.is_undefined());
+                assert_eq!(s.address(), 64);
+                assert!(matches!(s.flags(), SymbolFlags::MachO { n_desc } if n_desc >> 8 == 5));
+            } else {
+                assert!(s.is_common());
+                assert_eq!((s.size(), s.address()), (64, 32));
+            }
+        }
     }
 
     #[test]

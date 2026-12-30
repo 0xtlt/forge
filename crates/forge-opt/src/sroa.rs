@@ -28,6 +28,8 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 use crate::util::*;
 
+mod selected;
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.slots.is_empty() {
         return false;
@@ -36,8 +38,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // from one) can initialize a slot to constant data. Other copies need
     // no whole-function constant-copy analysis.
     let c = f.layout_insts().any(|(_, i)| crate::slotfwd::is_const_copy_candidate(f, i)) && crate::slotfwd::const_copies(f, cx);
+    let split = selected::split(f);
     let a = crate::slotfwd::run(f, cx);
-    let mut changed = sroa_with_cx(f, cx) | a | c;
+    let mut changed = sroa_with_cx(f, cx) | a | c | split;
     // The markers of the slots promoted away: barriers to the passes until
     // `compact`, and nothing to scope.
     if changed {
@@ -49,7 +52,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !f.slots.is_empty() && crate::tagphi::run(f, cx) {
         changed = true;
     }
-    changed
+    // A small slot (the C frontend marks its declarations) is only scoped for
+    // the promotion above. One that stays in memory is not worth a barrier in
+    // the passes that follow: it lives as long as the frame.
+    changed | crate::util::drop_small_lifetimes(f)
 }
 
 const MAX_MEMOP_EXPAND: u64 = 128;
@@ -272,6 +278,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                 | InstData::SymbolAddr { .. }
                 | InstData::TlsAddr { .. }
                 | InstData::VariadicStart
+                | InstData::ReturnAddress
                 | InstData::LandingPad
                 | InstData::Fence { .. }
                 | InstData::Trap { .. } => {}
@@ -3221,7 +3228,7 @@ fn split_overlapping_words(f: &mut Function, an: &Analysis, regions: &[Option<Bi
         }
         // Only split unaligned `i64` accesses inside an unpromoted overlap
         // group when every other access in that group stays within a single
-        // 8-byte chunk — otherwise splitting cannot break the group into
+        // 8-byte chunk - otherwise splitting cannot break the group into
         // promotable <=8-byte fields (e.g., an `i128` or `v128` still spans
         // across the boundary).
         let accs = &su.accesses;
@@ -3890,8 +3897,8 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                      first_store_in_blk: &mut [u32],
                      ue_blocks: &mut [SmallVec<[Block; 4]>],
                      fresh_store: &mut [bool]| {
-        let bs = use_stamp[v];
-        if bs == u32::MAX {
+        let block_id = use_stamp[v];
+        if block_id == u32::MAX {
             return;
         }
         let full_kill = !read_before_kill[v] && (kill_mask[v] == u128::MAX || (written[v] != 0 && written[v] & !kill_mask[v] == 0));
@@ -3900,7 +3907,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 fresh_store[first_store_in_blk[v] as usize] = true;
             }
         } else {
-            ue_blocks[v].push(Block(bs));
+            ue_blocks[v].push(Block(block_id));
         }
         use_stamp[v] = u32::MAX;
         kill_mask[v] = 0;
@@ -3908,14 +3915,14 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         first_store_in_blk[v] = u32::MAX;
     };
     for &(b, ev) in &acc_list {
-        let bs = b.0;
+        let block_id = b.0;
         let kind = ev & EV_KIND_MASK;
         if kind == 0 {
             let a = accs[ev as usize];
             let v = a.var as usize;
-            if use_stamp[v] != bs {
+            if use_stamp[v] != block_id {
                 flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
-                use_stamp[v] = bs;
+                use_stamp[v] = block_id;
             }
             if a.store {
                 if first_store_in_blk[v] == u32::MAX && kill_mask[v] == 0 {
@@ -3923,8 +3930,8 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 }
                 let smask = if var_ty[v] == Type::V256 { v256_half_mask(a.ty, a.shift) } else { bits_mask(a.ty) << a.shift };
                 kill_mask[v] |= smask;
-                if def_stamp[v] != bs {
-                    def_stamp[v] = bs;
+                if def_stamp[v] != block_id {
+                    def_stamp[v] = block_id;
                     def_blocks[v].push(b);
                 }
             } else {
@@ -3938,21 +3945,21 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         let (base, cnt) = slot_vars[(ev & !EV_KIND_MASK) as usize];
         if kind == LIFE_TAG {
             for v in base as usize..(base + cnt) as usize {
-                if use_stamp[v] != bs {
+                if use_stamp[v] != block_id {
                     flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
-                    use_stamp[v] = bs;
+                    use_stamp[v] = block_id;
                 }
                 kill_mask[v] = u128::MAX;
-                if def_stamp[v] != bs {
-                    def_stamp[v] = bs;
+                if def_stamp[v] != block_id {
+                    def_stamp[v] = block_id;
                     def_blocks[v].push(b);
                 }
             }
         } else if kind == EV_SYNC_RO {
             for v in base as usize..(base + cnt) as usize {
-                if use_stamp[v] != bs {
+                if use_stamp[v] != block_id {
                     flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
-                    use_stamp[v] = bs;
+                    use_stamp[v] = block_id;
                 }
                 let killed = kill_mask[v] == u128::MAX || (written[v] != 0 && written[v] & !kill_mask[v] == 0);
                 if !killed {
@@ -3961,17 +3968,17 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
             }
         } else {
             for v in base as usize..(base + cnt) as usize {
-                if use_stamp[v] != bs {
+                if use_stamp[v] != block_id {
                     flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
-                    use_stamp[v] = bs;
+                    use_stamp[v] = block_id;
                 }
                 let killed = kill_mask[v] == u128::MAX || (written[v] != 0 && written[v] & !kill_mask[v] == 0);
                 if !killed {
                     read_before_kill[v] = true;
                 }
                 kill_mask[v] = u128::MAX;
-                if def_stamp[v] != bs {
-                    def_stamp[v] = bs;
+                if def_stamp[v] != block_id {
+                    def_stamp[v] = block_id;
                     def_blocks[v].push(b);
                 }
             }
@@ -4693,6 +4700,53 @@ mod tests {
         assert!(sroa(after.bodies[id.index()].as_mut().unwrap()));
         forge_ir::verify::verify_module(&after).unwrap();
         (before, after, id)
+    }
+
+    /// The markers of a small slot end a value at its declaration, then go:
+    /// the loop carries nothing, and a slot left in memory is not scoped.
+    #[test]
+    fn small_scopes_end_values_and_leave_no_marker() {
+        let src = r#"
+decl @g(i64) import
+func @f(i32) -> i32 export {
+  ss0 = slot 4 align 4
+  ss1 = slot 4 align 4
+  ss2 = slot 64 align 8
+block0(n: i32):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  big = stack_addr ss2
+  zero = iconst.i32 0
+  jump block1(n)
+block1(i: i32):
+  lifetime_start ss0
+  lifetime_start ss1
+  lifetime_start ss2
+  store i, p
+  store i, q
+  store i, big
+  call @g(q)
+  call @g(big)
+  x = load.i32 p
+  one = iconst.i32 1
+  j = isub x, one
+  more = icmp ne j, zero
+  brif more, block1(j), block2
+block2:
+  return j
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        crate::run_pass("sroa", f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None });
+        let ir = f.to_string();
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(ir.matches("lifetime_start").count(), 1, "{ir}");
+        assert!(ir.contains("lifetime_start ss2") && !ir.contains("stack_addr ss0"), "{ir}");
+        // Only `i` goes around the loop.
+        assert!(ir.lines().any(|l| l.trim_start().starts_with("block1(") && l.matches(": ").count() == 1), "{ir}");
     }
 
     /// A 64-byte slot accessed only as whole `v512` values becomes an SSA

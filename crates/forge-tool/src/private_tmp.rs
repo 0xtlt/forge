@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A fresh directory only its owner can open, removed on drop.
 ///
-/// On Unix it is created with mode `0700` under a random name, in a parent
+/// On Unix it is created with mode `0700` in a parent
 /// that is either owned by the current user and not writable by group or
 /// others, or has the sticky bit set and is owned by root or the current
 /// user (like `/tmp`): no other user can then remove or replace the entry.
@@ -59,6 +59,22 @@ impl PrivateDir {
             }
         }
         Err(last.unwrap_or_else(|| io::Error::other("no fresh temporary directory")))
+    }
+
+    /// Prefer the same spelling across successive builds when a compiler
+    /// hashes its output path. Never reuse a directory, even for the same
+    /// output: concurrent builds and pre-existing entries get a fresh name.
+    #[cfg(unix)]
+    pub(crate) fn for_output(tag: &str, output: &Path) -> io::Result<PrivateDir> {
+        let parent = std::env::temp_dir();
+        check_parent(&parent)?;
+        let id = crate::hash::hex_of(std::path::absolute(output)?.as_os_str().as_encoded_bytes());
+        let path = parent.join(format!("forge-{tag}-{id}"));
+        match create_private_dir(&path) {
+            Ok(()) => Ok(PrivateDir { path }),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Self::new_in(&parent, tag),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn path(&self) -> &Path {

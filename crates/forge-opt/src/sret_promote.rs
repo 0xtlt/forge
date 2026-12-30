@@ -280,6 +280,7 @@ fn run_with(m: &mut Module, strict: bool) -> Vec<FuncId> {
         let d = &m.decls.funcs[i];
         let Some(f) = m.bodies.get(i).and_then(|b| b.as_ref()) else { continue };
         if d.linkage != Linkage::Local
+            || d.used
             || d.wasm_import.is_some()
             || d.sig.variadic_from.is_some()
             || !d.sig.returns.is_empty()
@@ -454,12 +455,16 @@ fn rewrite_callee(f: &mut Function, plan: &Plan) {
     f.noalias_args.retain(|&n| n != 0);
     f.noalias_args.iter_mut().for_each(|n| *n -= 1);
     f.deref_args.retain(|&(n, _)| n != 0);
+    f.entry_deref_args.retain(|&(n, _)| n != 0);
+    f.entry_read_args.retain(|&(n, _)| n != 0);
     f.deref_args.iter_mut().for_each(|(n, _)| *n -= 1);
     f.ro_slices.retain(|&(p, l, _)| p != 0 && l != 0);
     f.ro_slices.iter_mut().for_each(|(p, l, _)| {
         *p -= 1;
         *l -= 1;
     });
+    f.entry_deref_args.iter_mut().for_each(|(n, _)| *n -= 1);
+    f.entry_read_args.iter_mut().for_each(|(n, _)| *n -= 1);
     // Every return hands back what the fields hold.
     for &b in &layout {
         let Some(t) = f.terminator(b) else { continue };

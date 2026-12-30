@@ -521,7 +521,7 @@ impl Jobs {
 
 /// A job count the way cargo reads it: negative ones are relative to the
 /// number of cores.
-fn jobs(v: &str, cores: usize) -> Option<usize> {
+pub(crate) fn jobs(v: &str, cores: usize) -> Option<usize> {
     if v == "default" {
         return Some(cores);
     }

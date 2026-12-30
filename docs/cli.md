@@ -1,10 +1,19 @@
 # CLI reference
 
-`forge` takes Cargo's command line and runs the real Cargo. Workspaces, `-p`, features, profiles, build scripts, proc-macros and lockfiles behave exactly as they do with Cargo. `forge --help` prints the summary below. Most subcommands also accept `--help`.
+For Rust, type `forge` wherever you would type `cargo`. Forge runs Cargo
+with the same workspaces, packages, features, profiles, build scripts,
+proc-macros and lockfiles. `forge --help` lists the commands. Use
+`forge help COMMAND` for the options of a language driver.
 
-- [Cargo commands](#cargo-commands) · [Forge flags](#forge-flags) · [Power and CPU use](#power-and-cpu-use) · [Toolchain selection](#toolchain-selection) · [Offline and no-`rustup` environments](#offline-and-no-rustup-environments)
-- Built-in tools: [`watch`](#forge-watch) · [`test --fast`](#forge-test---fast) · [`size`](#forge-size--forge-bloat) · [`timings`](#forge-timings) · [`audit`](#forge-audit) · [`unused`](#forge-unused) · [`outdated`](#forge-outdated) · [`dist`](#forge-dist) · [`cross`](#forge-cross) · [`docker`](docker.md)
-- Store and setup: [`store`](#forge-store) · [`worktree seed`](#forge-worktree-seed) · [`du`](#forge-du) · [`install`](#forge-install) · [`setup`](#forge-setup) · [`doctor`](#forge-doctor) · [`self-update`](#forge-self-update)
+[Forge Hub](hub.md) builds standalone graphs with C, C++, Rust, Zig, Go,
+Swift, Objective-C and Objective-C++. It also builds standalone Blood
+packages. A local `forge.toml` with `[hub]` opts into Hub commands.
+
+- [Cargo commands](#cargo-commands) / [Forge flags](#forge-flags) / [Power and CPU use](#power-and-cpu-use) / [Toolchain selection](#toolchain-selection) / [Offline and no-`rustup` environments](#offline-and-no-rustup-environments)
+- [Language drivers](#language-drivers) / [`cc` and `c++`](#forge-cc-and-forge-c) / [`zig`](#forge-zig) / [`go`](#forge-go) / [`swift` and `swiftc`](#forge-swift-and-forge-swiftc) / [`blood`](#forge-blood)
+- [`hub`](#forge-hub) / [`std` (Forge Std)](#optional-standard-libraries) / [Forge Alloc](#forge-alloc)
+- Built-in tools: [`watch`](#forge-watch) / [`test --fast`](#forge-test---fast) / [`size`](#forge-size--forge-bloat) / [`timings`](#forge-timings) / [`audit`](#forge-audit) / [`unused`](#forge-unused) / [`outdated`](#forge-outdated) / [`dist`](#forge-dist) / [`cross`](#forge-cross) / [`docker`](docker.md)
+- Store and setup: [`store`](#forge-store) / [`worktree seed`](#forge-worktree-seed) / [`du`](#forge-du) / [`install`](#forge-install) / [`setup`](#forge-setup) / [`doctor`](#forge-doctor) / [`self-update`](#forge-self-update)
 - [IR tools](#ir-tools): `compile`, `disasm`, `opt`, `bench`, `gen`
 - [Environment variables](#environment-variables)
 
@@ -23,7 +32,85 @@ Every flag goes to Cargo as given. `forge +toolchain build` works the same way a
 
 The version flags are the exception: `forge --version` (or `-V`) prints Forge's version first, then the version of the cargo it wraps (`forge +nightly --version` asks that toolchain's cargo), and leaves the second line out when that cargo does not run. `forge -vV` (`--version --verbose`) prints both in full. `forge --forge-version` prints Forge's lines alone.
 
-A release profile's executables are built in **whole-program mode** (Forge's own LTO) by default. See [Architecture → Whole-program LTO](architecture.md#whole-program-lto).
+A release profile's executables are built in **whole-program mode** (Forge's own LTO) by default. See [Architecture -> Whole-program LTO](architecture.md#whole-program-lto).
+
+## Optional standard libraries
+
+[Forge Std](../crates/forge-std/README.md) is a single Rust dependency with
+eight modules. Use stock Cargo on Rust 1.85 or newer, or install the bundled
+sources in a package with `forge std add`. The two commands take the same
+module names.
+
+```sh
+forge std add [json|yaml|toml|alloc|alloc-hardened|hash|time|log|regex|full]...
+forge std warm [--release] [json|yaml|toml|alloc|alloc-hardened|hash|time|log|regex|full]...
+```
+
+| Selection | Result in a new package |
+| --- | --- |
+| No arguments | [JSON, YAML and TOML](serialization.md), the three defaults |
+| `json`, `yaml` or `toml` | One format, with the shared traits and derives |
+| `alloc` or `alloc-hardened` | [`forge_std::alloc::ForgeAlloc`](forge-alloc.md#cargo-on-stable-rust) with standard or extra checks |
+| `hash` | [Digest, authentication and table APIs](hash.md) |
+| `time` | [UTC timestamps, civil dates and fixed offsets](time.md) |
+| `log` | [Text or JSON Lines with timestamps](log.md). Add `time` to access `forge_std::time` too |
+| `regex` | [UTF-8 search, captures and replacements](regex.md) |
+| `full` | All eight modules. Use `full alloc-hardened` for the hardened profile |
+
+### Select and prebuild modules
+
+```sh
+forge std add json regex
+forge std warm json regex
+forge build
+forge std add time log
+forge std warm --release json regex time log
+forge build --release
+```
+
+`add` extends the existing selection, preserving enabled defaults and
+explicit features. To prebuild everything, run `forge std warm --release full`
+and select it with `forge std add full`. Warming builds a temporary application
+in the local store and leaves your project unchanged. Match the module list,
+compiler, target, flags and profile of the intended build. Your application
+still compiles its own code and links its own binary.
+
+### Bundles and upgrades
+
+`add` writes `forge-libs/` beside the package manifest and invokes
+`cargo add --offline` with a relative path. Commit the directory, manifest
+and lockfile. A teammate can then use `cargo build --locked`. The bundle
+includes source for optional dependencies because Cargo resolves their
+paths even when they are disabled.
+
+Before treating a module as enabled, Forge checks the installed
+`forge-libs/forge-std/Cargo.toml`, feature relationships and crate paths.
+For a recognized older bundle it stages the current manifest, `src/lib.rs`
+and missing crates together, retaining local files and module choices.
+If either generated file has been edited and the bundle needs an upgrade,
+Forge stops before replacing the bundle. Back up your edits, restore the
+original pair from version control, retry and reapply your changes.
+A conflicting dependency or unrelated `forge-libs/` also stops installation.
+
+If Cargo fails, the diagnostic prints the same command with the selected
+toolchain, offline flag, default-feature choice and explicit features.
+Resolve the Cargo error and run that command from the package directory.
+With a registry dependency, edit its feature list directly. For standalone
+allocation with Cargo, use [`forge-allocator`](../crates/forge-allocator).
+
+## Forge Alloc
+
+`forge build --release --allocator=forge` selects [Forge Alloc](forge-alloc.md)
+for eligible Rust executables. Use `--allocator=forge-hardened` for extra
+checks or `--allocator=system` for the default. `FORGE_ALLOCATOR` selects
+the policy through the environment. See [Hub allocator selection](hub.md#allocator-selection)
+for mixed builds.
+
+With ordinary Cargo, install [Forge Alloc](forge-alloc.md#cargo-on-stable-rust)
+using `#[global_allocator]` and either `forge_allocator::ForgeAlloc` or
+`forge_std::alloc::ForgeAlloc`. Enabling a feature alone leaves the allocator
+unchanged. Remove any explicit global allocator before using
+`--allocator=forge` or `--allocator=forge-hardened` for compiler selection.
 
 ## Forge flags
 
@@ -74,16 +161,16 @@ With `--no-llvm-fallback`, every case above except build scripts and proc-macros
 
 | Mode | Cargo `-j` | `-Zthreads` | macOS QoS |
 |---|---|---|---|
-| `auto` (default), on AC power (`build`/`test`, desktop or WSL) | cores − min(4, cores / 4) (all cores if ≤ 4) | 2 (1 for units LLVM compiles) | default |
+| `auto` (default), on AC power (`build`/`test`, desktop or WSL) | cores - min(4, cores / 4) (all cores if <= 4) | 2 (1 for units LLVM compiles) | default |
 | `auto` (default), on AC power (`check`/`clippy`/`doc`, desktop or WSL) | every core | min(4, cores) (1 for units LLVM compiles) | default |
 | `auto` on battery, or `eco` | half the performance cores, at least 1 | 1 | utility |
-| `max`, or `auto` in CI (`CI=true`, `GITHUB_ACTIONS`, …) / headless Linux (incl. containers) on AC | every core | 4 | default |
+| `max`, or `auto` in CI (`CI=true`, `GITHUB_ACTIONS`, ...) / headless Linux (incl. containers) on AC | every core | 4 | default |
 
 Headless Linux means Linux (including containers) without `DISPLAY` or `WAYLAND_DISPLAY`, outside WSL (`WSL_DISTRO_NAME` / `WSL_INTEROP`), while on AC power. In laptop-hosted containers (such as Docker Desktop or headless devcontainers) where the host desktop and battery are hidden from the VM, pass `FORGE_POWER=eco` (or `--power eco`) to stay quiet.
 
-Forge takes the first job limit set by `-j` / `--jobs`, `FORGE_JOBS`, `CARGO_BUILD_JOBS`, or `build.jobs`, in that order. The effective core count is the smaller of this job count and the available cores.
+Forge takes the first job limit set by `-j` / `--jobs`, `FORGE_JOBS`, `CARGO_BUILD_JOBS`, or `build.jobs`, in that order. The effective core count is the smaller of this job count and the available cores. For multi-source commands, `forge cc` and `forge c++` use at most one worker per available core. A positive `FORGE_JOBS` caps their worker count.
 
-Build scripts and crates with less than 150 kB of Rust source normally get one frontend thread. Standalone targets in `examples/`, `tests/`, `benches/`, and `src/bin/` count only their own sources and shared helpers. Large primary packages and optimized final binaries can use parallel frontend threads.
+Build scripts and crates with less than 150 kB of Rust source normally get one frontend thread. Standalone targets in `examples/`, `tests/`, `benches/`, and `src/bin/` count only their own sources and shared helpers. Large primary packages and optimized final binaries can use parallel frontend threads. A primary executable with less than 4 KiB of estimated source uses one frontend thread even in release builds. Each derive attribute adds 4 KiB to this estimate.
 
 - With up to four effective cores and at least 40 packages in `Cargo.lock`, Forge uses one frontend thread for transitive dependencies, proc-macros, tests and standalone targets.
 - On Apple silicon Macs with two to four effective cores, the release profile also limits frontend work in smaller builds with at least three locked packages per effective core. Non-primary libraries and proc-macros get one frontend thread if they have no external crate dependencies or compile at optimization level 0 or 1. Large optimized libraries with dependencies can still use parallel threads.
@@ -339,6 +426,382 @@ forge cross --target windows-x64 build --release
 
 Runs that Cargo command with `--target <TRIPLE>`, using the same short names as `forge dist`. Without a target, `forge cross` behaves like `forge dist`.
 
+## Language drivers
+
+All nine languages use Forge by default for supported builds. No mode
+flag is needed. Put non-Rust driver options before the native command or
+compiler arguments. Use
+`--forge-explain` to see who compiled an object and whether the store
+supplied it. `--forge-mode=off` runs the native tool directly, `cache`
+uses the store for eligible outputs and `forge` requests Forge code
+generation. Each driver defines its own supported inputs and fallback rules.
+
+| Language | Command | Default for supported builds |
+|---|---|---|
+| Rust | [`forge build`](#cargo-commands) | Cargo with the Forge backend and store |
+| C and Objective-C | [`forge cc`](#forge-cc-and-forge-c) | Forge with Clang as frontend |
+| C++ and Objective-C++ | [`forge c++`](#forge-cc-and-forge-c) | Forge with Clang as frontend |
+| Zig | [`forge zig`](#forge-zig) | Forge for supported objects, Zig for linking |
+| Go | [`forge go`](#forge-go) | Forge for eligible Go functions, with the Go toolchain and store |
+| Swift | [`forge swift` and `forge swiftc`](#forge-swift-and-forge-swiftc) | Forge for supported optimized objects and SwiftPM release builds |
+| Blood | [`forge blood`](#forge-blood) | Forge for application objects, Blood for linking |
+
+Rust uses [Cargo flags and Forge options](#forge-flags) and Hub uses
+[its own project options](#forge-hub).
+
+## `forge hub`
+
+```sh
+forge hub build --plan
+forge hub check --all-targets
+forge hub build --release --target player
+forge hub run --explain-misses -- input.txt
+forge hub test --all-targets
+forge hub clean
+```
+
+Hub reads `forge.toml` in the working directory. Use `--forge-manifest PATH`
+to select a different file. With a local `[hub]` table, `forge build` and
+the other four verbs work without `hub`. Use
+`forge build --manifest-path Cargo.toml` to select Cargo explicitly. `forge iface diff OLD NEW` compares
+two interfaces. See [Forge Hub](hub.md) for a working C and Zig project,
+Go's `--go-mode`, allocator options and link-time optimization.
+
+## `forge cc` and `forge c++`
+
+```sh
+forge cc --forge-explain -O2 main.c -o app
+forge c++ -std=c++20 -O2 -c core.cpp -o core.o
+forge cc -O2 -fobjc-arc -c view.m -o view.o
+forge c++ -O2 -fobjc-arc -c model.mm -o model.o
+```
+
+The drivers run on Unix. The Objective-C examples require macOS.
+Forge 0.3.0 was tested on Apple Silicon with Apple Clang 21.0.0 from
+Xcode 27.3. Upstream
+[LLVM/Clang 23.1.8](https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.8)
+is the Linux toolchain reference. `--forge-frontend=PATH` selects Clang.
+
+`FORGE_CC=forge` compiles the C of build scripts (`-sys` crates) with Forge, and `FORGE_CXX=forge` their C++ (experimental, Unix only):
+
+```sh
+FORGE_CC=forge FORGE_CXX=forge forge build --release
+```
+
+Clang writes the LLVM IR of each source before optimization, and Forge optimizes it and writes the object. The object also holds the module as it was before optimization, in a section that linkers leave out of the program. Forge takes the `-c` compilations that the object cache knows (see [Why units miss the store](#why-units-miss-the-store)) at `-O1`, `-O2`, `-O3`, `-Os` or `-Oz`, for the targets it supports. With explicit `-O0` and no debug information or LTO, Forge can also compile an ordinary object without embedded IR. Assembly stays with the native compiler.
+
+Forge compiles C++ with its exceptions: `throw`, `catch`, destructors, `noexcept` and exception specifications. A file with a construct it does not compile, such as a coroutine, `long double` arithmetic or an array of variable length, goes to the C++ compiler. Objects of both compilers share templates, inline functions, virtual tables and static variables, and exceptions pass from one to the other, so a program can have some of each.
+
+On macOS, Forge compiles Objective-C (`.m`, with `FORGE_CC`) and Objective-C++ (`.mm`, with `FORGE_CXX`) the same way, with ARC, blocks and exceptions: see [Objective-C and Objective-C++](objc.md).
+
+A Rust panic unwinds through C++ functions and runs the destructors of their variables, when Rust declares them `extern "C-unwind"` and is built with `panic=unwind`. At a `noexcept` function it calls `std::terminate`. `catch (...)` can rethrow a panic; one that keeps it makes the Rust runtime abort. So does a C++ exception that reaches `catch_unwind`: catch it in the C++. All of this is the same with any C++ compiler.
+
+When Forge cannot compile a source (inline assembly, for example), fails, takes more than two minutes, or makes an object with other symbols than the source defines, the C compiler runs with its original arguments, and its exit status is the one the build script gets. Forge remembers the source and leaves it to the C compiler the next time, except that a source that took too long gets another chance when `FORGE_NATIVE_TIMEOUT` is higher than it was. `FORGE_VERBOSE=1` prints the reason, and the summary of a build counts both kinds of object.
+
+The compiler must be Clang 15 or newer. When it is not (gcc on Linux), Forge takes `clang` or `clang-<N>` (for C++, `clang++` or `clang++-<N>`) from `PATH` if it compiles for the same system, or what `FORGE_CC_CLANG` and `FORGE_CXX_CLANG` name, which can be `zig`. A gcc with a sysroot of its own (Conda, crosstool-NG: `gcc -print-sysroot` prints a directory other than `/`) compiles everything itself, because another compiler would read the headers of another C library. `forge doctor` says what it found.
+
+C++ also needs both compilers to read the same C++ library. Next to `g++`, Forge tells Clang which GCC installation to use and compares the macros that libstdc++ and the language version define. If any of them differs, the build asks for another library (`-stdlib=libc++`), or GCC is older than 12 (it lays out some classes in another way), `g++` compiles everything.
+
+`g++` and Clang also give a few definitions two different names: a `static std::string` in an inline function, for example. A program with objects of both would then have two of that variable, without any error from the linker. Forge therefore leaves a source whose object needs such a name to `g++`, and `--forge-explain` says which name it was.
+
+The C of `ring`, `aws-lc-sys`, `aws-lc-fips-sys`, `boring-sys`, `openssl-src`, `libsodium-sys`, `libsodium-sys-stable` and `secp256k1-sys` always goes to the C compiler: Forge does not promise that code meant to run in constant time still does. `FORGE_NATIVE_ALLOW=ring` overrides that.
+
+On arm64 macOS, do not compile C that Rust calls, or that calls Rust, with `-mabi=aapcs`. A structure of one to four `float`s or `_Float16`s, or a packed one of 128-bit vectors, then starts at a multiple of 8 bytes when it is passed by value on the stack. Rust, the libraries of the system and C without the flag start it at its own multiple (4, 2 or 16), so one side reads other values than the other passed, without an error. Clang and Forge both do this, because the flag asks for it. A release build that merges the C with the Rust code (see `FORGE_LTO_NATIVE` in [Environment variables](#environment-variables)) changes both sides of a direct call together, so those calls are right. Nothing does that for a dev build, `FORGE_LTO_NATIVE=0`, `--llvm`, a call through a function pointer, or C that Clang compiled. Pass a pointer to the structure instead.
+
+With that flag, Clang also has two places for a structure with one such member: one at `-O0`, another at `-O1` and above. Forge follows the second, and leaves a source with `-fglobal-isel`, which has the first, to Clang.
+
+C compiled without `-fexceptions`, the default for C, cannot let a Rust panic through. Clang marks its functions as ones that never unwind, and in a program that merges them with the Rust code (see `FORGE_LTO_NATIVE` in [Environment variables](#environment-variables)), their callers rely on it: a callback that panics skips the destructors of the Rust code that called the C, or aborts. Add `-fexceptions` (`cc::Build::flag`) to C that calls back into Rust code that may panic, and declare its functions `extern "C-unwind"`.
+
+`forge cc` and `forge c++` (or `forge cxx`) take the place of the compiler in any build:
+
+```sh
+forge c++ --forge-explain -O2 -c foo.cpp -o foo.o
+make CC="forge cc" CXX="forge c++"
+```
+
+| Option | Effect |
+|---|---|
+| `--forge-mode=<mode>` | `forge`, `cache` (the compiler, through the object cache) or `off` (the compiler alone). Default: what `FORGE_CC` or `FORGE_CXX` says, or `forge` without it |
+| `--forge-explain` | Say what compiled the source, or why Forge did not |
+| `--forge-frontend=<clang>` | The Clang that writes the LLVM IR |
+| `--forge-no-embed-ir` | Keep no module in the object, which leaves `-flto` to the compiler. Same as `--forge-lto=off` |
+
+Every other argument is the compiler's, which is `$CC` or `cc`, `$CXX` or `c++`. The options of the first version still work before these: `forge cc --forge --explain -- -O2 -c foo.c -o foo.o`, `--clang` and `--auto`. No Rust toolchain is needed: `forge cc` runs neither `rustc` nor Cargo. The mode of `forge c++` is also that of the C files of the command, and the other way round, unless the variable of the other language says something else.
+
+A command with several sources is split as the compiler splits it:
+
+```sh
+forge cc -O2 main.c parse.c eval.c -o calc     # compiles the three side by side, then links
+forge c++ -std=c++20 -O2 -c a.cpp b.cpp        # a.o and b.o, next to the command
+```
+
+- Forge checks the object cache separately for each source. At `-O1` or higher, Forge can batch independent sources with matching Clang options and retry individual sources in separate processes. A source Forge does not compile goes to the compiler alone, and what each one says is written in the order of the sources. The status is that of the first source that failed, and nothing is linked then.
+- The link is the compiler's, with the other inputs (objects, archives, `-l`, `-Wl,`, `-framework`) in the order of the command, and without the options only a compilation uses (`-Wa,`, `-mllvm`, `-Xassembler`), which a link of objects alone would warn about. Without `-o`, the program is `a.out`. The temporary objects are removed, also when a signal stops the command, and with `-g` on macOS, `dsymutil` keeps the debug information, as the compiler does.
+- Meanwhile the driver of the compiler resolves, once for all the sources with the same options, Clang's own command for their LLVM IR (`-###`): the toolchain, the SDK, the target and the paths of the headers. A source whose command is there by the time Clang runs skips the driver; the others do not wait for it. `--forge-explain` says which did. The objects are the same either way.
+- Dependency files (`-MD`, `-MMD`, `-MF`, `-MT`, `-MQ`, `-MP`) have the names and the targets the compiler gives them: `make` and Ninja see the same graph. When several sources would write the same one, the last source's stays, as with the compiler. Two sources that write the same object (`-c a/foo.c b/foo.c`), or one file that every source writes (`-Wp,-MD,deps.d`, `--serialize-diagnostics`), make the command the compiler's.
+- Response files (`@file`) are read as Clang reads them: a byte order mark is skipped, and a file named in a response file is relative to the current directory, not to the file that names it.
+
+On macOS, Forge remembers the linker command for eligible object and archive links. The first link runs through Apple Clang. A repeat with the same compiler, SDK, target, runtimes and options runs the selected linker directly with the current inputs, output and map. This includes both the reference and optimized links of native LTO. The linker still selects archive members and resolves libraries on every run. Debug links, wrappers, extra driver jobs, sanitizers and unknown options stay with the compiler.
+
+Apple `ld` remains the default. To use the Rust sysroot's linker, pass `--ld-path=/absolute/path/to/ld64.lld` with that name symlinked to `rust-lld`. Use `--forge-explain` to see which commands were reused. Set `FORGE_CC_LINK_PLAN=0` to disable reuse.
+
+The compiler runs everything else as it is: the probes of CMake, Meson and Autoconf (`--version`, `-v`, `-dumpmachine`, `-print-*`, `-###`), `-E`, `-S`, `-M`, `-fsyntax-only`, several `-arch`, `-o -`, options that put a file of their own next to a temporary object (`-gsplit-dwarf`, `-ftime-trace`, `--coverage`, `-save-temps`), and a `-c` command with an argument that is neither a source nor the value of an option Clang's driver knows. A `-c` command keeps the linker's options, and the compiler says it does not use them, as without Forge.
+
+### Link-time optimization
+
+With `-flto`, `-flto=thin` or `-flto=full`, Forge optimizes the C and C++ of a program as one: a function of one file is inlined into its callers in the others, and what nothing uses goes. Nothing of it needs `rustc`.
+
+```sh
+forge cc -O2 -flto main.c parse.c eval.c -o calc
+make CC="forge cc" CXX="forge c++" CFLAGS="-O2 -flto" LDFLAGS="-flto"
+cmake -B build -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON      # with forge cc and forge c++ as the compilers
+```
+
+- The objects are ordinary ones. They have native code, which any linker takes with or without `-flto`, and the module Forge compiled them from. `-flto` changes neither, but it is in the key of the object cache. A file that Forge does not compile gets a native object from the compiler, without LLVM bitcode. The same goes for the C and C++ of build scripts with `FORGE_CC=forge` and `FORGE_CXX=forge`.
+- The link with `-flto` first links the objects as they are, and asks the linker what it loaded. So the rules for archives are the linker's: a member nothing needs is in no program, and neither are its constructors. Then Forge merges the modules of what was loaded, keeps every symbol that a native object, a shared library or an option (`-u`, `-e`) names, optimizes the result, and links again with one object in the place of those it stands for.
+- A shared library (`-shared`, `-dynamiclib`), a version script, `-rdynamic` and the like keep all the symbols that are not hidden (`-fvisibility=hidden`).
+- On macOS, a program keeps its symbols for the libraries it loads while it runs (`dlopen`, `dlsym`) only with `-rdynamic` or `-Wl,-export_dynamic`, as with the link-time optimization of Apple's linker. Without one of them, what nothing in the link uses goes, even when it is not hidden, and a plugin does not find it. `-Wl,-exported_symbol,_name` and `-Wl,-u,_name` keep single symbols.
+- Objects without a module stay native, next to the merged one. So does an object that defines a symbol several others define, a function compilers call by its name (`memcpy`, `malloc`, `operator new`), or constructors that run after those of a native object, and one that `ld -r` joined from code of several compilers.
+- The second link must be the first one with other code: the same objects, the same members of archives and the same shared libraries, constructors in the same order, and the same exported symbols. If not, for example when the only call of a library goes and the linker would leave its constructor out, the program is that of the first link.
+- The optimized object is in the object cache. After an edit, the functions it did not reach come from there too, for the same output file.
+
+Forge links the objects as they are, without this step, for `-r`, `--wrap`, `--whole-archive`, `-all_load`, `-force_load`, `--start-lib`, `--exclude-libs`, `--defsym`, linker scripts, any other linker option it does not know, an archive with several members of one name, a linker that does not say what it loads (mold), or when anything fails. The compiler runs its own `-flto` when one of the objects, or of the members of archives the link needs, is LLVM bitcode, or with options only LLVM's optimization has (`-fwhole-program-vtables`, `-fsanitize=cfi`). `--forge-explain` says which of these it was, and which objects stayed native:
+
+```
+forge cc: link-time optimization: 3 objects as one, optimized by Forge in 41 ms: 57 functions, 49 symbols of the program's own
+forge cc: link-time optimization: hash.o stays a native object: it has no Forge IR
+```
+
+### Compiler queries and dependency files
+
+Standalone Linux builds can share verified Clang query results across
+parallel jobs. Forge checks the compiler identity, environment and options
+before reuse. Eligible compilations ask Clang for dependencies and LLVM IR
+in the same pass. If the include search cannot be verified, Forge checks
+the current IR or uses the normal compiler path. See the [Ninja build](benchmarks.md#ninja)
+for an example with 32 translation units.
+
+### Precompiled headers
+
+Precompiled headers are the compiler's to build, and Forge's objects read them:
+
+```sh
+forge c++ -std=c++20 -O2 -x c++-header common.hpp -o common.hpp.pch
+forge c++ -std=c++20 -O2 -include-pch common.hpp.pch -c a.cpp
+forge c++ -std=c++20 -O2 -include common.hpp -c b.cpp   # takes common.hpp.pch, as Clang does
+```
+
+The bytes of the precompiled header are in the key of the object, so a header that changes and is compiled again compiles the sources again, and direct mode still finds the objects without preprocessing. A precompiled header older than its headers is Clang's error, as without Forge. Sources compiled with CMake's precompiled headers (`-Xclang -include-pch`) are left to the compiler.
+
+For an optimized standalone `forge c++` compilation in Forge mode on Unix,
+a small source in the working directory can start with one large quoted include.
+For example, `#include "library.h"` on the first line can name a header of at
+least 1 MiB in the working directory or on the `-I` path. With simple options
+and no debug info or dependency file request, Forge can ask Clang to serialize
+this prefix while compiling the source. `--forge-explain` reports when Forge
+builds or reuses the preamble.
+
+On each edit Clang rechecks the include search, definitions and dependencies.
+Forge checks the header contents and the serialized bytes before using a
+private copy. The rest of the source still goes through Clang. A preamble
+alone cannot authorize an object hit. That requires an exact match of the
+freshly emitted LLVM module. If verification fails, the ordinary compilation
+path remains available.
+
+## `forge zig`
+
+```sh
+forge zig --forge-explain build-obj -OReleaseFast kernels.zig
+forge zig build-exe -OReleaseFast main.zig -lc
+forge zig build -Doptimize=ReleaseFast
+```
+
+CI uses Zig 0.17.1. See [Zig](zig.md) for 0.16 and 0.17 support, build
+runners, object caching, linking and the commands that Zig handles directly.
+
+## `forge swift` and `forge swiftc`
+
+```sh
+forge swift build -c release
+forge swift test -c release -Xswiftc -enable-testing
+forge swiftc --forge-explain -O main.swift -o app
+```
+
+`forge swift` handles SwiftPM builds, tests and runs. `forge swiftc` works
+with the compiler driver's job plan. Both default to Forge for supported
+optimized jobs. Swift keeps ordinary debug builds. Use `--forge-mode=cache`
+to store swiftc objects or `--forge-mode=off` for the native tool alone. See
+[Swift](swift.md) for Swift 6.4.4, optimized builds and fallback rules.
+Use `forge help swift` or `forge help swiftc` for Forge options.
+`--help` goes to Swift.
+
+## `forge blood`
+
+Use `forge blood --forge-explain build --release -o app` in a Blood package or
+`forge blood run --release hello.blood` for a script. Blood v0.0.26,
+v0.0.25 or v0.0.19 handles the language, standard library and link.
+Forge generates eligible application objects by default. An explicit
+`--forge-mode=forge` makes this strict and requires a verified link. `forge help blood` shows Forge options and `forge blood --help`
+shows Blood's own help. See [Blood](blood.md) for the default fallback
+policy, supported jobs and cache behavior.
+
+## `forge go`
+
+`forge go` runs the official `go` command from `PATH` (Go 1.24 or newer).
+By default, `build`, `test`, `run`, `install` and `vet` use [Forge code generation](#forge-mode)
+for supported functions and the Forge store through Go's `GOCACHEPROG` protocol.
+Queries such as `go env` and `go version`, help and dry runs skip compiler
+setup. Everything after the Forge options goes to Go unchanged. See the
+[Go guide](go.md) for the first build and the [optional compiler package](go-toolchains.md)
+for Go 1.27.5.
+
+```sh
+forge go build ./...
+forge go --forge-explain test -run TestX ./...
+forge go --forge-mode=off vet ./...
+```
+
+Go computes each action ID and decides which packages need work. Its compiler can delegate eligible functions to Forge. Forge keeps what it compiles in the store, so a second checkout, an empty `GOCACHE` or a fresh CI worker that shares the store takes those packages instead of compiling them again. With `-trimpath`, a second checkout of the same module compiles nothing; without it, the packages whose source paths differ compile again. A put is checked against Go's output ID (SHA-256) before it is stored, and an entry that is damaged or missing is a miss: the go command compiles.
+
+| Option | Effect |
+|---|---|
+| `--forge-mode=<mode>` | `forge` (build default) enables Forge code generation and caching. `cache` uses Go's compiler with the store. `off` runs Go with its original environment. A flag overrides `FORGE_GO`, which takes precedence over `FORGE_GO_MODE`. |
+| `--forge-explain` | End with what the cache served (hits, misses, puts) and the compiles, assemblies and links that ran, with their times, on stderr. In `forge` mode, also what Forge compiled and why the rest stayed Go's. `FORGE_TIME=1` prints it too |
+| `--forge-go-only=<pattern>` | In `forge` mode, the only functions that get Forge's code ([below](#which-functions-get-forges-code)) |
+
+Forge's options come before the go command's: in `forge go run . --forge-explain`, the flag is the program's. A `GOCACHEPROG` of your own is kept, and then the store is not used. To count the tools, `--forge-explain` adds Forge's `-toolexec` to `GOFLAGS` and runs a `-toolexec` that `GOFLAGS` already had behind it; one on the command line wins, and the tools are not counted. Exit codes, signals and the `-C`, `GOFLAGS` and `GOTOOLCHAIN` settings are the go command's.
+
+On Apple Silicon, an ordinary `go build` can also use Forge's `-toolexec` in explicit `cache` mode without a report. This optimization requires a direct installation of Go 1.27.4 or 1.27.5. Forge reads `GOFLAGS` from the process, the user settings file and the toolchain's `go.env`, in that order. `GOENV=off` skips the user file only. A custom cache helper, a user tool wrapper, a forced rebuild or unsupported flags disable link reuse. On Go 1.27.5 the wrapper can tune garbage collection for standard library compiler processes when the caller supplied no GC settings. Cache mode can reuse a verified local driver from a previous Forge build. It never bootstraps one and always uses the original compiler, assembler and linker. Use `--forge-mode=off` to run Go with its original environment.
+
+An unchanged single-package build in the default mode can finish without starting cmd/go on Apple Silicon with a direct Go 1.27.4 or 1.27.5 installation. This applies to silent builds of an offline module using `-buildvcs=false -mod=readonly -o NAME ./package` with `CGO_ENABLED=0`, `GOTOOLCHAIN=local`, `GOENV=off`, `GOWORK=off` and `GOPROXY=off`. Use separate absolute `GOCACHE` and `GOMODCACHE` paths outside the source tree. Forge checks its compiler, the command, environment, source and module trees, toolchain file identities and the original executable bytes. Extra flags, external inputs, large trees, embeds, local replacements and missing or changed files take the regular build path. `FORGE_GO_NOOP=0` disables this check.
+
+For a supported internal PIE link, Forge can reuse a previous layout when only the two action IDs changed and all dependency and linker checks pass. The main archive and image must each fit in 16 MiB. For archives up to 1 MiB, Forge can also relink immediate edits in `main.main` when only the immediate bits of unrelocated ARM64 `MOVZ` or `MOVK` instructions changed. It verifies the archive's content ID and requires the remaining object bytes, including relocation and debug records, to match. Forge updates the build ID, UUID and affected signature pages, then Go finalizes the image. The report calls this a `relink`. Go always links a fresh dependency. To make the first edit eligible, Forge verifies that each temporary archive exactly matches the corresponding staged copy, then checks both file identities again after the link. This check covers at most 64 MiB per temporary archive and 512 MiB in total.
+
+Forge also recognizes one same-length edit to a Go string of 4 to 256 bytes containing ASCII letters, digits, or the characters `_`, `.`, `-` and `+`. It verifies the symbol name and the content key in the applicable Go object table, including hashed names for strings longer than 100 bytes. It follows an address relocation from the entry point to a live string header and checks the original pointer, length and bytes. It compares the content keys of the string and its referring symbols against every staged package. A change to sharing, layout, relocations or debug data requires an ordinary link. Associated instructions must be unrelocated in unique text definitions of the main package. In addition to fixed-register `MOVZ` and `MOVK` immediates, Forge verifies a comparison against the final byte following its byte load and equivalent single-byte moves encoded as `MOVZ` or `ORR`. Both byte values must match the old and new strings. The cache keeps one prior link per directory, package and scope, including the main archive when needed.
+
+The go command reads cached outputs from files: Forge stages them in `$GOCACHE/forge-go-v1/` (copies on APFS, Btrfs and XFS share their blocks with the store), and removes those unused for five days. `go clean -cache` leaves them and the store alone (to force a rebuild, pass `-a`, `--forge-mode=off`, or a fresh `FORGE_GO_SCOPE`); `forge store gc` collects the store. Entries are namespaced by `FORGE_GO_SCOPE` (default `local`): builds read only their own scope's entries. This separates configurations, not trust: any process that can write the store can write any scope, so untrusted code must never write a store that trusted builds read.
+
+### Forge mode
+
+In the default build mode, Go's compiler hands functions to Forge, which compiles them with its optimizer (vectorized where it can) and gives the code back to Go's compiler to emit inside the function. Everything else stays Go's: the runtime, the garbage collector and its write barriers, goroutines and stack growth, `panic` and `defer`, cgo, the assembler and the linker. It needs a release of Go 1.24 or newer on macOS or Linux, with no `GOEXPERIMENT`, and compiles for `arm64` (NEON) and `amd64` (SSE, and AVX2 from `GOAMD64=v3` on). `GOOS` and `GOARCH` may name another of these four targets than the machine's.
+
+Forge first looks for a [matching compiler package](go-toolchains.md#resolution-and-verification). On a miss, Forge builds Go's own `cmd/compile` locally from `$GOROOT/src` using `go build -overlay` and leaves `$GOROOT` untouched. The result lives at `$FORGE_HOME/go-overlays/<version>-<hash>/compile`. A missing anchor or failed compiler build sends the command to `cache` mode with a note on stderr. Forge retries a failed build after one day and replaces a damaged compiler.
+
+For native Apple Silicon builds with Go 1.27.4 or 1.27.5, Forge verifies both architecture dispatch tables before omitting unused backends from its private compiler. Cross builds and unfamiliar sources use the portable overlay. Settings for debug information, inlining and profiling during this bootstrap apply only to the private tool. The application keeps its original flags. On the first build the compiler bootstrap follows the command's effective `-trimpath` setting, including `GOFLAGS`, so the cache helper can import matching standard packages in either mode. It verifies the requested Go action ID, size and output digest before staging each entry. The private cache is removed after the command exits.
+
+For a recognized native Go 1.27.5 installation on Apple Silicon, the bootstrap also builds a [verified driver, assembler and linker](go-toolchains.md#native-go-driver). This adds one-time work. The driver can dispatch tools directly and write archives to the cache while other actions run. A cold cache still requires compiling dependencies from source. Use `--forge-explain` to see when the driver runs.
+
+To install an optimized compiler for a fixed Go toolchain, choose a new directory in a trusted location. The installation command uses the Go selected in the current directory and leaves the Go distribution untouched.
+
+```sh
+forge go --forge-install-compiler "$HOME/forge-go-sdk"
+export FORGE_GO_SDK="$HOME/forge-go-sdk"
+forge go --forge-explain build ./cmd/app
+```
+
+This one-time build keeps Go's inlining and default compiler profile. It installs only the tool executables and a manifest. All temporary caches, sources and package archives are removed. A new project still compiles its dependencies on a cold build. Use an absolute path that only trusted users can write, as for `GOROOT`. Forge checks the source key, including the toolchain version, location, host and overlay, and verifies the installed compiler's length and digest. A missing, damaged or incompatible installation uses the ordinary local bootstrap. Unset `FORGE_GO_SDK` to disable this lookup. The manifest checks integrity within a trusted directory and does not authenticate its owner.
+
+Forge reads a function in Go's SSA form, before Go lowers it, and takes it in one of two ways: as a kernel, when it has one of the shapes below, or whole. What it declines stays Go's, one function at a time, and `--forge-explain` says why.
+
+#### Kernels
+
+A kernel runs beside Go's own loop, which stays for the cases the kernel does not cover:
+
+| Shape | Example |
+|---|---|
+| `scalar` | Integer arithmetic on register arguments, with no branch: `return (a*b + c) ^ (d >> 3)` |
+| `reduce` | A sum of one slice, counted from 0 by 1: `for i := range s { acc += s[i] }` |
+| `dot` | A dot product of two slices: `for i := range a { acc += a[i] * b[i] }` |
+| `minmax` | The least or greatest integer of a slice, signed or unsigned, with `min`, `max` or an `if` |
+| `count` | How many elements meet a condition: `if b == '\n' { n++ }`, also with `&&` and `\|\|`, `<`, or the elements of two slices |
+| `map` | Each element of a slice computed from the same index of up to three slices, the same one or others, and from arguments and constants: `dst[i] = src[i] ^ key`, `y[i] += a * x[i]`, a clamp |
+
+A `map` works on integers of 8 to 64 bits and on `float32` and `float64`: `+`, `-`, `*` (not of 64-bit integers), bit operations, shifts by a constant, comparisons that choose between two values, and for floats `/`, the square root and, on arm64, the `min` and `max` builtins.
+
+A loop runs Forge's code only when its bound is at least 8 (or the elements of one vector where those are more: 16 bytes with NEON and SSE, 32 with AVX2), every slice it uses is at least that long, and the slice a `map` writes is each of those it reads or has no byte in common with it. Otherwise it runs Go's loop, so short slices, failing bounds checks (with what they wrote before the panic) and overlapping slices behave as with Go alone. Above 4096 elements, the function cuts its slices into pieces of 4096 and calls itself on each, so any length runs at the kernel's speed and the goroutine can be stopped between two pieces. Each call gets the number of elements of its piece for the bound and for every length, so a loop that computes with one of them (a comparison with `len(x)`, a number of matches that starts at the length), or a minimum or maximum that starts with an element it does not reduce itself, is not cut: above 4096 elements, it runs Go's loop. Forge decides it, Go's compiler checks it again in its own form of the function, and `--forge-explain` counts those loops. For the call, the function has a frame and Go's check of the stack, about one cycle per call.
+
+#### Whole functions
+
+Forge compiles any other function as a whole, and its code replaces Go's: integer and floating-point arithmetic, bit operations, conversions and comparisons, `if`, `switch` and any nest of `for` loops, reads and writes of slices, arrays, strings, structs, interfaces and pointers, variables on the stack, calls, `append`, `make` and `new`, any number of arguments, and as many results as fit Go's registers. CRC32, XXH64, a ChaCha20 block, a small matrix product, a quicksort and a merge sort compile this way.
+
+Go's compiler keeps a wrapper around the code, an ordinary Go function with Go's prologue, frame and stack maps:
+
+| What | How |
+|---|---|
+| Panics | A way that cannot reach a return (a failed bounds check, a division by zero, a `panic` and what prepares it) leaves Forge's code, and Go's code goes on from there with the same values: message, traceback and `recover` are Go's, and so is what was written before. A nil pointer is tested and leaves the same way |
+| Long loops | Forge's code cannot be interrupted, so it does at most the work of about 65,536 simple operations, some tens of microseconds: a division counts for 12 to 40 of them, a copy of an array for its size, a pointer read from memory for 16. Then it returns every value it still needs to the wrapper, which yields to the scheduler and the garbage collector if they ask, and goes on where it was. In a function with calls, Forge's code asks and yields itself, with a call like any other |
+| Stack frame | Values that do not fit the registers are spilled to an array of the wrapper's frame, at most 1024 bytes and without pointers. Forge's code never moves the stack pointer; the wrapper's prologue grows the stack |
+| Calls | Forge's code calls functions, methods, closures, interface methods and the runtime's helpers (`makeslice`, `growslice`, `newobject`) itself, with the arguments and results in Go's registers. No register survives a call in Go, so what is needed after it goes to the frame before |
+| Stack maps | At a call, the collector may run and the stack may move. Every pointer needed after it is in a variable of the wrapper's frame (a pointer slot, at most 64 of them), and the call has a stack map of its own that names the slots in use at that very place. After the call the pointer is read again from there |
+| Write barriers | Go's own, as Go's compiler placed them before Forge sees the function: the test of `runtime.writeBarrier`, `gcWriteBarrier1` to `8` for room in the buffer, the old and the new pointers into it, then the store; `wbMove` and `wbZero` for structs and arrays with pointers |
+| Pointers | Where a loop yields, the collector may run and the stack may move, so every pointer live there is in the wrapper's hands as a pointer: Forge's code returns pointers and numbers in separate registers, and the wrapper keeps every pointer it was given. A number made from a pointer (a `uintptr`) would be neither kept nor corrected, so a function with one live where a loop yields stays Go's. Go makes one itself for `for _, x := range s` when the elements of `s` have another size than 1, 2, 4 or 8 bytes; `for i := range s` with `s[i]` has none |
+
+These stay Go's, and `--forge-explain` names the reason:
+
+- functions with `defer`, `recover` or a `go` statement, closures (a function that calls one is fine), generic functions, wrappers of methods, and functions with compiler directives other than `//go:noinline`;
+- calls with an argument or a result in memory (on amd64 also more than 8 integers or 14 floats), calls of assembly and of cgo, atomics, and what asks for a feature of the processor first (`bits.OnesCount` on amd64 before `GOAMD64=v2`);
+- variables with pointers above 1024 bytes, or an operation on more than 2048 bytes at once;
+- functions with a number made from a pointer live at a call or where a loop yields, with more live values at a loop than there are registers (13 integers are too many on amd64), with a loop that has two ways in, or with more than about 65,536 operations outside of a loop or in one turn of it;
+- on amd64, the `min` and `max` of floats, `math.FMA` and conversions of floats to integers.
+
+Forge's code costs up to about a nanosecond per call, and gains nothing on calls themselves. So without being asked by name (`--forge-go-only`), Forge leaves a function to Go as `too little work` unless it has 32 operations outside of loops, a loop without calls that runs over a range or inside another one, or a loop that computes a lot in each turn. A loop that ends where it finds something, such as the decoding of a varint, is often too short to gain.
+
+#### What both keep
+
+Floating-point results are Go's, bit for bit: the same operations in the same order, rounded as often. Forge never reorders a sum, so sums and dot products of floats are compiled, but not vectorized. Where Go's compiler fuses `x*y + z` into one operation (on arm64, and on amd64 from `GOAMD64=v3` on) Forge's code does too; Go's compiler counts the fused operations in its own code in the end, and drops a kernel when the numbers differ. For a whole function, where one of Go's operations may be several instructions, the verifier counts those that the translation named, and Go's compiler the operations of its own form of the function. On amd64, where Go decides that late, a whole function with such an expression stays Go's from `v3` on. One thing is open, in Go as well: which payload comes out of an operation on two NaNs.
+
+On amd64, Forge's code uses nothing `GOAMD64` does not promise, but for SSE4.1 in a `v1` build, which it asks Go's runtime for first. The minimum and maximum of 64-bit integers need `v2`.
+
+Two checks stand between Forge's code and the binary:
+
+- Forge's own verifier decodes every instruction before Go sees it, and refuses whatever is not on its list: only ALU, load, vector and branch encodings, no call but those of the function, no system instruction or interrupt, no store unless the function writes memory, no access relative to the PC but for the address of a variable the function names, no read or write of a register Go reserves (`x18`, `x26` to `x30` on arm64; `rbp`, `r14`, `r15` and `xmm15` on amd64), no change of the stack pointer, no access relative to it but loads and stores of whole registers inside the declared frame (a kernel has none), no fused multiplication but Go's own, and branches only within the code, to the start of an instruction. On amd64, the code must also return with the upper halves of the AVX registers clear.
+- Go's patched compiler then checks some of it again, on its own: every plain instruction is on a list of Go's own, as long as it is said to be, and touches no reserved register; branches stay within the code; loads and stores relative to the stack pointer are apart from the others and inside the frame; and nothing is stored unless the function stores. From its own SSA form of the function, it requires the guards of a kernel: both limits on the register that holds the loop's bound, the length of every slice the function uses and of every bounds check, and a check for overlap between the slice it writes and every other one. For a whole function, it requires that every input is an argument or an address, every result is in the register of its class, and every exit is one of the function's own ways to a panic, with each value that Go's code needs there, and no number made from a pointer is live where a loop yields. An answer that breaks one of these rules sends the whole package to Go's compiler. A function that fuses another number of multiplications than Go's, or that the wrapper cannot hold, stays Go's on its own. `--forge-explain` says why, for both.
+
+In a function with calls, both checks also follow every register, every word of the frame and every pointer slot on all ways through the machine code, each with code of its own. They refuse a register read after a call that left nothing in it, a pointer that outlives a call anywhere but in a slot, a slot that a stack map names and that holds no pointer, an address made from what was read before a call, a call of something else than one of the function's, with other arguments, or one that is missing, and a write barrier without its test or without each of its pointers.
+
+Neither check proves that the code computes what the function does: that rests on the translation and on Forge's optimizer. But for its calls, the code is marked as a point where the goroutine is not preempted: a kernel runs for at most 4096 elements at a time, a whole function for the work of about 65,536 operations.
+
+#### Which functions get Forge's code
+
+Forge's code is larger than Go's, so it is worth having where the time goes. By default, every function Forge can take and that has enough work of its own gets it. These settings choose:
+
+| Setting | Effect |
+|---|---|
+| `FORGE_GO_PROFILE=<cpu.pprof>` | Only the hot functions of a CPU profile (what `go test -cpuprofile`, `runtime/pprof` and `net/http/pprof` write): the heaviest ones that together have 99% of the samples |
+| `go build -pgo=<cpu.pprof>`, `default.pgo` | The same, from the profile the go command already uses. `FORGE_GO_PROFILE=off` keeps it for Go alone |
+| `--forge-go-only=<pattern>` | Only the functions that match one of these patterns, whatever a profile says, and however little work they have (`*`: all of them): `Sum*,example.com/m/k.Dot`. `*` is any text; a name may have the package path, the package name (`k.Dot`) or neither. It may be given more than once |
+
+A function the profile or the pattern leaves out counts as `skipped as cold` in the report. A profile that cannot be read, or that has no samples, leaves nothing out, and a note says so. The choice is part of the mark below: another profile or pattern compiles again.
+
+With `-pgo`, Go also inlines hot functions into their callers. Forge compiles the loop where it stands alone, as a function, and not the copy that was inlined: mark a kernel `//go:noinline` when the report says it has Forge's code and the program is no faster.
+
+#### Rust and C behind cgo
+
+A static or shared library that Forge compiled from Rust and C links into a Go program through cgo like any other, in any mode:
+
+```sh
+# crate-type = ["staticlib"], and lto = "fat" in the release profile
+CC="forge cc" RUSTFLAGS="-Zcodegen-backend=/path/to/librustc_codegen_forge.so" cargo build --release
+CGO_ENABLED=1 CGO_LDFLAGS="-L$PWD/target/release -lkernels" forge go build ./cmd/app
+```
+
+cgo, the calls in both directions and the linker stay Go's and the system's. Whole-program optimization ends at the library: Forge optimizes the Rust in it as one program, and inlines C into it when the library is shared (`cdylib`); in a static one, the C stays in objects of its own in the archive. No Go function is inlined into the library, or the other way around, so every call costs what a cgo call costs.
+
+#### What stays Go's, and the cache
+
+Some compiles stay Go's alone: `-race`, `-msan`, `-asan`, `-N`, coverage, `-d=checkptr`, the standard library and the runtime, shared libraries, and those of another Go version than the patched compiler's (when `GOTOOLCHAIN` or a nested `go` switches). Go's compiler also compiles the whole package again, alone, when the patched compiler does not start, crashes or reports an error, when Forge's helper fails, and when Go's side refuses an answer of Forge's. So a package with errors is compiled twice, and the errors and the exit code are those of Go's own compiler.
+
+Forge mode adds a mark to `-gcflags` that names the patched compiler, the `forge` binary, the protocol, the choice of functions and the `FORGE_*` settings that change the code (such as `FORGE_VECTORIZE` or `FORGE_OPT_DISABLE`), so the go command's action IDs differ: `cache` and `forge` builds never take each other's packages, and a new Go, overlay, `forge` binary or setting compiles again.
+
+`--forge-explain` adds, per compile and per function, what Forge compiled (`general` is a whole function, the other kinds are kernels) and why the rest stayed Go's (`compiles with Go's alone` counts compiles that had the mark and stayed Go's, such as `-race` ones):
+
+```text
+forge go: mode forge: Go's compiler for go1.27.5 with Forge's code generation
+forge go: codegen: 2 compiles with Forge's code generation, 0 with Go's alone
+forge go: codegen: 10 functions matched a shape, 9 verified and emitted (general 9), 0 skipped as cold, 1 rejected (general: code check: an address without a pointer, at instruction 31 1)
+forge go: codegen: 118 functions left to Go (too little work 46, closure 32, generic or dupok 27, wrapper 6, a go statement 3, others 4), 0 stock fallbacks
+```
+
 ## `forge store`
 
 The store (`~/.forge/store` by default) holds one file per distinct content (`v2/blobs/<blake3>`) and one manifest per compiled unit. The active store root is resolved in order from:
@@ -352,8 +815,8 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 
 | Command | Effect |
 |---|---|
-| `forge store status` | Size, units, source, cross-filesystem check, space saved, and the size of the legacy `v1/` directories an older Forge left (the default subcommand) |
-| `forge store gc [--older-than AGE] [--max-size N[K\|M\|G]] [--all] [--lock-timeout SECS]` | Drop units unused for 30 days (or `AGE`: a number of days, or `12h`, `2w`, `1.5d` for hours, weeks or days), or above `--max-size` (default: `[store] max_size`, if set) the least recently used binaries, test harnesses and other final links first, then the least recently used of the rest, then unreferenced files. Also prunes the C/C++ object cache, empties the quarantine by age (and counts it toward `--max-size`, evicting quarantined files with the other non-final-link entries in least-recently-used order), and reclaims the legacy `v1/` directories of the store and the C/C++ object cache whatever the options, all but the files changed in the last hour, which an older Forge still running may be writing |
+| `forge store status` | Size, units, source, cross-filesystem check, space saved, the size and limit of the [Blood databases](blood.md#disk-space), and the size of the legacy `v1/` directories an older Forge left (the default subcommand) |
+| `forge store gc [--older-than AGE] [--max-size N[K\|M\|G]] [--all] [--lock-timeout SECS]` | Drop units unused for 30 days (or `AGE`: a number of days, or `12h`, `2w`, `1.5d` for hours, weeks or days), or above `--max-size` (default: `[store] max_size`, if set) the least recently used binaries, test harnesses and other final links first, then the least recently used of the rest, then unreferenced files. Also prunes the C/C++ object cache and idle entries in `$FORGE_HOME/cache/swift-modules` and `$FORGE_HOME/cache/zig-queries`, removes the [Blood databases](blood.md#disk-space) that no build uses after 14 days (or a shorter `AGE`) or above `--max-size` (default: 10 GiB), empties the quarantine by age (and counts it toward `--max-size`, evicting quarantined files with the other non-final-link entries in least-recently-used order), and reclaims the legacy `v1/` directories of the store and the C/C++ object cache whatever the options, all but the files changed in the last hour, which an older Forge still running may be writing |
 | `forge store verify [--dry-run]` | Rehash every file and quarantine what is damaged or tampered with. See [Security](security.md#store-integrity) |
 | `forge store explain PACKAGE[@VERSION]` | List the stored variants of a package and how each differs from the newest. See [Why units miss the store](#why-units-miss-the-store) |
 | `forge store path` | Print the active store's location |
@@ -361,7 +824,7 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 | `forge store config set <PATH>` | Set `[store] path` globally in `$FORGE_HOME/config.toml` |
 | `forge store config set --project [DIR] <PATH>` | Set a per-project store override in `[store.projects]` (`DIR` defaults to `.`) |
 | `forge store config unset [--project [DIR]]` | Remove the global or per-project store override |
-| `forge store config set --max-size N[K\|M\|G]` | Set `[store] max_size`: after a build that compiled anything, a store (or C/C++ object cache) above that size is collected in the background down to 90% of it, in `forge store gc --max-size` order (incremental packs first, then final links, then least recently used first), at most once every 5 minutes; the legacy `v1/` directories are reclaimed then too, as by `forge store gc`, whatever the size. The collection never waits for a build, and a build never waits for it: a unit compiled while a collection runs is not stored |
+| `forge store config set --max-size N[K\|M\|G]` | Set `[store] max_size`: after a build that compiled anything, a store (or C/C++ object cache) above that size is collected in the background down to 90% of it, in `forge store gc --max-size` order (incremental packs first, then final links, then least recently used first), at most once every 5 minutes; also replaces the 10 GiB limit of the [Blood databases](blood.md#disk-space); the legacy `v1/` directories are reclaimed then too, as by `forge store gc`, whatever the size. The collection never waits for a build, and a build never waits for it: a unit compiled while a collection runs is not stored. The Blood databases are the exception: both wait at most two seconds for another process that chooses which ones to remove |
 | `forge store config unset --max-size` | Remove `[store] max_size` |
 | `forge store config set incr-max-size N[K\|M\|G]` | Set `[store] incr_max_size`: LRU budget for zstd workspace incremental packs in `v2/incr-packs/` (default: 384 MiB; `0` disables incremental pack caching). Packs above the budget are LRU-evicted down to 85% without evicting compiled units in `v2/units/` or `v2/blobs/` |
 | `forge store config get incr-max-size` | Print the active incremental session pack LRU budget and its source (`env`, `config`, or `default`) |
@@ -371,13 +834,16 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 Manual `forge store gc` waits indefinitely for the store lock by default.
 Use `--lock-timeout 0` to fail immediately if busy, or `--lock-timeout=5`
 to wait up to five seconds per store (the build store and, on Unix, the
-C/C++ cache). A busy lock or timeout exits with status 1. This limits lock
-waiting, not collection time, and does not undo work already completed.
-Automatic collection still skips a busy store without waiting.
+C/C++ cache and the Blood databases). A busy lock or timeout exits with
+status 1. This limits lock waiting, not collection time, and does not undo
+work already completed.
+Automatic collection still skips a busy store without waiting, except for the
+Blood databases: it and `forge blood` builds wait at most two seconds for
+another process that chooses which ones to remove.
 
 ### Remote S3-compatible cache (L2)
 
-Forge can layer an S3-compatible bucket behind the local L1 store (AWS S3, Cloudflare R2, MinIO, Tigris, Garage, Wasabi, Backblaze B2, DigitalOcean Spaces, Ceph RGW, LocalStack) using an embedded `object_store` + `rustls` (backed by `aws-lc-rs`) client and statically linked `zstd` — zero system `curl` or `openssl-sys` runtime dependency (100% self-contained runtime binary), with HTTP/2 keep-alive, automatic retries on `429`/`503`, size-aware operation timeouts, and multipart uploads for large blobs. Local L1 is always checked first with zero network or async runtime overhead; on an L1 miss, Forge queries S3 for the Zstandard-compressed (level 3) unit manifest (`<prefix>/v2/units/<aa>/<unit_key>.json.zst`), streams missing blobs (`<prefix>/v2/blobs/<aa>/<blob_blake3>.zst`) to staged files on disk while verifying every blob's BLAKE3 digest before publishing into local L1, and restores outputs normally. After a local compile, Forge checks each blob with `HEAD` and uploads missing blobs (up to 512 MiB) before the unit manifest so concurrent readers never observe incomplete manifests. Any network, TLS, auth, or remote error fails open to local compilation.
+Forge can layer an S3-compatible bucket behind the local L1 store (AWS S3, Cloudflare R2, MinIO, Tigris, Garage, Wasabi, Backblaze B2, DigitalOcean Spaces, Ceph RGW, LocalStack) using an embedded `object_store` + `rustls` (backed by `aws-lc-rs`) client and statically linked `zstd`. It has no system `curl` or `openssl-sys` runtime dependency (100% self-contained runtime binary), with HTTP/2 keep-alive, automatic retries on `429`/`503`, size-aware operation timeouts, and multipart uploads for large blobs. Local L1 is always checked first with zero network or async runtime overhead; on an L1 miss, Forge queries S3 for the Zstandard-compressed (level 3) unit manifest (`<prefix>/v2/units/<aa>/<unit_key>.json.zst`), streams missing blobs (`<prefix>/v2/blobs/<aa>/<blob_blake3>.zst`) to staged files on disk while verifying every blob's BLAKE3 digest before publishing into local L1, and restores outputs normally. After a local compile, Forge checks each blob with `HEAD` and uploads missing blobs (up to 512 MiB) before the unit manifest so concurrent readers never observe incomplete manifests. Any network, TLS, auth, or remote error fails open to local compilation.
 
 **Scope and semantics:**
 - **Non-link units only (`rlib`, `lib`, `rmeta`).** Only library/metadata compilation units are fetched from or uploaded to S3. Host-linked artifacts (executables, test binaries, `dylib`/`cdylib`/`staticlib`, proc-macros, and build scripts) stay in local L1 because system libraries, glibc, and SDKs are keyed by path rather than content. Units built with `-C target-cpu=native` also skip S3 fetch and upload.
@@ -431,6 +897,18 @@ On Unix, when a reflink clone fails with `EXDEV` because the store and `target/`
 
 On Unix without `ccache` on `PATH` (or with `FORGE_NATIVE_CACHE=1`), Forge caches C/C++ and assembly objects from build scripts in `$FORGE_HOME/native-cache`. For cached `-c` compiles (when the compiler supports `-ffile-prefix-map` and no prefix-map or coverage/profile flag is passed), Forge passes `-ffile-prefix-map=<target_dir>/=/forge-target/` so generated files under `target/` are shared across worktrees; workspace C/C++ files keep their real paths, and pass-through compiles (links, sanitizers, coverage/profiling) run unchanged. To debug generated files under `target/`, map `/forge-target` back to `<target_dir>` in your debugger (for example `settings set target.source-map /forge-target <target_dir>` in `lldb` or `set substitute-path /forge-target <target_dir>` in `gdb`).
 
+With `--explain-misses`, the native summary separates direct hits, hits after preprocessing, rejected keys and their reasons, capability probes, C/C++ compilations, and assembly. Raw assembly hits count only assembly without preprocessing. Reuse of `.S` and `-x assembler-with-cpp` appears under direct or preprocessed hits. A rejected key can still cause a real compilation. The original C/C++ totals cover object cache lookups only. The restore breakdown counts bytes by hardlink, copy and reflink. Set `FORGE_VERBOSE=1` as well to see the method and byte count for each restored file.
+
+#### Zig builds from Cargo scripts
+
+On Unix, Forge can keep a disposable `zig build --cache-dir` under `$FORGE_HOME/native-cache/zig` when a Cargo script would put it in `OUT_DIR` or the Cargo target directory. Forge also recognizes a disposable global cache. The build script still runs, and the script's installation stays at its requested `--prefix`. Explicit `ZIG`, custom launchers, unrecognized commands and existing cache directories keep their normal behavior. Set `FORGE_NATIVE_CACHE=0`, `FORGE_NO_CACHE=1` or `--no-store` to opt out.
+
+Each private working cache is locked per invocation, checkout, inputs and toolchain. Zig executes arbitrary build logic and checks its own dependency graph. For generated checkouts with Zig 0.17.0, Forge can refresh inode and time hints for verified, byte-identical absolute file inputs. It leaves Zig's content digests intact.
+
+Forge can restore an entire quiet installation for a limited set of declarative recipes, including literal file installs and a self-contained Zig static library with a baseline CPU. Scripts with external commands, additional packages, C imports or other unverified inputs run through Zig. Forge verifies the cached inventory and stages the installation beside the requested prefix before publishing it. Existing prefixes are left to Zig.
+
+Inactive Zig entries are trimmed after use to 4 GiB and 14 days. `forge store gc` also collects these entries, with a separate size budget, and skips active writers. `forge store gc --all` removes idle entries.
+
 ### Caching the store between CI runs
 
 CI runners start empty, so a cold build gets no store hits. Keeping the store between runs with [`actions/cache`](https://github.com/actions/cache) is what lets CI reuse compiled units. Cache the store root, not `target/`: the store already deduplicates every output, and a restored `target/` would be much larger and staler.
@@ -481,6 +959,8 @@ A restored entry is always consistent: blobs are named by the BLAKE3 digest of t
 `forge store gc` drops units unused for 30 days (or `--older-than DAYS`), or above `--max-size` the least recently used final links (binaries, test harnesses) first and then the other units in least-recently-used order, then unreferenced files; it also prunes the C/C++ object cache, empties the quarantine by age and reclaims legacy `v1/` entries. Run it right before the save step, which is the state that is uploaded; both steps run only for a successful job, as neither condition uses `always()`. Leave `[store] max_size` unset in these jobs: a build above it starts a background collection that can race with the cache save; the explicit `forge store gc --max-size` is deterministic. Choose `--max-size` below the repository limit divided by the number of saved lineages (or keep the 30-day default), and never use `--all` in CI (it also clears `v2/stats.log`).
 
 Keep the store on the same filesystem as `target/`: across filesystems Forge copies instead of cloning (the `EXDEV` note above). On Linux and macOS hosted runners the default `~/.forge/store` and the workspace share one filesystem; on Windows hosted runners the workspace is on `D:` while the home directory is on `C:`, and NTFS does not support reflinks, so Forge copies there. Windows support is experimental: Windows jobs also need `FORGE_EXPERIMENTAL_WINDOWS=1` (see [Cross-compilation](cross-compilation.md)). The C/C++ object cache (`$FORGE_HOME/native-cache`) is separate from the store; cache it too only if build scripts compile C/C++, and `forge store gc` prunes it as well.
+
+On Unix, `forge c++` can keep a preamble per source, working directory and compiler configuration. On macOS, multi-source builds and Hub can also share precompiled headers for common includes. Both use `$FORGE_HOME/native-cache/pch`. `forge store gc` leaves these headers in place and excludes them from its size limit. To reclaim the space, remove the directory when no builds are running. Forge rebuilds the headers as needed.
 
 ## `forge worktree seed`
 
@@ -672,7 +1152,7 @@ forge compile in.fir [-o out.o] [-O0..-O3] [--verify] [--target TRIPLE] [-j N]
 forge disasm  in.fir [-O..] [--verify] [--target TRIPLE] [-j N]   # compile, then print llvm-objdump output
 forge opt     in.fir [-O..]            # print the optimized IR
 forge bench   in.fir [-O..] [--target TRIPLE] [-j N] [-n ITERS]   # time the optimizer and code generator
-forge gen     out.fir [N] [--big]              # synthetic benchmark module
+forge gen     out.fir [N] [--big]              # generate an IR module for testing
 ```
 
 `forge compile` writes `in.o` without `-o`. The output `-` (`-o -`, `forge gen - N`) is stdout; `./-` is a file named `-`.
@@ -682,6 +1162,26 @@ Each tool takes only the options listed for it. Another option, or one more argu
 Without `--big`, `forge gen` writes `N` functions. With `--big`, it instead writes one function containing `N` diamond segments. `N` defaults to `1000` in both modes.
 
 `forge bench x.fir` benchmarks the code generator. `forge bench` without a `.fir` file is `cargo bench`. To dump a crate's IR from rustc, set `FORGE_DUMP_IR=1` (see [Architecture](architecture.md#debug-knobs)).
+
+### LLVM IR input (experimental)
+
+```sh
+clang -O2 -Xclang -disable-llvm-passes -S -emit-llvm in.c -o in.ll
+forge llvm-ir-check in.ll                      # parse, and report what the module uses
+forge llvm-ir-compile in.ll -o out.o [-O0..-O3] [--target TRIPLE] [--emit-fir PATH] [--verify] [-v]
+```
+
+`forge llvm-ir-compile` compiles the LLVM IR `clang` writes for a C file with Forge's optimizer and code generator (`-O2` by default), for macOS and Linux on arm64 and x86-64. The input is `clang`'s unoptimized IR for an optimized build, as above: `-O0` input is refused. `-` reads from stdin. `--emit-fir` writes the Forge IR before optimization (and makes `-o` optional), `--verify` runs the Forge IR verifier, and `-v` or `FORGE_TIME=1` prints the time of each phase.
+
+Nothing is approximated. A module that uses a construct outside the supported subset (most inline assembly, `long double` on x86-64, `setjmp`, computed goto, variable-length arrays, vectors wider than the registers the function's target features give it, ...) is refused with the reason and exit code 3, without writing an object: compile that file with `clang`. Other errors exit with 1.
+
+One refusal is about the other side of a call. On arm64 macOS, `clang -O0` and `clang -O1` and above put an `i1`, `i8` or `i16` member of a first-class aggregate in different places on the stack, and nothing in the IR says which one a caller or a callee was built with. After eight integers, `[4 x i16]` and an `i16` are at bytes 0, 2, 4, 6 and 8 for one and 0, 4, 8, 12 and 16 for the other. Forge refuses a function or a call whose named arguments have two places like that, at every optimization level, instead of reading other values without an error. The same types are accepted in registers, where both agree on the place, and on Linux. C and C++ never pass a structure this way: Clang makes `i64`s of it. `_BitInt` arguments have one place.
+
+The same refusal covers an array of one floating-point number, vector or 64-bit integer with an `alignstack` that moves it on the stack of arm64 macOS: `[1 x float] alignstack(8)` after a `float` is at byte 8 for `clang -O1` and above and at byte 4 for `clang -O0`. `clang` writes this for a structure with one such member under `-mabi=aapcs`, a flag macOS does not use by default. Arrays of two or more members have one place, which Forge follows.
+
+These two refusals are for `forge llvm-ir-compile` and for the Blood, Swift and Zig compilers that give Forge their LLVM IR. [`forge cc` and `forge c++`](#forge-cc-and-forge-c) know that Clang would optimize the file, and use the place it has then.
+
+On arm64 Linux, Forge ignores an `alignstack` of 8 or less. Only a packed C structure of one to four 128-bit vectors notices, when it is passed by value on the stack: Forge starts it at a multiple of 16 bytes, where rustc has the same structure, and GCC and optimized Clang start it at a multiple of 8. So C compiled by Forge agrees with Rust about this argument, and not with C compiled by GCC or Clang: one can read other values than the other passed, without an error. Pass a pointer to the structure between them.
 
 ## Environment variables
 
@@ -705,7 +1205,7 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_CARGO`, `FORGE_RUSTC` | Use this `cargo` / `rustc` |
 | `FORGE_OFFLINE=1` | Disable Forge's own network access (`self-update`, `audit`/`outdated` fetches) and default `CARGO_NET_OFFLINE=true` (does not sandbox build scripts or proc-macros) |
 | `FORGE_POWER` | `auto`, `eco` or `max` |
-| `FORGE_JOBS` | Cargo's `-j` |
+| `FORGE_JOBS` | Cargo's `-j` and the worker limit for multi-source `forge cc` and `forge c++` commands |
 | `FORGE_THREADS` | rustc `-Zthreads` for every unit (on a stable toolchain, every unit the Forge backend compiles; `1` turns the parallel frontend off) |
 | `FORGE_CODEGEN_THREADS` | Most threads one rustc's optimizer and code generator use |
 | `FORGE_SCHEDULER=0` | Do not share the CPU budget with other builds on the machine |
@@ -717,13 +1217,26 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_NO_LLVM_FALLBACK=1` | Same as `--no-llvm-fallback` |
 | `FORGE_BUILD_STD=1` | `build` and `run`: compile std with Forge too (`-Zbuild-std`; `std,panic_abort` on `wasm32-*`), stored once per toolchain and flags. Requires a **nightly** toolchain with the `rust-src` component. On a stable toolchain, or without `rust-src`, it is skipped with a note and the program links the toolchain's std |
 | `FORGE_LTO` | `0` off (keeps `lto = "off"`), `local` per-crate CGU merge without whole-program LTO (overrides `lto = "off"` to `false` under Forge while leaving plain `cargo` / `--llvm` on `lto = "off"`), `1` on anywhere, `auto` (default for release executables). `local`, `1`, and `auto` override a profile's `lto = "off"`. See [Architecture](architecture.md#whole-program-lto) |
+| `FORGE_LTO_NATIVE=0` | With `FORGE_CC=forge`, `FORGE_CXX=forge` or a build script that runs [`forge zig`](zig.md#zig-in-a-rust-program): leave the C, C++ and Zig of the program and its dependencies out of whole-program LTO. By default the executable optimizes it together with the Rust code, so a small C function is inlined into its Rust caller. Only the crates that link are built again when it changes. `FORGE_LTO_C=0` is the old name |
 | `FORGE_PGO_GEN=<dir>` | Build a program that counts what it runs and writes `.fprof` profiles into `<dir>` when it exits. See [Profile-guided optimization](#profile-guided-optimization-pgo) |
 | `FORGE_PGO_ATOMIC=1` | With `FORGE_PGO_GEN`: atomic counters, exact for a multi-threaded program, and slower |
 | `FORGE_PGO_GEN_OUT=<dir>` | Read by the instrumented program when it runs: write the profiles there instead of in the `FORGE_PGO_GEN` directory. Not part of any key |
 | `FORGE_PGO_USE=<file\|dir>` | Optimize the program with a `.fprof` file, or with every `.fprof` file under a directory, merged. Cannot be set together with `FORGE_PGO_GEN` |
-| `FORGE_NATIVE_CACHE` | `0`: do not cache C/C++ objects. `1`: use the built-in cache even when `ccache` is installed |
+| `FORGE_NATIVE_CACHE` | Set to `0` to disable native C/C++ and Zig caching. Set to `1` to use the built-in object cache even when `ccache` is installed |
+| `FORGE_CC` | What compiles the C of build scripts: `cache` (default: the C compiler, through the object cache), `forge` (see [`forge cc`](#forge-cc-and-forge-c)), or `off` (the C compiler, without the cache). Build scripts run again when it changes, but CMake keeps the objects it has: `cargo clean -p <crate>` makes it compile them again. A crate that builds with CMake through `ccache`, or with a `CC` that is a path, needs the same `cargo clean -p <crate>` |
+| `FORGE_CXX` | The same for the C++ of build scripts. Without it, C++ stays with the C++ compiler, through the object cache, except that `FORGE_CC=off` turns the cache off for both |
+| `FORGE_GO` | `forge` (build default), `cache` or `off` for [`forge go`](#forge-go). `FORGE_GO_MODE` is an alias when `FORGE_GO` is unset. |
+| `FORGE_SWIFT` | `forge` (default), `cache` or `off` for [Swift and SwiftPM](swift.md). `FORGE_SWIFT_MODE` is an alias when `FORGE_SWIFT` is unset. |
+| `FORGE_GO_SDK` | Absolute path to a trusted compiler installation made by `forge go --forge-install-compiler DIR`. Used only in Forge mode. |
+| `FORGE_GO_NOOP` | Set to `0` to run the go command even for a verified unchanged offline build. |
+| `FORGE_GO_PROFILE` | A CPU profile: `forge go` gives Forge's code to its hot functions only. `off`: to every function, whatever `-pgo` says. See [which functions get Forge's code](#which-functions-get-forges-code) |
+| `FORGE_GO_SCOPE` | The trust scope of the Go entries of the store (default `local`): builds of one scope never read what another wrote |
+| `FORGE_CC_CLANG`, `FORGE_CXX_CLANG` | With `FORGE_CC=forge` or `FORGE_CXX=forge`: the Clang that writes the LLVM IR (a path or a name, or `zig`). `auto` (default): the compiler of the build if it is Clang, or `clang` or `clang++` on `PATH`. `FORGE_FRONTEND_CLANG` is for both |
+| `FORGE_CC_EMBED_IR=0` | With `FORGE_CC=forge` or `FORGE_CXX=forge`: do not keep the module in the objects |
+| `FORGE_NATIVE_ALLOW` | With `FORGE_CC=forge` or `FORGE_CXX=forge`: names of constant-time crates to compile with Forge all the same (`ring,aws-lc-sys`). `FORGE_CC_ALLOW` is the old name |
+| `FORGE_NATIVE_TIMEOUT` | With `FORGE_CC=forge` or `FORGE_CXX=forge`: seconds Forge may take for one source (default 120). A source that took too long is tried again with a higher value the next time its build script runs, or after `cargo clean -p <crate>`. `FORGE_CC_TIMEOUT` is the old name |
 | `FORGE_STORE_VERIFY=1` | Quarantine and report store entries that fail verification during builds |
-| `FORGE_STORE_LINK_MODE` | `auto` (default), `hardlink`, or `copy`. On Unix filesystems without reflinks (such as Linux `ext4`), `auto` falls back for non-root users to read-only `0444` hardlinks for `.rlib` archives and `.forge-lto` sidecars (safe with plain `cargo` and `rust-analyzer`, while build scripts, proc-macros, binaries, and `.rmeta` stay writable copies). Explicit `FORGE_STORE_LINK_MODE=hardlink` additionally opts into `0555` hardlinks for build-script executables (`build_script_*`) and proc-macro shared libraries (`.so`/`.dylib`) on initial ingest and fresh-profile restores whose dependencies are no newer than the cached blob (intended for pure-`forge` worktrees/CI; falls back to `0755` copies when a transitive dependency ran a `build.rs` in the current worktree or during incremental/partial rebuilds; final user binaries, test binaries, `cdylib`/`dylib`, and `.rmeta` files are always copied). Switching back from `hardlink` to `auto` leaves existing `0555` links in the worktree, so plain `cargo` may still hit permission errors on them until `forge` recompiles those outputs or `cargo clean` is run |
+| `FORGE_STORE_LINK_MODE` | `auto` (default), `hardlink`, or `copy`. On Unix filesystems without reflinks (such as Linux `ext4`), `auto` falls back for non-root users to read-only `0444` hardlinks for `.rlib` archives and `.forge-lto` and `.forge-c-ir` sidecars (safe with plain `cargo` and `rust-analyzer`, while build scripts, proc-macros, binaries, and `.rmeta` stay writable copies). Explicit `FORGE_STORE_LINK_MODE=hardlink` additionally opts into `0555` hardlinks for build-script executables (`build_script_*`) and proc-macro shared libraries (`.so`/`.dylib`) on initial ingest and fresh-profile restores whose dependencies are no newer than the cached blob (intended for pure-`forge` worktrees/CI; falls back to `0755` copies when a transitive dependency ran a `build.rs` in the current worktree or during incremental/partial rebuilds; final user binaries, test binaries, `cdylib`/`dylib`, and `.rmeta` files are always copied). Switching back from `hardlink` to `auto` leaves existing `0555` links in the worktree, so plain `cargo` may still hit permission errors on them until `forge` recompiles those outputs or `cargo clean` is run |
 | `FORGE_STORE_S3_*` | Configure or override the S3-compatible remote L2 build cache (`BUCKET`, `REGION`, `ENDPOINT`, `PREFIX`, `PATH_STYLE`, `READ_ONLY`, `ALLOW_HTTP`, `TIMEOUT_SECS`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`); excluded from cache keys and stripped from child `rustc` / `rustdoc` environments |
 | `FORGE_STORE_INCREMENTAL` | Outside CI, portable zstd incremental session caching (`v2/incr/` and `v2/incr-packs/`, bounded by `store.incr_max_size` = 384 MiB default) is ON by default for eligible workspace crates on nightly or Forge plugin builds, and OFF by default in CI. `0`/`false`/`no`/`off` disables both local warming and session pack caching everywhere; `1`/`true`/`yes`/`on` enables it even in CI (unless `incr_max_size` is `0`). Forge automatically selects a solid pack or shared 1 MiB blocks based on session size, likely reuse and hard-link support. The raw limits are 256 MiB for solid packs and 1 GiB for blocks. Both share the same compressed budget. Registry dependencies never enter `v2/incr/` or `v2/incr-packs/`. A `CARGO_TARGET_DIR` outside the workspace is fine, on Unix and Windows (MSVC targets). Sessions that name the checkout or the target directory stay local, as do those of crates with a build script and, for MSVC with LLVM, of crates with debug info; `FORGE_VERBOSE=1` and `forge timings` say which crates and why. While warming is active, warm edits keep workspace debug paths relative to `.` (resolving zero-config from the workspace root in LLDB, GDB, CodeLLDB, and `dsymutil`; set `FORGE_STORE_INCREMENTAL=0` to revert to unmapped absolute paths). Respects `RUSTC_BOOTSTRAP=-1`; never enables `RUSTC_BOOTSTRAP=1` on stable `--llvm`. |
 | `FORGE_STORE_INCR_MAX_SIZE` | Override `[store] incr_max_size` LRU budget for `v2/incr-packs/` (e.g. `512M`, `1G`, or `0` to disable pack caching; default 384 MiB). Excluded from cache keys |
@@ -742,4 +1255,4 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_KEY_TRACE=<dir>` | Write what went into each store key |
 | `FORGE_EXPLAIN_MISSES=1` | Same as `--explain-misses`: record key inputs and explain misses (off by default; not part of any key) |
 
-Backend tuning and debug knobs are listed in [Architecture → Environment variables](architecture.md#environment-variables).
+Backend tuning and debug knobs are listed in [Architecture -> Environment variables](architecture.md#environment-variables).

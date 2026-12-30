@@ -414,6 +414,24 @@ mod neon {
             assert!(f32::from_bits(m[0]).is_nan() && f32::from_bits(m[2]).is_nan(), "{m:x?}");
             let m: [u32; 2] = transmute(vpmin_f32(black_box(vget_low_f32(nan)), black_box(vget_high_f32(nan))));
             assert!(f32::from_bits(m[0]).is_nan(), "{m:x?}");
+
+            // Across all lanes: `fmaxv` gives NaN if a lane is, `fmaxnmv`
+            // only for a signaling one.
+            let quiet = black_box(nan);
+            assert!(vmaxvq_f32(quiet).is_nan() && vminv_f32(vget_low_f32(quiet)).is_nan());
+            assert_eq!((vmaxnmvq_f32(quiet), vminnmvq_f32(quiet)), (1.0, -0.0));
+            let signaling = black_box(vld1q_f32([1.0, 2.0, 3.0, f32::from_bits(0x7fa0_0000)].as_ptr()));
+            assert_eq!((vmaxnmvq_f32(signaling), vminnmvq_f32(signaling)), (2.0, 1.0));
+            let x = black_box(vld1q_f32([1.5, -2.0, 3.25, -7.0].as_ptr()));
+            let y = black_box(vld1q_f32([-1.5, 2.5, 3.0, 7.0].as_ptr()));
+            assert_eq!((vmaxvq_f32(x), vminvq_f32(x)), (3.25, -7.0));
+            let m: [u32; 8] = transmute([vcageq_f32(x, y), vcagtq_f32(x, y)]);
+            assert_eq!(m, [!0, 0, !0, !0, 0, 0, !0, 0]);
+            // Fixed-point conversions.
+            let m: [i32; 4] = transmute(vcvtq_n_s32_f32::<2>(x));
+            assert_eq!(m, [6, -8, 13, -28]);
+            let m: [f32; 4] = transmute(vcvtq_n_f32_s32::<2>(black_box(vcvtq_n_s32_f32::<2>(x))));
+            assert_eq!(m, [1.5, -2.0, 3.25, -7.0]);
             println!("NaN propagation {m:x?}");
         }
     }

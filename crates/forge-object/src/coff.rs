@@ -31,12 +31,13 @@
 use std::borrow::Cow;
 
 use forge_codegen::{Arch, CompiledFunction, CxxFuncInfo, RelocKind, RelocTarget, Triple, UnwindInfo, Win64Range};
-use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
+use forge_ir::{DataDecl, DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
 use object::pe;
 use object::write::{Comdat, Object, Relocation, SectionId, StandardSection, StreamingBuffer, Symbol, SymbolId, SymbolSection, WritableBuffer};
 use object::{Architecture, BinaryFormat, ComdatKind, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
 
 use crate::fold::{ANON_DATA_PREFIX, data_rep_align, fold_identical_tagged, func_rep_props};
+use crate::retention::retention;
 use crate::symbols::Symbols;
 use crate::{ObjectError, ObjectOptions};
 
@@ -68,114 +69,11 @@ fn literal_name_prefix(size: u64) -> Option<&'static str> {
     })
 }
 
-/// Compute sets of atoms that the linker must retain or discard together.
-/// A private atom with just one referring atom lives exactly as long as
-/// that referrer. Collapsing these pairs exposes more pairs further down
-/// a chain. Equal sets of several referrers imply the same liveness too.
-fn retention_groups(
-    decls: &ModuleDecls,
-    funcs: &[(FuncId, CompiledFunction)],
-    fcanon: &[u32],
-    dcanon: &[u32],
-) -> Vec<usize> {
-    let nf = funcs.len();
-    let n = nf + dcanon.len();
-    let mut function = vec![None; decls.funcs.len()];
-    let mut independent = vec![false; n];
-    for (k, (id, _)) in funcs.iter().enumerate() {
-        let rep = fcanon[k] as usize;
-        function[id.index()] = Some(rep);
-        independent[rep] |= decls.func(*id).linkage != Linkage::Local;
-    }
-    // Unwind tables and libcalls can name definitions implicitly.
-    if let Some(id) = decls.personality.or_else(|| decls.func_by_name("rust_eh_personality"))
-        && let Some(k) = function[id.index()]
-    {
-        independent[k] = true;
-    }
-    let mut refs = vec![Vec::new(); n];
-    let mut record = |source, target: Option<usize>| {
-        if let Some(target) = target && source != target && refs[target].last() != Some(&source) {
-            refs[target].push(source);
-        }
-    };
-    for (k, (_, cf)) in funcs.iter().enumerate() {
-        if fcanon[k] as usize != k { continue; }
-        if let UnwindInfo::WindowsX64 { cxx: Some(info), .. } = &cf.unwind {
-            for d in info.try_blocks.iter().flat_map(|t| &t.handlers).filter_map(|h| h.type_descriptor) {
-                record(k, Some(nf + dcanon[d.index()] as usize));
-            }
-        }
-        for r in &cf.relocs {
-            match r.target {
-                RelocTarget::Func(f) => record(k, function[f.index()]),
-                RelocTarget::Data(d) => record(k, Some(nf + dcanon[d.index()] as usize)),
-                RelocTarget::LibCall(call) => {
-                    if let Some(i) = decls.func_by_name(call.symbol_name()).and_then(|f| function[f.index()]) {
-                        independent[i] = true;
-                    }
-                    if let Some(d) = decls.data_by_name(call.symbol_name()) {
-                        independent[nf + dcanon[d.index()] as usize] = true;
-                    }
-                }
-                RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 | RelocTarget::WasmTlsBase | RelocTarget::WasmCppException => {}
-            }
-        }
-    }
-    for (i, d) in decls.datas.iter().enumerate() {
-        if dcanon[i] as usize != i { continue; }
-        independent[nf + i] |= d.linkage != Linkage::Local || !d.name.starts_with(ANON_DATA_PREFIX)
-            || !matches!(d.kind, DataKind::ReadOnly | DataKind::Writable);
-        for r in &d.relocs {
-            let target = match r.target {
-                IrSymbol::Func(f) => function[f.index()],
-                IrSymbol::Data(d) => Some(nf + dcanon[d.index()] as usize),
-            };
-            record(nf + i, target);
-        }
-    }
-    fn root(group: &mut [usize], mut i: usize) -> usize {
-        while group[i] != i {
-            group[i] = group[group[i]];
-            i = group[i];
-        }
-        i
-    }
-    let mut group: Vec<_> = (0..n).collect();
-    // Bound work on adversarial graphs. Every completed union is valid,
-    // so early termination just leaves more sections for the linker.
-    for _ in 0..8 {
-        let mut changed = false;
-        for (i, sources) in refs.iter().enumerate() {
-            if independent[i] || group[i] != i { continue; }
-            let mut incoming = sources.iter().map(|&s| root(&mut group, s)).filter(|&s| s != i);
-            if let Some(first) = incoming.next() && incoming.all(|s| s == first) {
-                group[i] = first;
-                changed = true;
-            }
-        }
-        if !changed { break; }
-    }
-    // Distinct roots can also have the very same incoming sections.
-    let mut sets = rustc_hash::FxHashMap::default();
-    for i in 0..n {
-        if independent[i] || group[i] != i { continue; }
-        let mut incoming: Vec<_> = refs[i].iter().map(|&s| root(&mut group, s)).filter(|&s| s != i).collect();
-        incoming.sort_unstable();
-        incoming.dedup();
-        if !incoming.is_empty() {
-            group[i] = *sets.entry(incoming).or_insert(i);
-        }
-    }
-    for i in 0..n { group[i] = root(&mut group, i); }
-    group
-}
-
 fn build<'a>(
     triple: &Triple,
     decls: &'a ModuleDecls,
     funcs: &'a [(FuncId, CompiledFunction)],
-    opts: &ObjectOptions,
+    opts: &'a ObjectOptions,
 ) -> Result<(Object<'a>, rustc_hash::FxHashSet<&'a [u8]>), ObjectError> {
     let amd64 = triple.arch == Arch::X86_64;
     let arch = if amd64 { Architecture::X86_64 } else { Architecture::Aarch64 };
@@ -214,15 +112,22 @@ fn build<'a>(
     }
     let fine = max_sections < MAX_SECTIONS;
     let comdat = |obj: &mut Object<'_>, l: Linkage, symbol: SymbolId, sections: Vec<SectionId>| {
-        let kind = if l == Linkage::Weak { ComdatKind::Any } else { ComdatKind::NoDuplicates };
+        let kind = if l.is_weak() { ComdatKind::Any } else { ComdatKind::NoDuplicates };
         obj.add_comdat(Comdat { kind, symbol, sections });
     };
     // Without function sections, definitions share the standard section
     // (`.text`, `.data`, ...), as LLVM without /Gy; weak definitions keep
     // their COMDAT section so the linker still binds one copy.
-    let own_section = |l: Linkage| (fine && opts.function_sections) || l == Linkage::Weak;
+    let own_section = |l: Linkage| (fine && opts.function_sections) || l.is_weak();
 
-    let groups = if amd64 && fine && opts.function_sections { retention_groups(decls, funcs, &fcanon, &dcanon) } else { Vec::new() };
+    let groups = if amd64 && fine && opts.function_sections {
+        let own = |d: &DataDecl| {
+            d.linkage != Linkage::Local || !d.name.starts_with(ANON_DATA_PREFIX) || !matches!(d.kind, DataKind::ReadOnly | DataKind::Writable)
+        };
+        retention(decls, funcs, &fcanon, &dcanon, |d| d.linkage != Linkage::Local, own).sets
+    } else {
+        Vec::new()
+    };
     let mut text_by_group = rustc_hash::FxHashMap::default();
     let mut text_leader = Vec::with_capacity(funcs.len());
     let mut shared_cold_text: Option<SectionId> = None;
@@ -273,12 +178,12 @@ fn build<'a>(
         let sec = if leader != k {
             placements[leader].0
         } else if own_section(d.linkage) {
-            let sec = if (rep_cold[k] || (amd64 && cold)) && d.linkage != Linkage::Weak {
+            let sec = if (rep_cold[k] || (amd64 && cold)) && !d.linkage.is_weak() {
                 // COFF linkers merge dollar-suffixed sections into `.text` in
                 // lexicographical order. `.text$z` sorts after both `.text` and
                 // MSVC's `.text$mn`, keeping cold and abort code off hot pages.
                 obj.add_section(Vec::new(), b".text$z".to_vec(), SectionKind::Text)
-            } else if amd64 && d.linkage != Linkage::Weak {
+            } else if amd64 && !d.linkage.is_weak() {
                 obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text)
             } else {
                 obj.add_subsection(StandardSection::Text, crate::parse_symbol_name(&d.name).0.as_bytes())
@@ -295,7 +200,8 @@ fn build<'a>(
             obj.section_id(StandardSection::Text)
         };
         let name = crate::parse_symbol_name(local_names.name(*id, d)).0.as_bytes();
-        let weak = msvc && d.linkage == Linkage::Weak;
+        // (The copies of an ODR function are equal: COMDAT alone will do.)
+        let weak = msvc && d.linkage.is_interposable();
         if weak {
             weak_defaults.insert(crate::parse_symbol_name(&d.name).0.as_bytes());
         }
@@ -322,6 +228,29 @@ fn build<'a>(
         let off = obj.add_symbol_data(sym, sec, &code, align);
         placements.push((sec, off));
     }
+
+    // Function symbol aliases.
+    for alias in &decls.func_aliases {
+        if alias.linkage.is_interposable() {
+            return err(format!("function alias `{}`: a weak one is not supported in COFF", alias.name));
+        }
+        let k = funcs.iter().position(|(id, _)| *id == alias.target).expect("checked");
+        let (sec, off) = placements[k];
+        let sym = obj.add_symbol(Symbol {
+            name: crate::parse_symbol_name(&alias.name).0.as_bytes().to_vec(),
+            value: off,
+            size: 0,
+            kind: SymbolKind::Text,
+            scope: scope_of(alias.linkage),
+            weak: false,
+            section: SymbolSection::Section(sec),
+            flags: SymbolFlags::None,
+        });
+        if let Some(import) = decls.func_by_name(&alias.name) {
+            syms.funcs[import.index()] = Some(sym);
+        }
+    }
+    syms.asked(&mut obj);
 
     // Private constants reached from the same set of sections survive GC
     // together. One COMDAT suffices, including its section symbol and aux record.
@@ -350,7 +279,7 @@ fn build<'a>(
         let tls = d.kind == DataKind::ThreadLocal;
         let align = rep_data_align[i].max(1) as u64;
         let raw_name = crate::parse_symbol_name(&d.name).0.as_bytes();
-        let weak_comdat = msvc && d.linkage == Linkage::Weak;
+        let weak_comdat = msvc && d.linkage.is_interposable();
         if weak_comdat {
             weak_defaults.insert(raw_name);
         }
@@ -377,7 +306,7 @@ fn build<'a>(
                 size: 0,
                 kind: SymbolKind::Data,
                 scope: scope_of(d.linkage),
-                weak: d.linkage == Linkage::Weak,
+                weak: d.linkage.is_interposable(),
                 section: SymbolSection::Undefined,
                 flags: SymbolFlags::None,
             });
@@ -394,6 +323,7 @@ fn build<'a>(
             DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => return Err(ObjectError("Mach-O initializers require a Mach-O target".into())),
             DataKind::Writable => StandardSection::Data,
             DataKind::Zeroed => StandardSection::UninitializedData,
+            DataKind::Common => return Err(ObjectError("common storage requires ELF or Mach-O".into())),
             // The linker lays out `.tls$` sections between the CRT's
             // `.tls` and `.tls$ZZZ` markers. Zero-initialized variables
             // are stored too (COFF has no TLS bss).
@@ -410,7 +340,7 @@ fn build<'a>(
         let sec = if let Some(sec) = existing {
             sec
         } else if own {
-            let compact = anon || (amd64 && decls.whole_program && decls.debug.is_none() && d.linkage != Linkage::Weak);
+            let compact = anon || (amd64 && decls.whole_program && decls.debug.is_none() && !d.linkage.is_weak());
             let sec = if tls {
                 obj.add_subsection(std, &[])
             } else if compact {
@@ -450,7 +380,7 @@ fn build<'a>(
             scope: scope_of(d.linkage),
             // Even in a COMDAT the public symbol must remain overridable
             // by a strong definition in another object.
-            weak: d.linkage == Linkage::Weak,
+            weak: d.linkage.is_interposable(),
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
@@ -537,16 +467,16 @@ fn build<'a>(
         let raw_name = crate::parse_symbol_name(&alias.name).0;
         // An alias shares its target's storage. Only an ANY COMDAT can
         // discard duplicate definitions of the default along with it.
-        if msvc && alias.linkage == Linkage::Weak && decls.datas[target_idx].linkage == Linkage::Weak {
+        if msvc && alias.linkage.is_interposable() && decls.datas[target_idx].linkage.is_interposable() {
             weak_defaults.insert(raw_name.as_bytes());
         }
         let sym = obj.add_symbol(Symbol {
             name: raw_name.as_bytes().to_vec(),
-            value: off,
+            value: off + u64::from(alias.offset),
             size: 0,
             kind: SymbolKind::Data,
             scope: scope_of(alias.linkage),
-            weak: alias.linkage == Linkage::Weak,
+            weak: alias.linkage.is_interposable(),
             section: SymbolSection::Section(sec),
             flags: SymbolFlags::None,
         });
@@ -594,6 +524,9 @@ fn build<'a>(
     for (i, d) in decls.datas.iter().enumerate() {
         let Some((sec, off)) = data_place[i] else { continue };
         for r in &d.relocs {
+            if r.rel32 {
+                return Err(ObjectError(format!("a relative reference in `{}`: not supported for COFF", d.name)));
+            }
             let (symbol, addend) = match r.target {
                 IrSymbol::Func(f) => (syms.func(&mut obj, f), r.addend),
                 IrSymbol::Data(t) => (syms.data(&mut obj, t), r.addend.wrapping_add(section_addends[t.index()])),
@@ -679,6 +612,13 @@ fn build<'a>(
             check_cxx(info, cf.code.len(), ranges).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
         } else if ranges.iter().any(|r| r.handler) {
             return err(format!("{}: a funclet range has a handler but the function has no C++ EH tables", d.name));
+        }
+        if !cf.lsda_relocs.is_empty() || cf.personality != forge_ir::Personality::Rust {
+            return err(format!(
+                "{}: landing pads of the {} personality routine are not supported in COFF objects",
+                d.name,
+                cf.personality.name()
+            ));
         }
         if !cf.lsda.is_empty() && msvc {
             return err(format!(
@@ -889,7 +829,7 @@ fn build<'a>(
         for (i, d) in decls.datas.iter().enumerate() {
             // Keep weak entries in linker tables such as .CRT$XCU live
             // just like entries in the shared, non-COMDAT section.
-            let weak_entry = d.linkage == Linkage::Weak && d.section.is_some();
+            let weak_entry = d.linkage.is_weak() && d.section.is_some();
             if !(d.used || weak_entry) || d.linkage == Linkage::Import { continue; }
             // A local symbol is invisible to the linker, which would fail
             // on its `/INCLUDE:`; its section is kept with its object anyway.
@@ -906,6 +846,10 @@ fn build<'a>(
             let sec = obj.add_section(Vec::new(), b".drectve".to_vec(), SectionKind::Linker);
             obj.append_section_data(sec, &directives, 1);
         }
+    }
+
+    if let Some(payload) = &opts.ir_payload {
+        crate::payload::add(&mut obj, payload);
     }
 
     Ok((obj, weak_defaults))
@@ -1486,7 +1430,7 @@ mod tests {
                 code: vec![0x90; 12],
                 unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12, ranges: vec![], cxx: None },
                 lsda: forge_codegen::build_lsda(&mut [forge_codegen::CallSite {
-                    start: 0, len: 4, pad: landing_pad, catch: false,
+                    start: 0, len: 4, pad: landing_pad, action: 0,
                 }], 12),
                 ..Default::default()
             }));
@@ -2582,7 +2526,7 @@ block0(v0: i64):
             crt,
             8,
             vec![0; 8],
-            vec![forge_ir::DataReloc { offset: 0, target: IrSymbol::Func(init_fn), addend: 0 }],
+            vec![forge_ir::DataReloc { offset: 0, target: IrSymbol::Func(init_fn), addend: 0, rel32: false }],
         );
         m.decls.datas[crt.index()].section = Some(".CRT$XCU".into());
 
@@ -2823,7 +2767,7 @@ block0(v0: i64):
             let info = m.declare_data(MSVC_CATCH_TYPEINFO, Linkage::Weak, DataKind::ReadOnly);
             let vtable = m.declare_data("??_7type_info@@6B@", Linkage::Import, DataKind::ReadOnly);
             let descriptor = [&[0; 16][..], b"rust_panic\0"].concat();
-            let reloc = forge_ir::DataReloc { offset: 0, target: IrSymbol::Data(vtable), addend: 0 };
+            let reloc = forge_ir::DataReloc { offset: 0, target: IrSymbol::Data(vtable), addend: 0, rel32: false };
             m.decls.define_data(info, 8, descriptor.clone(), vec![reloc]);
             let body = |b: u8| CompiledFunction { code: vec![b, 0, 0, 0], ..Default::default() };
             let funcs = [(s, body(1)), (w, body(2)), (g, body(3))];
@@ -3560,6 +3504,34 @@ block0(v0: i64):
         assert_eq!(&text[0..2], &[0x90, 0xC3]);
         assert!(text[2..16].iter().all(|&byte| byte == 0xCC), "expected int3 padding in .text, got {:02x?}", &text[2..16]);
         assert_eq!(text[16], 0xC3);
+    }
+
+    /// One section each, of which the linker takes any: for MinGW as for MSVC.
+    #[test]
+    fn cxx_definitions_are_comdat_sections() {
+        let source = "data @_ZTV1S once_odr rodata align 8 = \"\\01\"\nfunc @_Z1fv() once_odr {\nblock0:\n  return\n}\n\
+            func @_ZN1SC2Ev() export {\nblock0:\n  return\n}\nfunc_alias @_ZN1SC1Ev export @_ZN1SC2Ev\nundefined @asked\n";
+        let m = forge_ir::parse::parse_module(source).unwrap();
+        let funcs = ["_Z1fv", "_ZN1SC2Ev"].map(|n| (m.decls.func_by_name(n).unwrap(), CompiledFunction { code: vec![0xc3], align: 16, num_insts: 1, ..Default::default() }));
+        for triple in ["x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"] {
+            let triple = Triple::parse(triple).unwrap();
+            for function_sections in [true, false] {
+                let opts = ObjectOptions { function_sections, ..Default::default() };
+                let bytes = write(&triple, &m.decls, &funcs, &opts).unwrap();
+                let obj = object::File::parse(&*bytes).unwrap();
+                let any: Vec<_> = obj.comdats().filter(|c| c.kind() == ComdatKind::Any).map(|c| c.name().unwrap().to_string()).collect();
+                assert!(any.contains(&"_Z1fv".into()) && any.contains(&"_ZTV1S".into()) && !any.contains(&"_ZN1SC2Ev".into()), "{any:?}");
+                let symbol = |name: &str| obj.symbols().find(|s| s.name() == Ok(name)).unwrap();
+                let [c1, c2] = ["_ZN1SC1Ev", "_ZN1SC2Ev"].map(symbol);
+                assert_eq!((c1.address(), c1.section_index()), (c2.address(), c2.section_index()));
+                assert!(symbol("asked").is_undefined() && !symbol("_Z1fv").is_undefined());
+            }
+        }
+        let weak = forge_ir::parse::parse_module(&source.replace("C1Ev export", "C1Ev weak_odr").replace("C2Ev() export", "C2Ev() weak_odr")).unwrap();
+        let triple = Triple::parse("x86_64-pc-windows-gnu").unwrap();
+        assert!(write(&triple, &weak.decls, &funcs, &ObjectOptions::default()).is_ok());
+        let replaceable = forge_ir::parse::parse_module(&source.replace("C1Ev export", "C1Ev weak")).unwrap();
+        assert!(write(&triple, &replaceable.decls, &funcs, &ObjectOptions::default()).unwrap_err().to_string().contains("not supported in COFF"));
     }
 
     #[test]

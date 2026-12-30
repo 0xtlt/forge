@@ -824,7 +824,7 @@ pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'
         {
             let stride = cast.rest.unit.size.bytes() as u8;
             if parts.len() > 1 || parts[0].ty.bytes() < u32::from(stride) {
-                parts[0].purpose = forge_ir::ArgPurpose::Aggregate { members: parts.len() as u8, stride };
+                parts[0].purpose = forge_ir::ArgPurpose::Aggregate { members: parts.len() as u8, stride, align: stride };
             }
         }
         parts
