@@ -3596,3 +3596,299 @@ fn evictions_do_not_walk_long_use_lists() {
         assert!(large <= 2 * small, "{name}: {small} uses read per instruction, {large} in a function 16 times as long");
     }
 }
+
+#[test]
+fn random_programs_fast_local_differential() {
+    let mut ra = RegAllocator::new();
+    ra.set_fast(true);
+    let mut o = RaOutput::default();
+    for seed in 1..seeds(5000) {
+        let nregs = 4 + (seed % 5) as usize;
+        let p = gen_prog(seed, nregs);
+        let mut p = if seed % 2 == 0 { shuffle(&p, seed) } else { p };
+        if seed % 3 == 0 {
+            // Mark constants as rematerializable on a third of programs.
+            p.f.remat.resize(p.f.vreg_class.len(), false);
+            for t in &p.insts {
+                if let TI::Const(v, _) = *t {
+                    p.f.remat[v.index()] = true;
+                }
+            }
+        }
+        let e = env(nregs);
+        if let Err(err) = ra.run(&p.f, &e, &mut o) {
+            let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
+            panic!("fast_local seed {seed}: {err}\n{}\nblocks {:?}", listing.join("\n"), p.f.blocks);
+        }
+        assert!(o.edits.is_sorted_by_key(|ed| ed.gap), "seed {seed}: edits out of gap order");
+        let want = run_ref(&p);
+        let got = run_alloc(&p, &o, &e, seed);
+        assert_eq!(want, got, "fast_local seed {seed} nregs {nregs}\nprog {:?}\nallocs {:?}\nedits {:?}", p.insts, o.allocs, o.edits);
+    }
+}
+
+#[test]
+fn fast_local_handles_vectors_loops_cycles_and_fallbacks() {
+    let make_vec_env = |vector_units: u32, with_partially_saved: bool| RegEnv {
+        allocatable: [
+            vec![PReg(0), PReg(1), PReg(2), PReg(3)],
+            vec![PReg(16), PReg(17), PReg(18), PReg(19)],
+        ],
+        callee_saved: PRegSet::EMPTY.with(PReg(3)).with(PReg(18)).with(PReg(19)),
+        partially_saved: if with_partially_saved {
+            PRegSet::EMPTY.with(PReg(18)).with(PReg(19))
+        } else {
+            PRegSet::EMPTY
+        },
+        vector_units,
+    };
+
+    // 1. Vector loop with parameter swap cycle and call clobbering partially_saved regs:
+    //    test both `vector_scratch = false` (AArch64) and `vector_scratch = true` (x86-64).
+    let mut f = RaFunc::default();
+    let clob = f.add_clobber_set(PRegSet::EMPTY.with(PReg(0)).with(PReg(1)).with(PReg(16)).with(PReg(17)));
+    f.begin_block();
+    let v0 = f.new_vreg(RegClass::Vector);
+    let v1 = f.new_vreg(RegClass::Vector);
+    let cnt = f.new_vreg(RegClass::Int);
+    let op_s = f.operands.len() as u32;
+    f.operands.push(Operand::new(v0.into(), OperandKind::Def));
+    f.add_inst(op_s, 0, NO_CLOBBER);
+    let op_s = f.operands.len() as u32;
+    f.operands.push(Operand::new(v1.into(), OperandKind::Def));
+    f.add_inst(op_s, 0, NO_CLOBBER);
+    let op_s = f.operands.len() as u32;
+    f.operands.push(Operand::new(cnt.into(), OperandKind::Def));
+    f.add_inst(op_s, 0, NO_CLOBBER);
+    let op_s = f.operands.len() as u32;
+    f.add_inst(op_s, 0, NO_CLOBBER); // jump to loop
+    f.add_succ(1);
+    f.add_arg(v0);
+    f.add_arg(v1);
+    f.add_arg(cnt);
+
+    // Loop header: uses vectors across call (partially_saved clobbered!), branches to backedge or exit.
+    f.begin_block();
+    let p0 = f.new_vreg(RegClass::Vector);
+    let p1 = f.new_vreg(RegClass::Vector);
+    let pc = f.new_vreg(RegClass::Int);
+    f.add_param(p0);
+    f.add_param(p1);
+    f.add_param(pc);
+    let op_s = f.operands.len() as u32;
+    f.add_inst(op_s, 0, clob); // call
+    let sum = f.new_vreg(RegClass::Vector);
+    let op_s = f.operands.len() as u32;
+    f.operands.push(Operand::new(sum.into(), OperandKind::Def));
+    f.operands.push(Operand::new(p0.into(), OperandKind::Use));
+    f.operands.push(Operand::new(p1.into(), OperandKind::Use));
+    f.add_inst(op_s, 0, NO_CLOBBER);
+    let op_s = f.operands.len() as u32;
+    f.operands.push(Operand::new(pc.into(), OperandKind::Use));
+    f.add_inst(op_s, 0, NO_CLOBBER); // condbr
+    f.add_succ(2);
+    f.add_succ(3);
+
+    // Backedge swapping p0 and p1 without reading them in this block (forces stack-to-stack cycle).
+    f.begin_block();
+    let op_s = f.operands.len() as u32;
+    f.add_inst(op_s, 0, NO_CLOBBER);
+    f.add_succ(1);
+    f.add_arg(p1);
+    f.add_arg(p0);
+    f.add_arg(pc);
+
+    // Exit block using `sum`.
+    f.begin_block();
+    let op_s = f.operands.len() as u32;
+    f.operands.push(Operand::new(sum.into(), OperandKind::Use));
+    f.add_inst(op_s, 0, NO_CLOBBER);
+
+    let mut ra = RegAllocator::new();
+    ra.set_fast(true);
+    let mut out = RaOutput::default();
+    for vector_scratch in [false, true] {
+        ra.set_vector_scratch(vector_scratch);
+        let e = make_vec_env(2, true);
+        ra.run(&f, &e, &mut out).unwrap();
+        assert_eq!(out.allocs.len(), f.operands.len());
+        assert!(out.edits.is_sorted_by_key(|ed| ed.gap));
+        if !vector_scratch {
+            assert!(
+                !out.edits.iter().any(|ed| ed.class == RegClass::Vector && (ed.from == Loc::Scratch || ed.to == Loc::Scratch)),
+                "AArch64 fast_local must break vector cycles through a 16-byte stack slot, not Loc::Scratch: {:?}",
+                out.edits
+            );
+        }
+        // Verify vector spill slots are 16-byte aligned (even unit indices).
+        for ed in &out.edits {
+            if ed.class == RegClass::Vector {
+                if let Loc::Stack(s) = ed.from {
+                    assert_eq!(s % 2, 0, "unaligned vector spill slot {s}");
+                }
+                if let Loc::Stack(s) = ed.to {
+                    assert_eq!(s % 2, 0, "unaligned vector spill slot {s}");
+                }
+            }
+        }
+    }
+
+    // 2. Wide vectors (vector_units = 4 / 8) automatically fall back cleanly.
+    for wide_units in [4u32, 8u32] {
+        ra.set_vector_scratch(true);
+        let e = make_vec_env(wide_units, false);
+        ra.run(&f, &e, &mut out).unwrap();
+        assert_eq!(out.allocs.len(), f.operands.len());
+        assert!(out.edits.is_sorted_by_key(|ed| ed.gap));
+    }
+
+    // 3. Invoking unwind terminator (INST_UNWINDS) automatically falls back cleanly.
+    let mut unwind_f = RaFunc::default();
+    let clob_u = unwind_f.add_clobber_set(PRegSet::EMPTY.with(PReg(0)));
+    unwind_f.begin_block();
+    let x = unwind_f.new_vreg(RegClass::Int);
+    let op_s = unwind_f.operands.len() as u32;
+    unwind_f.operands.push(Operand::new(x.into(), OperandKind::Def));
+    unwind_f.add_inst(op_s, 0, NO_CLOBBER);
+    let op_s = unwind_f.operands.len() as u32;
+    unwind_f.add_inst(op_s, INST_UNWINDS, clob_u);
+    unwind_f.add_succ(1);
+    unwind_f.add_succ(2);
+    unwind_f.begin_block();
+    let op_s = unwind_f.operands.len() as u32;
+    unwind_f.operands.push(Operand::new(x.into(), OperandKind::Use));
+    unwind_f.add_inst(op_s, 0, NO_CLOBBER);
+    unwind_f.begin_block();
+    let op_s = unwind_f.operands.len() as u32;
+    unwind_f.operands.push(Operand::new(x.into(), OperandKind::Use));
+    unwind_f.add_inst(op_s, 0, NO_CLOBBER);
+
+    let e = make_vec_env(2, false);
+    ra.run(&unwind_f, &e, &mut out).unwrap();
+    assert_eq!(out.allocs.len(), unwind_f.operands.len());
+    assert!(out.edits.is_sorted_by_key(|ed| ed.gap));
+}
+
+#[test]
+fn random_vector_programs_fast_local_differential() {
+    let mut ra = RegAllocator::new();
+    ra.set_fast(true);
+    let mut o = RaOutput::default();
+    for seed in 1..seeds(4000) {
+        let nf = 3 + (seed % 6) as usize;
+        let p = gen_vec_prog(seed, nf);
+        let (e, _, _) = venv(nf);
+        ra.set_vector_scratch(false);
+        if let Err(err) = ra.run(&p.f, &e, &mut o) {
+            let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
+            panic!("fast_local vec seed {seed}: {err}\n{}", listing.join("\n"));
+        }
+        assert!(o.edits.is_sorted_by_key(|ed| ed.gap), "vec seed {seed}: edits out of gap order");
+        let want = run_vec_ref(&p);
+        let got = run_vec_alloc(&p, &o, nf, seed);
+        assert_eq!(
+            want,
+            got,
+            "fast_local vec seed {seed} nf {nf}\nprog {:?}\nclasses {:?}\nallocs {:?}\nedits {:?}",
+            p.insts,
+            p.f.vreg_class,
+            o.allocs,
+            o.edits
+        );
+    }
+}
+
+#[test]
+fn fast_local_handles_non_rpo_block_order_and_clobber_with_def() {
+    // 1. Non-RPO block layout: block 0 -> block 2 (defines 8 cross-block vregs
+    //    on a 6-register file so several must spill) -> block 1 (uses all 8).
+    //    Because block 1 appears before block 2 in `f.blocks`, visiting block 1
+    //    first must not mark the spilled cross-block vregs as already stored
+    //    before block 2 spills its definitions.
+    let e = env(6);
+    let mut f = RaFunc::default();
+    let mut vals = Vec::new();
+    for _ in 0..8 {
+        vals.push(f.new_vreg(RegClass::Int));
+    }
+    let clob_inst_v = f.new_vreg(RegClass::Int);
+    let clob_set = PRegSet::EMPTY.with(PReg(0)).with(PReg(1)).with(PReg(2));
+    let clob_id = f.add_clobber_set(clob_set);
+
+    // Block 0 (entry): jump to block 2.
+    f.begin_block();
+    let op_s = f.operands.len() as u32;
+    f.add_inst(op_s, 0, NO_CLOBBER);
+    f.add_succ(2);
+
+    // Block 1 (consumer, placed BEFORE definer block 2): uses all 8 cross-block vregs.
+    f.begin_block();
+    for &v in &vals {
+        let op_s = f.operands.len() as u32;
+        f.operands.push(Operand::new(v.into(), OperandKind::Use));
+        f.add_inst(op_s, 0, NO_CLOBBER);
+    }
+    let op_s = f.operands.len() as u32;
+    f.add_inst(op_s, 0, NO_CLOBBER);
+
+    // Block 2 (definer, placed AFTER consumer block 1): defines all 8 cross-block vregs
+    // plus an instruction with both clobbers {r0, r1, r2} and a virtual Def, then jumps to block 1.
+    f.begin_block();
+    let b2_start = f.insts.len() as u32;
+    for &v in &vals {
+        let op_s = f.operands.len() as u32;
+        f.operands.push(Operand::new(v.into(), OperandKind::Def));
+        f.add_inst(op_s, 0, NO_CLOBBER);
+    }
+    let clob_def_oi = f.operands.len();
+    let op_s = f.operands.len() as u32;
+    f.operands.push(Operand::new(clob_inst_v.into(), OperandKind::Def));
+    f.add_inst(op_s, 0, clob_id);
+    let op_s = f.operands.len() as u32;
+    f.operands.push(Operand::new(clob_inst_v.into(), OperandKind::Use));
+    f.add_inst(op_s, 0, NO_CLOBBER);
+    let b2_end = f.insts.len() as u32;
+    f.add_succ(1);
+
+    let mut ra = RegAllocator::new();
+    ra.set_fast(true);
+    let mut out = RaOutput::default();
+    ra.run(&f, &e, &mut out).unwrap();
+    assert!(out.edits.is_sorted_by_key(|ed| ed.gap));
+
+    // Virtual Def on a clobbering instruction must never receive a clobbered register.
+    let clob_def_reg = out.allocs[clob_def_oi];
+    assert!(
+        !clob_set.contains(clob_def_reg),
+        "Def on clobbering instruction allocated clobbered register {clob_def_reg:?}"
+    );
+
+    // Every stack slot reloaded in block 1 must be stored in block 2 (and never redundantly stored in block 1).
+    let b1 = &f.blocks[1];
+    let mut reloaded_in_b1 = std::collections::BTreeSet::new();
+    let mut stored_in_b1 = std::collections::BTreeSet::new();
+    let mut stored_in_b2 = std::collections::BTreeSet::new();
+    for ed in &out.edits {
+        if ed.gap >= b1.inst_start && ed.gap < b1.inst_end {
+            if let Loc::Stack(s) = ed.from {
+                reloaded_in_b1.insert(s);
+            }
+            if let Loc::Stack(s) = ed.to {
+                stored_in_b1.insert(s);
+            }
+        } else if ed.gap >= b2_start && ed.gap < b2_end
+            && let Loc::Stack(s) = ed.to
+        {
+            stored_in_b2.insert(s);
+        }
+    }
+    assert!(!reloaded_in_b1.is_empty(), "expected spilled cross-block vregs with 8 values on 6 regs");
+    assert!(stored_in_b1.is_empty(), "consumer block 1 must not store reloaded cross-block vregs: {stored_in_b1:?}");
+    for s in &reloaded_in_b1 {
+        assert!(
+            stored_in_b2.contains(s),
+            "slot {s} reloaded in block 1 was never stored in definer block 2: edits={:?}",
+            out.edits
+        );
+    }
+}

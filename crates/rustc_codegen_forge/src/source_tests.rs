@@ -5227,13 +5227,33 @@ pub fn work_{idx}(mut x: u64, mut y: u64, n: usize) -> u64 {{
         "FORGE_OPT must disable per-CGU cache via cache_root():\n{forge_opt_stderr}"
     );
 
-    // 5. `-O0` skips the per-CGU cache.
+    // 5. `-O0` uses its own per-CGU cache scope (0 hits against O1), hits
+    //    unchanged functions on a warm edit, and matches fresh `-O0` output.
     let incr_o0 = dir.join("incr-o0");
-    let (_, o0_stderr) = compile("o0", "0", None, &incr_o0, Some("1"), None);
+    let (o0_cold_objs, o0_cold_stderr) = compile("o0-cold", "0", None, &incr_o0, Some("1"), None);
+    let o0_cold_stats = parse_cache_stats(&o0_cold_stderr)
+        .unwrap_or_else(|| panic!("expected cgu-cache stats on cold -O0 build:\n{o0_cold_stderr}"));
+    assert_eq!(o0_cold_stats[0], (0, 0), "-O0 has no early opt cache phase:\n{o0_cold_stderr}");
+    assert_eq!(o0_cold_stats[1], (0, 0), "-O0 has no late bodies cache phase:\n{o0_cold_stderr}");
+    assert_eq!(o0_cold_stats[2].0, 0, "-O0 cold run must not hit O1 cache:\n{o0_cold_stderr}");
     assert!(
-        parse_cache_stats(&o0_stderr).is_none(),
-        "-O0 must skip per-CGU cache:\n{o0_stderr}"
+        o0_cold_stats[2].1 >= 16,
+        "-O0 cold run expected >= 16 codegen entries, got {:?}:\n{o0_cold_stderr}",
+        o0_cold_stats[2]
     );
+    write_source(404);
+    let (o0_warm_objs, o0_warm_stderr) = compile("o0-warm", "0", None, &incr_o0, Some("verify"), None);
+    let o0_warm_stats = parse_cache_stats(&o0_warm_stderr)
+        .unwrap_or_else(|| panic!("expected cgu-cache stats on warm -O0 build:\n{o0_warm_stderr}"));
+    assert!(
+        o0_warm_stats[2].0 >= 15 && o0_warm_stats[2].0 < o0_warm_stats[2].1,
+        "warm -O0 codegen expected >= 15 hits and at least 1 miss for edited fn, got {:?}:\n{o0_warm_stderr}",
+        o0_warm_stats[2]
+    );
+    let (o0_fresh_objs, _) = compile("o0-fresh", "0", None, &dir.join("incr-o0-fresh"), Some("0"), None);
+    assert_eq!(o0_warm_objs, o0_fresh_objs, "cached -O0 .o output must match fresh -O0");
+    let _ = o0_cold_objs;
+    write_source(303);
 
     // 6. Changing opt-level (`-O2`) gets its own scope key (0 hits against O1)
     //    and matches a fresh O2 compile byte-for-byte.
