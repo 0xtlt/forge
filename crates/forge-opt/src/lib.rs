@@ -1087,9 +1087,9 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
     }
     let idx = pass_index(name);
     let step = opts.steps[idx];
-    util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
+    let saved = util::pipe_fast_before_standalone_pass(func, step.cfg_preserving, step.cfg_read_first);
     let changed = run_pass_at(idx, func, cx, opts, Some(PASSES[idx].run), cx.decls.unwind, cx.decls.unwind);
-    util::pipe_fast_after_pass(func, changed, step.cfg_preserving, step.is_compact);
+    util::pipe_fast_after_standalone_pass(func, changed, step.cfg_preserving, step.is_compact, saved);
     changed
 }
 
@@ -1509,7 +1509,7 @@ fn run_pipeline(
         let force_invoke = cx.decls.unwind && check_incoming_invoke_tails;
         let may_have_invoke = cx.decls.unwind && cached_flags.is_none_or(|fl| fl.has(FuncFlags::INVOKE));
         check_incoming_invoke_tails = false;
-        util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
+        util::pipe_fast_before_pass(func, step.cfg_preserving, step.cfg_read_first);
         // Only a pipeline that actually ran loop_vectorize may retry it.
         // This also respects size pipelines, disabled passes and target features.
         loop_vectorize_ran |= step.is_loop_vectorize && run_body;

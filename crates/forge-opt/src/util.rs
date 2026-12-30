@@ -1049,6 +1049,8 @@ struct PipeFast {
     reachable_fast: bool,
     /// `true` while a pass that cannot mutate the CFG runs.
     cfg_preserving: bool,
+    /// `true` while a pass body is actively executing in the pipeline.
+    in_pass: bool,
     /// `true` when placed operands are guaranteed alias-free.
     operands_resolved: bool,
 }
@@ -1065,6 +1067,7 @@ thread_local! {
         reachable_clean: false,
         reachable_fast: false,
         cfg_preserving: false,
+        in_pass: false,
         operands_resolved: false,
     }) };
 }
@@ -1073,7 +1076,16 @@ pub(crate) struct PipeFastGuard(PipeFast);
 
 impl Drop for PipeFastGuard {
     fn drop(&mut self) {
-        let _ = PIPE_FAST.try_with(|c| c.set(self.0));
+        let mut prev = self.0;
+        if prev.func_ptr != 0 {
+            // A nested pipeline may have mutated the outer function or replaced
+            // the thread-local `ANALYSES` with another function's CFG.
+            prev.cfg_cached = false;
+            prev.cfg_fast = false;
+            prev.reachable_clean = false;
+            prev.reachable_fast = false;
+        }
+        let _ = PIPE_FAST.try_with(|c| c.set(prev));
     }
 }
 
@@ -1092,14 +1104,18 @@ pub(crate) fn pipe_fast_enter(f: &Function, operands_resolved: bool) -> PipeFast
 }
 
 #[inline]
-pub(crate) fn pipe_fast_before_pass(cfg_preserving: bool, cfg_read_first: bool) {
+pub(crate) fn pipe_fast_before_pass(f: &Function, cfg_preserving: bool, cfg_read_first: bool) {
+    let fptr = f as *const Function as usize;
     let _ = PIPE_FAST.try_with(|c| {
         let mut st = c.get();
-        let allow_fast = cfg_preserving || cfg_read_first;
-        st.cfg_fast = st.cfg_cached && allow_fast;
-        st.reachable_fast = st.reachable_clean && allow_fast;
-        st.cfg_preserving = cfg_preserving;
-        c.set(st);
+        if st.func_ptr == fptr {
+            let allow_fast = cfg_preserving || cfg_read_first;
+            st.cfg_fast = st.cfg_cached && allow_fast;
+            st.reachable_fast = st.reachable_clean && allow_fast;
+            st.cfg_preserving = cfg_preserving;
+            st.in_pass = true;
+            c.set(st);
+        }
     });
 }
 
@@ -1127,10 +1143,92 @@ pub(crate) fn pipe_fast_after_pass(f: &Function, changed: bool, cfg_preserving: 
                 st.reachable_fast = false;
             }
             st.cfg_preserving = false;
+            st.in_pass = false;
             st.operands_resolved |= is_compact;
             c.set(st);
         }
     });
+}
+
+pub(crate) struct StandalonePassState {
+    nested: bool,
+    outer_cfg_preserving: bool,
+    outer_in_pass: bool,
+}
+
+#[inline]
+pub(crate) fn pipe_fast_before_standalone_pass(
+    f: &Function,
+    cfg_preserving: bool,
+    cfg_read_first: bool,
+) -> StandalonePassState {
+    let fptr = f as *const Function as usize;
+    PIPE_FAST
+        .try_with(|c| {
+            let mut st = c.get();
+            if st.func_ptr != fptr {
+                return StandalonePassState {
+                    nested: false,
+                    outer_cfg_preserving: false,
+                    outer_in_pass: false,
+                };
+            }
+            let nested = st.in_pass;
+            let outer_cfg_preserving = st.cfg_preserving;
+            let outer_in_pass = st.in_pass;
+            if nested && !outer_cfg_preserving {
+                // A non-CFG-preserving outer pass may have already mutated the
+                // CFG before invoking a nested helper pass.
+                st.cfg_cached = false;
+                st.cfg_fast = false;
+                st.reachable_clean = false;
+                st.reachable_fast = false;
+            }
+            let allow_fast = cfg_preserving || cfg_read_first;
+            st.cfg_fast = st.cfg_cached && allow_fast;
+            st.reachable_fast = st.reachable_clean && allow_fast;
+            st.cfg_preserving = cfg_preserving;
+            st.in_pass = true;
+            c.set(st);
+            StandalonePassState {
+                nested,
+                outer_cfg_preserving,
+                outer_in_pass,
+            }
+        })
+        .unwrap_or(StandalonePassState {
+            nested: false,
+            outer_cfg_preserving: false,
+            outer_in_pass: false,
+        })
+}
+
+#[inline]
+pub(crate) fn pipe_fast_after_standalone_pass(
+    f: &Function,
+    changed: bool,
+    cfg_preserving: bool,
+    is_compact: bool,
+    saved: StandalonePassState,
+) {
+    pipe_fast_after_pass(f, changed, cfg_preserving, is_compact);
+    if saved.nested {
+        let fptr = f as *const Function as usize;
+        let _ = PIPE_FAST.try_with(|c| {
+            let mut st = c.get();
+            if st.func_ptr == fptr {
+                st.cfg_preserving = saved.outer_cfg_preserving;
+                st.in_pass = saved.outer_in_pass;
+                if !saved.outer_cfg_preserving {
+                    // A non-CFG-preserving outer pass may mutate the CFG again
+                    // after this helper returns, so do not leave fast-skip active.
+                    st.cfg_fast = false;
+                    st.reachable_fast = false;
+                }
+                c.set(st);
+            }
+        });
+    }
 }
 
 #[inline]
@@ -1214,6 +1312,13 @@ pub fn analyses(f: &Function) -> Rc<Analyses> {
                         st.cfg_cached = true;
                         st.cfg_fast = st.cfg_preserving;
                         p.set(st);
+                    } else if st.func_ptr != 0 {
+                        // Another function queried (and may lazily populate) the
+                        // shared thread-local `ANALYSES`; do not trust `cfg_fast`
+                        // for the outer pipeline's function without re-checking.
+                        st.cfg_cached = false;
+                        st.cfg_fast = false;
+                        p.set(st);
                     }
                 });
             }
@@ -1247,6 +1352,10 @@ pub fn analyses(f: &Function) -> Rc<Analyses> {
             if st.func_ptr == fptr {
                 st.cfg_cached = true;
                 st.cfg_fast = st.cfg_preserving;
+                p.set(st);
+            } else if st.func_ptr != 0 {
+                st.cfg_cached = false;
+                st.cfg_fast = false;
                 p.set(st);
             }
         });
@@ -2151,6 +2260,119 @@ block2: cold
         let refreshed = analyses_incoming(&f);
         assert!(!Rc::ptr_eq(&initial, &refreshed));
         assert_eq!(refreshed.incoming(&f)[middle.index()][0].0, new_term);
+    }
+
+    #[test]
+    fn nested_multi_entry_cycles_refresh_cached_cfg_after_countdown_latch_swap() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // Nested outer loop with an inner two-entry even/odd cycle whose
+        // folded latch test uses `icmp eq`, causing `countdown` to swap the
+        // `brif` targets immediately before `promote` queries `analyses_loops`.
+        const WALK: &str = r#"
+func @walk(i32, i32, i32) -> i32 export {
+block0(n: i32, x: i32, seed0: i32):
+  zero = iconst.i32 0
+  one = iconst.i32 1
+  three = iconst.i32 3
+  five = iconst.i32 5
+  c31 = iconst.i32 31
+  jump block1(zero, seed0)
+block1(j: i32, s: i32):
+  jlt = icmp ult j, five
+  brif jlt, block2, block8(s)
+block2:
+  brif n, block3, block7(s)
+block3:
+  jx = bxor j, x
+  bit = band jx, one
+  brif bit, block5(s, n), block4(s, n)
+block4(se: i32, ie: i32):
+  t0 = imul se, c31
+  se1 = iadd t0, ie
+  ie1 = isub ie, one
+  ez = icmp eq ie1, zero
+  brif ez, block7(se1), block5(se1, ie1)
+block5(so: i32, io: i32):
+  t1 = ishl so, three
+  so1 = bxor t1, io
+  io1 = isub io, one
+  brif io1, block4(so1, io1), block7(so1)
+block7(s_next: i32):
+  j1 = iadd j, one
+  jump block1(j1, s_next)
+block8(ret: i32):
+  return ret
+}
+"#;
+        let orig = parse_module(WALK).unwrap();
+        verify_module(&orig).unwrap();
+        let orig_id = orig.decls.func_by_name("walk").unwrap();
+
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            for level in [OptLevel::O2, OptLevel::O3] {
+                let mut m = orig.clone();
+                crate::optimize_module_hooked_for_target(
+                    &mut m,
+                    level,
+                    None,
+                    triple,
+                    crate::InlinePolicy::Default,
+                );
+                verify_module(&m).unwrap();
+                let opt_id = m.decls.func_by_name("walk").unwrap();
+                for n in 0..=8u32 {
+                    for x in [0u32, 1] {
+                        let seed = if x == 0 { !n } else { n };
+                        let args = [Val::i32(n as i32), Val::i32(x as i32), Val::i32(seed as i32)];
+                        let expected = run_outcome(&orig, orig_id, &args, 1_000_000);
+                        let actual = run_outcome(&m, opt_id, &args, 1_000_000);
+                        check_refines(&expected, &actual)
+                            .unwrap_or_else(|e| panic!("{triple} {level:?} n={n} x={x}: {e}"));
+                    }
+                }
+            }
+        }
+
+        // Explicitly verify cached CFG invalidation when `countdown` swaps
+        // `brif` edges even without `FORGE_VERIFY_EACH_PASS=1` in the env.
+        const SWAP_LATCH: &str = r#"
+func @swap_latch(i32, i32) -> i32 export {
+block0(n: i32, seed: i32):
+  one = iconst.i32 1
+  two = iconst.i32 2
+  m2 = iconst.i32 -2
+  jump block1(seed, n)
+block1(acc: i32, i: i32):
+  next_acc = iadd acc, i
+  next_i = iadd i, m2
+  done = icmp eq i, two
+  brif done, block2(next_acc), block1(next_acc, next_i)
+block2(res: i32):
+  return res
+}
+"#;
+        let mut m = parse_module(SWAP_LATCH).unwrap();
+        m.decls.x86_64 = true;
+        let mut f = function(&m, "swap_latch").clone();
+        let cx = crate::PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+        let _guard = pipe_fast_enter(&f, true);
+        let before = analyses_loops(&f);
+        assert!(crate::run_pass("countdown", &mut f, &cx));
+        // Emulate the immediately following `cfg_read_first` pass (`promote`).
+        pipe_fast_before_pass(&f, false, true);
+        let after = analyses_loops(&f);
+        after.verify(&f);
+        assert!(!Rc::ptr_eq(&before, &after));
+        pipe_fast_after_pass(&f, false, false, false);
+
+        // Querying `analyses` on another `Function` (e.g. a speculative clone)
+        // must clear `cfg_cached`/`cfg_fast` for the outer pipeline function.
+        let mut clone = f.clone();
+        let _ = analyses(&clone);
+        assert!(!PIPE_FAST.with(|c| c.get().cfg_cached || c.get().cfg_fast));
+        let _ = crate::run_pass("dce", &mut clone, &cx);
+        assert!(!PIPE_FAST.with(|c| c.get().in_pass));
     }
 
     #[test]

@@ -120,7 +120,7 @@ impl ScopeCounters {
 }
 
 const NUM_BUCKETS: usize = 64;
-const BUCKET_META_LEN: usize = 4 + 4 + 1 + 32; // uncompressed_len, stored_len, flags, blake3 digest
+const BUCKET_META_LEN: usize = 4 + 4 + 1; // uncompressed_len, stored_len, flags
 const BUCKET_FLAG_RAW: u8 = 0;
 const BUCKET_FLAG_LZ4: u8 = 1;
 const BUCKET_COMPRESS_MIN: usize = 4 << 10;
@@ -140,7 +140,6 @@ struct StoredBucket {
     bytes: Vec<u8>,
     uncompressed_len: u32,
     compressed: bool,
-    digest: Digest,
 }
 
 #[derive(Default)]
@@ -149,7 +148,7 @@ struct LoadedBucket {
     raw: Vec<u8>,
     used: Vec<AtomicBool>,
     /// Retained on-disk compressed/raw bytes for untouched buckets so partial
-    /// updates avoid re-serialization, re-compression, and re-hashing.
+    /// updates avoid re-serialization and re-compression.
     stored: Option<StoredBucket>,
 }
 
@@ -1351,21 +1350,17 @@ fn pack_bucket(raw: Vec<u8>) -> StoredBucket {
             && len < raw.len()
         {
             compressed.truncate(len);
-            let digest = *blake3::hash(&compressed).as_bytes();
             return StoredBucket {
                 bytes: compressed,
                 uncompressed_len,
                 compressed: true,
-                digest,
             };
         }
     }
-    let digest = *blake3::hash(&raw).as_bytes();
     StoredBucket {
         bytes: raw,
         uncompressed_len,
         compressed: false,
-        digest,
     }
 }
 
@@ -1509,7 +1504,6 @@ fn publish_sync_with_stats(path: PathBuf, changes: Changes, previous: Snapshot) 
                 header.extend_from_slice(&stored.uncompressed_len.to_le_bytes());
                 header.extend_from_slice(&(stored.bytes.len() as u32).to_le_bytes());
                 header.push(if stored.compressed { BUCKET_FLAG_LZ4 } else { BUCKET_FLAG_RAW });
-                header.extend_from_slice(&stored.digest);
             }
             None => {
                 header.extend_from_slice(&[0u8; BUCKET_META_LEN]);
@@ -1517,7 +1511,12 @@ fn publish_sync_with_stats(path: PathBuf, changes: Changes, previous: Snapshot) 
         }
     }
     debug_assert_eq!(header.len(), BUCKETED_HEADER_LEN);
-    let root_digest = blake3::hash(&header);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&header);
+    for stored in out_buckets.iter().flatten() {
+        hasher.update(&stored.bytes);
+    }
+    let root_digest = hasher.finalize();
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let tmp = path.with_extension(format!(
@@ -1563,11 +1562,8 @@ fn pack_snapshot(bytes: Vec<u8>) -> Vec<u8> {
     if packed.len() < bytes.len() { packed } else { bytes }
 }
 
-fn read_bucketed_snapshot(digest: &[u8], payload: &[u8]) -> Option<Snapshot> {
+fn read_bucketed_snapshot(payload: &[u8]) -> Option<Snapshot> {
     let header = payload.get(..BUCKETED_HEADER_LEN)?;
-    if digest != blake3::hash(header).as_bytes() {
-        return None;
-    }
     let rest = header.strip_prefix(BUCKETED)?;
     let rest = rest.strip_prefix(BUCKETED_FORMAT)?;
     let (&num_buckets, mut meta_bytes) = rest.split_first()?;
@@ -1584,9 +1580,8 @@ fn read_bucketed_snapshot(digest: &[u8], payload: &[u8]) -> Option<Snapshot> {
         let uncompressed_len = read_u32_le(meta, 0) as usize;
         let stored_len = read_u32_le(meta, 4) as usize;
         let flags = meta[8];
-        let expected_digest: Digest = meta[9..41].try_into().unwrap();
         if stored_len == 0 {
-            if uncompressed_len != 0 || flags != BUCKET_FLAG_RAW || expected_digest != [0u8; 32] {
+            if uncompressed_len != 0 || flags != BUCKET_FLAG_RAW {
                 return None;
             }
             buckets.push(LoadedBucket::default());
@@ -1594,9 +1589,6 @@ fn read_bucketed_snapshot(digest: &[u8], payload: &[u8]) -> Option<Snapshot> {
         }
         let (stored_slice, next_data) = data.split_at_checked(stored_len)?;
         data = next_data;
-        if blake3::hash(stored_slice).as_bytes() != &expected_digest {
-            return None;
-        }
         total_uncompressed = total_uncompressed.checked_add(uncompressed_len as u64)?;
         if total_uncompressed > MAX_BYTES {
             return None;
@@ -1624,7 +1616,6 @@ fn read_bucketed_snapshot(digest: &[u8], payload: &[u8]) -> Option<Snapshot> {
             bytes: stored_slice.to_vec(),
             uncompressed_len: uncompressed_len as u32,
             compressed,
-            digest: expected_digest,
         };
         let bucket = LoadedBucket::decode(raw, Some(stored))?;
         total_entries += bucket.count;
@@ -1646,13 +1637,13 @@ fn read_snapshot(path: &std::path::Path) -> Option<Snapshot> {
     let mut bytes = Vec::with_capacity(len as usize);
     file.take(len).read_to_end(&mut bytes).ok()?;
     let (digest, payload) = bytes.split_at_checked(32)?;
-    if payload.starts_with(BUCKETED) {
-        return read_bucketed_snapshot(digest, payload);
-    }
-    if len > MAX_BYTES + 32 {
+    if digest != blake3::hash(payload).as_bytes() {
         return None;
     }
-    if digest != blake3::hash(payload).as_bytes() {
+    if payload.starts_with(BUCKETED) {
+        return read_bucketed_snapshot(payload);
+    }
+    if len > MAX_BYTES + 32 {
         return None;
     }
     let decoded;
@@ -2628,11 +2619,11 @@ mod tests {
         std::fs::write(&path, &bad).unwrap();
         assert!(read_snapshot(&path).is_none());
 
-        // Wrong format version (even with a valid header digest) misses cleanly.
+        // Wrong format version (even with a valid file digest) misses cleanly.
         let mut bad = valid.clone();
         let fmt_pos = 32 + BUCKETED.len();
         bad[fmt_pos + BUCKETED_FORMAT.len() - 2] = b'9'; // v12 -> v19
-        let new_root = blake3::hash(&bad[32..32 + BUCKETED_HEADER_LEN]);
+        let new_root = blake3::hash(&bad[32..]);
         bad[..32].copy_from_slice(new_root.as_bytes());
         std::fs::write(&path, &bad).unwrap();
         assert!(read_snapshot(&path).is_none());
@@ -2640,7 +2631,7 @@ mod tests {
         // Unknown bucketed magic misses cleanly.
         let mut bad = valid.clone();
         bad[32..36].copy_from_slice(b"\xffFB9");
-        let new_root = blake3::hash(&bad[32..32 + BUCKETED_HEADER_LEN]);
+        let new_root = blake3::hash(&bad[32..]);
         bad[..32].copy_from_slice(new_root.as_bytes());
         std::fs::write(&path, &bad).unwrap();
         assert!(read_snapshot(&path).is_none());
@@ -2648,6 +2639,25 @@ mod tests {
         // Truncated file misses cleanly.
         std::fs::write(&path, &valid[..valid.len() - 5]).unwrap();
         assert!(read_snapshot(&path).is_none());
+
+        // Re-signing only the outer 32-byte payload digest after flipping a byte
+        // inside a raw bucket loads the modified body (required by verify mode).
+        let mut small = Changes::default();
+        let raw_key = [0x40u8; 32];
+        small.insert(raw_key, vec![0x11, 0x22, 0x33, 0x44], ENTRY_BUDGET);
+        publish_sync(path.clone(), small, Snapshot::default());
+        let saved = std::fs::read(&path).unwrap();
+        let mut payload = saved[32..].to_vec();
+        let pos = payload
+            .windows(4)
+            .position(|w| w == [0x11, 0x22, 0x33, 0x44])
+            .expect("raw body bytes present in payload");
+        payload[pos] ^= 0x04;
+        std::fs::write(&path, [blake3::hash(&payload).as_bytes().as_slice(), &payload].concat()).unwrap();
+        assert_eq!(
+            read_snapshot(&path).unwrap().get_body(&raw_key).unwrap(),
+            &[0x15, 0x22, 0x33, 0x44]
+        );
 
         std::fs::remove_dir_all(dir).unwrap();
     }
