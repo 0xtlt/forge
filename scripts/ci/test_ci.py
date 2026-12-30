@@ -154,6 +154,26 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("github.event.pull_request.number", self.workflow["concurrency"]["group"])
         self.assertIn("github.event_name == 'pull_request'", self.workflow["concurrency"]["cancel-in-progress"])
 
+    def test_all_jobs_do_not_imply_the_full_matrix(self):
+        # Even the "full" scope (all jobs) uses the smaller matrix on ordinary PRs.
+        full = self.jobs["unix"]["with"]["full"]
+        self.assertNotIn("scope", full)
+        terms = full.removeprefix("${{").removesuffix("}}").split("||")
+        for event, labels, expected in [
+            ("pull_request", [], False),
+            ("pull_request", ["bug"], False),
+            ("pull_request", ["bug", "full-ci"], True),
+            ("push", [], True),
+            ("merge_group", [], True),
+            ("workflow_dispatch", [], True),
+        ]:
+            with self.subTest(event=event, labels=labels):
+                values = {
+                    "github.event_name != 'pull_request'": event != "pull_request",
+                    "contains(github.event.pull_request.labels.*.name, 'full-ci')": "full-ci" in labels,
+                }
+                self.assertEqual(any(values[term.strip()] for term in terms), expected)
+
     def test_required_contexts_and_independent_matrices(self):
         test = self.jobs["test"]
         self.assertEqual(test["name"], "test (${{ matrix.target }})")

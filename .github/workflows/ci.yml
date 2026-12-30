@@ -4,7 +4,9 @@ on:
   pull_request:
     # Label events would replace pending runs in this PR's concurrency group.
     # Skipping their jobs could also report passing required checks for the same SHA.
-    # Read full-ci on the next PR run, or dispatch CI on the branch immediately.
+    # CI reads full-ci on the next PR run. To apply it without another push,
+    # add the label, then close and reopen the PR. This works for forks too.
+    # Branches in this repository can also use workflow_dispatch for a full run.
     types: [opened, synchronize, reopened]
   push:
     branches: [main]
@@ -76,7 +78,8 @@ jobs:
       os: ${{ matrix.os }}
       target: ${{ matrix.target }}
       scope: ${{ needs.changes.outputs.scope }}
-      full: ${{ needs.changes.outputs.scope != 'forge-tool' && needs.changes.outputs.scope != 'crates_only' }}
+      # Selecting all jobs still uses the smaller matrix on ordinary PRs.
+      full: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
 
   # Preserve the three required contexts, including on docs-only PRs.
   test:
