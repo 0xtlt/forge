@@ -1489,6 +1489,64 @@ pub fn tp_xyzw(x: f32, y: f32, z: f32, w: f32, n: u64) -> f32 {
 }
 
 #[test]
+fn wasm32_overaligned_locals_are_promoted_unless_the_address_escapes() {
+    let Some(plugin) = plugin() else { return };
+    let target = "wasm32-unknown-unknown";
+    if !target_has_std(target) {
+        return;
+    }
+    let dir = scratch("wasm32-aligned-slots");
+    let src = dir.join("slots.rs");
+    std::fs::write(&src, r#"
+#![no_std]
+#[repr(C, align(32))]
+struct A(u32, u32);
+#[repr(C, align(64))]
+struct B(A, u32);
+
+#[unsafe(no_mangle)]
+pub fn private(a: u32, b: u32) -> u32 {
+    let v = A(a, b);
+    let w = B(A(v.1, v.0), a);
+    w.0.0.wrapping_add(w.0.1).wrapping_mul(w.1)
+}
+
+#[unsafe(no_mangle)]
+pub fn escaped(a: u32) -> usize {
+    let v = B(A(a, a), a);
+    core::hint::black_box(&v) as *const _ as usize
+}
+"#).unwrap();
+    // Leave the aggregates intact for the backend's own scalar replacement.
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=3", "-Zmir-opt-level=0", "-Cpanic=abort", "--target", target])
+        .args(["--emit=llvm-ir,obj", "--out-dir"])
+        .arg(&dir)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(dir.join("slots.ll")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut m = forge_ir::parse::parse_module(&ir).unwrap();
+    let private = m.decls.func_by_name("private").unwrap();
+    let escaped = m.decls.func_by_name("escaped").unwrap();
+    let f = m.body(private).unwrap();
+    for align in [32, 64] {
+        assert!(f.slots.iter().any(|s| s.size == align && s.align == align), "{f}");
+    }
+    forge::optimize_module(&mut m, forge::OptLevel::O3);
+    let f = m.body(private).unwrap();
+    assert!(f.slots.is_empty(), "{f}");
+    let code = forge_wasm::lower::compile_function(&m.decls, f).unwrap();
+    assert!(matches!(code.unwind, forge::codegen::UnwindInfo::Wasm { uses_stack_pointer: false, .. }));
+    let f = m.body(escaped).unwrap();
+    assert!(f.slots.iter().any(|s| s.size == 64 && s.align == 64), "{f}");
+}
+
+#[test]
 fn black_box_wasm32_default_emits_no_v128() {
     use forge_ir::{InstData, MemFlags, Type};
 
