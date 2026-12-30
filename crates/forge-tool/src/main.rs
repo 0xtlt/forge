@@ -113,6 +113,7 @@ mod size;
 mod sshsig;
 mod std_lib;
 mod store;
+mod test_cache;
 mod test_runner;
 mod timings;
 mod toolchain_id;
@@ -204,7 +205,7 @@ fn usage_text() -> &'static str {
          \x20                  when the sources change (forge watch --help)\n\
          \x20 forge test --fast [-j N] [--retries N] [--timeout SECS] [--no-fail-fast] [--junit PATH]\n\
          \x20             [--filter SUBSTR] [--ignored | --include-ignored] [--list] [--no-capture]\n\
-         \x20             [--slow SECS] [--build-jobs N]\n\
+         \x20             [--cache-tests | --no-cache] [--slow SECS] [--build-jobs N]\n\
          \x20                  every test in its own process, in parallel (forge test --fast --help)\n\
          \x20 forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] [--lock-timeout SECS] | verify [--dry-run] | path | s3 check\n\
          \x20                  AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)\n\
@@ -270,6 +271,7 @@ fn usage_text() -> &'static str {
          \x20 FORGE_ZIG=off|cache|forge (forge zig: zig alone, the store for build-obj, or Forge's code, the default),\n\
          \x20 FORGE_ZIG_BIN=PATH (the zig forge zig runs),\n\
          \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
+         \x20 FORGE_TEST_CACHE=1|0 (opt-in test verdict cache for passing tests; also --cache-tests / --no-cache; FORGE_TEST_CACHE_MAX_BYTES default 256M; FORGE_TEST_CACHE_SKIP=<patterns>),\n\
          \x20 FORGE_TURBO=true|1 (enable preview speedups: FORGE_FAST_NOOP=1, FORGE_CGU_CACHE=1, FORGE_LINKER=auto; explicit flags override),\n\
          \x20 FORGE_FAST_NOOP=1|shadow|0 (skip spawning cargo on provably clean build/check no-ops; shadow logs disagreements),\n\
          \x20 FORGE_CGU_CACHE=1|verify|0 (per-CGU function opt/codegen cache at O1+; verify checks byte parity),\n\
@@ -1301,6 +1303,7 @@ fn main() -> ExitCode {
         }
         Some("watch") => return child_exit_code(watch::cmd_with_toolchain(tc_name, &rest[1..])),
         Some(_) if test_runner::wanted(&argv) => return child_exit_code(test_runner::run(&argv)),
+        Some(_) if test_runner::plain_wanted(&argv) => return child_exit_code(test_runner::run_plain(&argv)),
         Some(_) => return child_exit_code(front::cargo(&argv)),
     }
     let cmd = argv[0].clone();
