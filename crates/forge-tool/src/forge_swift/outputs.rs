@@ -13,6 +13,8 @@ pub(super) type FileMap = BTreeMap<String, BTreeMap<String, String>>;
 
 /// Deserializing straight into a BTreeMap silently replaces duplicate
 /// sources or output kinds, losing the first requested destination.
+/// Older Swift drivers (e.g. Xcode 16 / Swift 6.0) write the map in YAML,
+/// while newer drivers write JSON.
 pub(super) fn file_map(text: &str) -> Result<FileMap, String> {
     use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
     use std::{fmt, marker::PhantomData};
@@ -42,8 +44,202 @@ pub(super) fn file_map(text: &str) -> Result<FileMap, String> {
         }
     }
 
-    let rows = serde_json::from_str::<Unique<Unique<String>>>(text).map_err(|e| format!("-supplementary-output-file-map: {e}"))?;
-    Ok(rows.0.into_iter().map(|(source, row)| (source, row.0)).collect())
+    if text.trim_start().starts_with('{') {
+        let rows = serde_json::from_str::<Unique<Unique<String>>>(text).map_err(|e| format!("-supplementary-output-file-map: {e}"))?;
+        return Ok(rows.0.into_iter().map(|(source, row)| (source, row.0)).collect());
+    }
+    yaml_file_map(text).map_err(|e| format!("-supplementary-output-file-map: {e}"))
+}
+
+fn yaml_file_map(text: &str) -> Result<FileMap, String> {
+    let mut map: FileMap = BTreeMap::new();
+    let mut current: Option<(String, Option<usize>)> = None;
+    let mut saw_entry = false;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" {
+            continue;
+        }
+        if trimmed == "..." {
+            break;
+        }
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if line.as_bytes().get(indent) == Some(&b'\t') {
+            return Err(format!("tab indentation at line {line_no}"));
+        }
+        let content = &line[indent..];
+        if indent == 0 {
+            let (source, rest) = yaml_key_colon(content).map_err(|e| format!("{e} at line {line_no}"))?;
+            let rest = strip_yaml_comment(rest).trim();
+            if map.contains_key(&source) {
+                return Err(format!("duplicate supplementary output at line {line_no}"));
+            }
+            map.insert(source.clone(), BTreeMap::new());
+            saw_entry = true;
+            if rest == "{}" {
+                current = None;
+            } else if rest.is_empty() {
+                current = Some((source, None));
+            } else {
+                return Err(format!("expected a Swift output map at line {line_no}"));
+            }
+        } else {
+            let Some((source, expected_indent)) = current.as_mut() else {
+                return Err(format!("unexpected indented entry at line {line_no}"));
+            };
+            match expected_indent {
+                Some(want) if *want != indent => return Err(format!("inconsistent indentation at line {line_no}")),
+                None => *expected_indent = Some(indent),
+                _ => {}
+            }
+            let (kind, rest) = yaml_key_colon(content).map_err(|e| format!("{e} at line {line_no}"))?;
+            let value = yaml_scalar_value(rest).map_err(|e| format!("{e} at line {line_no}"))?;
+            let row = map.get_mut(source).expect("current source inserted");
+            if row.insert(kind, value).is_some() {
+                return Err(format!("duplicate supplementary output at line {line_no}"));
+            }
+        }
+    }
+    if !saw_entry {
+        return Err("expected a Swift output map".into());
+    }
+    Ok(map)
+}
+
+fn yaml_key_colon(s: &str) -> Result<(String, &str), String> {
+    if s.starts_with('"') {
+        let (key, rest) = yaml_double_quoted(s)?;
+        let rest = rest.trim_start_matches([' ', '\t']);
+        let after = rest.strip_prefix(':').ok_or("expected ':' after key")?;
+        if !after.is_empty() && !after.starts_with([' ', '\t']) {
+            return Err("expected whitespace or end of line after ':'".into());
+        }
+        return Ok((key, after));
+    }
+    if s.starts_with('\'') {
+        let (key, rest) = yaml_single_quoted(s)?;
+        let rest = rest.trim_start_matches([' ', '\t']);
+        let after = rest.strip_prefix(':').ok_or("expected ':' after key")?;
+        if !after.is_empty() && !after.starts_with([' ', '\t']) {
+            return Err("expected whitespace or end of line after ':'".into());
+        }
+        return Ok((key, after));
+    }
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b':' && (i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t')) {
+            let key = s[..i].trim_end_matches([' ', '\t']);
+            if key.is_empty() {
+                return Err("empty key".into());
+            }
+            return Ok((key.to_owned(), &s[i + 1..]));
+        }
+    }
+    Err("expected ':' in mapping entry".into())
+}
+
+fn yaml_scalar_value(s: &str) -> Result<String, String> {
+    let s = s.trim_start_matches([' ', '\t']);
+    if s.is_empty() || s.starts_with('#') {
+        return Err("missing supplementary output path".into());
+    }
+    if s.starts_with('"') {
+        let (val, rest) = yaml_double_quoted(s)?;
+        let rest = rest.trim_start_matches([' ', '\t']);
+        if !rest.is_empty() && !rest.starts_with('#') {
+            return Err("unexpected trailing content after quoted value".into());
+        }
+        return Ok(val);
+    }
+    if s.starts_with('\'') {
+        let (val, rest) = yaml_single_quoted(s)?;
+        let rest = rest.trim_start_matches([' ', '\t']);
+        if !rest.is_empty() && !rest.starts_with('#') {
+            return Err("unexpected trailing content after quoted value".into());
+        }
+        return Ok(val);
+    }
+    if s.starts_with(['{', '[']) {
+        return Err("expected string value".into());
+    }
+    let val = strip_yaml_comment(s).trim_end_matches([' ', '\t']);
+    if val.is_empty() {
+        return Err("missing supplementary output path".into());
+    }
+    Ok(val.to_owned())
+}
+
+fn strip_yaml_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
+            return &s[..i];
+        }
+    }
+    s
+}
+
+fn yaml_single_quoted(s: &str) -> Result<(String, &str), String> {
+    let mut out = String::new();
+    let mut chars = s[1..].char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\'' {
+            if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                return Ok((out, &s[1 + i + 1..]));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Err("unterminated single-quoted string".into())
+}
+
+fn yaml_double_quoted(s: &str) -> Result<(String, &str), String> {
+    let mut out = String::new();
+    let mut chars = s[1..].char_indices();
+    let hex = |chars: &mut std::str::CharIndices<'_>, count: usize| -> Result<char, String> {
+        let mut val = 0u32;
+        for _ in 0..count {
+            let (_, ch) = chars.next().ok_or("truncated escape sequence")?;
+            let digit = ch.to_digit(16).ok_or("invalid hex escape")?;
+            val = (val << 4) | digit;
+        }
+        char::from_u32(val).ok_or_else(|| "invalid unicode scalar".into())
+    };
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '"' => return Ok((out, &s[1 + i + 1..])),
+            '\\' => {
+                let (_, esc) = chars.next().ok_or("unterminated escape sequence")?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '0' => out.push('\0'),
+                    'a' => out.push('\u{0007}'),
+                    'e' => out.push('\u{001B}'),
+                    'v' => out.push('\u{000B}'),
+                    ' ' => out.push(' '),
+                    'x' => out.push(hex(&mut chars, 2)?),
+                    'u' => out.push(hex(&mut chars, 4)?),
+                    'U' => out.push(hex(&mut chars, 8)?),
+                    _ => return Err(format!("unsupported escape \\{esc}")),
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    Err("unterminated double-quoted string".into())
 }
 
 /// Map spellings and their single-output frontend options.
@@ -440,6 +636,26 @@ mod tests {
             r#"{"two words.swift":{},"one.swift":{}}"#,
         ] {
             assert!(read(bad).is_err(), "{bad}");
+        }
+        // Xcode 16 / Swift 6.0 drivers write YAML output maps.
+        let yaml_args = read("\"two words.swift\":\n  object: \"two.o\"\n  dependencies: \"two.d\"\n  diagnostics: two.dia\n").unwrap();
+        assert_eq!(yaml_args, args);
+        let parsed = file_map(
+            "---\n\"\":\n  swiftmodule: \"/tmp/two words/M.swiftmodule\"\n\"a\\\"b.swift\":\n  dependencies: '/tmp/it''s.d'\n\"empty.swift\": {}\n...\n",
+        )
+        .unwrap();
+        assert_eq!(parsed[""]["swiftmodule"], "/tmp/two words/M.swiftmodule");
+        assert_eq!(parsed["a\"b.swift"]["dependencies"], "/tmp/it's.d");
+        assert!(parsed["empty.swift"].is_empty());
+        for bad_yaml in [
+            "",
+            "\"main.swift\"",
+            "\"main.swift\":\n  diagnostics: \"first\"\n  diagnostics: \"second\"\n",
+            "\"main.swift\":\n  diagnostics: \"first\"\n\"main.swift\": {}\n",
+            "  dependencies: \"a.d\"\n",
+            "\"main.swift\":\n  dependencies:\n",
+        ] {
+            assert!(file_map(bad_yaml).is_err(), "{bad_yaml}");
         }
     }
 }

@@ -1673,6 +1673,16 @@ impl Package<'_> {
     }
 }
 
+/// Whether this toolchain's SwiftPM supports `--build-system swiftbuild`.
+fn supports_swiftbuild(s: &Scratch) -> bool {
+    let out = s.command("swift").args(["build", "--help"]).output();
+    out.is_ok_and(|out| out.status.success() && text(&out.stdout).contains("swiftbuild"))
+}
+
+fn default_build_system(s: &Scratch) -> &'static str {
+    if supports_swiftbuild(s) { "swiftbuild" } else { "native" }
+}
+
 /// Whether this Mac's swift builds packages at all: not in a sandbox, where
 /// SwiftPM's own sandbox cannot start.
 fn swiftpm(s: &Scratch) -> bool {
@@ -1806,7 +1816,7 @@ fn swiftpm_builds_a_package_with_forge() {
     if swiftc().is_none() || !swiftpm(&s) {
         return;
     }
-    let system = "swiftbuild";
+    let system = default_build_system(&s);
     let release = ["build", "-c", "release"];
     let stock = Package::new(&s, "stock", Some(&fixture("package")));
     let pkg = Package::new(&s, "a package", Some(&fixture("package")));
@@ -1871,11 +1881,12 @@ fn swiftpm_sees_edits_of_headers_no_module_has() {
     write("Sources/app/main.swift", "import CMap\nprint(shim_value())\n");
     write("shim/Shim.h", "#include \"inner.h\"\n");
     let inner = |n: u32| write("shim/inner.h", &format!("__attribute__((always_inline)) inline int shim_value(void) {{ return {n}; }}\n"));
+    let system = default_build_system(&s);
     let mut all = String::new();
     for n in [1, 2, 1] {
         inner(n);
         let (said, _) = pkg.forge(&["--forge-mode=cache", "build", "-c", "release"]);
-        assert_eq!(pkg.run("swiftbuild", "app").0, format!("{n}\n"), "{said}");
+        assert_eq!(pkg.run(system, "app").0, format!("{n}\n"), "{said}");
         all += &said;
     }
     assert_eq!(all.matches("app: not stored: -Xcc -include can give the compiler files that are not in the key").count(), 3, "{all}");
@@ -1894,11 +1905,12 @@ fn swiftpm_sees_edits_of_inline_functions_in_c() {
     let header = fs::read_to_string(include.join("cstuff.h")).unwrap();
     let plain = "return x * 2;";
     assert!(header.contains(plain));
+    let system = default_build_system(&s);
     let build = |text: &str, twice: &str, by: &str| {
         fs::write(include.join("cstuff.h"), text).unwrap();
         let (said, _) = pkg.forge(&["--forge-mode=cache", "build", "-c", "release"]);
         assert!(said.contains(&format!("Core: {by}")) && !said.contains("not stored"), "{said}");
-        let printed = pkg.run("swiftbuild", "app").0;
+        let printed = pkg.run(system, "app").0;
         assert!(printed.contains(&format!(" {twice}\n")), "{twice}: {printed}{said}");
     };
     build(&header, "42", "compiled by swiftc");
@@ -1932,6 +1944,7 @@ fn swiftpm_sees_other_defines() {
     edit("Sources/CStuff/include/cstuff.h", "return x * 2;", "return x * FACTOR;");
     edit("Sources/CStuff/include/cstuff.h", "#include <stdint.h>", "#include <stdint.h>\n#ifndef FACTOR\n#define FACTOR 2\n#endif");
     edit("Sources/Core/Store.swift", "cstuff_twice(x) }", "\n#if LOUD\n-cstuff_twice(x)\n#else\ncstuff_twice(x)\n#endif\n}");
+    let system = default_build_system(&s);
     for (flags, twice, stored) in [
         (&[][..], "42", false),
         (&["-Xcc", "-DFACTOR=5"], "105", false),
@@ -1942,7 +1955,7 @@ fn swiftpm_sees_other_defines() {
     ] {
         let (said, _) = pkg.forge(&[&["--forge-mode=cache", "build", "-c", "release"], flags].concat());
         assert!(said.contains(if stored { "Core: from the store" } else { "Core: compiled by swiftc" }) && !said.contains("not stored"), "{flags:?} {said}");
-        let printed = pkg.run("swiftbuild", "app").0;
+        let printed = pkg.run(system, "app").0;
         assert!(printed.contains(&format!(" {twice}\n")), "{flags:?}: {printed}{said}");
     }
 }
@@ -2338,7 +2351,13 @@ fn apple_swiftpm_keeps_the_selected_runtime_search_paths() {
     std::os::unix::fs::symlink(s.path("other home"), s.path("forge-home")).unwrap();
     let pkg = Package::new(&s, "Runtime Paths", Some(&fixture("package")));
     let mut differences = Vec::new();
-    for (system, mode) in [("native", "--forge-mode=forge"), ("swiftbuild", "--forge-mode=forge"), ("swiftbuild", "--forge-mode=cache")] {
+    let mut cases = vec![("native", "--forge-mode=forge")];
+    if supports_swiftbuild(&s) {
+        cases.extend([("swiftbuild", "--forge-mode=forge"), ("swiftbuild", "--forge-mode=cache")]);
+    } else {
+        cases.push(("native", "--forge-mode=cache"));
+    }
+    for (system, mode) in cases {
         let flags = ["build", "--build-system", system, "-c", "release", "-j", "2", "-Xlinker", "-rpath", "-Xlinker", "@executable_path/custom libraries"];
         let app = pkg.product(system, "app");
         let paths = || {
@@ -2734,6 +2753,7 @@ fn swiftpm_sees_edits_of_the_headers_of_a_system_module() {
     if host_swiftc().is_none() || !swiftpm(&s) {
         return;
     }
+    let has_swiftbuild = supports_swiftbuild(&s);
     for (name, system, shim, header) in [
         ("shim", "native", None, "Sources/CFoo/shim.h"),
         ("outer", "native", Some("#include \"../../outer.h\"\n"), "outer.h"),
@@ -2743,6 +2763,9 @@ fn swiftpm_sees_edits_of_the_headers_of_a_system_module() {
         ("link-lfcr", "native", Some("#define PAD 1\n\r#include \"../config.h\"\n\r"), "Sources/values.h"),
         ("explicit", "swiftbuild", None, "Sources/CFoo/shim.h"),
     ] {
+        if system == "swiftbuild" && !has_swiftbuild {
+            continue;
+        }
         let pkg = Package::new(&s, name, None);
         let write = |rel: &str, text: &str| {
             fs::create_dir_all(pkg.dir.join(rel).parent().unwrap()).unwrap();

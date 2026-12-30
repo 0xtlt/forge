@@ -721,7 +721,7 @@ impl Order {
                         files.insert("dependencies".into(), text(&dir.join(OWN_DEPS))?);
                     }
                 }
-                fs::write(&file, serde_json::to_vec(&map)?)?;
+                fs::write(&file, serde_json::to_vec_pretty(&map)?)?;
                 args[*at] = text(&file)?;
             }
         }
@@ -1289,9 +1289,21 @@ impl Shim {
         let files = order.ir_files(dir);
         let started = Instant::now();
         let args = order.ir_command(&self.real, &files, dir).map_err(|e| alone(e.to_string()))?;
-        let out = self.frontend(&args).map_err(|e| alone(format!("the frontend: {e}")))?;
+        let mut out = self.frontend(&args).map_err(|e| alone(format!("the frontend: {e}")))?;
         if stopped(out.status) {
             return Err(Failure::Stopped(out.status));
+        }
+        if !out.status.success() || !out.stdout.is_empty() {
+            let plain = order.command(Some(&files), dir).map_err(|e| alone(e.to_string()))?;
+            if plain != args {
+                for file in &files {
+                    let _ = fs::remove_file(file);
+                }
+                out = self.frontend(&plain).map_err(|e| alone(format!("the frontend: {e}")))?;
+                if stopped(out.status) {
+                    return Err(Failure::Stopped(out.status));
+                }
+            }
         }
         if !out.status.success() || !out.stdout.is_empty() {
             // Its own command says what is wrong.
