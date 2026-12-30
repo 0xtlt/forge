@@ -615,6 +615,47 @@ fn blood_bindings_deduplicate_cross_module_types_and_escape_keywords() {
 }
 
 #[test]
+fn blood_escapes_expression_heads_and_rejects_reserved_types_and_constructors() {
+    for word in [
+        "fork",
+        "race",
+        "race_ok",
+        "all",
+        "scope",
+        "quote",
+        "with_timeout",
+        "copy",
+    ] {
+        let contract = resolve(&format!(
+            "record Item {{ {word}: u32 }} fn {word}(x: Item) -> u32"
+        ))
+        .unwrap();
+        let import = contract.blood_import(None).unwrap();
+        assert!(import.contains(&format!("pub r#{word}: u32")), "{import}");
+        assert!(import.contains(&format!("pub fn r#{word}(")), "{import}");
+        let bridge = blood_bridge("app", Some(&contract), &[], None, None).unwrap();
+        assert!(bridge.contains(&format!("app.r#{word}(")), "{bridge}");
+    }
+    for name in ["Service", "String", "Substring"] {
+        let contract = resolve(&format!(
+            "record {name} {{ x: u32 }} fn f(x: {name}) -> u32"
+        ))
+        .unwrap();
+        let error = contract.blood_validate().unwrap_err();
+        assert!(error.contains(name), "{error}");
+        assert!(contract.blood_import(None).is_err());
+    }
+    for definition in [
+        "enum Kind { copy = 1 }",
+        "variant Kind { copy(u32) = 1 }",
+        "enum Kind { clone = 1 }",
+    ] {
+        let error = resolve(definition).unwrap().blood_validate().unwrap_err();
+        assert!(error.contains("reserved Blood constructor"), "{error}");
+    }
+}
+
+#[test]
 fn blood_rejects_ownership_types_and_invalid_inputs() {
     let owned = resolve(
         "resource Meter record Row { x: u64 } enum Fault { bad = 1 }

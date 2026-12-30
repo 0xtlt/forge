@@ -1028,10 +1028,14 @@ impl Config {
         if let Some(state) = &self.state {
             reuse::attest(state, &digest, by)?;
         }
-        fs::write(
-            dir.join(format!("object-{digest}")),
-            format!("{by} {action} {name} object={digest}"),
-        )
+        let path = dir.join(format!("object-{digest}"));
+        let line = format!("{by} {action} {name} object={digest}");
+        if self.pic_tls {
+            let symbols = application_definitions(bytes)?;
+            fs::write(path, serde_json::to_vec(&(name, by, line, symbols))?)
+        } else {
+            fs::write(path, line)
+        }
     }
 
     // Only retry a compiler job, never a link or the user's program. Keep
@@ -1339,14 +1343,68 @@ fn verify_link<'a>(
     Ok((lines.join("\n"), objects))
 }
 
-/// Blood builds static archives via `ar`/`libtool`/`ld -r` directly without
-/// invoking `BLOOD_CC` for the archive step. Validate the resulting non-thin
-/// archive and check that Forge-compiled application objects produced it
-/// (either in this attempt or as a retained archive matching digest and mode).
+fn application_definitions(bytes: &[u8]) -> io::Result<Vec<String>> {
+    let obj = object::File::parse(bytes).map_err(io::Error::other)?;
+    Ok(definitions(&obj)
+        .filter(|name| application_symbol(name))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Blood archives loose objects directly, or combines them with ld -r when
+/// --rt-prefix is active. Only the latter loses the original member digests.
+fn archive_definitions(bytes: &[u8]) -> io::Result<BTreeMap<String, Option<String>>> {
+    let archive = object::read::archive::ArchiveFile::parse(bytes).map_err(io::Error::other)?;
+    if archive.is_thin() {
+        return Err(io::Error::other("thin archive"));
+    }
+    let mut members = archive.members().peekable();
+    let mut symbols = BTreeMap::new();
+    let mut first = true;
+    while let Some(member) = members.next() {
+        let member = member.map_err(io::Error::other)?;
+        let data = member.data(bytes).map_err(io::Error::other)?;
+        let names = application_definitions(data)?;
+        let prelinked = first && members.peek().is_none() && member.name() == b"prelink.o";
+        first = false;
+        if names.is_empty() {
+            continue;
+        }
+        let digest = (!prelinked).then(|| hash::hex_of(data));
+        for name in names {
+            if symbols.insert(name, digest.clone()).is_some() {
+                return Err(io::Error::other("duplicate Blood application definition"));
+            }
+        }
+    }
+    if first {
+        return Err(io::Error::other("empty archive"));
+    }
+    Ok(symbols)
+}
+
+/// A changed shard replaces its former definitions. A removed shard has no
+/// definitions left in the archive and must disappear from the next receipt.
+fn cover_shard(
+    remaining: &mut BTreeMap<String, Option<String>>,
+    symbols: &[String],
+    digest: &str,
+) -> bool {
+    !symbols.is_empty()
+        && symbols.iter().all(|symbol| {
+            remaining
+                .remove(symbol)
+                .is_some_and(|member| member.is_none_or(|d| d == digest))
+        })
+}
+
+/// Blood invokes the archiver directly, so reconcile the finished archive
+/// with this attempt and the preceding product of the same command.
 pub(super) fn verify_staticlib(
     dir: &Path,
     state: Option<&State>,
     out: &Path,
+    previous: Option<fs::Metadata>,
     mode: Mode,
 ) -> io::Result<Result<String, String>> {
     use std::os::unix::fs::MetadataExt as _;
@@ -1363,28 +1421,36 @@ pub(super) fn verify_staticlib(
             out.display()
         )));
     }
-    let bytes = fs::read(out)?;
-    let valid_archive = object::read::archive::ArchiveFile::parse(&*bytes)
-        .ok()
-        .is_some_and(|archive| !archive.is_thin() && archive.members().next().is_some());
-    if !valid_archive {
-        return Ok(Err(format!(
-            "Blood staticlib output {} is not a valid non-thin archive",
-            out.display()
-        )));
-    }
-
-    let mut expected = BTreeMap::new();
+    let mut fresh = BTreeMap::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if let Some(digest) = entry.file_name().to_string_lossy().strip_prefix("object-") {
-            expected.insert(digest.to_owned(), fs::read_to_string(entry.path())?);
+            let shard: (String, String, String, Vec<String>) =
+                serde_json::from_slice(&fs::read(entry.path())?)?;
+            fresh.insert(digest.to_owned(), shard);
         }
     }
-    if expected.is_empty() {
-        if let Some(objects) = state.and_then(|s| s.retained_archive(out)) {
-            return Ok(Ok(retained(&objects, Link::StaticLib)));
+    if fresh.is_empty()
+        && let Some(objects) = state.and_then(|s| s.retained_archive(out))
+    {
+        return Ok(Ok(retained(&objects, Link::StaticLib)));
+    }
+    let bytes = fs::read(out)?;
+    let mut remaining = match archive_definitions(&bytes) {
+        Ok(symbols) => symbols,
+        Err(e) => {
+            return Ok(Err(format!(
+                "Blood staticlib output {} is not a valid non-thin archive: {e}",
+                out.display()
+            )));
         }
+    };
+    // A file left in place must have matched the full receipt above. Only a
+    // newly published archive can be reconciled entirely from retained shards.
+    if fresh.is_empty()
+        && (remaining.is_empty()
+            || previous.is_some_and(|p| p.dev() == md.dev() && p.ino() == md.ino()))
+    {
         return Ok(Err(format!(
             "no verified application objects reached Blood's staticlib (mode {})",
             mode.name()
@@ -1392,23 +1458,42 @@ pub(super) fn verify_staticlib(
     }
     let mut lines = Vec::new();
     let mut objects = Members::new();
-    for (digest, line) in expected {
-        let by = if line.starts_with("Clang ") {
-            "Clang"
-        } else {
-            "Forge"
-        };
-        let suffix = format!(" object={digest}");
-        let name = line
-            .strip_suffix(&suffix)
-            .and_then(|prefix| prefix.rsplit_once(' ').map(|(_, name)| name))
-            .unwrap_or("blood$staticlib");
-        objects.push((name.to_owned(), digest, by.to_owned()));
+    let mut shards = reuse::ShardSymbols::new();
+    for (digest, (name, by, line, symbols)) in fresh {
+        if !cover_shard(&mut remaining, &symbols, &digest) {
+            return Ok(Err(format!(
+                "Blood staticlib did not consume the expected object {name}"
+            )));
+        }
+        shards.insert(digest.clone(), symbols);
+        objects.push((name, digest, by));
         lines.push(line);
     }
+    if !remaining.is_empty()
+        && let Some((previous, mut definitions)) = state.and_then(|s| s.archive_inputs(out))
+    {
+        for (name, digest, by) in previous {
+            let Some(symbols) = definitions.remove(&digest) else {
+                continue;
+            };
+            if !symbols.iter().any(|sym| remaining.contains_key(sym)) {
+                continue;
+            }
+            if !cover_shard(&mut remaining, &symbols, &digest) {
+                return Ok(Err(format!(
+                    "incomplete retained Blood staticlib object {name}"
+                )));
+            }
+            lines.push(retained_object(&by, &name, &digest));
+            shards.insert(digest.clone(), symbols);
+            objects.push((name, digest, by));
+        }
+    }
+    if let Some((name, _)) = remaining.first_key_value() {
+        return Ok(Err(format!("unverified Blood staticlib definition {name}")));
+    }
     if state.is_some() {
-        let archive_digest = hash::hex_of(&bytes);
-        reuse::record_archive(dir, out, &archive_digest, md.mode(), &objects)?;
+        reuse::record_archive(dir, out, &hash::hex_of(&bytes), md.mode(), &objects, shards)?;
     }
     lines.push(format!(
         "verified {} application object(s) for Blood staticlib",

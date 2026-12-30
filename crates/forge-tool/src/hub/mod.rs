@@ -243,7 +243,7 @@ fn run(cmd: &str, flags: &[String], args: &[String]) -> Result<i32> {
     };
     let plans = targets
         .into_iter()
-        .map(|n| project.plan(base, n))
+        .map(|n| project.plan(base, n, &opt))
         .collect::<Result<Vec<_>>>()?;
     if !opt.allocator.is_forge() && plans.iter().any(|p| p.order.iter().any(|n| project.modules[n].zig_allocator)) {
         return Err("zig_allocator requires --allocator=forge or --allocator=forge-hardened".into());

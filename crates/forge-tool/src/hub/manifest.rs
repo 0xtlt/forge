@@ -60,6 +60,8 @@ pub struct Product {
 pub struct Plan<'a> {
     pub name: &'a str,
     pub product: &'a Product,
+    pub lto: &'a str,
+    pub blood: BTreeMap<String, blood::Packages>,
     pub order: Vec<String>,
     pub interfaces: BTreeMap<String, Interface>,
     pub target: Target,
@@ -103,7 +105,7 @@ impl Project {
         order.push(n.into());
         Ok(())
     }
-    pub fn plan<'a>(&'a self, base: &Path, name: &'a str) -> Result<Plan<'a>> {
+    pub fn plan<'a>(&'a self, base: &Path, name: &'a str, opt: &Options) -> Result<Plan<'a>> {
         let h = &self.hub;
         if h.schema != 1 || !module_name(&h.package) || !module_name(name) {
             return Err("expected schema = 1 and lowercase package and target names".into());
@@ -126,6 +128,11 @@ impl Project {
             target.minimum_os = os.clone();
         }
         let product = self.targets.get(name).ok_or_else(|| format!("unknown target {name}"))?;
+        let lto = if !opt.release || opt.no_lto || product.kind == "staticlib" {
+            "off"
+        } else {
+            self.profile.get("release").map_or("auto", |p| p.lto.as_str())
+        };
         let roots = match (product.kind.as_str(), &product.entry, product.public.is_empty()) {
             ("bin", Some(n), true) => std::slice::from_ref(n),
             ("staticlib" | "cdylib" | "sharedlib" | "c-shared", None, false) => &product.public,
@@ -213,6 +220,12 @@ impl Project {
                         && m.rt_prefix.is_none()
                         && m.namespace.is_none();
                     if standalone {
+                        if opt.allocator.is_forge()
+                            || lto == "required"
+                            || !opt.require_inline.is_empty()
+                        {
+                            return Err("Blood owns the runtime and link. Hub allocators and required LTO are unavailable".into());
+                        }
                         if h.minimum_os.is_some() {
                             return Err(format!(
                                 "{n}: standalone Blood bin does not support minimum_os"
@@ -236,6 +249,12 @@ impl Project {
                                 "{n}: mixed Blood Hub modules require macOS arm64 or Linux x86_64/arm64"
                             )
                             .into());
+                        }
+                        if lto == "required" {
+                            return Err(
+                                "required Hub LTO is unavailable across Blood staticlib modules"
+                                    .into(),
+                            );
                         }
                         if let Some(prefix) = &m.rt_prefix
                             && !blood::valid_rt_prefix(prefix)
@@ -333,6 +352,7 @@ impl Project {
         validate_c_symbols(interfaces.values())?;
         // Validate Blood-facing contracts and unique Blood runtime prefixes.
         let mut blood_prefixes = BTreeSet::new();
+        let mut blood = BTreeMap::new();
         for n in &order {
             let m = &self.modules[n];
             if m.lang != "blood" {
@@ -367,6 +387,8 @@ impl Project {
                     )
                     .into());
                 }
+                let package = base.join(m.root.as_ref().unwrap());
+                blood.insert(n.clone(), blood::Packages::read(&package)?);
             }
         }
         // Swift and Objective-C flatten the module and binding names.
@@ -404,6 +426,8 @@ impl Project {
         Ok(Plan {
             name,
             product,
+            lto,
+            blood,
             order,
             interfaces,
             target,

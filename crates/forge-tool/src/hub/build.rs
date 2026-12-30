@@ -297,7 +297,6 @@ impl Build<'_> {
                 let staged = blood::stage(
                     self.project,
                     self.plan,
-                    self.base,
                     &dir,
                     n,
                     &bindings,
@@ -939,20 +938,9 @@ pub fn execute(project: &Project, plan: &Plan, manifest: &Path, output: &Path, o
     for d in ["iface", "gen", "obj"] {
         fs::create_dir_all(dir.join(d))?
     }
-    let profile = if opt.release { "release" } else { "dev" };
-    let lto = if !opt.release || opt.no_lto || plan.product.kind == "staticlib" {
-        "off"
-    } else {
-        project.profile.get(profile).map_or("auto", |p| p.lto.as_str())
-    };
+    let lto = plan.lto;
     if blood::is_standalone(project, plan) {
         let entry = plan.product.entry.as_ref().unwrap();
-        if opt.allocator.is_forge() || lto == "required" || !opt.require_inline.is_empty() {
-            return Err(
-                "Blood owns the runtime and link. Hub allocators and required LTO are unavailable"
-                    .into(),
-            );
-        }
         let package = base.join(project.modules[entry].root.as_ref().unwrap());
         let inputs = super::link::Inputs {
             objects: Vec::new(),
@@ -963,10 +951,7 @@ pub fn execute(project: &Project, plan: &Plan, manifest: &Path, output: &Path, o
         link.blood_package = Some(package);
         return link.publish(plan, &dir, "off", opt, None, None);
     }
-    let has_blood = plan.order.iter().any(|n| project.modules[n].lang == "blood");
-    if has_blood && lto == "required" {
-        return Err("required Hub LTO is unavailable across Blood staticlib modules".into());
-    }
+    let has_blood = !plan.blood.is_empty();
     let go = go::Group::prepare(project, plan, base, &dir, opt)?;
     if go.is_some() && (lto == "required" || !opt.require_inline.is_empty()) {
         return Err("required Hub LTO is unavailable across the cgo boundary".into());

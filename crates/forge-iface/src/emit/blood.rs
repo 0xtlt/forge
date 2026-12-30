@@ -50,22 +50,34 @@ fn namespace_path(ns: &str) -> String {
 fn is_blood_keyword(name: &str) -> bool {
     matches!(
         name,
-        "assert"
+        "all"
+            | "assert"
+            | "buf"
+            | "bundle"
+            | "copy"
             | "ensures"
             | "fail"
             | "fails"
+            | "fork"
             | "from"
             | "is"
             | "layer"
             | "linear"
             | "needs"
+            | "prop"
             | "provide"
+            | "quote"
+            | "race"
+            | "race_ok"
             | "recur"
             | "region"
+            | "scope"
             | "service"
             | "shareable"
+            | "simd"
             | "str"
             | "view"
+            | "with_timeout"
     )
 }
 
@@ -649,6 +661,30 @@ impl Interface {
                 "Blood Hub bindings do not yet support ownership or resource types (OwnedBytes, OwnedString, OwnedVec, Own, Borrow) in contract '{}'",
                 self.id
             ));
+        }
+        for (name, def) in &self.contract.types {
+            let ty = name.rsplit('.').next().unwrap();
+            if matches!(ty, "Service" | "String" | "Substring") {
+                return Err(format!(
+                    "reserved Blood type name '{name}' in contract '{}'",
+                    self.id
+                ));
+            }
+            // These method names stay reserved even when written as raw identifiers.
+            let reserved = |case: &&str| matches!(*case, "copy" | "clone");
+            let constructor = match def {
+                Definition::Enum(cases) => cases.values().map(String::as_str).find(reserved),
+                Definition::Variant(cases) => {
+                    cases.values().map(|c| c.name.as_str()).find(reserved)
+                }
+                _ => None,
+            };
+            if let Some(case) = constructor {
+                return Err(format!(
+                    "reserved Blood constructor '{name}.{case}' in contract '{}'",
+                    self.id
+                ));
+            }
         }
         Ok(())
     }

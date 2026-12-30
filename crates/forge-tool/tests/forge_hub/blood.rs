@@ -545,10 +545,18 @@ kind='bin'
 entry='app'
 "#,
     );
-    p.fail(
+    for args in [
+        &["build", "--release", "--plan"][..],
         &["build", "--release"],
-        "required Hub LTO is unavailable across Blood staticlib modules",
-    );
+    ] {
+        p.fail(
+            args,
+            "required Hub LTO is unavailable across Blood staticlib modules",
+        );
+    }
+    p.ok(&["build", "--release", "--no-lto", "--plan"]);
+    p.ok(&["build", "--plan"]);
+    assert!(!p.0.join("target").exists());
 }
 
 #[test]
@@ -620,9 +628,361 @@ entry='mixed_app'
     assert!(!p.0.join("target").exists());
 }
 
+fn blood_fixture() -> Project {
+    let p = Project::new();
+    p.put(
+        "forge.toml",
+        r#"
+[hub]
+schema=1
+package='demo'
+major=1
+default='player'
+[modules.dsp]
+lang='blood'
+root='dsp/package.blood'
+exports=['fn gain(x:u32)->u32']
+[modules.app]
+lang='c'
+sources=['app.c']
+deps=['dsp']
+[targets.player]
+kind='bin'
+entry='app'
+"#,
+    );
+    p.put(
+        "app.c",
+        "#include <stdio.h>\nint main(void) { printf(\"%u\\n\", dsp_gain(7)); return 0; }\n",
+    );
+    put_blood_pkg(
+        &p,
+        "dsp",
+        "dsp",
+        None,
+        "lib.blood",
+        "namespace dsp\npub fn gain(x: u32) -> u32 { x ^ 3u32 }\n",
+    );
+    p
+}
+
+#[test]
+fn blood_plan_reports_invalid_local_and_link_only_inputs() {
+    if !SUPPORTED_HOST {
+        return;
+    }
+    let p = blood_fixture();
+    p.put(
+        "dsp/package.blood",
+        r#"Package { name: "dsp", deps: [Dep { name: "missing", source: .Path { path: "../missing" } }] }"#,
+    );
+    p.fail(&["build", "--plan"], "Blood .Path \"../missing\"");
+    p.put(
+        "dsp/package.blood",
+        r#"Package { name: "dsp", deps: [Dep { name: "shared", source: .Path { path: "..\é" } }] }"#,
+    );
+    p.fail(
+        &["build", "--plan"],
+        "unsupported escape in Blood manifest string",
+    );
+    p.put(
+        "dsp/package.blood",
+        r#"Package { name: "dsp", ffi: Ffi { common: Link { lib_dirs: ["lib"] } } }"#,
+    );
+    p.fail(
+        &["build", "--plan"],
+        "Blood staticlib cannot embed `lib_dirs`",
+    );
+    for (spec, error) in [
+        (
+            r#"c_sources: ["missing.c"]"#,
+            "missing or excluded Blood C source",
+        ),
+        (
+            r#"include_dirs: ["../headers"]"#,
+            "must stay inside the package",
+        ),
+    ] {
+        p.put(
+            "dsp/package.blood",
+            &format!(r#"Package {{ name: "dsp", ffi: Ffi {{ common: Link {{ {spec} }} }} }}"#),
+        );
+        p.fail(&["build", "--plan"], error);
+    }
+    assert!(!p.0.join("target").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn blood_rejects_symlink_inputs_with_their_paths() {
+    if !SUPPORTED_HOST {
+        return;
+    }
+    let p = blood_fixture();
+    for file in ["dsp/alias.blood", "dsp/package.lock", "dsp/nested"] {
+        let path = p.0.canonicalize().unwrap().join(file);
+        std::os::unix::fs::symlink("missing", &path).unwrap();
+        p.fail(
+            &["build", "--plan"],
+            &format!("symbolic link: {}", path.display()),
+        );
+        fs::remove_file(path).unwrap();
+    }
+    assert!(!p.0.join("target").exists());
+}
+
 // ============================================================================
 // 2. Live Blood v0.0.28 Hub integration tests
 // ============================================================================
+
+#[test]
+fn blood_stages_transitive_paths_and_named_workspace_members() {
+    let Some(blood) = blood_compiler() else {
+        return;
+    };
+    let p = blood_fixture();
+    let dep = r#"Dep { name: "shared", source: .Path { path: "../shared" }, caps: [.Clock] }"#;
+    let manifest = format!("Package {{ name: \"dsp\", deps: [{dep}] }}\n");
+    p.put("dsp/package.blood", &manifest);
+    p.put(
+        "dsp/lib.blood",
+        "namespace dsp\npub fn gain(x: u32) -> u32 { shared.f(x) }\n",
+    );
+    put_blood_pkg(
+        &p,
+        "shared",
+        "shared",
+        None,
+        "lib.blood",
+        "namespace shared\npub fn f(x: u32) -> u32 { math.f(x) }\n",
+    );
+    p.put(
+        "shared/package.blood",
+        r#"Package { name: "shared", caps: [.Clock], deps: [Dep { name: "math", source: DepSource.Path { path: r"../math" } }] }"#,
+    );
+    put_blood_pkg(
+        &p,
+        "math",
+        "math",
+        None,
+        "lib.blood",
+        "namespace math\npub fn f(x: u32) -> u32 { x ^ 3u32 }\n",
+    );
+    let run = blood_ok(&p, &blood, &["hub", "run"]);
+    assert_eq!(text(&run.stdout), "4\n");
+    let staged = p.dir().join("dev/player/gen/dsp");
+    let read = |file: &str| fs::read_to_string(staged.join(file)).unwrap();
+    assert!(!read("user/package.blood").contains("../shared"));
+    assert_eq!(
+        fs::read_to_string(p.0.join("dsp/package.blood")).unwrap(),
+        manifest
+    );
+
+    // Link flags of unrelated members must not constrain the static library.
+    fs::create_dir(p.0.join("tool")).unwrap();
+    p.put(
+        "tool/package.blood",
+        r#"Package { name: "tool", ffi: Ffi { common: Link { libs: ["m"] } } }"#,
+    );
+    p.put("workspace.blood", r#"Workspace { members: ["*"] }"#);
+    p.put(
+        "dsp/package.blood",
+        r#"Package { name: "dsp", deps: [Dep { name: "shared", caps: [.Clock] }] }"#,
+    );
+    p.put(
+        "math/lib.blood",
+        "namespace math\npub fn f(x: u32) -> u32 { x ^ 2u32 }\n",
+    );
+    let run = blood_ok(&p, &blood, &["hub", "run"]);
+    assert_eq!(text(&run.stdout), "5\n");
+}
+
+#[test]
+fn blood_stages_fetched_dependencies_with_the_root_lock_and_grants() {
+    let Some(blood) = blood_compiler() else {
+        return;
+    };
+    let p = blood_fixture();
+    // Have Blood produce a real lock and package cache from a local mirror.
+    // The transitive .Clock edge requires an explicit grant at the root.
+    // Blood requires a local repository URL without spaces.
+    let mirror = std::env::temp_dir().join(format!("forge-blood-pkgs-{}", std::process::id()));
+    fs::create_dir(&mirror).unwrap();
+    let mirror = Project(mirror);
+    for name in ["shared", "schedule"] {
+        fs::create_dir_all(mirror.0.join("pkg").join(name)).unwrap();
+    }
+    mirror.put("workspace.blood", r#"Workspace { members: ["pkg/*"] }"#);
+    mirror.put(
+        "pkg/shared/package.blood",
+        r#"Package { name: "shared", caps: [.Clock], deps: [Dep { name: "schedule", caps: [.Clock] }] }"#,
+    );
+    mirror.put(
+        "pkg/shared/lib.blood",
+        "namespace shared\npub fn f(x: u32) -> u32 { schedule.f(x) }\n",
+    );
+    mirror.put(
+        "pkg/schedule/package.blood",
+        r#"Package { name: "schedule", caps: [.Clock] }"#,
+    );
+    mirror.put(
+        "pkg/schedule/lib.blood",
+        "namespace schedule\npub fn f(x: u32) -> u32 { x ^ 1u32 }\n",
+    );
+    for args in [
+        &["init"][..],
+        &["add", "pkg", "workspace.blood"],
+        &["commit", "-m", "Add packages"],
+        &["tag", "v0.0.28"],
+    ] {
+        let out = Command::new("git")
+            .current_dir(&mirror.0)
+            .env("GIT_CONFIG_GLOBAL", p.0.join("gitconfig"))
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let packages = |cmd: &mut Command| {
+        cmd.env("BLOOD_PKG_OFFICIAL_REPO", &mirror.0)
+            .env("BLOOD_PKG_CACHE", p.0.join("packages"))
+            .env("BLOOD_PKG_ALLOW_LOCAL", "1");
+    };
+    let grant = r#"Grant { via: ["shared", "schedule"], source: .Blood, caps: [.Clock] }"#;
+    let dep = r#"Dep { name: "shared", source: .Blood, caps: [.Clock] }"#;
+    let manifest = format!("Package {{ name: \"dsp\", grants: [{grant}], deps: [{dep}] }}\n");
+    p.put("dsp/package.blood", &manifest);
+    p.put(
+        "dsp/lib.blood",
+        "namespace dsp\npub fn gain(x: u32) -> u32 { shared.f(x) }\n",
+    );
+    let mut lock = Command::new(&blood);
+    packages(&mut lock);
+    let out = lock
+        .current_dir(p.0.join("dsp"))
+        .env_remove("BLOOD_OFFLINE")
+        .args(["pkg", "lock"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let lock = fs::read_to_string(p.0.join("dsp/package.lock")).unwrap();
+    let run = || {
+        let mut cmd = blood_cmd(&p, &blood);
+        packages(&mut cmd);
+        cmd.env("BLOOD_OFFLINE", "1")
+            .args(["hub", "run"])
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout), "6\n");
+    let staged = p.dir().join("dev/player/gen/dsp");
+    let read = |file: &str| fs::read_to_string(staged.join(file)).unwrap();
+    assert_eq!(read("package.lock"), lock);
+    assert!(!staged.join("user/package.lock").exists());
+    assert!(read("workspace.blood").contains(grant));
+    assert!(read("hub_bridge/package.blood").contains("caps: [.Clock]"));
+    assert!(!read("user/package.blood").contains("grants:"));
+    assert_eq!(
+        fs::read_to_string(p.0.join("dsp/package.blood")).unwrap(),
+        manifest
+    );
+
+    // In a parent workspace the root owns both the lock and the grants.
+    p.put(
+        "workspace.blood",
+        &format!("Workspace {{ members: [\"dsp\"], grants: [{grant}] }}"),
+    );
+    p.put(
+        "dsp/package.blood",
+        &format!("Package {{ name: \"dsp\", deps: [{dep}] }}"),
+    );
+    p.put("package.lock", &format!("// parent\n{lock}"));
+    p.put("dsp/package.lock", "invalid member lock");
+    let out = run();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout), "6\n");
+    assert_eq!(read("package.lock"), format!("// parent\n{lock}"));
+    assert!(read("workspace.blood").contains(grant));
+
+    p.put("workspace.blood", r#"Workspace { members: ["dsp"] }"#);
+    let denied = run();
+    assert!(
+        !denied.status.success() && text(&denied.stderr).contains("root Grant"),
+        "{denied:?}"
+    );
+}
+
+#[test]
+fn blood_stages_native_sources_and_includes_outside_src() {
+    let Some(blood) = blood_compiler() else {
+        return;
+    };
+    let p = blood_fixture();
+    for dir in ["src", "native", "include", "target", ".blood", ".git"] {
+        fs::create_dir_all(p.0.join("dsp").join(dir)).unwrap();
+    }
+    fs::rename(p.0.join("dsp/lib.blood"), p.0.join("dsp/src/lib.blood")).unwrap();
+    p.put(
+        "dsp/package.blood",
+        r#"Package {
+    name: "dsp", src: "src"
+    ffi: Ffi {
+        symbols: ["twice"]
+        common: Link { c_sources: ["native/tw.c"], include_dirs: ["include"] }
+    }
+}"#,
+    );
+    p.put(
+        "dsp/native/tw.c",
+        r#"#include <stdio.h>
+#include "tw.h"
+unsigned twice(unsigned x) { return x * FACTOR; }
+__attribute__((constructor)) static void init(void) { printf("%u,", twice(7)); }
+"#,
+    );
+    p.put("dsp/include/tw.h", "#define FACTOR 2\n");
+    for ignored in ["target", ".git", ".blood"] {
+        p.put(
+            &format!("dsp/{ignored}/ignored.c"),
+            "#error unwanted input\n",
+        );
+    }
+    let run = blood_ok(&p, &blood, &["hub", "run"]);
+    assert_eq!(text(&run.stdout), "14,4\n");
+    let staged = p.dir().join("dev/player/gen/dsp");
+    let index: Vec<PathBuf> =
+        serde_json::from_slice(&fs::read(staged.join("generated.json")).unwrap()).unwrap();
+    for file in ["native/tw.c", "include/tw.h"] {
+        let copy = staged.join("user").join(file);
+        assert!(index.contains(&copy.canonicalize().unwrap()), "{index:?}");
+        assert_eq!(
+            fs::read(&copy).unwrap(),
+            fs::read(p.0.join("dsp").join(file)).unwrap()
+        );
+    }
+    assert!(!index.iter().any(|file| file.ends_with("ignored.c")));
+    p.put("dsp/include/tw.h", "#define FACTOR 3\n");
+    let run = blood_ok(&p, &blood, &["hub", "run"]);
+    assert_eq!(text(&run.stdout), "21,4\n");
+    assert!(
+        !text(&run.stderr).contains("Building again without retained results"),
+        "{run:?}"
+    );
+    p.put(
+        "dsp/native/tw.c",
+        "unsigned twice(unsigned x) { return x + 1; }\n",
+    );
+    let run = blood_ok(&p, &blood, &["hub", "run"]);
+    assert_eq!(text(&run.stdout), "4\n");
+}
 
 #[test]
 fn blood_provider_called_from_rust_bin_profiles_check_and_caches() {

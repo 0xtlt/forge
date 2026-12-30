@@ -117,6 +117,10 @@ const SCRIPT_ENV: [&str; 19] = [
 /// Application objects of a link, as (symbol, digest, producer).
 pub(super) type Members = Vec<(String, String, String)>;
 
+/// All application definitions of each input object, keyed by its digest.
+/// A prefixed staticlib combines these objects into a single prelink.o.
+pub(super) type ShardSymbols = BTreeMap<String, Vec<String>>;
+
 /// Files by name, as (metadata, digest). The metadata only saves reading a
 /// file again: Blood's databases share one by hard links, and the time of its
 /// last change is that of the last link.
@@ -141,6 +145,8 @@ struct Product {
     mode: u32,
     digest: String,
     objects: Members,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    archive_symbols: ShardSymbols,
 }
 
 impl Product {
@@ -463,11 +469,26 @@ impl State {
     /// The objects of a staticlib archive that Blood left in place, if the
     /// file at `out` still matches the recorded digest and mode.
     pub(super) fn retained_archive(&self, out: &Path) -> Option<Members> {
-        let product = self.product()?;
-        if product.path != std::path::absolute(out).ok()? {
-            return None;
-        }
+        let product = self.archive(out)?;
         product.verified(Some(&self.build().join("seen")), false)
+    }
+
+    fn archive(&self, out: &Path) -> Option<Product> {
+        let product = self.product()?;
+        (product.path == std::path::absolute(out).ok()?
+            && product.objects.iter().all(|(_, digest, by)| {
+                valid_blob_id(digest)
+                    && product.archive_symbols.contains_key(digest)
+                    && attested(&self.dir, digest).as_ref() == Some(by)
+            }))
+        .then_some(product)
+    }
+
+    /// Blood has replaced the output. Only the previous input attestations
+    /// can carry over, and the new archive must account for each one used.
+    pub(super) fn archive_inputs(&self, out: &Path) -> Option<(Members, ShardSymbols)> {
+        let product = self.archive(out)?;
+        Some((product.objects, product.archive_symbols))
     }
 
     /// Is the database another than the last build left? Damage shows here,
@@ -877,12 +898,14 @@ pub(super) fn record_archive(
     digest: &str,
     mode: u32,
     objects: &Members,
+    archive_symbols: ShardSymbols,
 ) -> io::Result<()> {
     let product = Product {
         path: std::path::absolute(out)?,
         mode,
         digest: digest.to_owned(),
         objects: objects.clone(),
+        archive_symbols,
     };
     fs::write(scratch.join(ARCHIVE), serde_json::to_vec(&product)?)
 }
@@ -955,6 +978,7 @@ fn published(image: Image) -> Option<Product> {
         mode: image.mode,
         digest,
         objects: image.objects,
+        archive_symbols: ShardSymbols::new(),
     })
 }
 

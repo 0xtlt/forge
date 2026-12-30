@@ -653,6 +653,13 @@ fn attempt(
         command.env("BLOOD_OBJ_CACHE", "0");
     }
     let runner = cc::install(job, &dir, state, &mut command, pgo, linker)?;
+    // Hub moves the previous archive into its object directory. A native-only
+    // edit can then produce a new archive without recompiling any Blood shard.
+    let previous_archive = if job.emit == EmitKind::StaticLib {
+        job.output.as_ref().and_then(|path| fs::symlink_metadata(path).ok())
+    } else {
+        None
+    };
     let result = spawn_and_wait(&mut command);
     // Blood only exits once its compiler jobs are over. A signal that ends it
     // does not end them.
@@ -681,7 +688,7 @@ fn attempt(
         && result.as_ref().is_ok_and(|status| status.success())
     {
         let out_path = std::path::Path::new(job.output.as_deref().unwrap());
-        match cc::verify_staticlib(&dir, state, out_path, job.mode)? {
+        match cc::verify_staticlib(&dir, state, out_path, previous_archive, job.mode)? {
             Ok(verified) => {
                 receipt = Some(verified);
                 None

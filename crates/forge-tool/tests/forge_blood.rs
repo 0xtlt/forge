@@ -1842,6 +1842,86 @@ fn staticlib_strict_refusals_and_missing_output_checks() {
 }
 
 #[test]
+fn staticlib_partial_rebuild_keeps_the_unchanged_application_object() {
+    let Some(blood) = compiler() else { return };
+    if !has_clang() || cfg!(all(target_os = "macos", not(target_arch = "aarch64"))) {
+        return;
+    }
+    for prefixed in [false, true] {
+        let s = Scratch::new();
+        let package = s.0.join("lib");
+        fs::create_dir(&package).unwrap();
+        fs::write(
+            package.join("package.blood"),
+            r#"Package { name: "pair", ffi: Ffi { symbols: ["left", "right"] } }"#,
+        )
+        .unwrap();
+        let source = |name: &str, mask: u32| {
+            fs::write(
+                package.join(format!("{name}.blood")),
+                format!("namespace pair\n@export(\"{name}\")\npub fn {name}(x: u32) -> u32 {{ x ^ {mask}u32 }}\n"),
+            )
+            .unwrap();
+        };
+        source("left", 1);
+        source("right", 2);
+        // Dev puts these exports in separate shards. Release coalesces them.
+        let build = || {
+            let mut cmd = s.command(FORGE);
+            cmd.current_dir(&package)
+                .env("FORGE_BLOOD_BIN", &blood)
+                .args([
+                    "blood",
+                    "--forge-mode=forge",
+                    "--forge-explain",
+                    "build",
+                    "pair",
+                    "--dev",
+                    "--emit",
+                    "staticlib",
+                    "-o",
+                    "pair.a",
+                ]);
+            if prefixed {
+                cmd.args(["--rt-prefix", "pair_rt"]);
+            }
+            let out = cmd.output().unwrap();
+            ok(&out);
+            let log = err(&out);
+            assert!(log.contains("verified 2 application object(s)"), "{log}");
+            log
+        };
+        let cold = build();
+        let bytes = fs::read(package.join("pair.a")).unwrap();
+        source("left", 3);
+        let edited = build();
+        assert_ne!(bytes, fs::read(package.join("pair.a")).unwrap());
+        let retained = |log: &str| {
+            log.lines()
+                .filter(|line| line.contains(" retained ") && line.contains(" object="))
+                .count()
+        };
+        assert_eq!(retained(&edited), 1, "{edited}");
+        let warm = build();
+        assert_eq!(retained(&warm), 2, "{warm}");
+        let digest = |log: &str, name: &str| {
+            log.lines()
+                .find(|line| line.contains(name) && line.contains(" object="))
+                .unwrap_or_else(|| panic!("{log}"))
+                .split_once(" object=")
+                .unwrap()
+                .1
+                .to_owned()
+        };
+        assert_ne!(digest(&cold, ".left$"), digest(&edited, ".left$"));
+        assert_eq!(digest(&cold, ".right$"), digest(&edited, ".right$"));
+        for symbol in [".left$", ".right$"] {
+            assert_eq!(digest(&edited, symbol), digest(&warm, symbol));
+        }
+    }
+}
+
+#[test]
 fn staticlib_builds_with_forge_pic_tls_warm_reuse_and_multi_prefix() {
     let Some(blood) = compiler() else { return };
     if !has_clang() {

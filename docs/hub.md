@@ -285,11 +285,31 @@ fn main() {
   must match `[A-Za-z][A-Za-z0-9_]*`, be at most 32 characters, have no
   trailing `_`, and not be `"blood"`. `namespace` defaults to `package.blood`'s
   `name` (or the prefix of `entry` for a mixed Blood `bin`).
+- **Package inputs**. Hub stages transitive `.Path` dependencies and local
+  workspace members referenced by name. It rewrites paths only in the staged
+  copies. The generated workspace uses the original root's `package.lock` and
+  `grants`. For a standalone package, declare grants in `package.blood` and
+  put `package.lock` beside it. For a workspace member, keep the lock at the
+  workspace root and declare grants in `workspace.blood` or the root
+  `package.blood`. The bridge requests the capabilities declared by the
+  package and its direct production dependencies. Hub reports symbolic links
+  and unresolved local dependencies during `--plan`.
+- **Native inputs**. Keep `c_sources` and `include_dirs` inside the package.
+  Their paths are relative to `package.blood`, even with a separate `src`
+  directory. Hub skips build and cache directories and nested packages.
+  Blood v0.0.28 cannot embed `lib_dirs`, `libs`, `frameworks` or `ld_flags`
+  in a static archive. Hub rejects these options for the host at plan time.
 - **Generated bindings**: Hub stages a private workspace per Blood module with
   generated `hub.exports` and `hub.<dep>` packages. Enums emit as
   `@repr(transparent)` `u32` wrapper structs with case constructors and
   `from_u32(v)`; variants emit as `@repr(C)` tag-plus-payload structs with case
   constructors and `is_<case>`/`as_<case>` accessors.
+- **Effects of exported functions**. The generated `hub_bridge` provides
+  `hub.<dep>.Service` for direct Hub dependencies with functions and
+  `std.Unsafe` when the adapter must write through an output pointer. Library
+  exports cannot rely on `std.sys.Host` or its effects such as `std.sys.Stdio`.
+  Keep those operations in the caller or expose them through a Hub dependency.
+  The launcher for a mixed Blood `main` provides `std.sys.Host` separately.
 - **Multiple Blood modules**: Several Blood modules can link into the same
   `bin`, `staticlib`, `cdylib`, or `c-shared` target without runtime symbol
   collisions. When `rt_prefix` is omitted, Hub derives a deterministic unique
@@ -307,15 +327,19 @@ fn main() {
   (`Slice<T>`, `BytesView`, `StrView`), records, enums, variants, `Option<T>`
   and `Result<T, E>`. Ownership and resource transfer contracts (`OwnedBytes`,
   `OwnedString`, `OwnedVec`, `Own`, `Borrow`) are not yet supported for Blood
-  and are rejected at `plan` time.
+  and are rejected at `plan` time. Hub reserves `Service` for generated Blood
+  services. Blood reserves the type names `String` and `Substring` and the
+  constructor names `copy` and `clone`.
 - **LTO and caching**: Blood modules compile through
   [`forge blood --emit staticlib`](blood.md#static-libraries---emit-staticlib),
   so Blood's own shards are compiled and cached with Forge's backend. At the
   Hub link step, `lto = "auto"` keeps each `.blood.a` archive native
-  (`ir: false`) while still fusing other eligible modules in the image;
-  `lto = "required"` fails with a diagnostic when mixed Blood modules are
-  present. `--explain-misses` includes Blood build receipts, and `--no-store`
-  uses a temporary store.
+  (`ir: false`) while still fusing other eligible modules in the image.
+  Hub rejects `lto = "required"` for mixed Blood release links even during
+  `--plan`. For packages with dependencies or native inputs, Hub passes the
+  staged files to Blood on each build so it can recheck those inputs.
+  `--explain-misses` includes Blood build receipts, and `--no-store` uses a
+  temporary store.
 
 ## Go packages and cgo
 

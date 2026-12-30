@@ -213,14 +213,14 @@ impl Cache {
             cacheable &= blood_cacheable;
             let blood_bin = super::blood::blood_program();
             cacheable &= super::blood::toolchain_identity(&blood_bin, &mut h);
-            if crate::native_objects::OPAQUE_ENV
-                .iter()
-                .any(|name| env::var_os(name).is_some())
-            {
-                cacheable = false;
-            }
             #[cfg(unix)]
             {
+                if crate::native_objects::OPAQUE_ENV
+                    .iter()
+                    .any(|name| env::var_os(name).is_some())
+                {
+                    cacheable = false;
+                }
                 let clang = crate::ir_front_end::program(
                     "clang",
                     env::var("BLOOD_CC")

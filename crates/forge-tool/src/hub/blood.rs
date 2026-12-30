@@ -171,16 +171,10 @@ pub(super) struct Staged {
     pub entry_source: Option<String>,
 }
 
-#[derive(Debug)]
-struct PackageManifest {
-    name: String,
-    src: String,
-    entry: Option<String>,
-    deps_bracket: Option<usize>,
-    entry_span: Option<(usize, usize)>,
-    close_brace: usize,
-    external_inputs: bool,
-}
+mod package;
+mod workspace;
+use package::{LocalDep, PackageManifest, parse_manifest, rewrite_user_manifest};
+pub(super) use workspace::Packages;
 
 fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() {
@@ -212,43 +206,11 @@ fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn read_string(text: &str, i: usize) -> Result<(String, usize)> {
-    let bytes = text.as_bytes();
-    if bytes.get(i) != Some(&b'"') {
-        return Err("expected string literal in package.blood".into());
-    }
-    let mut out = String::new();
-    let mut j = i + 1;
-    while j < bytes.len() {
-        match bytes[j] {
-            b'"' => return Ok((out, j + 1)),
-            b'\\' => {
-                j += 1;
-                let esc = *bytes.get(j).ok_or("unterminated escape in package.blood")?;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    other => out.push(other as char),
-                }
-                j += 1;
-            }
-            _ => {
-                let ch = text[j..].chars().next().unwrap();
-                out.push(ch);
-                j += ch.len_utf8();
-            }
-        }
-    }
-    Err("unterminated string literal in package.blood".into())
-}
-
 fn skip_string(bytes: &[u8], i: usize) -> usize {
+    let raw = i > 0 && bytes[i - 1] == b'r';
     let mut j = i + 1;
     while j < bytes.len() {
-        if bytes[j] == b'\\' {
+        if !raw && bytes[j] == b'\\' {
             j += 2;
         } else if bytes[j] == b'"' {
             return j + 1;
@@ -284,10 +246,10 @@ fn skip_char(bytes: &[u8], i: usize) -> usize {
     }
 }
 
-/// Skip a balanced `{ ... }` block starting at `i` (where `bytes[i] == b'{'`),
-/// ignoring comments, strings, and char literals.
-fn skip_braced_block(bytes: &[u8], i: usize) -> usize {
-    debug_assert_eq!(bytes.get(i), Some(&b'{'));
+/// Skip a balanced block or list, ignoring comments, strings and char literals.
+fn skip_block(bytes: &[u8], i: usize) -> usize {
+    let open = bytes[i];
+    let close = if open == b'[' { b']' } else { b'}' };
     let mut k = i + 1;
     let mut depth = 1usize;
     while k < bytes.len() && depth > 0 {
@@ -298,11 +260,11 @@ fn skip_braced_block(bytes: &[u8], i: usize) -> usize {
         match bytes[k] {
             b'"' => k = skip_string(bytes, k),
             b'\'' => k = skip_char(bytes, k),
-            b'{' => {
+            c if c == open => {
                 depth += 1;
                 k += 1;
             }
-            b'}' => {
+            c if c == close => {
                 depth -= 1;
                 k += 1;
             }
@@ -358,166 +320,6 @@ fn skip_ident(bytes: &[u8], mut i: usize) -> usize {
         i += 1;
     }
     i
-}
-
-fn parse_manifest(text: &str) -> Result<PackageManifest> {
-    let bytes = text.as_bytes();
-    let mut i = skip_ws_and_comments(bytes, 0);
-    let kw_end = skip_ident(bytes, i);
-    if &text[i..kw_end] != "Package" {
-        return Err("package.blood must begin with `Package { ... }`".into());
-    }
-    i = skip_ws_and_comments(bytes, kw_end);
-    if bytes.get(i) != Some(&b'{') {
-        return Err("expected `{` after `Package` in package.blood".into());
-    }
-    i += 1;
-
-    let mut name = None;
-    let mut src = None;
-    let mut entry = None;
-    let mut deps_bracket = None;
-    let mut entry_span = None;
-    let mut external_inputs = false;
-    let mut depth = 1usize;
-
-    while i < bytes.len() {
-        i = skip_ws_and_comments(bytes, i);
-        if i >= bytes.len() {
-            break;
-        }
-        match bytes[i] {
-            b'"' => i = skip_string(bytes, i),
-            b'{' | b'[' | b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' | b']' | b')' => {
-                depth -= 1;
-                if depth == 0 && bytes[i] == b'}' {
-                    let name = name.ok_or("missing `name` field in package.blood")?;
-                    return Ok(PackageManifest {
-                        name,
-                        src: src.unwrap_or_else(|| ".".into()),
-                        entry,
-                        deps_bracket,
-                        entry_span,
-                        close_brace: i,
-                        external_inputs,
-                    });
-                }
-                i += 1;
-            }
-            c if c.is_ascii_alphabetic() || c == b'_' => {
-                let start = i;
-                let end = skip_ident(bytes, i);
-                let ident = &text[start..end];
-                let after = skip_ws_and_comments(bytes, end);
-                if bytes.get(after) == Some(&b':') {
-                    let val_start = skip_ws_and_comments(bytes, after + 1);
-                    if depth == 1 {
-                        match ident {
-                            "name" => {
-                                let (val, next) = read_string(text, val_start)?;
-                                name = Some(val);
-                                i = next;
-                                continue;
-                            }
-                            "src" => {
-                                let (val, next) = read_string(text, val_start)?;
-                                src = Some(val);
-                                i = next;
-                                continue;
-                            }
-                            "entry" => {
-                                let (val, next) = read_string(text, val_start)?;
-                                entry = Some(val);
-                                let mut span_end = next;
-                                let after_val = skip_ws_and_comments(bytes, span_end);
-                                if bytes.get(after_val) == Some(&b',') {
-                                    span_end = after_val + 1;
-                                }
-                                entry_span = Some((start, span_end));
-                                i = next;
-                                continue;
-                            }
-                            "deps" => {
-                                if bytes.get(val_start) == Some(&b'[') {
-                                    deps_bracket = Some(val_start);
-                                    // Non-empty user deps mean external or workspace deps may exist.
-                                    let inside = skip_ws_and_comments(bytes, val_start + 1);
-                                    if bytes.get(inside) != Some(&b']') {
-                                        external_inputs = true;
-                                    }
-                                    depth += 1;
-                                    i = val_start + 1;
-                                    continue;
-                                }
-                            }
-                            "ffi" | "unloaded" | "batches" | "toolchain" | "grants" => {
-                                external_inputs = true;
-                            }
-                            _ => {}
-                        }
-                    } else if matches!(
-                        ident,
-                        "source" | "c_sources" | "include_dirs" | "lib_dirs" | "archives"
-                    ) {
-                        external_inputs = true;
-                    }
-                }
-                i = end;
-            }
-            _ => i += 1,
-        }
-    }
-    Err("unterminated `Package { ... }` in package.blood".into())
-}
-
-/// Produce the staged `user/package.blood` with Hub dependency packages injected
-/// and (for mixed Blood `bin`) the `entry:` field removed so Blood does not look
-/// for the renamed `main` symbol.
-fn rewrite_user_manifest(
-    text: &str,
-    parsed: &PackageManifest,
-    injected_deps: &[(String, bool)],
-    strip_entry: bool,
-) -> String {
-    let mut deps_snippet = String::new();
-    for (pkg, allow_ffi) in injected_deps {
-        if *allow_ffi {
-            writeln!(
-                deps_snippet,
-                "        Dep {{ name: {pkg:?}, allow_ffi: true }}"
-            )
-            .unwrap();
-        } else {
-            writeln!(deps_snippet, "        Dep {{ name: {pkg:?} }}").unwrap();
-        }
-    }
-
-    // Collect non-overlapping byte edits and apply from back to front so offsets stay valid.
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    if strip_entry && let Some((s, e)) = parsed.entry_span {
-        edits.push((s, e, String::new()));
-    }
-    if !deps_snippet.is_empty() {
-        if let Some(bracket) = parsed.deps_bracket {
-            edits.push((bracket + 1, bracket + 1, format!("\n{deps_snippet}")));
-        } else {
-            edits.push((
-                parsed.close_brace,
-                parsed.close_brace,
-                format!("\n    deps: [\n{deps_snippet}    ]\n"),
-            ));
-        }
-    }
-    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let mut out = text.to_owned();
-    for (s, e, replacement) in edits {
-        out.replace_range(s..e, &replacement);
-    }
-    out
 }
 
 /// Extract the `namespace <a.b.c>` declaration of a Blood source file (if any).
@@ -679,7 +481,7 @@ fn rewrite_entry_main(text: &str) -> Result<Option<(String, bool)>> {
                                             "needs" => {
                                                 let brace = skip_ws_and_comments(bytes, w_end);
                                                 if bytes.get(brace) == Some(&b'{') {
-                                                    h = skip_braced_block(bytes, brace);
+                                                    h = skip_block(bytes, brace);
                                                 } else {
                                                     h = w_end;
                                                 }
@@ -742,67 +544,29 @@ fn rewrite_entry_main(text: &str) -> Result<Option<(String, bool)>> {
     Ok(Some((out, returns_u8)))
 }
 
-fn collect_blood_sources(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<PathBuf>,
-    cacheable: &mut bool,
-    depth: usize,
-) -> Result<()> {
-    if depth == 0 {
-        *cacheable = false;
-        return Ok(());
+fn dependency(name: &str, allow_ffi: bool, caps: &[String]) -> String {
+    let mut dep = format!("Dep {{ name: {name:?}");
+    if allow_ffi {
+        dep.push_str(", allow_ffi: true");
     }
-    let mut entries = fs::read_dir(dir)?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_unstable();
-    for path in entries {
-        let meta = fs::symlink_metadata(&path)?;
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        if meta.file_type().is_symlink() {
-            *cacheable = false;
-            continue;
-        }
-        if meta.is_dir() {
-            if name == ".git" || name == "target" {
-                continue;
-            }
-            // A nested package.blood marks a separate Blood package boundary.
-            if path != root && path.join("package.blood").is_file() {
-                continue;
-            }
-            collect_blood_sources(root, &path, out, cacheable, depth - 1)?;
-        } else if meta.is_file() {
-            if name == "package.blood" && path.parent() == Some(root) {
-                continue;
-            }
-            if path.extension().is_some_and(|e| e == "blood") {
-                out.push(path);
-            }
-        }
+    if !caps.is_empty() {
+        write!(dep, ", caps: [{}]", caps.join(", ")).unwrap();
     }
-    Ok(())
+    dep.push_str(" }");
+    dep
 }
 
 fn write_package_blood(
     path: &Path,
     name: &str,
-    deps: &[(String, bool)],
+    deps: &[String],
     ffi_symbols: &[String],
 ) -> Result<()> {
     let mut s = format!("Package {{\n    name: {name:?}\n    src: \".\"\n");
     if !deps.is_empty() {
         s.push_str("    deps: [\n");
-        for (dep, allow_ffi) in deps {
-            if *allow_ffi {
-                writeln!(s, "        Dep {{ name: {dep:?}, allow_ffi: true }}").unwrap();
-            } else {
-                writeln!(s, "        Dep {{ name: {dep:?} }}").unwrap();
-            }
+        for dep in deps {
+            writeln!(s, "        {dep}").unwrap();
         }
         s.push_str("    ]\n");
     }
@@ -825,7 +589,6 @@ fn write_package_blood(
 pub(super) fn stage(
     project: &Project,
     plan: &Plan,
-    base: &Path,
     dir: &Path,
     module: &str,
     bindings: &Bindings,
@@ -836,21 +599,8 @@ pub(super) fn stage(
 ) -> Result<Staged> {
     let m = &project.modules[module];
     let prefix = rt_prefix(project, module);
-    let orig_manifest = base.join(m.root.as_ref().unwrap());
-    let orig_dir = orig_manifest.parent().unwrap();
-    let manifest_text = fs::read_to_string(&orig_manifest)?;
-    let parsed =
-        parse_manifest(&manifest_text).map_err(|e| format!("{}: {e}", orig_manifest.display()))?;
-    if parsed.name == "hub_bridge"
-        || parsed.name == "hub.exports"
-        || parsed.name.starts_with("hub.")
-    {
-        return Err(format!(
-            "{module}: Blood package name {:?} conflicts with reserved Hub package names",
-            parsed.name
-        )
-        .into());
-    }
+    let packages = &plan.blood[module];
+    let parsed = &packages.members[0].parsed;
     let user_ns = if let Some(ns) = &m.namespace {
         ns.clone()
     } else if entry
@@ -865,32 +615,7 @@ pub(super) fn stage(
         return Err(format!("{module}: invalid Blood namespace {user_ns:?}").into());
     }
 
-    let mut cacheable = !parsed.external_inputs;
-    if fs::symlink_metadata(&orig_manifest)?
-        .file_type()
-        .is_symlink()
-    {
-        cacheable = false;
-    }
-    let clean_src =
-        valid_relative_src(&parsed.src).map_err(|e| format!("{}: {e}", orig_manifest.display()))?;
-    let src_root = if clean_src.as_os_str().is_empty() {
-        orig_dir.to_owned()
-    } else {
-        orig_dir.join(&clean_src)
-    };
-    if fs::symlink_metadata(&src_root).is_ok_and(|m| m.file_type().is_symlink()) {
-        cacheable = false;
-    }
-    if !src_root.is_dir() {
-        return Err(format!(
-            "{module}: missing Blood source directory {}",
-            src_root.display()
-        )
-        .into());
-    }
-    let mut user_sources = Vec::new();
-    collect_blood_sources(&src_root, &src_root, &mut user_sources, &mut cacheable, 32)?;
+    let cacheable = !parsed.external_inputs && packages.grants.is_empty();
 
     // Gather all direct and transitive type-owning Hub dependency modules.
     let mut dep_mods: BTreeSet<&str> = m.deps.iter().map(String::as_str).collect();
@@ -913,35 +638,58 @@ pub(super) fn stage(
         path
     };
 
-    // 1. Stage user package sources + rewritten package.blood.
-    let user_dir = dir.join("user");
-    let user_src_dir = if clean_src.as_os_str().is_empty() {
-        user_dir.clone()
-    } else {
-        user_dir.join(&clean_src)
-    };
-    fs::create_dir_all(&user_src_dir)?;
+    // 1. Stage the user package and its transitive local dependencies.
+    let mut user_injected_deps = Vec::new();
+    if own.is_some() {
+        user_injected_deps.push(dependency("hub.exports", false, &[]));
+    }
+    for d in &m.deps {
+        let dep_iface = &plan.interfaces[d];
+        user_injected_deps.push(dependency(
+            &format!("hub.{d}"),
+            dep_iface.blood_has_service(),
+            &[],
+        ));
+    }
+    let mut members = vec!["hub_bridge".to_owned()];
     let mut entry_returns_u8 = None;
-    for src in &user_sources {
-        let rel = src.strip_prefix(&src_root)?;
-        let dest = track(user_src_dir.join(rel));
-        fs::create_dir_all(dest.parent().unwrap())?;
-        let text = fs::read_to_string(src)?;
-        if entry {
-            let ns_matches = file_namespace(&text).as_deref() == Some(user_ns.as_str());
-            if ns_matches && let Some((rewritten, ret_u8)) = rewrite_entry_main(&text)? {
-                if entry_returns_u8.is_some() {
-                    return Err(format!(
-                        "{module}: multiple `main` definitions in namespace `{user_ns}`"
-                    )
-                    .into());
-                }
-                entry_returns_u8 = Some(ret_u8);
-                write(&dest, rewritten)?;
-                continue;
-            }
+    for (index, member) in packages.members.iter().enumerate() {
+        let user = index == 0;
+        let dest_dir = dir.join(&member.dest);
+        fs::create_dir_all(dest_dir.join(&member.parsed.src))?;
+        for include in &member.parsed.include_dirs {
+            fs::create_dir_all(dest_dir.join(include))?;
         }
-        write(&dest, text)?;
+        for src in &member.files {
+            let dest = track(dest_dir.join(src.strip_prefix(&member.dir)?));
+            fs::create_dir_all(dest.parent().unwrap())?;
+            let bytes = fs::read(src)?;
+            if user && entry && src.extension().is_some_and(|e| e == "blood") {
+                let text = std::str::from_utf8(&bytes)?;
+                if file_namespace(text).as_deref() == Some(&user_ns)
+                    && let Some((rewritten, ret_u8)) = rewrite_entry_main(text)?
+                {
+                    if entry_returns_u8.replace(ret_u8).is_some() {
+                        return Err(format!(
+                            "{module}: multiple `main` definitions in namespace `{user_ns}`"
+                        )
+                        .into());
+                    }
+                    write(&dest, rewritten)?;
+                    continue;
+                }
+            }
+            write(&dest, bytes)?;
+        }
+        let manifest = rewrite_user_manifest(
+            &member.text,
+            &member.parsed,
+            if user { &user_injected_deps } else { &[] },
+            user && entry,
+            member.edits.clone(),
+        );
+        write(&track(dest_dir.join("package.blood")), manifest)?;
+        members.push(member.dest.clone());
     }
     if entry && entry_returns_u8.is_none() {
         return Err(format!(
@@ -949,40 +697,19 @@ pub(super) fn stage(
         )
         .into());
     }
-    let lock = orig_dir.join("package.lock");
-    if let Ok(meta) = fs::symlink_metadata(&lock) {
-        if meta.file_type().is_symlink() {
-            cacheable = false;
-        }
-        if lock.is_file() {
-            let dest = track(user_dir.join("package.lock"));
-            write(&dest, fs::read(&lock)?)?;
-        }
+    if let Some(lock) = &packages.lock {
+        write(&track(dir.join("package.lock")), fs::read(lock)?)?;
     }
-
-    let mut user_injected_deps: Vec<(String, bool)> = Vec::new();
-    if own.is_some() {
-        user_injected_deps.push(("hub.exports".into(), false));
-    }
-    for d in &m.deps {
-        let dep_iface = &plan.interfaces[d];
-        user_injected_deps.push((format!("hub.{d}"), dep_iface.blood_has_service()));
-    }
-    let staged_user_manifest =
-        rewrite_user_manifest(&manifest_text, &parsed, &user_injected_deps, entry);
-    let user_manifest_path = track(user_dir.join("package.blood"));
-    write(&user_manifest_path, staged_user_manifest)?;
 
     // 2. Generate hub_dep_<d> packages for every direct and transitive type-owning dependency.
-    let mut members = vec!["user".to_owned(), "hub_bridge".to_owned()];
     for &d in &dep_mods {
         let dep_iface = &plan.interfaces[d];
         let pkg_dir_name = format!("hub_dep_{d}");
         let pkg_dir = dir.join(&pkg_dir_name);
-        let type_deps: Vec<(String, bool)> = bindings
+        let type_deps: Vec<_> = bindings
             .blood_type_deps(dep_iface)
             .into_iter()
-            .map(|other| (format!("hub.{other}"), false))
+            .map(|other| dependency(&format!("hub.{other}"), false, &[]))
             .collect();
         let ffi_syms = if dep_iface.blood_has_service() {
             dep_iface.blood_import_ffi_symbols()?
@@ -999,10 +726,10 @@ pub(super) fn stage(
     // 3. Generate hub_exports package when this module exports an interface.
     if let Some(i) = own {
         let pkg_dir = dir.join("hub_exports");
-        let type_deps: Vec<(String, bool)> = bindings
+        let type_deps: Vec<_> = bindings
             .blood_type_deps(i)
             .into_iter()
-            .map(|other| (format!("hub.{other}"), false))
+            .map(|other| dependency(&format!("hub.{other}"), false, &[]))
             .collect();
         let manifest_path = track(pkg_dir.join("package.blood"));
         write_package_blood(&manifest_path, "hub.exports", &type_deps, &[])?;
@@ -1018,14 +745,12 @@ pub(super) fn stage(
         .iter()
         .any(|d| plan.interfaces[d].blood_has_service())
         || parsed.external_inputs;
-    let mut bridge_deps = vec![(parsed.name.clone(), user_needs_ffi)];
-    if own.is_some() {
-        bridge_deps.push(("hub.exports".into(), false));
-    }
-    for d in &m.deps {
-        let dep_iface = &plan.interfaces[d];
-        bridge_deps.push((format!("hub.{d}"), dep_iface.blood_has_service()));
-    }
+    let mut bridge_deps = vec![dependency(
+        &parsed.name,
+        user_needs_ffi,
+        &parsed.bridge_caps,
+    )];
+    bridge_deps.extend(user_injected_deps);
     let bridge_ffi = blood_bridge_ffi_symbols(own, entry.then_some(module))?;
     let bridge_manifest = track(bridge_dir.join("package.blood"));
     write_package_blood(&bridge_manifest, "hub_bridge", &bridge_deps, &bridge_ffi)?;
@@ -1045,7 +770,15 @@ pub(super) fn stage(
     for member in &members {
         writeln!(workspace, "        {member:?}").unwrap();
     }
-    workspace.push_str("    ]\n}\n");
+    workspace.push_str("    ]\n");
+    if !packages.grants.is_empty() {
+        workspace.push_str("    grants: [\n");
+        for grant in &packages.grants {
+            writeln!(workspace, "        {grant}").unwrap();
+        }
+        workspace.push_str("    ]\n");
+    }
+    workspace.push_str("}\n");
     let workspace_path = track(dir.join("workspace.blood"));
     write(&workspace_path, workspace)?;
 
@@ -1159,14 +892,18 @@ Package {
 "#;
         let parsed = parse_manifest(src).unwrap();
         assert_eq!(parsed.name, "counter");
-        assert_eq!(parsed.src, ".");
+        assert_eq!(parsed.src, Path::new(""));
         assert_eq!(parsed.entry.as_deref(), Some("app.main"));
         assert!(!parsed.external_inputs);
         let rewritten = rewrite_user_manifest(
             src,
             &parsed,
-            &[("hub.dsp".into(), true), ("hub.exports".into(), false)],
+            &[
+                dependency("hub.dsp", true, &[]),
+                dependency("hub.exports", false, &[]),
+            ],
             true,
+            Vec::new(),
         );
         assert!(!rewritten.contains("entry:"));
         assert!(rewritten.contains("Dep { name: \"hub.dsp\", allow_ffi: true }"));
@@ -1176,8 +913,13 @@ Package {
         let parsed2 = parse_manifest(with_deps).unwrap();
         assert!(parsed2.external_inputs);
         assert!(parsed2.deps_bracket.is_some());
-        let rewritten2 =
-            rewrite_user_manifest(with_deps, &parsed2, &[("hub.util".into(), true)], false);
+        let rewritten2 = rewrite_user_manifest(
+            with_deps,
+            &parsed2,
+            &[dependency("hub.util", true, &[])],
+            false,
+            Vec::new(),
+        );
         assert!(rewritten2.contains("Dep { name: \"hub.util\", allow_ffi: true }"));
         assert!(rewritten2.contains("Dep { name: \"json\", source: .Blood }"));
     }
