@@ -11246,6 +11246,7 @@ impl Emitter<'_> {
                 }
             } else {
                 self.zero_xmms &= !(1u16 << rd);
+                self.zero_hi64_xmms &= !(1u16 << rd);
                 self.zero_hi128_xmms &= !(1u16 << rd);
             }
         }
@@ -13426,6 +13427,11 @@ impl Emitter<'_> {
                         } else {
                             self.zero_xmms &= !(1u16 << bh);
                         }
+                        // A register edit replaces bits 127:64 too. Do not use the
+                        // old destination as a clean AVX conversion source.
+                        if is_upper(a) || self.zero_hi64_xmms & (1u16 << hw(a)) == 0 {
+                            self.zero_hi64_xmms &= !(1u16 << bh);
+                        }
                         if full_width && !is_upper(a) {
                             self.copy_vec_eq(bh, hw(a));
                         } else {
@@ -13809,6 +13815,7 @@ impl Emitter<'_> {
             self.sse_pool(sse::MOVUPS, rd, bits[0] as u128 | (bits[1] as u128) << 64, 16);
         }
         self.zero_xmms &= !(1u16 << rd);
+        self.zero_hi64_xmms &= !(1u16 << rd);
         self.clear_vec_eq(rd);
         if self.frame.avx {
             self.zero_hi128_xmms |= 1u16 << rd;
@@ -13888,6 +13895,7 @@ impl Emitter<'_> {
             self.push_pool_fix(at, idx, false);
         }
         self.zero_xmms &= !(1u16 << rd);
+        self.zero_hi64_xmms &= !(1u16 << rd);
         self.clear_vec_eq(rd);
         self.zero_hi128_xmms &= !(1u16 << rd);
     }
@@ -22610,7 +22618,7 @@ block0:
             avx2: true,
             ymm: false,
             zmm: false,
-            features: crate::X86Features::default(),
+            features: crate::X86Features { avx: true, avx2: true, avx512f: true, ..Default::default() },
             needs_vzeroupper: false,
             sysv_wide_param: false,
             xscratch: 15,
@@ -22736,6 +22744,42 @@ block0:
         em.clear_vec_eq(4);
         assert!(!em.can_elide_vmov(0, 4));
         assert!(!em.can_elide_vmov(4, 0));
+
+        // A predecessor's scalar load made xmm4[127:64] zero. Replacing its
+        // vector bits must revoke that fact before a scalar AVX conversion.
+        let dst = rr(xmm(2));
+        let int = rr(RAX);
+        for cvt in [
+            MInst::IntToF { isz: Sz::Q, fsz: FSz::D, rd: dst, rn: int },
+            MInst::U64ToF { fsz: FSz::D, rd: dst, rn: int },
+        ] {
+            let uncached = encode_inst_avx(&cvt, true, true, false).unwrap();
+            for write in ["xmm", "ymm", "zmm", "copy"] {
+                em.reset_gpr_state();
+                em.zero_hi64_xmms = 1 << 4;
+                em.code.clear();
+                match write {
+                    "xmm" => em.vconst(4, [u64::MAX; 2]),
+                    "ymm" => em.vconst256(4, [u64::MAX; 4]),
+                    "zmm" => em.vconst512(4, [u64::MAX; 8]),
+                    _ => em.emit_edit(Loc::Reg(xmm(0)), Loc::Reg(xmm(4)), RegClass::Vector).unwrap(),
+                }
+                let start = em.code.len();
+                em.emit_inst(&cvt, NONE, &[], &[], true).unwrap();
+                assert_eq!(&em.code[start..], uncached.as_slice(), "stale merge source after {write}: {cvt:?}");
+            }
+        }
+
+        // A different clean source still avoids the extra zeroing instruction.
+        em.reset_gpr_state();
+        em.zero_hi64_xmms = (1 << 4) | (1 << 5);
+        let overwrite = MInst::VConst { rd: rr(xmm(4)), bits: [u64::MAX; 2] };
+        em.emit_inst(&overwrite, NONE, &[], &[], true).unwrap();
+        em.update_zero_after_inst(&overwrite);
+        let start = em.code.len();
+        let cvt = MInst::IntToF { isz: Sz::Q, fsz: FSz::D, rd: dst, rn: int };
+        em.emit_inst(&cvt, NONE, &[], &[], true).unwrap();
+        assert_eq!(&em.code[start..], &[0xc4, 0xe1, 0xd3, 0x2a, 0xd0]); // vcvtsi2sd xmm2, xmm5, rax
     }
 
     #[test]
