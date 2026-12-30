@@ -11705,6 +11705,11 @@ impl Emitter<'_> {
         self.u8_regs &= bit;
         self.u32_regs &= bit;
         self.reg_const[d as usize] = None;
+        // The same fact, kept apart: left behind, it would come back at the
+        // next instruction ([`Self::update_zero_after_inst`]).
+        if d == R11H {
+            self.r11_const = None;
+        }
         self.clear_gpr_eq(d);
         self.invalidate_last_flags_reg(d);
     }
@@ -18176,6 +18181,48 @@ mod tests {
             2,
             "expected two 32-bit movl imm fallback stores when r11 is busy: {busy_u32:02x?}"
         );
+    }
+
+    /// Spilling an address goes through `r11`, so a constant that `r11` held
+    /// before is not there for the next spill of the same constant (a slice's
+    /// length was stored as its pointer).
+    #[test]
+    fn an_address_spilled_through_r11_ends_its_known_constant() {
+        use forge_codegen::Edit;
+        let addresses = [
+            MInst::SymbolAddr { rd: rr(RAX), target: RelocTarget::Func(forge_ir::FuncId(0)), offset: 0, got: false },
+            MInst::StackAddr { rd: rr(RAX), slot: 0, off: 0 },
+        ];
+        // Whether the second spill of the constant is in the same gap, or
+        // after an instruction that keeps `r11`.
+        for (address, gap) in addresses.into_iter().flat_map(|a| [(a, 0), (a, 1)]) {
+            let mut lc = LowerCtx::default();
+            lc.insts = vec![
+                MInst::Mov { rd: rr(RAX), rm: rr(RDI) },
+                MInst::Ret { info: 0 },
+                MInst::MovImm { sz: Sz::Q, rd: rr(RAX), value: 0xffff_fffe },
+                address,
+            ];
+            lc.call_infos.push(CallInfo::default());
+            lc.mblocks.push(MBlock { end: 2, ir_block: NONE, ..MBlock::default() });
+            lc.num_mblock_ids = 1;
+            lc.emit_seq.push(0);
+            let mut f = Function::new("address_spill", forge_ir::Signature::new(&[], &[]));
+            f.create_stack_slot(16, 8);
+            let spill = |gap, v, s| Edit { gap, from: Loc::Remat(v), to: Loc::Stack(s), class: RegClass::Int };
+            let mut ec = EmitCtx::default();
+            ec.ra_out.edits = vec![spill(0, 0, 0), spill(0, 1, 1), spill(gap, 0, 2)];
+            ec.ra_out.num_spill_slots = 3;
+            ec.remat_def.extend([2, 3]);
+            ec.scratch_bool.resize(2, false);
+            ec.forward.push(0);
+            let frame = layout_frame(&lc, &mut ec, &reg_env(), &f, &Default::default(), false).unwrap();
+            let slot_off = std::mem::take(&mut ec.slot_off);
+            emit_once(&lc, &mut ec, &frame, &slot_off, &[], false, None).unwrap();
+            // movl $0xfffffffe, %r11d
+            let loads = ec.code.windows(6).filter(|w| *w == [0x41, 0xbb, 0xfe, 0xff, 0xff, 0xff]).count();
+            assert_eq!(loads, 2, "{address:?}, gap {gap}: {:02x?}", ec.code);
+        }
     }
 
     /// `machine_dce` on one block.
