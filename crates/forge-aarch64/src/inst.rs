@@ -681,6 +681,8 @@ impl DotMmlaOp {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum VecRedOp {
     Addv,
+    /// Unsigned widening sum. Size denotes the input lanes.
+    Uaddlv,
     Sminv,
     Smaxv,
     Uminv,
