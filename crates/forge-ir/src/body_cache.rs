@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use crate::wire::SymbolPositions;
-use crate::{DataId, FuncId, Function, InstData, Module, ModuleDecls, Symbol, HOME_SHARED};
+use crate::{DataId, DataKind, FuncId, Function, InstData, Linkage, Module, ModuleDecls, Symbol, HOME_SHARED};
 use bincode::Options;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -36,6 +36,9 @@ pub struct BodyCacheOptions {
     pub min_funcs: usize,
     /// Minimum IR instruction count in a function before computing its key.
     pub min_insts: usize,
+    /// For tests: also do the work of every hit, and panic when the result
+    /// is not the saved one.
+    pub verify: bool,
 }
 
 impl Default for BodyCacheOptions {
@@ -45,6 +48,7 @@ impl Default for BodyCacheOptions {
             allow_debug: false,
             min_funcs: 512,
             min_insts: 32,
+            verify: false,
         }
     }
 }
@@ -218,7 +222,7 @@ const MAX_BYTES: u64 = 256 << 20;
 const PACKED: &[u8] = b"\xffLZ4";
 /// The format of the keys and of the entries: a snapshot without it, or
 /// with another one, is empty (every lookup misses).
-const FORMAT: &[u8] = b"forge-fn-cache-v9\0";
+const FORMAT: &[u8] = b"forge-fn-cache-v10\0";
 
 #[derive(Default)]
 struct Changes {
@@ -258,6 +262,23 @@ const ENTRY_BUDGET: usize = MAX_BYTES as usize - 9 - FORMAT.len();
 /// digest covers the declaration of each one and nothing else of the
 /// module's symbol tables; [`FunctionCache`] saves and restores the work
 /// with symbols written as these positions.
+///
+/// Code added elsewhere in the program moves the IDs and the numbers in
+/// compiler-made names (see [`numbered_prefix`]), so the key has neither.
+/// What makes that sound is a rule for the passes, not a property of the
+/// key: **work under a key must not let the value of an ID, the order of two
+/// IDs or the number in such a name choose between two results.** It may use
+/// an ID to look something up, test two for equality, or key a map it does
+/// not iterate; to order symbols it uses where the body names them.
+///
+/// Proved (`wave34_stable_cache_keys.lean`): when a phase obeys the rule (it
+/// commutes with renaming the symbols), a result saved under a key and
+/// restored in a module with the same key equals a fresh run there; two
+/// symbols of one body never share a position; and two constants with
+/// different contents never share a key, taking the hash as injective.
+/// Tested only: that the phases obey the rule. `forge/tests/stable_keys.rs`
+/// permutes the IDs and renumbers the names of whole modules, runs every
+/// phase for each target, and compares the results mapped back.
 pub struct BodyKey {
     digest: Digest,
     symbols: Vec<Symbol>,
@@ -447,6 +468,7 @@ pub struct FunctionCache {
     path: PathBuf,
     extension: String,
     min_insts: usize,
+    verify: bool,
     counters: Arc<ScopeCounters>,
     phase_hits: AtomicUsize,
     common: blake3::Hasher,
@@ -471,21 +493,52 @@ fn hash_value(value: &impl serde::Serialize) -> Digest {
     *digest.finalize().as_bytes()
 }
 
+/// The functions the optimizer makes and numbers by how many the module has
+/// (`cold_args`, `cold_outline`), and the constants numbered by how many
+/// their codegen unit has (`switch_lut`, the frontend).
+const NUMBERED_FUNCS: &[&str] = &["forge_cold_args_", "forge_cold_return_", "__forge_cold_", "forge.dealloc."];
+const NUMBERED_DATA: &[&str] = &["__forge_alloc.lut.", "__forge_alloc."];
+
+/// `name` up to its number, when it is one of `prefixes`, a number and any
+/// `.mK` that [`crate::merge_modules`] adds to tell two apart.
+///
+/// Such a number only tells symbols apart, which their positions do in the
+/// key. Passes compare names with a runtime routine's or test a prefix, both
+/// decided without the number. That holds for a symbol the user gave such a
+/// name too, so it need not be told from a generated one. A name that says
+/// more (`__forge_alloc.crc4_edb88320`, `forge_cold_args_x`) stays whole.
+fn numbered_prefix(name: &str, prefixes: &[&'static str]) -> Option<&'static str> {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    prefixes.iter().copied().find(|p| {
+        name.strip_prefix(p).is_some_and(|rest| {
+            let mut parts = rest.split(".m");
+            parts.next().is_some_and(number) && parts.all(number)
+        })
+    })
+}
+
+/// The function's declaration, a numbered name without its number (see
+/// [`numbered_prefix`]). A body's own name is hashed whole with the body:
+/// the saved one holds it.
 fn hash_func_decl(d: &crate::FuncDecl) -> Digest {
+    let numbered = if d.linkage == Linkage::Local { numbered_prefix(&d.name, NUMBERED_FUNCS) } else { None };
     let mut buf = Vec::with_capacity(64 + d.name.len());
     let mut w = crate::wire::Writer::new(&mut buf);
-    crate::wire::write_func_decl(&mut w, d);
+    crate::wire::write_func_decl_as(&mut w, numbered.unwrap_or(&d.name), d);
     w.varu32(d.nocapture);
     *blake3::hash(&buf).as_bytes()
 }
 
 /// The data declaration with each relocation's target written as its kind
-/// only: the key adds the targets by position.
+/// only: the key adds the targets by position. An anonymous constant is its
+/// contents: its name goes without the number (see [`numbered_prefix`]).
 fn hash_data_shape(d: &crate::DataDecl) -> Digest {
+    let anonymous = d.linkage == Linkage::Local && d.kind == DataKind::ReadOnly && d.section.is_none();
+    let numbered = if anonymous { numbered_prefix(&d.name, NUMBERED_DATA) } else { None };
     let none = SymbolPositions::default();
     let mut buf = Vec::with_capacity(32 + d.name.len() + d.bytes.len() + d.relocs.len() * 20);
     let mut w = crate::wire::Writer::positional(&mut buf, &none);
-    crate::wire::write_data_decl(&mut w, d);
+    crate::wire::write_data_decl_as(&mut w, numbered.unwrap_or(&d.name), d);
     *blake3::hash(&buf).as_bytes()
 }
 
@@ -691,6 +744,7 @@ impl FunctionCache {
             path,
             extension: extension.to_string(),
             min_insts: opts.min_insts,
+            verify: opts.verify,
             counters,
             phase_hits: AtomicUsize::new(0),
             common,
@@ -731,6 +785,15 @@ impl FunctionCache {
         {
             Self::saturating_dec(&c.hits);
             c.misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Under [`BodyCacheOptions::verify`]: does the work whose result was
+    /// restored as `saved`, and panics when the two differ.
+    pub fn check_hit<T: std::fmt::Debug>(&self, name: &str, saved: &T, work: impl FnOnce() -> T) {
+        if self.verify {
+            let (saved, fresh) = (format!("{saved:?}"), format!("{:?}", work()));
+            assert!(saved == fresh, "the saved `{}` result of {name} is not what this module gives:\n{saved}\n{fresh}", self.extension);
         }
     }
 
@@ -830,21 +893,8 @@ impl FunctionCache {
                 }
             }
         }
-        // The relative order of the IDs of each kind: a pass that orders
-        // the symbols it meets by ID (a sorted list of callees) sees the
-        // same order under every key that matches.
-        let mut by_id: SmallVec<[(bool, u32, u32); 32]> = symbols
-            .iter()
-            .enumerate()
-            .map(|(position, s)| match *s {
-                Symbol::Func(g) => (false, g.0, position as u32),
-                Symbol::Data(d) => (true, d.0, position as u32),
-            })
-            .collect();
-        by_id.sort_unstable();
-        for (_, _, position) in by_id {
-            h.update(&position.to_le_bytes());
-        }
+        // Not the order of their IDs: no pass may depend on it (see
+        // [`BodyKey`]).
         // Codegen pins debug-variable stack slots and emits `debug_slots`
         // based on `decls.debug.vars` for this function. Hash those exact
         // inputs so debug-variable changes invalidate the cached body/code.
@@ -1179,7 +1229,7 @@ fn read_snapshot(path: &std::path::Path) -> Option<Snapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DataKind, DataReloc, Linkage, Signature, ValueList};
+    use crate::{DataReloc, Signature, ValueList};
     use std::fmt::Write as _;
 
     fn scratch(tag: &str) -> PathBuf {
@@ -1570,6 +1620,7 @@ mod tests {
             allow_debug: true,
             min_funcs: 16,
             min_insts: 32,
+            verify: false,
         };
 
         // Default whole-program options still refuse non-whole-program modules.
@@ -1714,6 +1765,7 @@ mod tests {
             allow_debug: true,
             min_funcs: 16,
             min_insts: 32,
+            verify: false,
         };
 
         // Populate a baseline O1 entry with no extra target features and no debuginfo.
@@ -1858,7 +1910,6 @@ mod tests {
             ("thread-local kind", |m| { let d = data(m, "counter"); m.decls.datas[d.index()].kind = DataKind::Writable }),
             ("data name", |m| { let d = data(m, "byte"); m.decls.datas[d.index()].name = "byte2".into() }),
             ("personality routine", |m| m.decls.personality = Some(func(m, "unrelated"))),
-            ("callee and vfn IDs in the other order", |m| *m = reach_module(0, 0, true).0),
         ];
         for (name, edit) in reached {
             let mut m = base.clone();
@@ -1873,6 +1924,8 @@ mod tests {
                 m.declare_func("late", Signature::default(), Linkage::Import);
                 m.declare_data("late_data", Linkage::Local, DataKind::ReadOnly);
             }),
+            // No pass orders symbols by ID (`forge/tests/stable_keys.rs`).
+            ("callee and vfn IDs in the other order", |m| *m = reach_module(0, 0, true).0),
         ];
         for (name, edit) in unreached {
             let mut m = base.clone();
@@ -1903,6 +1956,147 @@ mod tests {
         assert_ne!(facts_base, key(&base, 0, Some(&callee_nounwind)), "a callee's nounwind must change the key");
         let unrelated_facts = |g: FuncId| (u128::from(g == unrelated), g == unrelated);
         assert_eq!(facts_base, key(&base, 0, Some(&unrelated_facts)), "an unreached summary must keep the key");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_counter_is_cut_from_a_name() {
+        let func = |name| numbered_prefix(name, NUMBERED_FUNCS);
+        let data = |name| numbered_prefix(name, NUMBERED_DATA);
+        assert_eq!(func("forge_cold_args_41"), Some("forge_cold_args_"));
+        assert_eq!(func("forge_cold_return_0"), Some("forge_cold_return_"));
+        assert_eq!(func("__forge_cold_7.m12"), Some("__forge_cold_"));
+        assert_eq!(func("forge.dealloc.123"), Some("forge.dealloc."));
+        assert_eq!(data("__forge_alloc.0"), Some("__forge_alloc."));
+        assert_eq!(data("__forge_alloc.17.m3.m1"), Some("__forge_alloc."));
+        assert_eq!(data("__forge_alloc.lut.17"), Some("__forge_alloc.lut."));
+        for name in [
+            "", "f", "f1", "memcmp", "forge_cold_args_", "forge_cold_args_x", "forge_cold_args_1x", "forge_cold_args_1_", "forge_cold_args_-1",
+            "forge_cold_args_1.m", "forge_cold_args_1.mx", "forge_cold_args_1.m2x", "forge_cold_args_1.cold.0", "forge_cold_args_\u{661}",
+            "xforge_cold_args_1", "forge.shared.0123456789abcdef", "__forge_is_constant_1", "__forge_x86_pslldq_1", "_R1", "_ZN1a1bE",
+        ] {
+            assert_eq!(func(name), None, "{name}");
+        }
+        for name in ["__forge_alloc.", "__forge_alloc.crc4_edb88320", "__forge_alloc.lut.", "__forge_alloc.lutx", "__forge_alloc.1a", "__forge_anon.1", "byte.m1"] {
+            assert_eq!(data(name), None, "{name}");
+        }
+    }
+
+    /// The number of an anonymous constant or an outlined function is not in
+    /// the key of a body that names it; everything else about it is.
+    #[test]
+    fn numbers_in_generated_names_are_not_in_the_key() {
+        let dir = scratch("numbered");
+        let path = dir.join("unit.bodies");
+        // `@f` calls two outlined functions and names two constants, one of
+        // them a table that points to a third.
+        let module = |names: [&str; 5], swap: bool| {
+            let [cold, dealloc, text, table, inner] = names;
+            let (first, second) = if swap { (dealloc, cold) } else { (cold, dealloc) };
+            let mut ir = format!(
+                "data @{text} local rodata align 1 = \"text\"\ndata @{inner} local rodata align 1 = \"text\"\n\
+                 data @{table} local rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @{inner}\n\
+                 func @{cold}(i64) local cold {{\nblock0(x: i64):\n  return\n}}\n\
+                 func @{dealloc}(i64) local cold {{\nblock0(x: i64):\n  return\n}}\n\
+                 func @f(i64) export {{\nblock0(x: i64):\n  a = symbol_addr @{text}\n  b = symbol_addr @{table}\n"
+            );
+            for _ in 0..32 {
+                writeln!(ir, "  call @{first}(a)\n  call @{second}(b)").unwrap();
+            }
+            ir.push_str("  return\n}\n");
+            let mut m = crate::parse::parse_module(&ir).unwrap();
+            m.decls.whole_program = true;
+            m
+        };
+        let opts = BodyCacheOptions { min_funcs: 1, ..Default::default() };
+        let key = |m: &Module| {
+            with_body_cache_opts(Some(path.clone()), opts, || {
+                let f = func(m, "f");
+                FunctionCache::open(m, "bodies", || 3u8).unwrap().key(f, m.body(f).unwrap(), &m.decls).unwrap().digest()
+            })
+            .0
+        };
+        let names = ["forge_cold_args_9", "forge.dealloc.10", "__forge_alloc.1", "__forge_alloc.2", "__forge_alloc.3"];
+        let base = module(names, false);
+        let original = key(&base);
+        let with = |at: usize, name| {
+            let mut names = names;
+            names[at] = name;
+            key(&module(names, false))
+        };
+        for (at, name) in [
+            (0, "forge_cold_args_12"), (1, "forge.dealloc.8"), (2, "__forge_alloc.77"), (3, "__forge_alloc.0"), (4, "__forge_alloc.40.m2"),
+        ] {
+            assert_eq!(original, with(at, name), "{name}");
+        }
+        // Another kind of name, or one that is not a prefix and a number.
+        for (at, name) in [
+            (0, "forge_cold_return_9"), (0, "forge.dealloc.9"), (0, "forge_cold_args_9x"), (0, "memcmp"), (1, "g"),
+            (2, "__forge_alloc.lut.1"), (2, "__forge_alloc.crc4_edb88320"), (2, "TEXT"), (4, "inner"),
+        ] {
+            assert_ne!(original, with(at, name), "{name}");
+        }
+        // The two callees trade places, and so do the two constants: each
+        // keeps its own position.
+        assert_ne!(original, key(&module(names, true)));
+        type Edit = (&'static str, fn(&mut Module));
+        let edits: &[Edit] = &[
+            ("contents", |m| { let d = data(m, "__forge_alloc.1"); m.decls.datas[d.index()].bytes[0] = b'n' }),
+            ("contents behind a table", |m| { let d = data(m, "__forge_alloc.3"); m.decls.datas[d.index()].bytes[0] = b'n' }),
+            ("length", |m| { let d = data(m, "__forge_alloc.1"); m.decls.datas[d.index()].bytes.push(0) }),
+            ("alignment", |m| { let d = data(m, "__forge_alloc.1"); m.decls.datas[d.index()].align = 2 }),
+            ("kind", |m| { let d = data(m, "__forge_alloc.1"); m.decls.datas[d.index()].kind = DataKind::Writable }),
+            ("section", |m| { let d = data(m, "__forge_alloc.1"); m.decls.datas[d.index()].section = Some(".s".into()) }),
+            ("target", |m| {
+                // The same contents, but now one object, not two.
+                let (table, text) = (data(m, "__forge_alloc.2"), data(m, "__forge_alloc.1"));
+                m.decls.datas[table.index()].relocs[0].target = Symbol::Data(text);
+            }),
+            ("no longer read-only by linkage", |m| { let d = data(m, "__forge_alloc.1"); m.decls.datas[d.index()].linkage = Linkage::Export }),
+            ("callee linkage", |m| { let g = func(m, "forge_cold_args_9"); m.decls.funcs[g.index()].linkage = Linkage::Export }),
+            ("callee nounwind", |m| { let g = func(m, "forge_cold_args_9"); m.decls.funcs[g.index()].nounwind = true }),
+            ("callee cold", |m| { let g = func(m, "forge.dealloc.10"); m.decls.funcs[g.index()].cold = false }),
+            ("callee", |m| {
+                let (f, cold, dealloc) = (func(m, "f"), func(m, "forge_cold_args_9"), func(m, "forge.dealloc.10"));
+                let call = m.bodies[f.index()].as_mut().unwrap().insts.iter_mut().rev().find_map(|i| match i {
+                    InstData::Call { callee, .. } if *callee == dealloc => Some(callee),
+                    _ => None,
+                });
+                *call.unwrap() = cold;
+            }),
+        ];
+        for (name, edit) in edits {
+            let mut m = base.clone();
+            edit(&mut m);
+            assert_ne!(original, key(&m), "{name} must change the key");
+        }
+        // Only a local symbol's name is free to change: another object can
+        // name any other.
+        let export = |number: u32| {
+            let mut m = base.clone();
+            let g = func(&m, "forge_cold_args_9");
+            m.decls.funcs[g.index()].linkage = Linkage::Export;
+            m.decls.funcs[g.index()].name = format!("forge_cold_args_{number}");
+            key(&m)
+        };
+        assert_ne!(export(9), export(12));
+        // The body's own name is in what is saved, so it counts whole.
+        let own = |name: &str| {
+            let mut m = base.clone();
+            let f = func(&m, "f");
+            let key = |m: &Module| {
+                with_body_cache_opts(Some(path.clone()), opts, || {
+                    FunctionCache::open(m, "bodies", || 3u8).unwrap().key(f, m.body(f).unwrap(), &m.decls).unwrap().digest()
+                })
+                .0
+            };
+            m.decls.funcs[f.index()].linkage = Linkage::Local;
+            m.decls.funcs[f.index()].name = name.into();
+            m.bodies[f.index()].as_mut().unwrap().name = name.into();
+            m.decls.rebuild_indices();
+            key(&m)
+        };
+        assert_ne!(own("forge_cold_args_20"), own("forge_cold_args_21"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

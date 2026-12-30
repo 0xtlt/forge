@@ -1469,19 +1469,19 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         }
         jt.sort_unstable();
         // (callee, end of the block, length of the block when nothing
-        // falls into it and all of it is comparable, else 0)
-        let mut ends: Vec<(u64, u32, u32)> = Vec::new();
+        // falls into it and all of it is comparable, else 0). Callees are
+        // numbered as the code first calls them. Their IDs change with the
+        // rest of the program, which must not change the order the groups
+        // are merged in (see `forge_ir::body_cache::BodyKey`).
+        let mut ends: Vec<(u32, u32, u32)> = Vec::new();
+        let mut callees: rustc_hash::FxHashMap<(RelocKind, RelocTarget, i64), u32> = Default::default();
         for &e in ec.dead_ends.iter() {
             if e < 8 || e as usize > ec.code.len() || state[e as usize / 4 - 1] != 4 {
                 continue;
             }
             let Ok(r) = ec.relocs.binary_search_by_key(&(e - 4), |r| r.offset) else { continue };
-            let key = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                (ec.relocs[r].kind, ec.relocs[r].target, ec.relocs[r].addend).hash(&mut h);
-                h.finish()
-            };
+            let next = callees.len() as u32;
+            let key = *callees.entry((ec.relocs[r].kind, ec.relocs[r].target, ec.relocs[r].addend)).or_insert(next);
             let mut len = 0;
             for j in 1..=MAX_TAIL {
                 let at = e - 4 * j;
