@@ -604,6 +604,9 @@ struct ModInfo {
     loop_called: BitSet,
     /// A fixed base cost supplied by the caller or the tuning override.
     threshold: Option<usize>,
+    /// The x86-64 final link chose its own speed budget. An explicit
+    /// threshold keeps control of the rare-arm decision.
+    auto_speed_link: bool,
     /// Apply the shared-frame and predicted-rare restrictions.
     limit_shared: bool,
     /// Shared callees have the limits of [`InlinePolicy::ShareCallees`].
@@ -1991,6 +1994,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, mut after_inline:
     let (pgo_hot_cutoff, pgo_very_hot_cutoff) = compute_pgo_cutoffs(m);
     let info = ModInfo {
         threshold,
+        auto_speed_link: whole_speed && decls.whole_program && decls.x86_64 && crate::options().inline_threshold.is_none(),
         limit_shared: !whole_speed && crate::options().inline_threshold.is_none(),
         family,
         family_size,
@@ -5706,8 +5710,43 @@ fn dropped_at_once(f: &Function, decls: &ModuleDecls, info: &DropInfo, b: Block,
     false
 }
 
-/// Inlines the profitable direct calls of `f`. Returns its original cost
-/// when it grows, for the cost model of callers that may copy this body.
+/// A stack-free loop with a single call can move into the caller at no
+/// duplication cost, unless other arms could share its out-of-line body.
+/// Estimate that opportunity by operations and the literals they use.
+/// Hash at each use because CSE can place the same literal in different
+/// blocks. A match only affects cost, never which function is called.
+fn repeated_loop_leaves(callees: &Callees<'_, '_>) -> FxHashSet<FuncId> {
+    use std::hash::{Hash, Hasher};
+
+    let mut seen = FxHashMap::default();
+    let mut repeated = FxHashSet::default();
+    for &g in callees.direct {
+        let Some(dn) = callees.get(g) else { continue };
+        if !dn.has_loop || !dn.is_leaf() || dn.slot_bytes != 0 || dn.cost <= RARE_SINGLE_HOT_LOOP {
+            continue;
+        }
+        let body = dn.body;
+        let mut h = rustc_hash::FxHasher::default();
+        body.sig.hash(&mut h);
+        for (_, i) in body.layout_insts() {
+            if matches!(body.inst(i), InstData::Iconst { .. }) {
+                continue;
+            }
+            body.inst(i).opcode_name().hash(&mut h);
+            body.for_each_arg(i, |v| {
+                if let Some(c) = body.iconst_value(body.resolve(v)) {
+                    c.hash(&mut h);
+                }
+            });
+        }
+        if let Some(first) = seen.insert(h.finish(), g) {
+            repeated.insert(g);
+            repeated.insert(first);
+        }
+    }
+    repeated
+}
+
 /// What [`inline_into`] reports besides the size before inlining (see the fields of [`Done`]).
 #[derive(Default)]
 struct InlineOut {
@@ -5715,6 +5754,8 @@ struct InlineOut {
     repeat_capped: SmallVec<[FuncId; 2]>,
 }
 
+/// Inline profitable direct calls. If the body changes, return its
+/// original cost for callers that may copy it.
 fn inline_into(
     f: &mut Function,
     decls: &ModuleDecls,
@@ -5975,6 +6016,7 @@ fn inline_into(
     let mut run_copies: SmallVec<[(FuncId, Block); 8]> = SmallVec::new();
     // Cost of the shared bodies copied outside loops (see `LARGE_CALLER`).
     let mut copies = 0usize;
+    let mut repeated_leaves = None;
     // What the footprint budget has been charged (see `FOOTPRINT_MIN`).
     let mut footprint_copies = 0usize;
     // Extra cost and per-callee copy counts spent past `max_size` for small
@@ -6127,7 +6169,7 @@ fn inline_into(
                     if d.inline != InlineHint::Always {
                         if single {
                             if rtier >= 3
-                                && info.threshold.is_none()
+                                && (info.threshold.is_none() || (info.auto_speed_link && hot_fn && dn.has_loop))
                                 && (size >= BIG_CALLER || caller_slot_bytes >= RARE_SINGLE_CALLER_SLOTS)
                                 && let Some((cost, partial)) = choice
                             {
@@ -6151,7 +6193,20 @@ fn inline_into(
                                     };
                                     let limit = base_limit + 4 * nconst;
                                     if cost > limit && (partial || !dn.fits(limit)) {
-                                        choice = dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true));
+                                        // At the final link, moving a distinct leaf saves its
+                                        // out-of-line copy. A hinted return through a stack slot
+                                        // can also lose the slot and the stores to it. Spend at
+                                        // most a quarter of the original caller on such copies.
+                                        let can_move = info.auto_speed_link && !partial;
+                                        let distinct_leaf = can_move && dn.is_leaf() && dn.slot_bytes == 0
+                                            && !repeated_leaves.get_or_insert_with(|| repeated_loop_leaves(callees)).contains(&callee);
+                                        let slot_result = can_move && d.inline == InlineHint::Hint
+                                            && size + cost <= orig_size + orig_size / 4
+                                            && d.sig.params.first().is_some_and(|p| p.purpose == ArgPurpose::StructReturn)
+                                            && f.list(args).first().is_some_and(|&a| slot_of(f, a).is_some());
+                                        if !distinct_leaf && !slot_result {
+                                            choice = dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true));
+                                        }
                                     }
                                 }
                             }
@@ -12424,51 +12479,120 @@ block2:
         check_run(&orig, &full, "serve", &[7, 8]);
     }
 
-    /// The same router with arms that each call a decoder with a loop of
-    /// its own (a protobuf `merge_field` and its nested messages, see
-    /// `RARE_SINGLE_HOT_LOOP`): the decoders stay out of line, so the
-    /// router keeps no loop, while a small looping decoder still moves in.
+    #[derive(Clone, Copy, Debug)]
+    enum LoopArms {
+        NonLeaf,
+        Distinct,
+        Repeated,
+        SlotResult,
+    }
+
+    fn looping_dispatcher(kind: LoopArms) -> Module {
+        let repeated = matches!(kind, LoopArms::Repeated);
+        let slot = matches!(kind, LoopArms::SlotResult);
+        let steps = if slot { 320 } else { 90 };
+        let pre = chain("p", "x", "y", steps);
+        let mut src = String::from("decl @sink(i64) import nounwind\n");
+        let (sig, params, result) = if slot {
+            ("(i64 sret, i64, i64) local inlinehint", "dst: i64, ", "store acc, dst\n  return")
+        } else {
+            ("(i64, i64) -> i64 local", "", "return acc")
+        };
+        let sink = if matches!(kind, LoopArms::NonLeaf | LoopArms::SlotResult) { "  call @sink(acc)\n" } else { "" };
+        let mut cases = Vec::new();
+        let mut arms = String::new();
+        for k in 0..16 {
+            // Arm 15 is a small scanner below the hot loop limit.
+            let links = if k == 15 { 8 } else { 50 + k % 3 * 7 };
+            let body = chain("v", "acc", "i", links);
+            let salt = if repeated { k % 2 + 1 } else { k + 1 };
+            writeln!(src, r#"func @dec_{k}{sig} {{
+block0({params}x: i64, n: i64):
+  c = iconst.i64 {salt}
+  x0 = bxor x, c
+  jump block1(x0, n)
+block1(acc: i64, i: i64):
+{body}  one = iconst.i64 1
+  i2 = isub i, one
+  brif i2, block1(v{links}, i2), block2
+block2:
+{sink}  {result}
+}}"#).unwrap();
+            let mut arm = k + 1;
+            cases.push(format!("{k}: block{arm}"));
+            if repeated {
+                // Reach the calls through guards, beyond the direct
+                // switch destinations that the pre-inline merge examines.
+                writeln!(arms, "block{arm}:\n  c{k} = iconst.i64 {k}\n  eq{k} = icmp eq x, c{k}\n  brif eq{k}, block17, block{}", k + 18).unwrap();
+                arm = k + 18;
+            }
+            if slot {
+                writeln!(arms, "block{arm}:\n  dst{k} = stack_addr ss0\n  call @dec_{k}(dst{k}, p{steps}, y)\n  r{k} = load.i64 dst{k}\n  return r{k}").unwrap();
+            } else {
+                writeln!(arms, "block{arm}:\n  r{k} = call @dec_{k}(p{steps}, y)\n  return r{k}").unwrap();
+            }
+        }
+        let slots = if slot { "  ss0 = slot 8 align 8\n" } else { "" };
+        writeln!(
+            src,
+            "func @route(i64, i64, i64) -> i64 export {{\n{slots}block0(tag: i64, x: i64, y: i64):\n{pre}  switch tag, block17 [{}]\n{arms}block17:\n  return p{steps}\n}}",
+            cases.join(", ")
+        ).unwrap();
+        src += "func @serve(i64, i64) -> i64 export {\nblock0(x: i64, n: i64):\n  one = iconst.i64 1\n  sixteen = iconst.i64 15\n  jump block1(x, n)\nblock1(acc: i64, i: i64):\n  tag = band i, sixteen\n  r = call @route(tag, acc, i)\n  i2 = isub i, one\n  brif i2, block1(r, i2), block2\nblock2:\n  return r\n}\n";
+        for k in 0..6 {
+            src += &format!("func @other{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @route(x, y, x)\n  return r\n}}\n");
+        }
+        let m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        m
+    }
+
+    /// A loop calls the router. Its arms keep the large looping decoders
+    /// out of line while a small scanner can still move in.
     #[test]
     fn hot_fn_wide_dispatcher_keeps_looping_single_site_arms_out_of_line() {
         if crate::options().inline_threshold.is_some() {
             return;
         }
-        let pre = chain("p", "x", "y", 90);
-        let mut src = String::from("decl @sink(i64) import nounwind\n");
-        for k in 0..16 {
-            // Arm 15: a scanner of cost ~25, under `RARE_SINGLE_HOT_LOOP`.
-            let links = if k == 15 { 8 } else { 50 + k % 3 * 7 };
-            let body = chain("v", "acc", "i", links);
-            src += &format!(
-                "func @dec_{k}(i64, i64) -> i64 local {{\nblock0(x: i64, n: i64):\n  c = iconst.i64 {}\n  x0 = bxor x, c\n  jump block1(x0, n)\nblock1(acc: i64, i: i64):\n{body}  one = iconst.i64 1\n  i2 = isub i, one\n  brif i2, block1(v{links}, i2), block2\nblock2:\n  call @sink(acc)\n  return acc\n}}\n",
-                k + 1
-            );
+        let orig = looping_dispatcher(LoopArms::NonLeaf);
+        for (policy, triple) in [(InlinePolicy::Default, ""), (InlinePolicy::WholeProgramSpeed, "x86_64-unknown-linux-gnu")] {
+            let mut full = orig.clone();
+            full.decls.whole_program = policy == InlinePolicy::WholeProgramSpeed;
+            crate::optimize_module_hooked_for_target(&mut full, OptLevel::O3, None, triple, policy);
+            verify_module(&full).unwrap();
+            let route = full.body(full.decls.func_by_name("route").unwrap()).unwrap();
+            let out_of_line = direct_callees(route).filter(|&g| full.decls.func(g).name != "sink").count();
+            assert!(out_of_line >= 15, "{policy:?}: only {out_of_line} looping decoders stayed out of line");
+            assert!(!calls(&full, "route", "dec_15"), "a small looping decoder should still move in:\n{full}");
+            for tag in [0, 7, 15, 99] {
+                check_run(&orig, &full, "route", &[tag, 11, 3]);
+            }
         }
-        let mut cases = Vec::new();
-        let mut arms = String::new();
-        for k in 0..16 {
-            cases.push(format!("{k}: block{}", k + 1));
-            writeln!(arms, "block{}:\n  r{k} = call @dec_{k}(p90, y)\n  return r{k}", k + 1).unwrap();
-        }
-        src += &format!(
-            "func @route(i64, i64, i64) -> i64 export {{\nblock0(tag: i64, x: i64, y: i64):\n{pre}  switch tag, block17 [{}]\n{arms}block17:\n  return p90\n}}\n",
-            cases.join(", ")
-        );
-        src += "func @serve(i64, i64) -> i64 export {\nblock0(x: i64, n: i64):\n  one = iconst.i64 1\n  sixteen = iconst.i64 15\n  jump block1(x, n)\nblock1(acc: i64, i: i64):\n  tag = band i, sixteen\n  r = call @route(tag, acc, i)\n  i2 = isub i, one\n  brif i2, block1(r, i2), block2\nblock2:\n  return r\n}\n";
-        for k in 0..6 {
-            src += &format!("func @other{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @route(x, y, x)\n  return r\n}}\n");
-        }
-        let orig = parse_module(&src).unwrap();
-        verify_module(&orig).unwrap();
-        let mut full = orig.clone();
-        crate::optimize_module(&mut full, OptLevel::O3);
-        verify_module(&full).unwrap();
-        let route = full.body(full.decls.func_by_name("route").unwrap()).unwrap();
-        let out_of_line = direct_callees(route).filter(|&g| full.decls.func(g).name != "sink").count();
-        assert!(out_of_line >= 15, "looping single-site arm decoders must stay out of line ({out_of_line} calls left):\n{full}");
-        assert!(!calls(&full, "route", "dec_15"), "a small looping decoder should still move in:\n{full}");
-        for tag in [0, 7, 15, 99] {
-            check_run(&orig, &full, "route", &[tag, 11, 3]);
+    }
+
+    #[test]
+    fn whole_program_speed_limits_rare_loop_copies() {
+        let explicit = match crate::options().inline_threshold {
+            None => false,
+            Some(O3_FEW_LOOP_THRESHOLD) => true,
+            Some(_) => return,
+        };
+        // A distinct leaf can move without making a copy. Repeated
+        // leaves stay foldable. Only a few slot returns should move.
+        for (kind, expected) in [(LoopArms::Distinct, 0..=0), (LoopArms::Repeated, 15..=15), (LoopArms::SlotResult, 12..=14)] {
+            let orig = looping_dispatcher(kind);
+            let mut m = orig.clone();
+            m.decls.whole_program = true;
+            m.decls.x86_64 = true;
+            optimize_module_staged(&mut m, OptLevel::O3, Some(&mut |_| {}), true, InlinePolicy::WholeProgramSpeed);
+            verify_module(&m).unwrap();
+            let route = m.body(m.decls.func_by_name("route").unwrap()).unwrap();
+            let left = direct_callees(route).filter(|&g| m.decls.func(g).name != "sink").count();
+            let expected = if explicit { 0..=0 } else { expected };
+            assert!(expected.contains(&left), "{kind:?} left {left} decoder calls, expected {expected:?}");
+            for tag in [0, 7, 15, 99] {
+                check_run(&orig, &m, "route", &[tag, 11, 3]);
+            }
         }
     }
 
