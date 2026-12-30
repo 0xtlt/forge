@@ -26,6 +26,7 @@ struct Build<'a> {
     objects: Vec<PathBuf>,
     native: BTreeMap<PathBuf, String>,
     rust: Vec<(String, PathBuf)>,
+    blood_archives: Vec<(PathBuf, Vec<String>)>,
     roots: Vec<String>,
     companions: Vec<PathBuf>,
 }
@@ -262,7 +263,7 @@ impl Build<'_> {
         ]);
         cmd
     }
-    fn module(&mut self, n: &str, m: &Module) -> Result<()> {
+    fn module(&mut self, n: &str, m: &Module, active: usize) -> Result<()> {
         let dir = self.dir.join("gen").join(n);
         fs::create_dir_all(&dir)?;
         let own = self.plan.interfaces.get(n);
@@ -285,6 +286,72 @@ impl Build<'_> {
         let bindings = Bindings::new(&imports, own);
         match m.lang.as_str() {
             "go" => {}
+            "blood" => {
+                let guard_name = (!imports.is_empty()).then(|| {
+                    let target = self.plan.name;
+                    let name = format!("fh1_guard_{}_{target}_{}_{n}_root", target.len(), n.len());
+                    let prefix = if cfg!(target_os = "macos") { "_" } else { "" };
+                    self.roots.push(format!("-Wl,-u,{prefix}{name}"));
+                    name
+                });
+                let staged = blood::stage(
+                    self.project,
+                    self.plan,
+                    self.base,
+                    &dir,
+                    n,
+                    &bindings,
+                    &imports,
+                    own,
+                    entry,
+                    guard_name.as_deref(),
+                )?;
+                let mut cmd = Command::new(env::current_exe()?);
+                let cores = std::thread::available_parallelism().map_or(1, usize::from);
+                let blood_jobs = (cores / active).max(1);
+                cmd.current_dir(&staged.workspace_dir)
+                    .args(["blood", "--forge-mode=forge"]);
+                if let Some(store) = &self.private_store {
+                    cmd.env("FORGE_STORE", store.path());
+                }
+                if !self.plan.target.minimum_os.is_empty() {
+                    cmd.env("MACOSX_DEPLOYMENT_TARGET", &self.plan.target.minimum_os);
+                }
+                cmd.args([
+                    "build",
+                    "hub_bridge",
+                    if self.release { "--release" } else { "--dev" },
+                    "--emit",
+                    "staticlib",
+                    "--rt-prefix",
+                    &staged.rt_prefix,
+                ]);
+                let archive = self.dir.join(format!("obj/lib{n}.blood.a"));
+                self.cache.run(
+                    n,
+                    Driver::Blood {
+                        cacheable: staged.cacheable,
+                        jobs: blood_jobs,
+                    },
+                    cmd,
+                    &staged.files,
+                    &archive,
+                )?;
+                // Compile C relay/launcher before pushing the archive so ELF linkers
+                // see the undefined references before scanning `lib<n>.blood.a`.
+                if let Some(relay) = staged.relay_source {
+                    let path = dir.join("relay.c");
+                    write(&path, relay)?;
+                    self.c(&format!("{n}.blood.relay.contract"), &path, &dir, &[], &[])?;
+                }
+                if let Some(launcher) = staged.entry_source {
+                    let path = dir.join("entry.c");
+                    write(&path, launcher)?;
+                    self.c(&format!("{n}.blood.entry.contract"), &path, &dir, &[], &[])?;
+                }
+                self.blood_archives.push((archive.clone(), staged.expected_symbols));
+                self.objects.push(archive);
+            }
             "swift" => {
                 let mut bridge = String::new();
                 let mut swift = self.client_guard(Language::Swift, n, &imports);
@@ -620,6 +687,7 @@ pub use implementation::fh1_start;"#
         self.objects.extend(part.objects);
         self.native.extend(part.native);
         self.rust.extend(part.rust);
+        self.blood_archives.extend(part.blood_archives);
         self.roots.extend(part.roots);
         self.companions.extend(part.companions);
     }
@@ -717,9 +785,12 @@ pub extern "C" fn fh1_main() -> i32 {{
         };
         for path in self.objects.iter().chain(self.rust.iter().map(|(_, p)| p)) {
             let bytes = fs::read(path)?;
-            if path.extension().is_some_and(|e| e == "rlib") {
+            if path
+                .extension()
+                .is_some_and(|e| e == "rlib" || e == "a")
+            {
                 let archive = ArchiveFile::parse(&*bytes)?;
-                for sym in archive.symbols()?.ok_or("missing Rust archive symbol table")? {
+                for sym in archive.symbols()?.ok_or("missing archive symbol table")? {
                     if let Ok(name) = std::str::from_utf8(sym?.name()) {
                         record(name)?
                     }
@@ -738,6 +809,9 @@ pub extern "C" fn fh1_main() -> i32 {{
         }
         if let Some(missing) = required.difference(&providers).next() {
             return Err(format!("missing Hub definition {missing}").into());
+        }
+        for (archive, expected) in &self.blood_archives {
+            blood::verify_archive(archive, expected)?;
         }
         Ok(())
     }
@@ -871,9 +945,8 @@ pub fn execute(project: &Project, plan: &Plan, manifest: &Path, output: &Path, o
     } else {
         project.profile.get(profile).map_or("auto", |p| p.lto.as_str())
     };
-    if let Some(entry) = &plan.product.entry
-        && project.modules[entry].lang == "blood"
-    {
+    if blood::is_standalone(project, plan) {
+        let entry = plan.product.entry.as_ref().unwrap();
         if opt.allocator.is_forge() || lto == "required" || !opt.require_inline.is_empty() {
             return Err(
                 "Blood owns the runtime and link. Hub allocators and required LTO are unavailable"
@@ -890,12 +963,16 @@ pub fn execute(project: &Project, plan: &Plan, manifest: &Path, output: &Path, o
         link.blood_package = Some(package);
         return link.publish(plan, &dir, "off", opt, None, None);
     }
+    let has_blood = plan.order.iter().any(|n| project.modules[n].lang == "blood");
+    if has_blood && lto == "required" {
+        return Err("required Hub LTO is unavailable across Blood staticlib modules".into());
+    }
     let go = go::Group::prepare(project, plan, base, &dir, opt)?;
     if go.is_some() && (lto == "required" || !opt.require_inline.is_empty()) {
         return Err("required Hub LTO is unavailable across the cgo boundary".into());
     }
     let lto = if go.is_some() { "off" } else { lto };
-    let private_store = if opt.no_store && (lto != "off" || go.is_some()) {
+    let private_store = if opt.no_store && (lto != "off" || go.is_some() || has_blood) {
         Some(PrivateDir::new_in(&dir, "store")?)
     } else {
         None
@@ -913,6 +990,7 @@ pub fn execute(project: &Project, plan: &Plan, manifest: &Path, output: &Path, o
         objects: vec![],
         native: BTreeMap::new(),
         rust: vec![],
+        blood_archives: vec![],
         roots: vec![],
         companions: vec![],
     };
@@ -922,7 +1000,7 @@ pub fn execute(project: &Project, plan: &Plan, manifest: &Path, output: &Path, o
         // Each job owns its module's gen/, object names and link inputs.
         let mut part = b.clone();
         if let Some(n) = plan.order.get(i) {
-            part.module(n, &project.modules[n])?;
+            part.module(n, &project.modules[n], active)?;
         } else {
             part.go_group(go.as_ref().unwrap(), opt, active)?;
         }

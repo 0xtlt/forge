@@ -6,8 +6,8 @@ proc-macros and lockfiles. `forge --help` lists the commands. Use
 `forge help COMMAND` for the options of a language driver.
 
 [Forge Hub](hub.md) builds standalone graphs with C, C++, Rust, Zig, Go,
-Swift, Objective-C and Objective-C++. It also builds standalone Blood
-packages. A local `forge.toml` with `[hub]` opts into Hub commands.
+Swift, Objective-C, Objective-C++ and Blood. A local `forge.toml` with
+`[hub]` opts into Hub commands.
 
 - [Cargo commands](#cargo-commands) / [Forge flags](#forge-flags) / [Power and CPU use](#power-and-cpu-use) / [Toolchain selection](#toolchain-selection) / [Offline and no-`rustup` environments](#offline-and-no-rustup-environments)
 - [Language drivers](#language-drivers) / [`cc` and `c++`](#forge-cc-and-forge-c) / [`zig`](#forge-zig) / [`go`](#forge-go) / [`swift` and `swiftc`](#forge-swift-and-forge-swiftc) / [`blood`](#forge-blood)
@@ -428,7 +428,7 @@ generation. Each driver defines its own supported inputs and fallback rules.
 | Zig | [`forge zig`](#forge-zig) | Forge for supported objects, Zig for linking |
 | Go | [`forge go`](#forge-go) | Forge for eligible Go functions, with the Go toolchain and store |
 | Swift | [`forge swift` and `forge swiftc`](#forge-swift-and-forge-swiftc) | Forge for supported optimized objects and SwiftPM release builds |
-| Blood | [`forge blood`](#forge-blood) | Forge for application objects, Blood for linking |
+| Blood | [`forge blood`](#forge-blood) | Forge for application objects (executables and `--emit staticlib`), Blood for linking |
 
 Rust uses [Cargo flags and Forge options](#forge-flags) and Hub uses
 [its own project options](#forge-hub).
@@ -449,7 +449,7 @@ to select a different file. With a local `[hub]` table, `forge build` and
 the other four verbs work without `hub`. Use
 `forge build --manifest-path Cargo.toml` to select Cargo explicitly. `forge iface diff OLD NEW` compares
 two interfaces. See [Forge Hub](hub.md) for a working C and Zig project,
-Go's `--go-mode`, allocator options and link-time optimization.
+mixed Blood modules, Go's `--go-mode`, allocator options and link-time optimization.
 
 ## `forge cc` and `forge c++`
 
@@ -621,13 +621,16 @@ Use `forge help swift` or `forge help swiftc` for Forge options.
 
 ## `forge blood`
 
-Use `forge blood --forge-explain build --release -o app` in a Blood package or
-`forge blood run --release hello.blood` for a script. Blood v0.0.26,
-v0.0.25 or v0.0.19 handles the language, standard library and link.
-Forge generates eligible application objects by default. An explicit
-`--forge-mode=forge` makes this strict and requires a verified link. `forge help blood` shows Forge options and `forge blood --help`
-shows Blood's own help. See [Blood](blood.md) for the default fallback
-policy, supported jobs and cache behavior.
+Use `forge blood --forge-explain build --release -o app` in a Blood package,
+`forge blood build --release --emit staticlib --rt-prefix dsp_rt --emit-header dsp.h -o libdsp.a`
+for a PIC static archive, or `forge blood run --release hello.blood` for a
+script. Blood v0.0.28, v0.0.26, v0.0.25 or v0.0.19 handles the language,
+standard library and link. Forge generates eligible application objects by
+default. An explicit `--forge-mode=forge` makes this strict and requires a
+verified link or static archive. `forge help blood` shows Forge options and
+`forge blood --help` shows Blood's own help. See [Blood](blood.md) for the
+default fallback policy, staticlib receipts, supported jobs and cache behavior,
+and [Forge Hub](hub.md#blood-packages) for mixed-language Blood modules.
 
 ## `forge go`
 
@@ -1211,6 +1214,8 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_CXX` | The same for the C++ of build scripts. Without it, C++ stays with the C++ compiler, through the object cache, except that `FORGE_CC=off` turns the cache off for both |
 | `FORGE_GO` | `forge` (build default), `cache` or `off` for [`forge go`](#forge-go). `FORGE_GO_MODE` is an alias when `FORGE_GO` is unset. |
 | `FORGE_SWIFT` | `forge` (default), `cache` or `off` for [Swift and SwiftPM](swift.md). `FORGE_SWIFT_MODE` is an alias when `FORGE_SWIFT` is unset. |
+| `FORGE_BLOOD` | `forge` (default for supported executables and `--emit staticlib`), `cache` or `off` for [`forge blood`](#forge-blood). |
+| `FORGE_BLOOD_BIN` | Path to the `blood` compiler executable used by `forge blood` and Forge Hub Blood modules. |
 | `FORGE_GO_SDK` | Absolute path to a trusted compiler installation made by `forge go --forge-install-compiler DIR`. Used only in Forge mode. |
 | `FORGE_GO_NOOP` | Set to `0` to run the go command even for a verified unchanged offline build. |
 | `FORGE_GO_PROFILE` | A CPU profile: `forge go` gives Forge's code to its hot functions only. `off`: to every function, whatever `-pgo` says. See [which functions get Forge's code](#which-functions-get-forges-code) |

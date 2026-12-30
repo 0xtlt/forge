@@ -47,6 +47,7 @@ struct Config {
     support: bool,
     imports: bool,
     embed: bool,
+    pic_tls: bool,
     store: PathBuf,
     identity: Option<String>,
     runner: Option<Runner>,
@@ -278,11 +279,15 @@ pub(super) fn install(
         job.run
             .then(|| Runner::new(helper.with_file_name(RUNNER), command))
     };
+    let staticlib = job.emit == super::EmitKind::StaticLib;
     let support = cfg!(all(target_os = "linux", target_arch = "x86_64"))
         && job.mode == Mode::Forge
         && env_var("BLOOD_CC").is_none()
         && !opaque_env();
-    let direct = if support && let (Some(state), Some(linker)) = (state, linker) {
+    let direct = if !staticlib
+        && support
+        && let (Some(state), Some(linker)) = (state, linker)
+    {
         direct::Direct::prepare(&job.clang, linker, state.dir())
     } else {
         None
@@ -300,14 +305,16 @@ pub(super) fn install(
         forge: job.mode == Mode::Forge,
         automatic: job.automatic,
         support,
-        imports: support
+        imports: !staticlib
+            && support
             && !job.run
             && !job.opts.no_embed_ir
             && job.pgo == Pgo::Off
             && !job.opts.rest.iter().any(|a| a == "--dev")
             && !link_override(job),
         direct,
-        embed: !job.opts.no_embed_ir,
+        embed: !job.opts.no_embed_ir && !staticlib,
+        pic_tls: staticlib,
         store: std::path::absolute(Store::default_root())?,
     };
     fs::write(dir.join("config.json"), serde_json::to_vec(&config)?)?;
@@ -433,6 +440,7 @@ fn run_application(
 pub(super) enum Link {
     Native,
     Restored,
+    StaticLib,
 }
 
 /// The receipt of a product whose link was verified in an earlier build.
@@ -444,6 +452,7 @@ pub(super) fn retained(objects: &Members, link: Link) -> String {
     let source = match link {
         Link::Native => "Blood's native link",
         Link::Restored => "the relink",
+        Link::StaticLib => "Blood's staticlib archive",
     };
     lines.push(format!(
         "verified {} application object(s) at {source} of the retained product",
@@ -719,6 +728,8 @@ fn job(dir: &Path, args: &[String], linker: bool) -> io::Result<i32> {
     // inputs cannot be certified by the local source inventory.
     if args != ["--version"]
         && args != ["-v", "--target=x86_64-unknown-linux-gnu"]
+        && args != ["-v", "--target=x86_64-unknown-linux-gnu", "-###"]
+        && args != ["-v", "-###"]
         && dir.join(reuse::unchanged::system::ENABLED).is_file()
     {
         fs::write(dir.join("foreign-job"), [])?;
@@ -892,6 +903,7 @@ fn level(flags: &[String], ir: &str) -> io::Result<(u8, OptSize)> {
     level.ok_or_else(|| io::Error::other("missing Blood optimization level"))
 }
 
+#[cfg(test)]
 fn compile_executable(
     ir: &str,
     level: u8,
@@ -899,17 +911,26 @@ fn compile_executable(
     embed: bool,
     pgo: forge::PgoMode,
 ) -> Result<(crate::ir_front_end::Compiled, forge::CompileStats), String> {
-    // The driver only routes host executables here. Their own definitions
-    // are local and imported TLS can use the static block as well.
-    compile_profiled(
-        SourceLang::Blood,
-        ir,
-        level,
-        size,
-        embed,
-        pgo,
-        forge::TlsOptions::executable(),
-    )
+    compile_blood(ir, level, size, embed, pgo, false)
+}
+
+fn compile_blood(
+    ir: &str,
+    level: u8,
+    size: OptSize,
+    embed: bool,
+    pgo: forge::PgoMode,
+    pic_tls: bool,
+) -> Result<(crate::ir_front_end::Compiled, forge::CompileStats), String> {
+    // Static libraries may link into either a host executable or a shared
+    // library, so they require general-dynamic PIC TLS. Executables use the
+    // static TLS block and immediate binding.
+    let tls = if pic_tls {
+        forge::TlsOptions::default()
+    } else {
+        forge::TlsOptions::executable()
+    };
+    compile_profiled(SourceLang::Blood, ir, level, size, embed, pgo, tls)
 }
 
 impl Config {
@@ -926,7 +947,7 @@ impl Config {
     fn key(&self, flags: &[String], ir: &str) -> Option<String> {
         let mut h = Hasher::derive_key("forge store v2 blood object");
         h.field(self.identity.as_ref()?);
-        h.field([self.forge as u8, self.embed as u8]);
+        h.field([self.forge as u8, self.embed as u8, self.pic_tls as u8]);
         h.field(serde_json::to_vec(&self.pgo).ok()?);
         let mut flags = flags.iter().map(String::as_str);
         while let Some(flag) = flags.next() {
@@ -976,8 +997,9 @@ impl Config {
         let Ok((opt @ 1..=3, size)) = level(flags, &ir) else {
             return Ok(None);
         };
+        let pic_tls = self.pic_tls;
         let made = match guarded(timeout(), move || {
-            compile_executable(&ir, opt, size, false, forge::PgoMode::Off)
+            compile_blood(&ir, opt, size, false, forge::PgoMode::Off, pic_tls)
                 .map(|(made, _)| made)
         }) {
             Ok(made) => made,
@@ -1058,12 +1080,18 @@ impl Config {
             // The common payload format encodes optimized levels 1..3.
             let embed = self.embed && level != 0;
             let pgo = self.pgo.mode(dir)?;
+            let pic_tls = self.pic_tls;
             let (made, stats) = match guarded(timeout(), move || {
-                compile_executable(&ir, level, size, embed, pgo)
+                compile_blood(&ir, level, size, embed, pgo, pic_tls)
             }) {
                 Ok(made) => made,
                 Err(Failure::Stopped(status)) => return Ok(exit_code(status)),
-                Err(Failure::Refused { reason, .. }) if self.automatic => {
+                Err(Failure::Refused { reason, .. })
+                    if self.automatic
+                        || (self.pic_tls
+                            && (reason.contains("returns-twice: call to _setjmp")
+                                || reason.contains("returns-twice: call to setjmp"))) =>
+                {
                     return self.native(dir, clang, dest, name, &reason);
                 }
                 Err(Failure::Refused { reason, .. }) => {
@@ -1311,6 +1339,84 @@ fn verify_link<'a>(
     Ok((lines.join("\n"), objects))
 }
 
+/// Blood builds static archives via `ar`/`libtool`/`ld -r` directly without
+/// invoking `BLOOD_CC` for the archive step. Validate the resulting non-thin
+/// archive and check that Forge-compiled application objects produced it
+/// (either in this attempt or as a retained archive matching digest and mode).
+pub(super) fn verify_staticlib(
+    dir: &Path,
+    state: Option<&State>,
+    out: &Path,
+    mode: Mode,
+) -> io::Result<Result<String, String>> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(md) = fs::symlink_metadata(out) else {
+        return Ok(Err(format!(
+            "Blood staticlib output {} is missing",
+            out.display()
+        )));
+    };
+    if !md.is_file() {
+        return Ok(Err(format!(
+            "Blood staticlib output {} is not a regular file",
+            out.display()
+        )));
+    }
+    let bytes = fs::read(out)?;
+    let valid_archive = object::read::archive::ArchiveFile::parse(&*bytes)
+        .ok()
+        .is_some_and(|archive| !archive.is_thin() && archive.members().next().is_some());
+    if !valid_archive {
+        return Ok(Err(format!(
+            "Blood staticlib output {} is not a valid non-thin archive",
+            out.display()
+        )));
+    }
+
+    let mut expected = BTreeMap::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(digest) = entry.file_name().to_string_lossy().strip_prefix("object-") {
+            expected.insert(digest.to_owned(), fs::read_to_string(entry.path())?);
+        }
+    }
+    if expected.is_empty() {
+        if let Some(objects) = state.and_then(|s| s.retained_archive(out)) {
+            return Ok(Ok(retained(&objects, Link::StaticLib)));
+        }
+        return Ok(Err(format!(
+            "no verified application objects reached Blood's staticlib (mode {})",
+            mode.name()
+        )));
+    }
+    let mut lines = Vec::new();
+    let mut objects = Members::new();
+    for (digest, line) in expected {
+        let by = if line.starts_with("Clang ") {
+            "Clang"
+        } else {
+            "Forge"
+        };
+        let suffix = format!(" object={digest}");
+        let name = line
+            .strip_suffix(&suffix)
+            .and_then(|prefix| prefix.rsplit_once(' ').map(|(_, name)| name))
+            .unwrap_or("blood$staticlib");
+        objects.push((name.to_owned(), digest, by.to_owned()));
+        lines.push(line);
+    }
+    if state.is_some() {
+        let archive_digest = hash::hex_of(&bytes);
+        reuse::record_archive(dir, out, &archive_digest, md.mode(), &objects)?;
+    }
+    lines.push(format!(
+        "verified {} application object(s) for Blood staticlib",
+        lines.len()
+    ));
+    Ok(Ok(lines.join("\n")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1369,13 +1475,18 @@ define i64 @read_both() {
             .unwrap();
         assert!(relocations(&shared.object).contains(&elf::R_X86_64_TLSGD));
         for embed in [false, true] {
-            let (made, _) = compile_executable(ir, 2, OptSize::None, embed, forge::PgoMode::Off)
+            let (made, _) = compile_blood(ir, 2, OptSize::None, embed, forge::PgoMode::Off, false)
                 .unwrap();
             let types = relocations(&made.object);
             assert!(types.contains(&elf::R_X86_64_TPOFF32), "{types:?}");
             assert!(types.contains(&elf::R_X86_64_GOTTPOFF), "{types:?}");
             assert!(!types.contains(&elf::R_X86_64_TLSGD), "{types:?}");
         }
+        let (pic, _) =
+            compile_blood(ir, 2, OptSize::None, false, forge::PgoMode::Off, true).unwrap();
+        let pic_types = relocations(&pic.object);
+        assert!(pic_types.contains(&elf::R_X86_64_TLSGD), "{pic_types:?}");
+        assert!(!pic_types.contains(&elf::R_X86_64_TPOFF32), "{pic_types:?}");
     }
 
     #[test]
@@ -1449,6 +1560,7 @@ define i64 @read_both() {
             support: false,
             imports: false,
             embed: true,
+            pic_tls: false,
             store: "s".into(),
             identity: Some("a".into()),
             runner: None,
@@ -1546,7 +1658,7 @@ define i32 @{name}() {{
 }}
 "#
         );
-        compile_executable(&ir, 2, OptSize::None, false, forge::PgoMode::Off)
+        compile_blood(&ir, 2, OptSize::None, false, forge::PgoMode::Off, false)
             .unwrap()
             .0
             .object
@@ -1893,6 +2005,9 @@ define i32 @{name}() {{
         c.embed = false;
         assert_ne!(key, c.key(&["-O2".into()], "ir"));
         c.embed = true;
+        c.pic_tls = true;
+        assert_ne!(key, c.key(&["-O2".into()], "ir"));
+        c.pic_tls = false;
         c.identity = Some("b".into());
         assert_ne!(key, c.key(&["-O2".into()], "ir"));
     }

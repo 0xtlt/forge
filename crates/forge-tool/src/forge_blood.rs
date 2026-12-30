@@ -43,12 +43,20 @@ Blood handles packages, type checking, the standard library, runtime and link.
   --forge-no-embed-ir      omit the IR payload from optimized Forge objects
   --forge-help             this text. Use --help for Blood's own help.
 
-Build and run host executables on macOS or Linux with Blood 0.0.26, 0.0.25
-or 0.0.19. Forge keeps a private database per directory and toolchain
-unless --slot, --read-only-store or --frozen selects a frontend store.
-By default Blood handles other commands, cross targets, instrumentation,
-native PGO, comptime, LTO, explicit databases and non-executable outputs.
-Select forge explicitly for Forge .fprof profiles and strict compilation.";
+Build and run host executables (and --emit staticlib archives) on macOS or
+Linux with Blood 0.0.28, 0.0.26, 0.0.25 or 0.0.19. Forge keeps a private
+database per directory and toolchain unless --slot, --read-only-store or
+--frozen selects a frontend store. By default Blood handles other commands,
+cross targets, instrumentation, native PGO, comptime, LTO, explicit databases
+and other non-executable outputs. Select forge explicitly for Forge .fprof
+profiles and strict compilation.";
+
+/// Output kind supported by `forge blood`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmitKind {
+    Exe,
+    StaticLib,
+}
 
 /// Who selects the database for a package build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +75,8 @@ enum Plan {
     Build {
         run: bool,
         script: bool,
+        emit: EmitKind,
+        output: Option<String>,
         database: Database,
         /// Blood reports in JSON. It refuses that for `run`, whose program has
         /// stdout.
@@ -79,6 +89,9 @@ enum Plan {
 fn plan(args: &[String], automatic: bool) -> Result<Plan, String> {
     let mut verb = None;
     let mut script = false;
+    let mut emit = EmitKind::Exe;
+    let mut output = None;
+    let mut saw_lib_option = false;
     let mut unsupported = None;
     let mut database = Database::Private;
     let mut json = false;
@@ -106,9 +119,15 @@ fn plan(args: &[String], automatic: bool) -> Result<Plan, String> {
             }
             "--format" => json = value()? == "json",
             "--json" => json = true,
-            "--color" | "--self-profile-trace" | "-o" | "--std-store" | "--opt" => {
+            "-o" => output = Some(value()?.to_owned()),
+            "--color" | "--self-profile-trace" | "--std-store" | "--opt" => {
                 value()?;
             }
+            "--rt-prefix" | "--emit-header" => {
+                value()?;
+                saw_lib_option = true;
+            }
+            "--staticlib" => emit = EmitKind::StaticLib,
             "--pgo" => {
                 let mode = Pgo::parse(value()?)?;
                 if pgo.as_ref().is_some_and(|prev| prev != &mode) {
@@ -117,8 +136,13 @@ fn plan(args: &[String], automatic: bool) -> Result<Plan, String> {
                 pgo = Some(mode);
                 pgo_values.push(count - args.len() - 1);
             }
-            "--emit" | "--lto" => {
-                if value()? != if key == "--emit" { "exe" } else { "off" } {
+            "--emit" => match value()? {
+                "exe" => emit = EmitKind::Exe,
+                "staticlib" => emit = EmitKind::StaticLib,
+                _ => unsupported = Some(arg),
+            },
+            "--lto" => {
+                if value()? != "off" {
                     unsupported = Some(arg);
                 }
             }
@@ -158,6 +182,15 @@ fn plan(args: &[String], automatic: bool) -> Result<Plan, String> {
     let Some(verb) = verb else {
         return Ok(Plan::Driver);
     };
+    if verb == "run" && (emit != EmitKind::Exe || saw_lib_option) {
+        return Err("--emit staticlib, --rt-prefix and --emit-header are build-only options in Blood".into());
+    }
+    if saw_lib_option && emit != EmitKind::StaticLib {
+        return Err("--rt-prefix and --emit-header require --emit staticlib".into());
+    }
+    if emit == EmitKind::StaticLib && output.is_none() {
+        return Err("--emit staticlib requires -o OUT".into());
+    }
     if verb == "run" && pgo.is_some() {
         return Err("--pgo is a build-only option in Blood".into());
     }
@@ -165,6 +198,9 @@ fn plan(args: &[String], automatic: bool) -> Result<Plan, String> {
         Some(mode) => mode,
         None => Pgo::environment()?,
     };
+    if emit == EmitKind::StaticLib && pgo != Pgo::Off {
+        return Err("--pgo is unsupported with --emit staticlib".into());
+    }
     if pgo != Pgo::Off && (dev || (verb == "run" && !release)) {
         return Err("--pgo, BLOOD_PGO_USE and BLOOD_PGO_GENERATE require release mode".into());
     }
@@ -176,6 +212,8 @@ fn plan(args: &[String], automatic: bool) -> Result<Plan, String> {
     Ok(Plan::Build {
         run: verb == "run",
         script,
+        emit,
+        output,
         database,
         json,
         pgo,
@@ -293,6 +331,8 @@ fn build(
     let Plan::Build {
         run,
         script,
+        emit,
+        output,
         database,
         json,
         pgo,
@@ -307,6 +347,8 @@ fn build(
         clang: cc::native_clang()?,
         run,
         script,
+        emit,
+        output,
         database,
         json,
         pgo,
@@ -316,16 +358,23 @@ fn build(
         automatic,
         say,
     };
-    let output_lock = reuse::unchanged::output_lock(&job);
+    let staticlib = job.emit == EmitKind::StaticLib;
+    let output_lock = (!staticlib)
+        .then(|| reuse::unchanged::output_lock(&job))
+        .flatten();
     // Blood resolves explicit slots and validates accepted heads itself.
     // A native profile is invisible to Blood, so retain no state for it.
     let mut state = (database == Database::Private && job.pgo == Pgo::Off)
         .then(|| reuse::State::open(&job))
         .flatten();
-    let mut inputs = state
-        .as_ref()
-        .and_then(|_| reuse::unchanged::Inputs::read(&job))
-        .filter(|i| !i.workspace() || output_lock.is_some());
+    let mut inputs = (!staticlib)
+        .then(|| {
+            state
+                .as_ref()
+                .and_then(|_| reuse::unchanged::Inputs::read(&job))
+                .filter(|i| !i.workspace() || output_lock.is_some())
+        })
+        .flatten();
     let mut linker = inputs.as_mut().and_then(|i| i.linker.take());
     let doubtful = state
         .as_ref()
@@ -504,6 +553,8 @@ struct Job<'a> {
     clang: std::path::PathBuf,
     run: bool,
     script: bool,
+    emit: EmitKind,
+    output: Option<String>,
     database: Database,
     json: bool,
     pgo: Pgo,
@@ -621,6 +672,25 @@ fn attempt(
     let started = dir.join("started").exists();
     let error = fs::read_to_string(dir.join("failure"));
     let stale = fs::read_to_string(dir.join("stale"));
+    // Staticlib archiving runs ar/libtool/ld -r directly without BLOOD_CC.
+    // Verify the produced archive and record its receipt before settling state.
+    let staticlib_err = if job.emit == EmitKind::StaticLib
+        && receipt.is_none()
+        && error.is_err()
+        && stale.is_err()
+        && result.as_ref().is_ok_and(|status| status.success())
+    {
+        let out_path = std::path::Path::new(job.output.as_deref().unwrap());
+        match cc::verify_staticlib(&dir, state, out_path, job.mode)? {
+            Ok(verified) => {
+                receipt = Some(verified);
+                None
+            }
+            Err(why) => Some(why),
+        }
+    } else {
+        None
+    };
     // A script does not use the database. What a killed build of the package
     // left there is not from this one.
     let settled = match state {
@@ -670,6 +740,9 @@ fn attempt(
             status
         });
     }
+    if let Some(why) = staticlib_err {
+        return Ok(Err(why));
+    }
     if receipt.is_none() && status.success() {
         // Blood found its product up to date.
         let objects = state.and_then(reuse::State::retained);
@@ -711,6 +784,8 @@ mod tests {
             Ok(Plan::Build {
                 run: true,
                 script: true,
+                emit: EmitKind::Exe,
+                output: None,
                 database: Database::Private,
                 json: false,
                 pgo: Pgo::Off,
@@ -722,6 +797,8 @@ mod tests {
             Ok(Plan::Build {
                 run: true,
                 script: false,
+                emit: EmitKind::Exe,
+                output: None,
                 database: Database::Private,
                 json: false,
                 pgo: Pgo::Off,
@@ -733,6 +810,34 @@ mod tests {
             Ok(Plan::Build {
                 run: false,
                 script: false,
+                emit: EmitKind::Exe,
+                output: Some("--help".into()),
+                database: Database::Private,
+                json: false,
+                pgo: Pgo::Off,
+                pgo_values: vec![],
+            })
+        );
+        assert_eq!(
+            parse("build liba --release --emit staticlib --rt-prefix liba_rt --emit-header liba.h -o liba.a"),
+            Ok(Plan::Build {
+                run: false,
+                script: false,
+                emit: EmitKind::StaticLib,
+                output: Some("liba.a".into()),
+                database: Database::Private,
+                json: false,
+                pgo: Pgo::Off,
+                pgo_values: vec![],
+            })
+        );
+        assert_eq!(
+            parse("build liba --staticlib -o=liba.a"),
+            Ok(Plan::Build {
+                run: false,
+                script: false,
+                emit: EmitKind::StaticLib,
+                output: Some("liba.a".into()),
                 database: Database::Private,
                 json: false,
                 pgo: Pgo::Off,
@@ -778,6 +883,13 @@ mod tests {
         assert!(parse("build --slot").is_err());
         for s in [
             "build --emit ir",
+            "build --emit cdylib -o lib.so",
+            "build --emit staticlib",
+            "build --emit staticlib -o lib.a --pgo generate",
+            "build --rt-prefix foo -o app",
+            "build --emit-header foo.h -o app",
+            "run --emit staticlib -o lib.a",
+            "run --rt-prefix foo",
             "build --lto=thin",
             "build --target a",
             "build --asan",

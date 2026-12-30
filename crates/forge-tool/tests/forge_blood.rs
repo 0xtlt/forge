@@ -1,5 +1,5 @@
 //! Always exercise the driver boundary. The end-to-end cases use an
-//! installed Blood v0.0.26, v0.0.25 or v0.0.19 (set FORGE_BLOOD_BIN to require it).
+//! installed Blood v0.0.28, v0.0.26, v0.0.25 or v0.0.19 (set FORGE_BLOOD_BIN to require it).
 #![cfg(unix)]
 mod blood;
 mod common;
@@ -1770,4 +1770,293 @@ fn default_honors_native_build_overrides() {
             .unwrap();
         assert_eq!(out.status.code(), Some(42), "{key} {out:?}");
     }
+}
+
+#[test]
+fn staticlib_strict_refusals_and_missing_output_checks() {
+    let s = Scratch::new();
+    for args in [
+        &["--forge-mode=forge", "build", "--emit", "staticlib"][..],
+        &[
+            "--forge-mode=forge",
+            "build",
+            "--emit",
+            "staticlib",
+            "--pgo=generate",
+            "-o",
+            "liba.a",
+        ],
+        &[
+            "--forge-mode=forge",
+            "build",
+            "--rt-prefix",
+            "liba_rt",
+            "-o",
+            "app",
+        ],
+        &[
+            "--forge-mode=forge",
+            "run",
+            "--emit",
+            "staticlib",
+            "-o",
+            "liba.a",
+        ],
+    ] {
+        let out = s.fake("exit 0").args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
+    }
+    // A driver exiting 0 without producing an archive or without verified
+    // application objects must fail in strict mode.
+    let out = s
+        .fake("exit 0")
+        .args([
+            "--forge-mode=forge",
+            "build",
+            "--release",
+            "--emit",
+            "staticlib",
+            "-o",
+            "missing.a",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(err(&out).contains("missing"), "{out:?}");
+
+    let out = s
+        .fake("printf 'not an archive' > bad.a")
+        .args([
+            "--forge-mode=forge",
+            "build",
+            "--release",
+            "--emit",
+            "staticlib",
+            "-o",
+            "bad.a",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(err(&out).contains("not a valid non-thin archive"), "{out:?}");
+}
+
+#[test]
+fn staticlib_builds_with_forge_pic_tls_warm_reuse_and_multi_prefix() {
+    let Some(blood) = compiler() else { return };
+    if !has_clang() {
+        return;
+    }
+    // Blood --emit staticlib on Linux ELF and arm64 macOS.
+    if cfg!(all(target_os = "macos", not(target_arch = "aarch64"))) {
+        return;
+    }
+
+    let s = Scratch::new();
+    let liba_dir = s.0.join("liba");
+    let libb_dir = s.0.join("libb");
+    let out_dir = s.0.join("out");
+    fs::create_dir_all(&liba_dir).unwrap();
+    fs::create_dir_all(&libb_dir).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+
+    fs::write(
+        liba_dir.join("package.blood"),
+        r#"Package {
+    name: "liba"
+    src: "."
+    ffi: Ffi { symbols: ["liba_xor"] }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        liba_dir.join("lib.blood"),
+        r#"namespace liba;
+
+@export("liba_xor")
+pub fn xor_u32(a: u32, b: u32) -> u32 {
+    a ^ b
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        libb_dir.join("package.blood"),
+        r#"Package {
+    name: "libb"
+    src: "."
+    ffi: Ffi { symbols: ["libb_mul"] }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        libb_dir.join("lib.blood"),
+        r#"namespace libb;
+
+@export("libb_mul")
+pub fn mul(a: i32, b: i32) -> i32 {
+    a * b
+}
+"#,
+    )
+    .unwrap();
+
+    let liba_a = out_dir.join("liba.a");
+    let liba_h = out_dir.join("liba.h");
+    let libb_a = out_dir.join("libb.a");
+    let libb_h = out_dir.join("libb.h");
+
+    let build_lib = |dir: &std::path::Path,
+                     pkg: &str,
+                     prefix: &str,
+                     header: &std::path::Path,
+                     archive: &std::path::Path| {
+        let mut cmd = s.command(FORGE);
+        cmd.current_dir(dir)
+            .env("FORGE_BLOOD_BIN", &blood)
+            .args([
+                "blood",
+                "--forge-mode=forge",
+                "--forge-explain",
+                "build",
+                pkg,
+                "--release",
+                "--emit",
+                "staticlib",
+                "--rt-prefix",
+                prefix,
+                "--emit-header",
+            ])
+            .arg(header)
+            .arg("-o")
+            .arg(archive)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Cold build of trap-free liba via Forge backend (100% Forge-compiled).
+    let first = build_lib(&liba_dir, "liba", "liba_rt", &liba_h, &liba_a);
+    ok(&first);
+    let first_err = err(&first);
+    assert!(
+        first_err.contains("Forge compiled") || first_err.contains("Forge store hit"),
+        "{first_err}"
+    );
+    assert!(
+        first_err.contains("verified ") && first_err.contains("for Blood staticlib"),
+        "{first_err}"
+    );
+    let header_a = fs::read_to_string(&liba_h).unwrap();
+    assert!(header_a.contains("liba_xor"), "{header_a}");
+    assert!(header_a.contains("liba_rt_last_trap_code"), "{header_a}");
+    let first_bytes = fs::read(&liba_a).unwrap();
+
+    // 2. Warm rebuild verifies retained archive without recompiling.
+    let warm = build_lib(&liba_dir, "liba", "liba_rt", &liba_h, &liba_a);
+    ok(&warm);
+    let warm_err = err(&warm);
+    assert!(
+        warm_err.contains("of the retained product")
+            && warm_err.contains("Blood's staticlib archive"),
+        "{warm_err}"
+    );
+    assert_eq!(fs::read(&liba_a).unwrap(), first_bytes);
+
+    // 3. External tampering triggers automatic verified rebuild.
+    fs::write(&liba_a, b"corrupted").unwrap();
+    let repaired = build_lib(&liba_dir, "liba", "liba_rt", &liba_h, &liba_a);
+    ok(&repaired);
+    assert!(
+        object::read::archive::ArchiveFile::parse(&*fs::read(&liba_a).unwrap()).is_ok()
+    );
+
+    // 4. Build second Blood staticlib (trapping arithmetic -> _setjmp firewall
+    // wrapper) with distinct --rt-prefix.
+    let second = build_lib(&libb_dir, "libb", "libb_rt", &libb_h, &libb_a);
+    ok(&second);
+    let second_err = err(&second);
+    assert!(
+        second_err.contains("verified ") && second_err.contains("for Blood staticlib"),
+        "{second_err}"
+    );
+
+    // 5. Link both Blood staticlibs into a single host executable and verify
+    // both independent runtime prefixes + trap firewall isolation.
+    let main_c = out_dir.join("main.c");
+    fs::write(
+        &main_c,
+        r#"#include <limits.h>
+#include <stdio.h>
+#include "liba.h"
+#include "libb.h"
+int main(void) {
+    uint32_t a = liba_xor(0x28u, 0x02u);
+    int b = libb_mul(6, 7);
+    if (liba_rt_last_trap_code() != 0 || libb_rt_last_trap_code() != 0) return 1;
+    (void)libb_mul(INT_MAX, 2);
+    if (libb_rt_last_trap_code() == 0 || liba_rt_last_trap_code() != 0) return 3;
+    printf("xor=%u prod=%d\n", a, b);
+    return (a == 42u && b == 42) ? 0 : 2;
+}
+"#,
+    )
+    .unwrap();
+    let host_bin = out_dir.join("host_bin");
+    let mut cc = Command::new("clang");
+    #[cfg(target_os = "macos")]
+    blood::use_xcode(&mut cc);
+    cc.arg("-I")
+        .arg(&out_dir)
+        .arg(&main_c)
+        .arg(&liba_a)
+        .arg(&libb_a);
+    if cfg!(target_os = "linux") {
+        cc.args(["-lm", "-ldl", "-lpthread"]);
+    }
+    let linked = cc.arg("-o").arg(&host_bin).output().unwrap();
+    ok(&linked);
+    let ran = Command::new(&host_bin).output().unwrap();
+    ok(&ran);
+    assert_eq!(ran.stdout, b"xor=42 prod=42\n");
+
+    // 6. Link Forge-compiled Blood staticlib into a shared library (-shared / -dynamiclib)
+    // to prove general-dynamic PIC TLS works in shared objects.
+    let wrap_c = out_dir.join("wrap.c");
+    fs::write(
+        &wrap_c,
+        r#"#include "liba.h"
+uint32_t wrapped_xor(uint32_t x, uint32_t y) {
+    uint32_t r = liba_xor(x, y);
+    return liba_rt_last_trap_code() == 0 ? r : 0u;
+}
+"#,
+    )
+    .unwrap();
+    let shared_lib = out_dir.join(if cfg!(target_os = "macos") {
+        "libwrap.dylib"
+    } else {
+        "libwrap.so"
+    });
+    let mut shared_cc = Command::new("clang");
+    #[cfg(target_os = "macos")]
+    blood::use_xcode(&mut shared_cc);
+    shared_cc
+        .arg(if cfg!(target_os = "macos") {
+            "-dynamiclib"
+        } else {
+            "-shared"
+        })
+        .arg("-fPIC")
+        .arg("-I")
+        .arg(&out_dir)
+        .arg(&wrap_c)
+        .arg(&liba_a);
+    if cfg!(target_os = "linux") {
+        shared_cc.args(["-lm", "-ldl", "-lpthread"]);
+    }
+    let shared_out = shared_cc.arg("-o").arg(&shared_lib).output().unwrap();
+    ok(&shared_out);
 }

@@ -2,9 +2,8 @@
 
 Forge Hub builds standalone projects that connect Rust, [C and C++](cli.md#forge-cc-and-forge-c),
 [Zig](zig.md), [Go](#go-packages-and-cgo), [Swift](swift.md),
-[Objective-C and Objective-C++](objc.md) through typed interfaces.
+[Objective-C and Objective-C++](objc.md) and [Blood](#blood-packages) through typed interfaces.
 Objective-C++ uses the Objective-C surface with the C++ driver.
-[Blood packages](#blood-packages) build as standalone executables.
 
 Run `forge hub build --plan` to inspect a graph or `forge hub --help`
 to list the [project commands](cli.md#forge-hub). A `forge.toml` with a
@@ -75,7 +74,7 @@ Run `forge hub run --explain-misses` to print 21. Change the factor to 4 and
 run it again. The C object and guard stay cached and the new image prints 28.
 This graph needs a C compiler and Zig 0.16 or 0.17. CI uses Zig 0.17.1. With the default allocator, only graphs with Rust
 modules require rustc. Select compilers with `CC`, `CXX`, `FORGE_ZIG_BIN`,
-`FORGE_SWIFT_BIN` or `RUSTC`.
+`FORGE_SWIFT_BIN`, `FORGE_BLOOD_BIN` or `RUSTC`.
 
 - `forge build --plan` resolves the selected graph and prints its contract hashes.
 - `forge check --all-targets` compiles the modules and checks their exports without publishing an image. Go entries also exercise the external link in a temporary directory.
@@ -131,6 +130,7 @@ to link against a changed provider.
 | C++ | Include `forge/dsp.hpp`, call `dsp::flip` | Define ordinary free functions. Use `dsp::Pair`, `std::span<const T>`, `std::string_view`, `std::optional` and `std::expected`. |
 | Swift | Call `dspFlip(_:)` with a `DspPair` | Define `func flip(_ x: DspPair) -> DspPair`. Use `UnsafeBufferPointer`, optionals and typed `throws(DspFault)`. |
 | Objective-C and Objective-C++ | Import `ForgeDsp.h`, call `FHDspFlip` | Define free functions. A fallible function returns `BOOL` with a success output and an optional `NSError **`. Use `FHDspErrorDomain` and the declared error code. |
+| Blood | Call `hub.dsp.flip`, `hub.dsp.first` and `hub.dsp.read` with `needs { hub.dsp.Service }`. | Set `root` to `path/package.blood`. Define `pub fn flip`, `first` and `read`. Use `hub.exports.Pair`, `hub.exports.Fault`, `[u32]`, `str`, `[u8]`, `Option` and `Result`. |
 
 Set `lang` to `cpp` for `.cpp`, `.cc` or `.cxx`, `swift` for `.swift`,
 `objc` for `.m` and `objcpp` for `.mm`. List the files under `sources`.
@@ -152,7 +152,8 @@ A variant has an explicit 32-bit tag followed by a naturally aligned union.
 When all cases are empty it contains only the tag. Tags are unique decimal
 values. Only the active payload may be read. For the example above, a Rust
 client constructs `dsp::Item::number(7)`, Swift uses `DspItem.number(7)`,
-Zig uses `dsp.Item.number(7)` and C++ uses `dsp::Item_number(7)`.
+Zig uses `dsp.Item.number(7)`, Blood uses `hub.dsp.Item.number(7)` (with
+`is_none()` / `as_number()`) and C++ uses `dsp::Item_number(7)`.
 C and Objective-C use `dsp_Item_number` for the tag and `payload.number`
 for the value. Unknown tags terminate before typed access.
 
@@ -165,32 +166,156 @@ jump out through a foreign stack frame.
 
 ## Blood packages
 
-Use [`forge blood`](blood.md) with v0.0.26, v0.0.25 or v0.0.19 for a standalone
-executable with its own package graph. Set `root` to the package manifest relative to `forge.toml`.
+Use [`forge blood`](blood.md) with Blood v0.0.28 (Forge also supports v0.0.26,
+v0.0.25 and v0.0.19) to build Blood packages either as standalone executables or
+as first-class mixed-language Forge Hub modules (libraries and executables) on
+macOS arm64 (`minimum_os >= 15.0` if set) and Linux x86-64/arm64.
+
+### Mix a Blood library with a Rust executable
+
+Set `lang = "blood"` and `root = "path/package.blood"` (no `sources`, `header`,
+or `frameworks`). Blood library modules declare `exports` or `iface` and can be
+consumed by Rust, C, C++, Zig, Go, Swift, Objective-C, Objective-C++, or other
+Blood modules across `bin`, `staticlib`, `cdylib` (`sharedlib`), and `c-shared`
+targets.
 
 ```toml
 [hub]
 schema = 1
 package = "demo"
 major = 1
-default = "counter"
+default = "player"
+
+[profile.dev]
+lto = "off"
+
+[profile.release]
+lto = "auto"
+
+[modules.dsp]
+lang = "blood"
+root = "dsp/package.blood"
+# Optional: custom runtime prefix (default: deterministic fh1_b_<mod>_<hash>)
+# rt_prefix = "dsp_rt"
+# Optional: Blood namespace exporting the contract functions (default: package name)
+# namespace = "dsp"
+exports = [
+  "record Pair { left: u32, right: u32 }",
+  "enum Fault { empty = 1 }",
+  "fn flip(x: Pair) -> Pair",
+  "fn sum(samples: Slice<u32>) -> Result<u32, Fault>",
+]
 
 [modules.app]
-lang = "blood"
-root = "src/package.blood"
+lang = "rust"
+root = "app/main.rs"
+deps = ["dsp"]
 
-[targets.counter]
+[targets.player]
 kind = "bin"
 entry = "app"
 ```
 
-`forge build --plan` shows the Blood entry. `forge run --release -j2 -- 10`
-builds in the package directory, verifies the application objects in strict
-mode and runs the published executable. `--explain-misses` includes the
-object receipts. `--no-store` uses a temporary store. The link record
-includes the package path and final image digest. The Blood driver owns the
-runtime and link, so Hub bindings, module dependencies, framework settings,
-`minimum_os`, Forge allocators and required Hub LTO are unavailable.
+In `dsp/package.blood`, declare an ordinary Blood package:
+
+```blood
+Package {
+    name: "dsp"
+}
+```
+
+In `dsp/lib.blood`, implement the exported functions using the generated
+`hub.exports` package for the module's own exported nominal types (and
+`hub.<dep>` packages with `needs { hub.<dep>.Service }` when calling Hub
+dependencies that declare functions):
+
+```blood
+namespace dsp
+
+pub fn flip(x: hub.exports.Pair) -> hub.exports.Pair {
+    hub.exports.Pair { left: x.right, right: x.left }
+}
+
+pub fn sum(samples: [u32]) -> Result<u32, hub.exports.Fault> {
+    if samples.len() == 0 {
+        return .Err(hub.exports.Fault.empty())
+    }
+    let total = 0u32
+    for v in samples {
+        total += v
+    }
+    .Ok(total)
+}
+```
+
+In `app/main.rs`, call `crate::dsp` like any other Hub dependency:
+
+```rust
+use crate::dsp::{self, Pair};
+
+fn main() {
+    let p = dsp::flip(Pair { left: 2, right: 5 });
+    let s = dsp::sum(&[p.left, p.right]).unwrap();
+    println!("{s}");
+}
+```
+
+### Mixed Blood executables vs standalone fast-path
+
+- **Standalone Blood `bin` fast-path**: A Blood `bin` entry with `deps = []`
+  and no `exports`, `iface`, `rt_prefix`, `namespace`, or `minimum_os` stays on
+  the standalone `forge blood` executable path (`Blood native link` in
+  `forge build --plan`). Blood owns the runtime and link, so `std.os.args()`
+  works normally while Hub bindings, framework settings, `minimum_os`, Forge
+  allocators and required Hub LTO are unavailable.
+- **Mixed Blood `bin` (`entry` with `deps`)**: A Blood `bin` entry with one or
+  more Hub `deps` compiles as a mixed Hub module (`native link` in `--plan`; put
+  Blood exports in a separate library module rather than on a `bin` entry).
+  Write `pub fn main()` or `pub fn main() -> u8` (with
+  `needs { std.sys.Stdio, hub.<dep>.Service, ... }` and no `fails { ... }`) in
+  the target namespace. Hub stages a private Blood workspace, rewrites the entry
+  function for Blood's `@export` bridge, and links it through a native C entry
+  launcher. `std.os.args()` is only populated in standalone Blood `bin`
+  (`deps = []`).
+
+### Blood Hub rules, runtime isolation and LTO
+
+- **Manifest keys**: `rt_prefix` and `namespace` are optional Blood-only module
+  keys (rejected on other languages and on standalone Blood `bin`). `rt_prefix`
+  must match `[A-Za-z][A-Za-z0-9_]*`, be at most 32 characters, have no
+  trailing `_`, and not be `"blood"`. `namespace` defaults to `package.blood`'s
+  `name` (or the prefix of `entry` for a mixed Blood `bin`).
+- **Generated bindings**: Hub stages a private workspace per Blood module with
+  generated `hub.exports` and `hub.<dep>` packages. Enums emit as
+  `@repr(transparent)` `u32` wrapper structs with case constructors and
+  `from_u32(v)`; variants emit as `@repr(C)` tag-plus-payload structs with case
+  constructors and `is_<case>`/`as_<case>` accessors.
+- **Multiple Blood modules**: Several Blood modules can link into the same
+  `bin`, `staticlib`, `cdylib`, or `c-shared` target without runtime symbol
+  collisions. When `rt_prefix` is omitted, Hub derives a deterministic unique
+  `--rt-prefix` scoped to `(hub.package, hub.major, module)` and checks prefix
+  uniqueness across the target plan. On Linux, Hub automatically links
+  `-lpthread -ldl -lm` when mixed Blood modules are present.
+- **Trap-to-abort guarantee**: Each mixed Blood module is wrapped by a generated
+  C relay (and C entry launcher for mixed Blood `bin`) that validates ABI values
+  and checks `<rt_prefix>_last_trap_code() != 0`, calling `abort()` on any Blood
+  runtime trap so traps never unwind or leak across the FFI boundary. Hub also
+  verifies that every expected `fh1_blood_*` symbol and
+  `<rt_prefix>_last_trap_code` is defined in each `.blood.a` archive.
+- **Phase 1 contract types**: Mixed Blood modules support all scalar types
+  (`bool`, integers, `usize`/`isize`, `f32`, `f64`, `unit`), read-only views
+  (`Slice<T>`, `BytesView`, `StrView`), records, enums, variants, `Option<T>`
+  and `Result<T, E>`. Ownership and resource transfer contracts (`OwnedBytes`,
+  `OwnedString`, `OwnedVec`, `Own`, `Borrow`) are not yet supported for Blood
+  and are rejected at `plan` time.
+- **LTO and caching**: Blood modules compile through
+  [`forge blood --emit staticlib`](blood.md#static-libraries---emit-staticlib),
+  so Blood's own shards are compiled and cached with Forge's backend. At the
+  Hub link step, `lto = "auto"` keeps each `.blood.a` archive native
+  (`ir: false`) while still fusing other eligible modules in the image;
+  `lto = "required"` fails with a diagnostic when mixed Blood modules are
+  present. `--explain-misses` includes Blood build receipts, and `--no-store`
+  uses a temporary store.
 
 ## Go packages and cgo
 

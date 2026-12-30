@@ -57,8 +57,12 @@ class WorkflowTests(unittest.TestCase):
                                   [cmd for shard in shards for cmd in commands(shard)])
             blood = next(step for step in self.platform["test-tool"]["steps"]
                          if "CI_FORGE_BLOOD_BIN=" in step.get("run", ""))
-            worker = next(name for name, group in mac.items() if any(cmd.startswith("blood ") for cmd in group))
-            self.assertEqual(blood["if"], f"matrix.shard == '{worker}'")
+            workers = [name for name, group in mac.items()
+                       if any(cmd.startswith(("blood ", "hub ")) for cmd in group)]
+            self.assertEqual(
+                set(blood["if"].split(" || ")),
+                {f"matrix.shard == '{worker}'" for worker in workers},
+            )
 
     def test_docs_filter_requires_complete_non_code_changes(self):
         step = self.jobs["changes"]["steps"][0]["run"]
