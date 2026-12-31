@@ -221,7 +221,7 @@ fn key_trace(dir: &Path, name: &str, log: &str) -> String {
 /// The end-to-end job supplies the backend. A local workspace build places it
 /// alongside the CLI.
 #[test]
-fn release_lto_shares_generics_across_crates() {
+fn release_lto_shares_generics_for_size_or_by_opt_in() {
     let backend = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).unwrap_or_else(|| {
         Path::new(FORGE).with_file_name(format!(
             "{}rustc_codegen_forge{}",
@@ -236,8 +236,6 @@ fn release_lto_shares_generics_across_crates() {
     let tmp = TempDir::new("share-generics");
     let proj = tmp.path().join("proj");
     let target = tmp.path().join("target");
-    let traces = tmp.path().join("traces");
-    fs::create_dir(&traces).unwrap();
     write_file(
         &proj.join("Cargo.toml"),
         r#"[package]
@@ -247,8 +245,6 @@ edition = "2021"
 [dependencies]
 share_base = { path = "base" }
 share_user = { path = "user" }
-[profile.release]
-lto = "thin"
 "#,
     );
     write_file(
@@ -277,31 +273,55 @@ lto = "thin"
 }
 "#,
     );
-    let mut cmd = forge_cmd(&tmp.path().join("home"), &proj);
-    #[cfg(windows)]
-    cmd.env("FORGE_EXPERIMENTAL_WINDOWS", "1");
-    let out = cmd
-        .args(["build", "--release", "--offline", "--no-llvm-fallback"])
-        .env("FORGE_BACKEND", backend)
-        .env("FORGE_STORE", tmp.path().join("store"))
-        .env("FORGE_CARGO", real_tool("cargo"))
-        .env("FORGE_RUSTC", real_tool("rustc"))
-        .env("CARGO_TARGET_DIR", &target)
-        .env("FORGE_KEY_TRACE", &traces)
-        .env("FORGE_TIME", "1")
-        .output()
-        .unwrap();
-    let log = combined(&out);
-    assert!(out.status.success() && log.contains(": whole program of "), "{log}");
-    // MSVC links with LIB have no key, so check both libraries.
-    for name in ["share_base", "share_user"] {
-        let flags = key_trace(&traces, name, &log);
-        assert!(flags.lines().any(|line| line == "-Zshare-generics=yes"), "{name}:\n{flags}");
+    let rustc = real_tool("rustc");
+    let build = |case: &str, settings: &[(&str, &str)], share: bool| {
+        let traces = tmp.path().join(case);
+        fs::create_dir(&traces).unwrap();
+        let mut cmd = forge_cmd(&tmp.path().join("home"), &proj);
+        #[cfg(windows)]
+        cmd.env("FORGE_EXPERIMENTAL_WINDOWS", "1");
+        let out = cmd
+            .args(["build", "--release", "--offline", "--no-llvm-fallback"])
+            .env("FORGE_BACKEND", &backend)
+            .env("FORGE_STORE", tmp.path().join("store"))
+            .env("FORGE_CARGO", real_tool("cargo"))
+            .env("FORGE_RUSTC", &rustc)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_JOBS", "4")
+            .env("FORGE_KEY_TRACE", &traces)
+            .env("FORGE_TIME", "1")
+            .envs(settings.iter().copied())
+            .output()
+            .unwrap();
+        let log = combined(&out);
+        let lto = log.contains(": whole program of ") || log.contains(": whole program from the store, ");
+        assert!(out.status.success() && lto, "{case}\n{log}");
+        for name in ["share_base", "share_user", "share_app"] {
+            // MSVC links with LIB have no key.
+            if name == "share_app" && cfg!(target_env = "msvc") {
+                continue;
+            }
+            let flags = key_trace(&traces, name, &log);
+            let sharing = flags.lines().find(|l| l.starts_with("-Zshare-generics"));
+            assert_eq!(sharing, share.then_some("-Zshare-generics=yes"), "{case} {name}\n{flags}");
+            assert!(!flags.lines().any(|l| l.starts_with("-Zmir-opt-level=")), "{case} {name}\n{flags}");
+        }
+        let exe = target.join(format!("release/share_app{}", std::env::consts::EXE_SUFFIX));
+        let run = Command::new(exe).output().unwrap();
+        assert!(run.status.success(), "{}", combined(&run));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+        log.contains(": whole-program key in ")
+    };
+    // Same target and store. Toggling just the opt-in must rerun the wrapper
+    // and leave the whole-program cache available wherever it was before.
+    let opt_in = ("FORGE_EXPERIMENTAL_SHARE_GENERICS", "1");
+    let cached = build("speed", &[], false);
+    assert_eq!(build("opt-in", &[opt_in], true), cached, "sharing changed cache eligibility");
+    build("abort", &[("CARGO_PROFILE_RELEASE_OPT_LEVEL", "2"), ("CARGO_PROFILE_RELEASE_PANIC", "abort")], false);
+    build("size", &[("CARGO_PROFILE_RELEASE_OPT_LEVEL", "z"), ("CARGO_PROFILE_RELEASE_LTO", "thin")], true);
+    if is_nightly_rustc(&rustc) {
+        build("override", &[opt_in, ("RUSTFLAGS", "-Zshare-generics=no -Zmir-opt-level=2")], false);
     }
-    let exe = target.join(format!("release/share_app{}", std::env::consts::EXE_SUFFIX));
-    let run = Command::new(exe).output().unwrap();
-    assert!(run.status.success(), "{}", combined(&run));
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
 }
 
 #[test]

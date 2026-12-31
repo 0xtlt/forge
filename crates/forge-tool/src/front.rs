@@ -6052,20 +6052,30 @@ fn compilation_config<'a>(
     let mut h = Hasher::derive_key(context);
     // Invalidate pre-content dep-info once, even in an existing target.
     h.field("content dep-info v1");
+    // Cargo cannot see the wrapper dropping its speed-profile sharing and
+    // MIR overrides. Recheck existing LTO targets even with the same backend.
+    let get = |name: &str| vars.get(name).and_then(|v| v.to_str());
+    let lto_generics = set("__FORGE_BACKEND_ID") && crate::wrapper::can_share_lto_generics(get("FORGE_LTO"), get("FORGE_OPT"));
+    if lto_generics {
+        h.field("LTO generic sharing v2");
+    }
     for &name in settings {
         h.field(name);
         // Where a cross build changes nothing, it has the id of a build
         // for this machine, which keeps the one it always had.
-        let value = vars.get(name).and_then(|v| v.to_str()).unwrap_or_default();
+        let value = get(name).unwrap_or_default();
         h.field(if name == "__FORGE_CROSS" && !cross { "" } else { value });
     }
     for &name in options {
-        if let Some(value) = vars.get(name).and_then(|v| v.to_str()) {
+        if let Some(value) = get(name) {
             h.field(name);
             h.field(value);
         }
     }
     for (name, value) in vars {
+        if name == crate::wrapper::SHARE_GENERICS_ENV && (!lto_generics || value != "1") {
+            continue;
+        }
         if codegen(&name) && let Some(value) = value.to_str() {
             h.field(name);
             h.field(value);
@@ -12131,8 +12141,16 @@ mod tests {
         let key = |pairs: &[(&str, &str)]| compilation_config(ConfigScope::Target, pairs.iter().map(|(k, v)| (k.into(), v.into())), std::iter::empty());
         let base = [("__FORGE_BACKEND_ID", "forge:old"), ("FORGE_LTO", "auto")];
         assert_eq!(key(&base), key(&[base[1], base[0]]));
-        // The content dep-info version also invalidates pre-upgrade targets.
-        assert_eq!(key(&base), "db76ebd993a49c552b245f68161350e9e008d916162d4afe17a6ccd375253a5c");
+        // The content dep-info and LTO policy versions invalidate old targets.
+        assert_eq!(key(&base), "a9208c3dc5ec591a955184b1a3ef9d05ccc43f0aac73f809740b86b816aed722");
+        let share = crate::wrapper::SHARE_GENERICS_ENV;
+        assert_eq!(key(&base), key(&[base[0], base[1], (share, "0")]));
+        for lto in ["auto", "1", "local", "0"] {
+            let mode = ("FORGE_LTO", lto);
+            assert_eq!(key(&[base[0], mode]) != key(&[base[0], mode, (share, "1")]), matches!(lto, "auto" | "1"));
+        }
+        let off = ("FORGE_OPT", "0");
+        assert_eq!(key(&[base[0], base[1], off]), key(&[base[0], base[1], off, (share, "1")]));
         for extra in [
             ("__FORGE_BACKEND_ID", "forge:new"),
             ("__FORGE_UNWIND", "1"),
@@ -12680,6 +12698,7 @@ mod tests {
         let plugin = [
             ("__FORGE_BACKEND_ID", "forge:new"), ("__FORGE_EAGER_CRATES", "syn"), ("__FORGE_NO_LLVM_FALLBACK", "1"),
             ("FORGE_LTO", "0"), ("FORGE_LTO_C", "0"), ("FORGE_LAZY_LIBS", "0"), ("FORGE_OPT", "0"),
+            ("FORGE_EXPERIMENTAL_SHARE_GENERICS", "1"),
         ];
         for extra in plugin {
             assert_ne!(key(ConfigScope::Target, &base), key(ConfigScope::Target, &with(extra)), "{extra:?}");
