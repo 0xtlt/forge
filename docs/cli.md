@@ -989,13 +989,20 @@ On Unix, `forge c++` can keep a preamble per source, working directory and compi
 
 ## `forge worktree seed`
 
+On Unix, `forge build`, `forge check`, `forge test` and `forge run` automatically seed a linked Git worktree from the main checkout's `target/`. Forge fills only missing or empty profile directories for the requested build. For example, a first `--release` build can reuse dependencies even if you have already built the debug profile.
+
 ```sh
 git worktree add ../feature && cd ../feature
-forge worktree seed               # or: forge worktree seed ../other-checkout
-forge build
+forge build                       # automatically reuse eligible dependencies
 ```
 
-Run in a git worktree that has no target directory yet. It clones the dependencies that another checkout has already built (default: the main worktree), so the first build in the new worktree skips their build scripts. Files are copy-on-write clones on APFS and on Linux filesystems with reflinks, and copies elsewhere. Only registry and git dependencies bring Cargo fingerprints. Cargo checks workspace crates and path dependencies in the new checkout. `--force` replaces an existing target directory. Unix only.
+If seeding fails, Cargo still runs. Set `FORGE_VERBOSE=1` for a summary or an error message. Set `FORGE_AUTO_SEED=0` to skip automatic seeding.
+
+To seed all profiles before the first build, run `forge worktree seed [FROM]` in the new worktree. The source defaults to the main checkout. To choose another source, run `forge worktree seed ../other-checkout`. The explicit command requires an absent or empty `target/` unless you pass `--force` to replace it.
+
+Both modes reuse Cargo fingerprints and build script results only for eligible registry and Git dependencies. Cargo checks workspace crates and path dependencies in the new checkout.
+
+Forge tries copy-on-write clones first. When cloning is unavailable, non-root users on the same filesystem can share immutable `.rlib`, `.forge-lto` and `.forge-c-ir` files through hardlinks. **The linked files become read-only (`0444`) in both the source and destination checkouts.** Forge copies the remaining files. Set `FORGE_STORE_LINK_MODE=copy` to force separate copies and leave source permissions unchanged.
 
 If the source build stored portable incremental sessions, seeding also works for a workspace with no external dependencies. The seed contains small references to the shared store. An unchanged crate can hit the store and defer loading its session until the first edit. A crate edited before the first build can start from its snapshot, in a private incremental directory. Set `FORGE_VERBOSE=1` on the build to see `incr-pack` restores. Missing or incompatible snapshots leave the build cold.
 
@@ -1226,6 +1233,7 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 |---|---|
 | `FORGE_HOME` | Forge's directory (default `~/.forge`) |
 | `FORGE_STORE` | Store location (overrides `$FORGE_HOME/config.toml`; default `$FORGE_HOME/store`) |
+| `FORGE_AUTO_SEED=0` | Disable [automatic seeding](#forge-worktree-seed) in linked Git worktrees on Unix. Enabled by default. Also accepts `false`, `off` or `no` to disable it, ignoring case and surrounding whitespace. Explicit `forge worktree seed` still works |
 | `FORGE_BACKEND` | Path to a plugin file (`librustc_codegen_forge.dylib`, `librustc_codegen_forge.so`, `rustc_codegen_forge.dll`) or a backend directory containing it (directly or under `<toolchain>/`) |
 | `FORGE_CARGO`, `FORGE_RUSTC` | Use this `cargo` / `rustc` |
 | `FORGE_OFFLINE=1` | Disable Forge's own network access (`self-update`, `audit`/`outdated` fetches) and default `CARGO_NET_OFFLINE=true` (does not sandbox build scripts or proc-macros) |

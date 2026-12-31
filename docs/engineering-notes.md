@@ -724,19 +724,32 @@ $env:CCACHE_EXTRAFILES = ($helpers | ForEach-Object {
 forge build --release --target x86_64-pc-windows-gnu
 ```
 
-`forge worktree seed [FROM]`, run in a git worktree without a target
-directory, clones the dependencies that another checkout of the repository
-has built (default: the main worktree). The files are copy-on-write clones on
-APFS, and on Linux filesystems with reflinks; elsewhere they are copies. The
-first build in the worktree then runs no build script of those dependencies.
+On Unix, `forge build`, `forge check`, `forge test` and `forge run` automatically
+seed a secondary Git worktree from the corresponding workspace's `target/` in
+the main checkout. Set `FORGE_AUTO_SEED=0` to disable this. The setting does
+not affect cache keys or the explicit `forge worktree seed [FROM]` command.
 
 ```sh
 git worktree add ../feature && cd ../feature
-forge worktree seed               # or: forge worktree seed ../other-checkout
-forge build
+forge build                       # seeds missing or empty profiles before Cargo runs
 ```
 
-Only what Cargo can judge from another directory is taken:
+With `--target`, Cargo compiles a build script in the host profile and records
+its run under the target triple. Forge checks units across both source
+profiles so it can identify a registry or Git build script even when the
+destination already has the host profile. It publishes only missing or empty
+profiles, each by renaming a staging directory. Overlapping source and
+destination trees are skipped.
+
+Concurrent builds wait up to 60 seconds for the same destination's seed lock
+under `$FORGE_HOME/locks/`, then recheck which profiles still need seeding.
+If the wait times out, a Cargo lock is busy or seeding fails, Forge lets
+Cargo proceed. `FORGE_VERBOSE=1` reports the error.
+
+To seed all profiles explicitly before building, run `forge worktree seed`
+in the new worktree. It reads from the main checkout by default. Use
+`forge worktree seed ../other-checkout` to select another checkout of the
+repository. Both modes reuse only what Cargo can check from another directory.
 
 * Units of registry and git dependencies, with their fingerprints: Cargo
   identifies them by version. Cargo compares the workspace's own crates and
@@ -749,10 +762,20 @@ Only what Cargo can judge from another directory is taken:
   the source checkout. Portable session references can seed a profile even
   when it has no registry or git dependencies.
 
-A target directory that is not empty is left alone without `--force`, and a
-`target` that is a symbolic link always is. The command refuses to run while
-either directory is being built, or when `CARGO_TARGET_DIR` or a Cargo config
-puts the target directory elsewhere.
+By default, both modes try copy-on-write clones on APFS and Linux filesystems
+with reflinks. If cloning is unavailable, Forge can hardlink immutable `.rlib`
+archives and `.forge-lto` and `.forge-c-ir` sidecars on the same filesystem
+for non-root users. Forge sets the source file to `0444` before linking, so
+both checkouts see a read-only file. It copies other files, including writable
+files that already have multiple links, Cargo fingerprints, `.rmeta` files
+and build script binaries and outputs. For seeding, `FORGE_STORE_LINK_MODE=hardlink`
+skips the clone attempt and keeps the same eligibility rules.
+`FORGE_STORE_LINK_MODE=copy` forces copies and preserves source permissions.
+
+The explicit command leaves a nonempty target directory alone without
+`--force` and always refuses a symbolic link. It refuses to run while either
+directory is being built, or when `CARGO_TARGET_DIR` or a Cargo config puts
+the target directory elsewhere.
 
 `FORGE_BUILD_STD=1 forge build` (or `run`) also compiles the standard library
 with Forge (`cargo -Zbuild-std`; needs the `rust-src` component), with the
@@ -1235,13 +1258,12 @@ A unit that knows where it was compiled is never given to another checkout:
 * a unit built with the user's own `--remap-path-prefix`, or with coverage
   instrumentation, has the checkout in its key, as before.
 
-Cargo compiles workspace crates of dev builds incrementally. For store
-lookup on the first `build`, `run` or `test` of a
-profile in a target directory that does not have it yet (or one freshly seeded
-by `forge worktree seed`, marked with `.forge-seeded` until the first build
-succeeds), the wrapper drops Cargo's `-C incremental` flag;
-cargo is not told (`CARGO_INCREMENTAL=0` is in its fingerprints: the second
-build would compile everything again). Outside CI (when no standard CI
+Cargo compiles workspace crates of dev builds incrementally. On the first
+`build`, `run` or `test` of a new or freshly seeded profile, the wrapper drops
+Cargo's `-C incremental` flag for store lookup. Automatic seeding and
+`forge worktree seed` both leave a `.forge-seeded` marker until the first
+successful build. Setting `CARGO_INCREMENTAL=0` would change Cargo's fingerprints
+and trigger a full rebuild on the next invocation. Outside CI (when no standard CI
 environment variable is set and `incr_max_size > 0`), portable zstd
 incremental session caching is ON by default for eligible workspace crates on
 nightly toolchains or when Forge's plugin already sets `RUSTC_BOOTSTRAP=1`
