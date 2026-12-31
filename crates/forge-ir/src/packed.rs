@@ -89,23 +89,65 @@ fn encodes(f: &Function) -> bool {
     *opt_cap <= 3 && pgo_entry_count.is_none() && pgo_block_counts.is_empty() && blocks.iter().all(exact)
 }
 
+/// Incrementally packs finished function bodies during MIR->IR lowering so
+/// large single-CGU crates never hold every unpacked body alongside rustc's
+/// frontend tables.
+pub struct BodyPacker {
+    packed: PackedBodies,
+    ids: Vec<FuncId>,
+    bytes: Vec<u8>,
+}
+
+impl Default for BodyPacker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BodyPacker {
+    pub fn new() -> Self {
+        Self {
+            packed: PackedBodies::default(),
+            ids: Vec::new(),
+            bytes: Vec::with_capacity(CHUNK + CHUNK / 4),
+        }
+    }
+
+    /// Packs `module.bodies[id]` into the streaming LZ4 buffer if [`encodes`]
+    /// accepts it, clearing the slot immediately.
+    pub fn pack_slot(&mut self, module: &mut Module, id: FuncId) {
+        let Some(slot) = module.bodies.get_mut(id.index()) else { return };
+        let Some(body) = slot.take_if(|f| encodes(f)) else { return };
+        write_function(&mut Writer::new(&mut self.bytes), &body, true);
+        self.ids.push(id);
+        if self.bytes.len() >= CHUNK {
+            self.packed.push(&mut self.ids, &mut self.bytes);
+        }
+    }
+
+    /// Packs any remaining eligible bodies in `module` (such as shims,
+    /// aliases, or helper functions emitted outside the main loop) and
+    /// returns [`PackedBodies`] if at least one body was packed.
+    pub fn finish(mut self, module: &mut Module) -> Option<PackedBodies> {
+        for (i, slot) in module.bodies.iter_mut().enumerate() {
+            let Some(body) = slot.take_if(|f| encodes(f)) else { continue };
+            write_function(&mut Writer::new(&mut self.bytes), &body, true);
+            self.ids.push(FuncId::new(i));
+            if self.bytes.len() >= CHUNK {
+                self.packed.push(&mut self.ids, &mut self.bytes);
+            }
+        }
+        self.packed.push(&mut self.ids, &mut self.bytes);
+        (!self.packed.chunks.is_empty()).then_some(self.packed)
+    }
+}
+
 impl Module {
     /// Takes the bodies out of the module and compresses them, on the
     /// calling thread. [`unpack_modules`] puts them back.
     pub fn pack_bodies(&mut self) -> PackedBodies {
-        let mut packed = PackedBodies::default();
-        let mut ids = Vec::new();
-        let mut bytes = Vec::with_capacity(CHUNK + CHUNK / 4);
-        for (i, slot) in self.bodies.iter_mut().enumerate() {
-            let Some(body) = slot.take_if(|f| encodes(f)) else { continue };
-            write_function(&mut Writer::new(&mut bytes), &body, true);
-            ids.push(FuncId::new(i));
-            if bytes.len() >= CHUNK {
-                packed.push(&mut ids, &mut bytes);
-            }
-        }
-        packed.push(&mut ids, &mut bytes);
-        packed
+        let packer = BodyPacker::new();
+        packer.finish(self).unwrap_or_default()
     }
 }
 
