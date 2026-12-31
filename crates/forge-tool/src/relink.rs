@@ -88,12 +88,14 @@ impl State {
             .then_some(state)
     }
 
-    fn save(&mut self, dir: &Path, meta: &Path) -> Option<()> {
+    fn save(&mut self, dir: &Path, meta: &Path, fresh: bool) -> Option<()> {
         let lib = meta.with_extension("rlib");
         self.meta_stamp = stamp(meta)?;
         self.lib_stamp = stamp(&lib)?;
-        self.saved_meta = snapshot(meta, &dir.join("meta"))?;
-        self.saved_lib = snapshot(&lib, &dir.join("lib"))?;
+        if fresh {
+            self.saved_meta = snapshot(meta, &dir.join("meta"))?;
+            self.saved_lib = snapshot(&lib, &dir.join("lib"))?;
+        }
         let body = serde_json::to_string(self).ok()?;
         let text = format!("{}\n{body}", hash::hex_of(body.as_bytes()));
         wrapper::write_artifact_record(&dir.join("state"), &text).ok()
@@ -185,7 +187,8 @@ fn object_hashes(archive: &[u8]) -> Option<Vec<String>> {
     Some(objects)
 }
 
-pub(crate) struct Unit {
+pub(crate) struct Unit<'a> {
+    ctx: &'a Ctx,
     pub(crate) proof: PathBuf,
     name: String,
     meta: PathBuf,
@@ -196,15 +199,15 @@ pub(crate) struct Unit {
     unchanged: bool,
 }
 
-impl Drop for Unit {
+impl Drop for Unit<'_> {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.proof);
     }
 }
 
-impl Unit {
+impl<'a> Unit<'a> {
     pub(crate) fn begin(
-        ctx: &Ctx,
+        ctx: &'a Ctx,
         inv: &Invocation<'_>,
         compiler: &[String],
         args: &[String],
@@ -212,12 +215,6 @@ impl Unit {
         sdkroot: Option<&str>,
     ) -> Option<Self> {
         env::var_os(ACTIVE)?;
-        if env::var_os("FORGE_VERBOSE").is_some() {
-            eprintln!(
-                "forge: relink: considering {} ({:?})",
-                inv.crate_name, inv.uncacheable
-            );
-        }
         if !matches!(inv.uncacheable, None | Some("incremental"))
             || inv.has_explicit_lto()
             || env::var("FORGE_LTO").is_ok_and(|v| !matches!(v.as_str(), "0" | ""))
@@ -255,6 +252,7 @@ impl Unit {
             return None;
         }
         Some(Self {
+            ctx,
             proof: store::temp_sibling(&meta),
             name: inv.crate_name.into(),
             meta,
@@ -264,6 +262,29 @@ impl Unit {
             previous,
             unchanged,
         })
+    }
+
+    // Restore everything before announcing *any* artifact. The ordinary
+    // wrapper epilogue adds the current configuration dependencies to .d.
+    pub(crate) fn reuse(&mut self) -> bool {
+        if !self.unchanged || env::var_os(VERIFY).is_some() {
+            return false;
+        }
+        let Some((old, _)) = &mut self.previous else {
+            return false;
+        };
+        let lib = self.meta.with_extension("rlib");
+        let restored = restore(&self.dir.join("meta"), &self.meta)
+            .and_then(|()| restore(&self.dir.join("lib"), &lib))
+            .and_then(|()| wrapper::write_artifact_record(&self.dep, &old.depinfo));
+        if restored.is_err() {
+            self.unchanged = false;
+            return false;
+        }
+        old.save(&self.dir, &self.meta, false);
+        wrapper::session_line(self.ctx, "relink: reused", &self.name, 0, 0, "");
+        let _ = io::stderr().write_all(old.stderr.as_bytes());
+        true
     }
 
     pub(crate) fn finish(
@@ -323,7 +344,7 @@ impl Unit {
                         )));
                     }
                 }
-                eprintln!("forge: relink: verified {}", self.name);
+                wrapper::session_line(self.ctx, "relink: verified", &self.name, 0, 0, "");
             }
             if old.interface.is_some()
                 && old.interface == state.interface
@@ -337,11 +358,11 @@ impl Unit {
                 file.write_all(&kept[metadata::SVH])?;
                 restore(&self.dir.join("meta"), &self.meta)?;
                 state.metadata.clone_from(&old.metadata);
-                eprintln!("forge: relink: retained {} metadata", self.name);
+                wrapper::session_line(self.ctx, "relink: retained", &self.name, 0, 0, "metadata");
             }
         }
         if stdout.is_empty() {
-            state.save(&self.dir, &self.meta);
+            state.save(&self.dir, &self.meta, true);
         }
         Ok(())
     }

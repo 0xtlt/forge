@@ -5804,7 +5804,7 @@ fn session_log(ctx: &Ctx, kind: &str, inv: &Invocation, bytes: u64, ms: u64, det
     session_line(ctx, kind, inv.crate_name, bytes, ms, detail);
 }
 
-fn session_line(ctx: &Ctx, kind: &str, crate_name: &str, bytes: u64, ms: u64, detail: &str) {
+pub(crate) fn session_line(ctx: &Ctx, kind: &str, crate_name: &str, bytes: u64, ms: u64, detail: &str) {
     crate::timings::note(kind, detail);
     let Some(path) = &ctx.session else { return };
     if let Ok(mut f) = fs::File::options().create(!cfg!(windows)).append(true).open(path) {
@@ -12880,15 +12880,19 @@ fn run_unit(
             let marker_path = linker_fallback_marker_path(&cache_dir, ctx, inv, &spec.primary_tag);
             apply_linker_fallback_if_cached(spec, marker_path, &mut extra, None)
         });
-        let relink = if uses_forge && inv.input_is_relative() && !clippy && !is_response_file && active_alloc_id.is_none()
+        let mut relink = if uses_forge && inv.input_is_relative() && !clippy && !is_response_file && active_alloc_id.is_none()
             && compiler.len() == 1 && !ctx.dev_dylib && !planned_test && !ctx.cross
             && !inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some())
-            && !codegen_options(inv.hashed.iter().copied()).any(|(k,v)| k == "opt-level" && v != Some("0"))
+            && !codegen_options(inv.hashed.iter().copied()).any(|(k, v)| k == "opt-level" && v != Some("0"))
         {
             crate::relink::Unit::begin(ctx, inv, compiler, rargs, &extra, sdkroot)
         } else {
             None
         };
+        if let Some(unit) = &mut relink && unit.reuse() {
+            record_rlib_graph_for_unit(ctx, inv);
+            return UnitResult { code: 0, backend: initial_backend };
+        }
         let job = inv.job_profile();
         // Nothing of Forge's is in this rustc: its failures are its own.
         if marker.is_none() && !ctx.host_macros && linker_fallback.is_none() && dev_dylib_fallback.is_none() {

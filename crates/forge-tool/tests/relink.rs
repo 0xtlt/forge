@@ -60,6 +60,7 @@ impl Project {
             .env_remove("CARGO_TARGET_DIR")
             .env("CARGO_INCREMENTAL", if self.1 { "1" } else { "0" })
             .env("FORGE_HOME", self.0.join("home"))
+            .env("FORGE_VERBOSE", "1")
             .env("FORGE_EXPERIMENTAL_RELINK", mode)
             .args(["build", "-p", "app"])
             .output()
@@ -100,5 +101,20 @@ fn edit_loop() {
         );
         let log = p.build("verify", "33");
         assert!(log.contains("relink: verified middle"), "{log}");
+        p.write(
+            "leaf/src/lib.rs",
+            "pub fn get() -> i32 { 1 }\npub fn next() {}\n",
+        );
+        let log = p.build("1", "1");
+        assert!(log.contains("relink: reused middle"), "{log}");
+        assert!(
+            log.contains("unused") && log.contains("never used"),
+            "{log}"
+        );
+        let log = p.build("1", "1");
+        assert!(
+            !log.contains("Compiling") && !log.contains("relink:"),
+            "{log}"
+        );
     }
 }
