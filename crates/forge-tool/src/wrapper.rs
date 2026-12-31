@@ -18384,6 +18384,21 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn single_flight_during_a_gc_compiles_without_storing_or_deadlocking() {
+        // Cargo exports forge-tool's own OUT_DIR to its tests. The synthetic
+        // crate has no build script, and an unrelated build transcript can
+        // make it uncacheable before it reaches the single-flight lock.
+        // Isolate this test without mutating other test threads' environment.
+        if std::env::var_os("OUT_DIR").is_some() || !single_flight_enabled() {
+            let test = std::thread::current();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.name().unwrap(), "--nocapture"])
+                .env_remove("OUT_DIR")
+                .env_remove("FORGE_SINGLE_FLIGHT")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated single-flight test failed: {status}");
+            return;
+        }
         let mut f = Fixture::new("single-flight-during-gc");
         let session = f.dir.join("session");
         f.ctx.session = Some(session.clone());
