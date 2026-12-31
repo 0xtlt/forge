@@ -255,7 +255,7 @@ fn usage_text() -> &'static str {
          environment: FORGE_STORE (overrides $FORGE_HOME/config.toml; default ~/.forge/store), FORGE_HOME, FORGE_BACKEND, FORGE_THREADS,\n\
          \x20 FORGE_JOBS (cargo's -j), FORGE_CODEGEN_THREADS (per rustc), FORGE_SCHEDULER=0 (do not\n\
          \x20 share the CPU budget with the other builds of the machine),\n\
-         \x20 FORGE_BUILD_STD=1 (build and run, nightly with rust-src: compile std with Forge too, once per toolchain and flags),\n\
+         \x20 FORGE_BUILD_STD=1 (compile std with Forge for build/run or fail. Requires nightly, rust-src and the Forge backend),\n\
          \x20 FORGE_PGO_GEN=<dir> (the program writes .fprof profiles there when it runs), FORGE_PGO_USE=<file|dir> (optimize with them),\n\
          \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: use the built-in cache even when ccache is installed),\n\
          \x20 FORGE_CC=off|cache|forge (the C of build scripts: no cache, the object cache (default), or compiled by\n\

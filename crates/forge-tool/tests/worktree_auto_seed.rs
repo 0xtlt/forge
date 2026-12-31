@@ -265,6 +265,17 @@ fn auto_seed_triggers_for_build_check_test_run_and_release_profile() {
     );
     assert_eq!(f.script_runs("dep"), 1);
 
+    // A refused build must leave a fresh worktree untouched.
+    let refused = f
+        .forge("two", &["build", "--llvm", "--offline"])
+        .env("FORGE_BUILD_STD", "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(101), "{err}");
+    assert!(err.contains("FORGE_BUILD_STD: cannot be used with `--llvm`"), "{err}");
+    assert!(!f.dir.join("two/target").exists(), "{err}");
+
     // 1. `forge build` in fresh secondary worktree `two` auto-seeds transparently.
     let build_out = f
         .forge("two", &["build", "--llvm", "--offline"])
