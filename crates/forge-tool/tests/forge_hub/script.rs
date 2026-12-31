@@ -263,6 +263,48 @@ exports=['fn run_it()->unit']
     }
 }
 
+// Node-API can succeed without writing an array kind it does not know. An
+// optimized addon can then read the kind left on the stack by an earlier
+// call. Make both calls from the same depth so they share stack slots.
+#[test]
+fn optimized_addon_rejects_array_kinds_unknown_to_node_api() {
+    let p = clients(
+        r#"
+[modules.dsp]
+lang='c'
+sources=['dsp.c']
+exports=['fn last(x:Slice<u32>)->Option<u32>']
+"#,
+        "'dsp'",
+        r"import assert from 'node:assert/strict';
+import {last} from './forge/dsp.mjs';
+const views = [new Uint32Array(4)];
+if (globalThis.Float16Array) views.push(new Float16Array(4));
+const results = views.map(view => { try { return last(view); } catch (e) { return e.name; } });
+assert.deepEqual(results, [0, 'TypeError'].slice(0, views.length));
+",
+        "0",
+    );
+    p.put(
+        "dsp.c",
+        "static bool try_last(const uint32_t *x,size_t n,uint32_t *out){if(!n)return false;*out=x[n-1];return true;}",
+    );
+    p.ok(&["build", "--release"]);
+    let entry = p.dir().join("release/web/bin/web.mjs");
+    // Node.js 22 needs a flag to expose Float16Array. Later versions drop it.
+    let hidden = runtime("node", &["--version"]).is_some_and(|v| v.starts_with("v22."));
+    let flags: &[_] = if hidden { &["--js-float16array"] } else { &[] };
+    for (bin, available, flags) in [
+        ("node", has_node("js"), flags),
+        ("bun", runtime("bun", &["--version"]).is_some(), &[]),
+    ] {
+        if available {
+            let out = Command::new(bin).args(flags).arg(&entry).output().unwrap();
+            assert!(out.status.success(), "{bin}: {out:?}");
+        }
+    }
+}
+
 #[test]
 fn clients_can_exit_after_calling_go_and_cpp() {
     if runtime("go", &["version"]).is_none() {
@@ -348,9 +390,20 @@ fn script_plans_validate_even_explicit_defaults_and_reject_providers() {
             );
         }
         p.put("forge.toml", &source);
-        let bad_name = if lang == "php" { "echo" } else { "import" };
-        p.put("api.forge", &format!("fn {bad_name}()->unit"));
-        p.fail(&["build", "--plan"], "reserved");
+        let reserved: &[_] = if lang == "php" {
+            &[
+                "fn echo()->unit",
+                "fn assert()->unit",
+                "record Sample { complex:u32 }",
+                "variant Item { complex(u32)=1 }",
+            ]
+        } else {
+            &["fn import()->unit"]
+        };
+        for api in reserved {
+            p.put("api.forge", api);
+            p.fail(&["build", "--plan"], "reserved");
+        }
         p.put("api.forge", "fn data()->OwnedBytes");
         p.fail(&["build", "--plan"], "Phase 1 do not support ownership");
         assert!(!p.0.join("target").exists());

@@ -53,6 +53,13 @@ assert.throws(() => values.words(view, new Uint8Array(), sample), TypeError);
 assert.throws(() => dsp.first(new Uint32Array(new SharedArrayBuffer(4))), TypeError);
 assert.throws(() => values.records([{get yes() {throw Error('getter');}}]), /getter/);
 
+// Each element has its own handle scope. Node.js aborts if one stays open.
+const trap = [sample, sample];
+Object.defineProperty(trap, 1, {get() { throw Error('element'); }});
+assert.throws(() => values.records(trap), /element/);
+assert.throws(() => values.records([sample, {...sample, small: 128}]), TypeError);
+assert.deepEqual(values.records(Array(100_000).fill(sample)), sample);
+
 for (const fail of [
     () => dsp.gain(-1), () => dsp.gain(4294967296), () => dsp.gain(1.5),
     () => dsp.gain('3'), () => dsp.gain(NaN), () => dsp.gain(), () => dsp.gain(1, 2),

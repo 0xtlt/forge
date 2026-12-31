@@ -10,6 +10,7 @@
 typedef struct napi_env__ *napi_env;
 typedef struct napi_value__ *napi_value;
 typedef struct napi_callback_info__ *napi_callback_info;
+typedef struct napi_handle_scope__ *napi_handle_scope;
 typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
 typedef int napi_status;
 typedef enum {
@@ -22,6 +23,8 @@ extern napi_status napi_get_cb_info(napi_env, napi_callback_info, size_t *, napi
 extern napi_status napi_create_function(napi_env, const char *, size_t, napi_callback, void *, napi_value *);
 extern napi_status napi_is_exception_pending(napi_env, bool *);
 extern napi_status napi_throw_type_error(napi_env, const char *, const char *);
+extern napi_status napi_open_handle_scope(napi_env, napi_handle_scope *);
+extern napi_status napi_close_handle_scope(napi_env, napi_handle_scope);
 extern napi_status napi_get_undefined(napi_env, napi_value *);
 extern napi_status napi_get_null(napi_env, napi_value *);
 extern napi_status napi_get_value_double(napi_env, napi_value, double *);
@@ -147,7 +150,9 @@ static bool fh1_js_str(napi_env env, napi_value v, void **data, size_t *len) {
 static bool fh1_js_slice(napi_env env, napi_value v, napi_typedarray_type expected, size_t stride,
                          void **data, size_t *len) {
     bool typed, buffer, detached;
-    napi_typedarray_type kind;
+    // Some runtimes return napi_ok without writing an array kind they do not
+    // know, such as Float16Array. Start from a kind no contract expects.
+    napi_typedarray_type kind = napi_uint8_clamped_array;
     napi_value owner;
     void *p;
     if (napi_is_typedarray(env, v, &typed) || !typed ||

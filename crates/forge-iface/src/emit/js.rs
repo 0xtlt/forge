@@ -328,6 +328,8 @@ fn view(i: &Interface, t: &Type, j: usize, s: &mut String) {
     if *t == Type::StrView {
         writeln!(s, "    if (!fh1_js_str(env, args[{j}], &a{j}, &n{j})) goto done;").unwrap();
     } else if i.contract.record(elt) {
+        // Release each element's handles so they do not grow with the array.
+        // Close the scope before leaving the loop on a failure too.
         writeln!(
             s,
             "    {{
@@ -338,9 +340,12 @@ fn view(i: &Interface, t: &Type, j: usize, s: &mut String) {
         n{j} = count;
         if (count && !(a{j} = calloc(count, sizeof({ty})))) goto done;
         for (uint32_t k = 0; k < count; ++k) {{
+            napi_handle_scope scope;
             napi_value item;
-            if (napi_get_element(env, args[{j}], k, &item) ||
-                !fh1_js_read_{id}(env, item, &(({ty} *)a{j})[k])) goto done;
+            if (napi_open_handle_scope(env, &scope)) goto done;
+            bool valid = !napi_get_element(env, args[{j}], k, &item) &&
+                         fh1_js_read_{id}(env, item, &(({ty} *)a{j})[k]);
+            if (napi_close_handle_scope(env, scope) || !valid) goto done;
         }}
     }}"
         )

@@ -739,6 +739,7 @@ fn node_api_and_typescript_share_the_same_contract() {
         variant Item {{ empty=0, sample(Sample)=5 }}
         fn echo_item(x:Item)->Item
         fn flags(x:Slice<bool>, bytes:BytesView, n:isize)->usize
+        fn total(xs:Slice<Item>)->u64
         fn done()->Result<unit,Fault>"
     ))
     .unwrap();
@@ -764,6 +765,11 @@ fn node_api_and_typescript_share_the_same_contract() {
     assert!(addon.contains("napi_register_module_v1") && addon.contains("napi_get_typedarray_info"));
     assert!(addon.contains(&i.lowered["run"].symbol));
     assert!(!addon.contains("#include <node") && !addon.contains("v8::"));
+    // An array kind unknown to the runtime must never match an expected one.
+    assert!(addon.contains("napi_typedarray_type kind = napi_uint8_clamped_array;"));
+    // The record slice closes its scope for each element at a single exit.
+    assert_eq!(addon.matches("napi_open_handle_scope(env,").count(), 1);
+    assert_eq!(addon.matches("napi_close_handle_scope(env,").count(), 1);
     assert!(js_bindings(&[&i], "../bad.node").is_err());
 }
 
@@ -817,15 +823,31 @@ fn script_names_respect_runtime_namespaces_and_keywords() {
     }
     for spec in [
         "fn echo()->unit",
+        "fn assert()->unit",
+        "fn Assert()->unit",
         "fn copy(GLOBALS:u32)->u32",
         "enum State { Class=1 }",
         "record State { GLOBALS:u32 }",
+        "record State { complex:u32 }",
+        "record State { size_t:u64 }",
+        "record Point { x:u32 } record State { dsp_Point:Point }",
+        "variant State { complex(u32)=1 }",
+        "variant State { off_t(u64)=1 }",
         "variant State { Yes=1, yes=2 }",
         "fn get()->unit fn Get()->unit",
     ] {
         let i = resolve(spec).unwrap();
         assert!(validate_php_bindings(&[&i]).is_err(), "{spec}");
     }
+    // PHP restricts only the assert function. FFI only sees physical members.
+    let i = resolve(
+        "record Assert { assert:u32, Complex:u32 }
+        enum State { assert=1, complex=2 }
+        variant Item { complex=0, size_t=1, assert(u32)=2 }
+        fn complex(assert:u32, complex:u32, size_t:u32)->u32",
+    )
+    .unwrap();
+    validate_php_bindings(&[&i]).unwrap();
 }
 
 #[test]

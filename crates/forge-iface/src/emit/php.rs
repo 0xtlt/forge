@@ -21,6 +21,16 @@ pub fn validate_php_bindings(imports: &[&Interface]) -> Result<(), String> {
     Ok(())
 }
 
+/// Record fields and variant payloads that FFI::cdef cannot declare. It parses
+/// complex as a keyword, and the name of a known C type as that type.
+fn ffi_reserved(i: &Interface, member: &str) -> bool {
+    "complex int8_t int16_t int32_t int64_t intptr_t off_t ptrdiff_t size_t ssize_t uint8_t
+        uint16_t uint32_t uint64_t uintptr_t va_list"
+        .split_whitespace()
+        .any(|k| k == member)
+        || i.contract.types.keys().any(|n| c::ty(i, n) == member)
+}
+
 fn validate(i: &Interface) -> Result<(), String> {
     if i.module() == "autoload" {
         return Err("PHP dependency autoload collides with forge/autoload.php".into());
@@ -35,7 +45,8 @@ fn validate(i: &Interface) -> Result<(), String> {
     let mut names = BTreeSet::new();
     for (name, f) in &i.contract.functions {
         let lower = name.to_ascii_lowercase();
-        if keywords.split_whitespace().any(|k| k == lower) || !names.insert(lower) {
+        // PHP forbids declaring assert() in any namespace. Types can use it.
+        if lower == "assert" || keywords.split_whitespace().any(|k| k == lower) || !names.insert(lower) {
             return Err(format!("{}: reserved or colliding PHP function {name}", i.module()));
         }
         if f.params.iter().any(|p| p.name == "GLOBALS") {
@@ -59,10 +70,16 @@ fn validate(i: &Interface) -> Result<(), String> {
             Definition::Enum(cases) if cases.values().any(|case| case.eq_ignore_ascii_case("class")) => {
                 return Err(format!("{}: reserved PHP enum case class in {name}", i.module()));
             }
-            Definition::Record(fields) if fields.iter().any(|f| f.name == "GLOBALS") => {
-                return Err(format!("{}: reserved PHP field GLOBALS in {name}", i.module()));
+            Definition::Record(fields) => {
+                if let Some(f) = fields.iter().find(|f| f.name == "GLOBALS" || ffi_reserved(i, &f.name)) {
+                    return Err(format!("{}: reserved PHP field {} in {name}", i.module(), f.name));
+                }
             }
             Definition::Variant(cases) => {
+                // A case without a payload has no C member.
+                if let Some(c) = cases.values().find(|c| c.payload.is_some() && ffi_reserved(i, &c.name)) {
+                    return Err(format!("{}: reserved PHP payload {} in {name}", i.module(), c.name));
+                }
                 let mut methods = BTreeSet::new();
                 if cases.values().any(|c| !methods.insert(c.name.to_ascii_lowercase())) {
                     return Err(format!("{}: colliding PHP variant constructors in {name}", i.module()));
