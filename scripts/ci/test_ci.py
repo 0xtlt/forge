@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -295,11 +296,11 @@ class ReleasePartsTests(unittest.TestCase):
         root = HERE.parents[1] / ".github/workflows"
         workflow = yaml.safe_load((root / "_build-release.yml").read_text())
         self.assertEqual(workflow["permissions"], {"contents": "read"})
-        jobs = workflow["jobs"]
-        for job in jobs.values():
+        self.jobs = workflow["jobs"]
+        for job in self.jobs.values():
             self.assertIs(job["strategy"]["fail-fast"], False)
             self.assertIs(job["steps"][0]["with"]["persist-credentials"], False)
-        build, package = jobs["build"], jobs["package"]
+        build, package = self.jobs["build"], self.jobs["package"]
         matrix = build["strategy"]["matrix"]
         self.hosts, self.parts = matrix["host"], matrix["part"]
         self.assertEqual(self.hosts, package["strategy"]["matrix"]["host"])
@@ -313,6 +314,23 @@ class ReleasePartsTests(unittest.TestCase):
         self.stage = steps["Stage release part"]["run"]
         self.verify = steps["Check and assemble all four parts"]["run"]
         self.package = steps["Package"]["env"]
+
+    def test_only_linux_builds_and_packages_use_pinned_containers(self):
+        hosts = {host["target"]: host for host in self.hosts}
+        for arch, runner in [("x86_64", "ubuntu-24.04"), ("aarch64", "ubuntu-24.04-arm")]:
+            host = hosts.pop(f"{arch}-unknown-linux-gnu")
+            self.assertEqual(host["os"], runner)
+            self.assertRegex(host["container"], rf"^quay\.io/pypa/manylinux_2_28_{arch}@sha256:[0-9a-f]{{64}}$")
+        self.assertEqual(set(hosts), {"aarch64-apple-darwin", "x86_64-pc-windows-msvc"})
+        for host in hosts.values():
+            self.assertNotIn("container", host)
+        for job in self.jobs.values():
+            self.assertEqual(job["runs-on"], "${{ matrix.host.os }}")
+            self.assertEqual(job["container"], "${{ matrix.host.container || '' }}")
+            prepare = next(step for step in job["steps"] if step.get("name") == "Check glibc and prepare the Linux container")
+            self.assertEqual(prepare["if"], "runner.os == 'Linux'")
+            self.assertIn("getconf GNU_LIBC_VERSION", prepare["run"])
+            self.assertIn("glibc 2.28", prepare["run"])
 
     def stage_parts(self, root, host):
         env = dict(os.environ, TARGET=host["target"], PLUGIN=host["plugin"], CLI=host["cli"],
@@ -374,6 +392,81 @@ class ReleasePartsTests(unittest.TestCase):
             result = subprocess.run(["bash", "-c", self.verify], cwd=root, env=env, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual((root / "summary").read_text().count("Missing or invalid"), 4)
+
+
+class LinuxReleaseTests(unittest.TestCase):
+    cli = "smoke/bin/forge"
+    plugins = [f"smoke/backend/{folder}librustc_codegen_forge.so"
+               for folder in ("", "1.100.1/", "1.99.1/", "nightly-test/")]
+
+    def setUp(self):
+        workflow = yaml.safe_load((HERE.parents[1] / ".github/workflows/_build-release.yml").read_text())
+        steps = workflow["jobs"]["package"]["steps"]
+        names = [step.get("name") for step in steps]
+        index = names.index("Check Linux glibc versions and dependencies")
+        self.assertLess(names.index("Extract the release archive"), index)
+        self.assertLess(index, names.index("Smoke test the packaged binary and bundled plugins"))
+        self.assertEqual(steps[index]["if"], "runner.os == 'Linux'")
+        self.assertEqual(steps[index]["shell"], "python3 {0}")
+        self.audit = steps[index]
+
+    def check_archive(self, changed=None, *, versions=None, dynamic=None):
+        # Execute the workflow's Python step with per-file readelf output.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            readelf = root / "readelf"
+            readelf.write_text('#!/bin/sh\nset -eu\ntest "$2" = --wide\ncat "$3.$1"\n')
+            readelf.chmod(0o755)
+            for path in [self.cli, *self.plugins]:
+                elf = root / path
+                elf.parent.mkdir(parents=True, exist_ok=True)
+                elf.touch()
+                info = ("  002: 2 (GLIBC_2.2.5) 3 (GLIBC_2.9)\n"
+                        "  0x0010: Name: GLIBC_2.28  Flags: none  Version: 4\n")
+                deps = " 0x0001 (NEEDED)  Shared library: [libc.so.6]\n"
+                if path in self.plugins:
+                    deps += " 0x0001 (NEEDED)  Shared library: [librustc_driver-0123456789abcdef.so]\n"
+                Path(f"{elf}.-V").write_text(versions if path == changed and versions is not None else info)
+                Path(f"{elf}.-d").write_text(dynamic if path == changed and dynamic is not None else deps)
+            env = dict(os.environ, **self.audit["env"], FORGE_TOOLCHAIN="nightly-test",
+                       PATH=f"{temp}:{os.environ['PATH']}")
+            return subprocess.run([sys.executable, "-c", self.audit["run"]], cwd=root,
+                                  env=env, text=True, capture_output=True)
+
+    def test_accepts_glibc_2_28_and_plugin_drivers(self):
+        result = self.check_archive()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path in [self.cli, *self.plugins]:
+            self.assertIn(path, result.stdout)
+
+    def test_rejects_newer_weak_and_non_numeric_versions_on_every_file(self):
+        for path, version in zip([self.cli, *self.plugins], [
+            "GLIBC_2.29", "GLIBC_ABI_DT_RELR", "GLIBC_PRIVATE", "GLIBC_2.28.1", "GLIBC_2.100",
+        ]):
+            with self.subTest(path=path, version=version):
+                info = f"2 (GLIBC_2.28)\n  Name: {version}  Flags: WEAK  Version: 5\n"
+                result = self.check_archive(path, versions=info)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(path, result.stderr)
+                self.assertIn(version, result.stderr)
+
+    def test_rejects_unexpected_dependencies_on_every_file(self):
+        for path, library in zip([self.cli, *self.plugins], [
+            "librustc_driver-0123456789abcdef.so", "librustc_driver-1234.so.extra",
+            "libssl.so.3", "libstdc++.so.6", "/opt/libc.so.6",
+        ]):
+            with self.subTest(path=path, library=library):
+                deps = f"(NEEDED) Shared library: [libc.so.6]\n(NEEDED) Shared library: [{library}]\n"
+                result = self.check_archive(path, dynamic=deps)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(path, result.stderr)
+                self.assertIn(library, result.stderr)
+
+    def test_rejects_missing_or_malformed_metadata(self):
+        for fields in [dict(versions=""), dict(dynamic=""),
+                       dict(dynamic="(NEEDED) Shared library: [libc.so.6]\n(NEEDED) <corrupt>")]:
+            with self.subTest(fields=fields):
+                self.assertNotEqual(self.check_archive(self.cli, **fields).returncode, 0)
 
 
 class RustcSuiteTests(unittest.TestCase):

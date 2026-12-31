@@ -30,6 +30,8 @@ jobs:
   build:
     name: build (${{ matrix.host.target }}, ${{ matrix.part.toolchain }})
     runs-on: ${{ matrix.host.os }}
+    # The runner treats an empty string as no job container on macOS and Windows.
+    container: ${{ matrix.host.container || '' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -39,12 +41,15 @@ jobs:
             target: aarch64-apple-darwin
             plugin: librustc_codegen_forge.dylib
             cli: forge
-          - os: ubuntu-latest
+          # Keep native dependencies such as aws-lc-sys on glibc 2.28 (#1276).
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            container: quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a
             plugin: librustc_codegen_forge.so
             cli: forge
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            container: quay.io/pypa/manylinux_2_28_aarch64@sha256:26d6f1dc5123defd732bff3c3684b6b641176f73f1fedd14bf232193169de671
             plugin: librustc_codegen_forge.so
             cli: forge
           - os: windows-2025
@@ -68,6 +73,19 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      - &prepare-linux
+        name: Check glibc and prepare the Linux container
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          libc=$(getconf GNU_LIBC_VERSION)
+          echo "Running on $libc"
+          test "$libc" = "glibc 2.28"
+          # Match rustup's HOME to the container user. The checkout belongs
+          # to the runner, and checkout's safe.directory setting is temporary.
+          export HOME=/root
+          echo "HOME=$HOME" >> "$GITHUB_ENV"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: ./.github/actions/setup-toolchain
       - name: Install selected stable toolchain
         if: matrix.part.toolchain != 'nightly'
@@ -146,6 +164,7 @@ jobs:
     # Still exercise complete targets if a different host failed.
     if: "!cancelled()"
     runs-on: ${{ matrix.host.os }}
+    container: ${{ matrix.host.container || '' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -156,6 +175,7 @@ jobs:
         shell: bash
     steps:
       - *checkout
+      - *prepare-linux
       - uses: actions/download-artifact@v4
         with:
           pattern: release-part-${{ matrix.host.target }}-*
@@ -219,7 +239,7 @@ jobs:
           EXTRA_PLUGINS: "1.100.1=target-release-1.100.1/release 1.99.1=target-release-1.99.1/release"
           OUT_DIR: dist
         run: scripts/release/package.sh
-      - name: Smoke test the packaged binary and bundled plugins
+      - name: Extract the release archive
         run: |
           set -eu
           rm -rf smoke && mkdir smoke
@@ -230,6 +250,59 @@ jobs:
             find smoke -name '*.fprof'
             exit 1
           fi
+      - name: Check Linux glibc versions and dependencies
+        if: runner.os == 'Linux'
+        shell: python3 {0}
+        env:
+          LC_ALL: C
+        run: |
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+
+          system_libs = {
+              "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1",
+              "libgcc_s.so.1", "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1",
+          }
+
+          def readelf(flag, path):
+              result = subprocess.run(["readelf", flag, "--wide", path], text=True, capture_output=True)
+              if result.returncode or result.stderr:
+                  raise SystemExit(f"{path}: readelf {flag} failed: {result.stderr.strip()}")
+              return result.stdout
+
+          def check(path, *, plugin=False):
+              if path.is_symlink() or not path.is_file():
+                  raise SystemExit(f"{path}: expected a regular file")
+              # Keep the entire name, including GLIBC_ABI_DT_RELR and GLIBC_PRIVATE.
+              versions = {name.removesuffix(")") for name in re.findall(r"\bGLIBC_\S*", readelf("-V", path))}
+              if not versions:
+                  raise SystemExit(f"{path}: no glibc versions found")
+              for name in sorted(versions):
+                  match = re.fullmatch(r"GLIBC_([0-9]+(?:\.[0-9]+)+)", name)
+                  if not match or tuple(map(int, match[1].split("."))) > (2, 28):
+                      raise SystemExit(f"{path}: {name} is incompatible with glibc 2.28")
+
+              needed = [line for line in readelf("-d", path).splitlines() if "(NEEDED)" in line]
+              if not needed:
+                  raise SystemExit(f"{path}: no DT_NEEDED entries found")
+              for line in needed:
+                  entry = line.partition("(NEEDED)")[2].strip()
+                  match = re.fullmatch(r"Shared library: \[([^\]]+)\]", entry)
+                  if not match:
+                      raise SystemExit(f"{path}: malformed DT_NEEDED entry: {line}")
+                  lib = match[1]
+                  if lib not in system_libs and not (plugin and re.fullmatch(r"librustc_driver-[0-9a-f]+\.so", lib)):
+                      raise SystemExit(f"{path}: unexpected DT_NEEDED library {lib}")
+              print(f"{path}: glibc 2.28 and dependency checks passed")
+
+          check(Path("smoke/bin/forge"))
+          for toolchain in ("", "1.100.1", "1.99.1", os.environ["FORGE_TOOLCHAIN"]):
+              check(Path("smoke/backend") / toolchain / "librustc_codegen_forge.so", plugin=True)
+      - name: Smoke test the packaged binary and bundled plugins
+        run: |
+          set -eu
           # The plugin's file name and the smoke binary's suffix.
           exe=""
           panic=unwind
