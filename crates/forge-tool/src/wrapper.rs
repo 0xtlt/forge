@@ -283,6 +283,13 @@ pub(crate) fn defers_native_code(lto: Option<&str>, lazy_libs: Option<&str>) -> 
     (lto == Some("auto") && lazy_libs != Some("0")) || (lto == Some("1") && lazy_libs == Some("1"))
 }
 
+/// Builds where the wrapper can change the generic sharing policy.
+pub(super) fn can_share_lto_generics(lto: Option<&str>, opt: Option<&str>) -> bool {
+    matches!(lto, Some("auto" | "1")) && opt != Some("0")
+}
+
+pub(super) const SHARE_GENERICS_ENV: &str = "FORGE_EXPERIMENTAL_SHARE_GENERICS";
+
 pub fn is_linux_gnu_host(host: &str) -> bool {
     matches!(host, "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu")
 }
@@ -1337,13 +1344,10 @@ impl<'a> Invocation<'a> {
         })
     }
 
-    /// Share generic instantiations across crates in optimized whole-program
-    /// LTO builds across supported Linux, macOS/Apple, and Windows targets so
-    /// downstream crates do not duplicate upstream monomorphizations that the
-    /// whole-program optimizer merges anyway. Respects explicit user
-    /// `-Z share-generics` flags, incremental sessions, instrumentation, PGO,
-    /// dynamic linking, and explicit Cargo LTO settings.
-    fn share_lto_generics(&self, has_bin_name: bool, cargo_incr_dir: Option<&Path>) -> bool {
+    /// Share by default only for size. A shared instance can live in the
+    /// prebuilt sysroot, outside Forge LTO, or arrive from another library
+    /// after the caller's early inlining and heap-copy optimizations.
+    fn share_lto_generics(&self, has_bin_name: bool, cargo_incr_dir: Option<&Path>, share_for_speed: bool) -> bool {
         if !is_deferred_target(self.effective_target())
             || self.is_test
             || cargo_incr_dir.is_some()
@@ -1364,36 +1368,12 @@ impl<'a> Invocation<'a> {
                 _ => {}
             }
         }
-        matches!(opt, Some("2" | "3" | "s" | "z")) && !self.has_explicit_z_flag("share-generics")
-    }
-
-    /// Narrower MIR opt-level tuning paired with [`Self::share_lto_generics`]
-    /// on Linux x86-64 nightly `-O3` unwinding deferred-LTO units. Inlining
-    /// MIR with unwind cleanup paths duplicates work in each downstream crate;
-    /// keeping `-Zmir-opt-level=1` lets the whole-program inliner and value
-    /// numbering see shared instantiations and cleanup edges together while
-    /// leaving explicit MIR choices alone.
-    fn share_lto_mir_opt_level(&self, has_bin_name: bool, cargo_incr_dir: Option<&Path>) -> bool {
-        if self.effective_target() != "x86_64-unknown-linux-gnu"
-            || !self.can_defer_native_code()
-            || self.panic_abort
-            || !self.share_lto_generics(has_bin_name, cargo_incr_dir)
-        {
-            return false;
-        }
-        let mut opt = None;
-        for (key, value) in codegen_options(self.hashed.iter().copied()) {
-            if key.as_ref() == "opt-level" {
-                opt = value;
-            }
-        }
-        opt == Some("3") && !self.hashed.iter().any(|&(flag, value)| {
-            if flag != "-Z" {
-                return false;
-            }
-            let key = value.split_once('=').map_or(value, |(key, _)| key);
-            key.starts_with("mir-") || key.starts_with("mir_") || key.starts_with("inline-mir") || key.starts_with("inline_mir")
-        })
+        let share = match opt {
+            Some("s" | "z") => true,
+            Some("2" | "3") => share_for_speed,
+            _ => false,
+        };
+        share && !self.has_explicit_z_flag("share-generics")
     }
 
     /// Omit the redundant `<stem>.d: <sources...>` rule in dep-info files when
@@ -2939,7 +2919,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
 
 /// The environment variables in a unit's key: the tracked ones
 /// ([`tracks_env`]) and the contents of the PGO profile
-/// ([`PGO_USE_ID_ENV`]), but not these two, each in the key only of the units
+/// ([`PGO_USE_ID_ENV`]), except the following, each in the key only of the units
 /// it changes.
 ///
 /// * `FORGE_LAZY_LIBS`: the plugin reads it only for a library the wrapper
@@ -2951,12 +2931,14 @@ pub(super) fn tracks_env(name: &str) -> bool {
 /// * `FORGE_LTO_NATIVE`, or `FORGE_LTO_C`: only what links reads it, and its
 ///   key says when the C stays out (`forge:no-c-lto`, see
 ///   [`Invocation::leaves_c_out`]).
+/// * `FORGE_EXPERIMENTAL_SHARE_GENERICS` reaches the key through the injected
+///   `-Zshare-generics=yes` on eligible units.
 ///
-/// Both stay in the target code's configuration id
-/// (`front::compilation_config`): cargo must compile again a library whose
-/// native code an earlier build deferred, and link again without the C.
+/// These stay in the target code's configuration id
+/// (`front::compilation_config`) so Cargo rechecks the affected units.
 pub(super) fn keys_env(name: &str) -> bool {
-    (tracks_env(name) && !matches!(name, "FORGE_LAZY_LIBS" | "FORGE_LTO_C" | "FORGE_LTO_NATIVE")) || name == PGO_USE_ID_ENV
+    (tracks_env(name) && !matches!(name, "FORGE_LAZY_LIBS" | "FORGE_LTO_C" | "FORGE_LTO_NATIVE" | SHARE_GENERICS_ENV))
+        || name == PGO_USE_ID_ENV
 }
 
 /// Whether what links merges the C and C++ of its dependencies, as the plugin
@@ -12611,27 +12593,16 @@ fn run_unit(
     // Include unstable frontend/codegen flags in K1, before the untracked
     // diagnostic flags.
     // Eager and deferred libraries feed the same whole-program optimizer.
-    // FORGE_LAZY_LIBS must not change the MIR or its shared instantiations.
-    let forge_lto = std::env::var("FORGE_LTO").ok();
-    let whole_program_lto = matches!(forge_lto.as_deref(), Some("auto" | "1"));
-    let forge_opt = std::env::var("FORGE_OPT").ok();
+    // FORGE_LAZY_LIBS must not change which instantiations are shared.
     if uses_forge
         && !sysroot
         && !clippy
         && ctx.can_use_unstable_flags(uses_forge)
         && inv.target_code(ctx)
         && !inv.is_eager_crate()
-        && whole_program_lto
-        && forge_opt.as_deref() != Some("0")
-        && inv.share_lto_generics(has_bin_name, cargo_incr_dir)
+        && can_share_lto_generics(std::env::var("FORGE_LTO").ok().as_deref(), std::env::var("FORGE_OPT").ok().as_deref())
+        && inv.share_lto_generics(has_bin_name, cargo_incr_dir, std::env::var(SHARE_GENERICS_ENV).as_deref() == Ok("1"))
     {
-        if ctx.rustc_nightly
-            && forge_lto.as_deref() == Some("auto")
-            && forge_opt.is_none()
-            && inv.share_lto_mir_opt_level(has_bin_name, cargo_incr_dir)
-        {
-            extra.push("-Zmir-opt-level=1".to_owned());
-        }
         extra.push("-Zshare-generics=yes".to_owned());
     }
     if ctx.z_dep_info_omit
@@ -13440,24 +13411,15 @@ mod tests {
 
     #[test]
     fn shared_lto_generics_respect_the_unit_and_explicit_rustc_flags() {
-        let parse = |ty: &str, target: &str, flags: &str| {
+        let eligible = |ty: &str, target: &str, flags: &str, opt_in: bool| {
             let out = std::env::temp_dir();
             let args = ["--crate-name", "example", "--crate-type", ty, "src/lib.rs", "--out-dir",
                 out.to_str().unwrap(), "--target", target, "--emit", "dep-info,link", "-Copt-level=3"];
-            let args: Vec<String> = args.into_iter().map(str::to_owned).chain(flags.split_whitespace().map(str::to_owned)).collect();
-            args
-        };
-        let eligible = |ty: &str, target: &str, flags: &str| {
-            let a = parse(ty, target, flags);
-            Invocation::parse(a.iter().map(String::as_str)).unwrap().share_lto_generics(false, None)
-        };
-        let mir_opt = |ty: &str, target: &str, flags: &str| {
-            let a = parse(ty, target, flags);
-            Invocation::parse(a.iter().map(String::as_str)).unwrap().share_lto_mir_opt_level(false, None)
+            let inv = Invocation::parse(args.into_iter().chain(flags.split_whitespace())).unwrap();
+            inv.share_lto_generics(false, None, opt_in)
         };
         let target = "x86_64-unknown-linux-gnu";
         for ty in ["bin", "lib", "rlib"] {
-            // Broadened across supported Linux, macOS, and Windows release/LTO targets.
             for supported in [
                 "x86_64-unknown-linux-gnu",
                 "aarch64-unknown-linux-gnu",
@@ -13468,37 +13430,28 @@ mod tests {
                 "x86_64-pc-windows-msvc",
                 "x86_64-pc-windows-gnu",
             ] {
-                assert!(eligible(ty, supported, ""), "{ty} {supported}");
-                assert!(eligible(ty, supported, "-Cpanic=abort"), "{ty} {supported} abort");
-                assert!(eligible(ty, supported, "-C opt-level=2"), "{ty} {supported} O2");
-                assert!(eligible(ty, supported, "-Copt-level=s"), "{ty} {supported} Os");
-                assert!(eligible(ty, supported, "-Copt-level=z"), "{ty} {supported} Oz");
+                for flags in ["", "-Cpanic=abort", "-C opt-level=2", "-Copt-level=z -Copt-level=3"] {
+                    assert!(!eligible(ty, supported, flags, false), "{ty} {supported} {flags}");
+                    assert!(eligible(ty, supported, flags, true), "{ty} {supported} {flags}");
+                }
+                for flags in ["-Copt-level=s", "-Copt-level=z"] {
+                    assert!(eligible(ty, supported, flags, false), "{ty} {supported} {flags}");
+                    assert!(eligible(ty, supported, flags, true), "{ty} {supported} {flags}");
+                }
             }
-            // Unsupported targets stay excluded.
             for unsupported in ["wasm32-unknown-unknown", "wasm32-wasip1", "i686-unknown-linux-gnu"] {
-                assert!(!eligible(ty, unsupported, ""), "{ty} {unsupported}");
+                assert!(!eligible(ty, unsupported, "", true), "{ty} {unsupported}");
+                assert!(!eligible(ty, unsupported, "-Copt-level=s", false), "{ty} {unsupported}");
             }
-            // Flags that must disable generic sharing.
             for flag in [
                 "--test", "-Copt-level=0", "-Copt-level=1", "-Cincremental=tmp", "-Cprefer-dynamic",
                 "-Clto=off", "-Clinker-plugin-lto", "-Cprofile-generate",
                 "-Clto", "-Cprofile-use=data", "-Cinstrument-coverage", "-Zsanitizer=address",
-                "-Zshare-generics=no", "-Z share_generics=y",
+                "-Zshare-generics=no", "-Z share_generics=y", "-Copt-level=z -Zshare-generics=no",
             ] {
-                assert!(!eligible(ty, target, flag), "{ty} {flag}");
+                assert!(!eligible(ty, target, flag, true), "{ty} {flag}");
             }
-            // Explicit MIR flags only block `-Zmir-opt-level=1`, not `-Zshare-generics=yes`.
-            assert!(mir_opt(ty, target, ""));
-            assert!(!mir_opt(ty, "aarch64-unknown-linux-gnu", ""));
-            assert!(!mir_opt(ty, "aarch64-apple-darwin", ""));
-            assert!(!mir_opt(ty, "x86_64-pc-windows-msvc", ""));
-            for flag in [
-                "-Copt-level=s", "-C opt-level=2", "-Cpanic=abort",
-                "-Zinline-mir=yes", "-Zinline_mir_threshold=5",
-                "-Z mir-opt-level=3", "-Zmir_enable_passes=-Inline",
-            ] {
-                assert!(!mir_opt(ty, target, flag), "mir_opt {ty} {flag}");
-            }
+            assert!(eligible(ty, target, "-Z mir-opt-level=3", true));
         }
         // Native host builds without `--target` also qualify for `-Zshare-generics=yes`
         // when the host is a supported deferred target.
@@ -13508,12 +13461,12 @@ mod tests {
             "--out-dir", out.to_str().unwrap(), "--emit", "dep-info,link", "-Copt-level=3",
         ];
         let native_inv = Invocation::parse(native_args).unwrap();
-        assert_eq!(native_inv.share_lto_generics(false, None), is_deferred_target(HOST_TARGET));
-        assert!(!native_inv.share_lto_mir_opt_level(false, None));
+        assert!(!native_inv.share_lto_generics(false, None, false));
+        assert_eq!(native_inv.share_lto_generics(false, None, true), is_deferred_target(HOST_TARGET));
 
-        assert!(!eligible("bin", target, "--crate-name build_script_build"));
+        assert!(!eligible("bin", target, "--crate-name build_script_build", true));
         for ty in ["proc-macro", "staticlib", "cdylib", "dylib", "rlib,cdylib"] {
-            assert!(!eligible(ty, target, ""), "{ty}");
+            assert!(!eligible(ty, target, "", true), "{ty}");
         }
     }
 
@@ -13527,10 +13480,10 @@ mod tests {
         let (stripped, dir) = take_cargo_incremental(&args(&cold), inv.out_dir).unwrap();
         assert_eq!(stripped, args(&plain));
         assert_eq!(inv.uncacheable, Some("incremental"));
-        assert!(!inv.share_lto_generics(true, None));
+        assert!(!inv.share_lto_generics(true, None, true));
         inv.uncacheable = None;
-        assert!(!inv.share_lto_generics(true, Some(&dir)));
-        assert!(parse_invocation(&plain).unwrap().share_lto_generics(true, None));
+        assert!(!inv.share_lto_generics(true, Some(&dir), true));
+        assert!(parse_invocation(&plain).unwrap().share_lto_generics(true, None, true));
     }
 
     #[test]
@@ -23851,6 +23804,9 @@ mod tests {
         assert!(!parse_invocation(&explicit_no).unwrap().should_omit_dep_info_d_target());
         assert!(!parse_invocation(&explicit_under).unwrap().should_omit_dep_info_d_target());
 
+        // Only the injected flag reaches K1. The setting still tells Cargo
+        // to reconsider a build when the user toggles it.
+        assert!(tracks_env(SHARE_GENERICS_ENV) && !keys_env(SHARE_GENERICS_ENV));
         // Both injected flags must participate in K1.
         let lib = parse_invocation(&lib_cmd).unwrap();
         let key = |extra: &[String]| level1_key(&f.ctx, &lib, "/demo", &f.paths, &f.env, extra, true).0;

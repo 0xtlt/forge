@@ -254,6 +254,14 @@ Always ignored: target directories (anything with a `CACHEDIR.TAG`), `.git`, `.h
 
 Forge uses `FORGE_EXPERIMENTAL_<FEATURE>` environment variables for experimental features. They are **off by default** and may change or be removed. Set the variable to `1` to opt in for a command. Unset it or set it to `0` to opt out.
 
+### Sharing generic instantiations
+
+For whole-program LTO, Forge leaves generic sharing to rustc at `opt-level = 2` or `3`. Set `FORGE_EXPERIMENTAL_SHARE_GENERICS=1` to request `-Zshare-generics=yes` at these levels. Sharing can reduce compile time and binary size, but calls to shared code can prevent inlining and leave more heap allocations at runtime. Measure both build and runtime performance on your workload.
+
+At `opt-level = "s"` or `"z"`, Forge still requests sharing by default. Setting the experimental variable to `0` leaves this size policy in place. Explicit `-Zshare-generics` settings take precedence. Forge leaves the MIR optimization level to rustc in all cases.
+
+Both policies apply to eligible non-incremental target libraries and executables with `FORGE_LTO=auto` or `1` and optimization enabled. The wrapper skips build scripts, test targets, sanitizers and coverage builds. It also skips units with `-Cprefer-dynamic`, `-Cprofile-generate`, `-Cprofile-use`, `-Clto` or `-Clinker-plugin-lto`.
+
 ### Test verdict cache
 
 With `FORGE_EXPERIMENTAL_TEST_CACHE=1`, Forge builds the tests and reuses a passing result for a whole test binary when its inputs match. With `--fast`, Forge also caches test lists and can reuse individual passing tests. A hit replays the captured output and skips execution, including any side effects. Plain `forge test` still runs selected doctests through Cargo each time.
@@ -1284,6 +1292,7 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_STORE_INCR_MAX_SIZE` | Override `[store] incr_max_size` LRU budget for `v2/incr-packs/` (e.g. `512M`, `1G`, or `0` to disable pack caching; default 384 MiB). Excluded from cache keys |
 | `FORGE_ALLOW_UNTRUSTED_BACKEND=1` | Load a plugin that other users could have replaced (with a warning) |
 | `FORGE_EXPERIMENTAL_WINDOWS=1` | Enable the x64 Windows targets and hosts |
+| `FORGE_EXPERIMENTAL_SHARE_GENERICS=1` | Request [shared generic instantiations](#sharing-generic-instantiations) at optimization levels 2 and 3 under whole-program LTO |
 | `FORGE_RELOCATE_WORKSPACE=0` | Keep workspace crates tied to their checkout (no sharing across worktrees) |
 | `FORGE_TURBO` | Meta-flag (`1`/`true`/`yes`/`on` to enable; `0`/`false`/`no`/`off` or unset to disable) enabling `FORGE_FAST_NOOP=1`, `FORGE_CGU_CACHE=1`, and `FORGE_LINKER=auto` unless individually overridden. Excluded from store keys and stripped before Cargo/`rustc` |
 | `FORGE_FAST_NOOP` | Direct no-op build seal (`1` / `true` / `yes` / `on` / `enforce`, `shadow`, or `0`). When enabled, skips spawning Cargo on provably clean `build`/`check` no-ops after two consecutive settled no-ops verify identical file identities; `shadow` verifies the seal while still running Cargo and logs any disagreement to `$FORGE_HOME/noop-shadow.log` (surfaced by `forge doctor`). Excluded from store keys and stripped before Cargo |

@@ -2650,6 +2650,9 @@ fn is_known_forge_env(name: &str) -> bool {
         "FORGE_LTO", "FORGE_LTO_C", "FORGE_LTO_NATIVE", "FORGE_DYLIB_LTO", "FORGE_DYLIB_EXPORTS", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_VERIFY", "FORGE_STORE_INCREMENTAL", "FORGE_HOME", "FORGE_BACKEND",
         "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_TOOLCHAIN",
         "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_BUILD_STD", "FORGE_EXPERIMENTAL_WINDOWS",
+        // The wrapper selects generic sharing before lowering. The cache
+        // already keys on the resulting executable and dependency modules.
+        "FORGE_EXPERIMENTAL_SHARE_GENERICS",
         // These configure Cargo's native compiler cache or the Docker linker
         // and runner. The cached object precedes native assembly and linking.
         "FORGE_NATIVE_CACHE", "FORGE_NATIVE_ALLOW", "FORGE_NATIVE_TIMEOUT",
@@ -2891,6 +2894,7 @@ fn store_link_mode_env_does_not_disable_lto_cache() {
     assert!(is_known_forge_env("FORGE_MAX_MEMORY"));
     assert!(is_known_forge_env("FORGE_SCHEDULER_MEM"));
     assert!(is_known_forge_env("FORGE_STORE_INCREMENTAL"));
+    assert!(is_known_forge_env("FORGE_EXPERIMENTAL_SHARE_GENERICS"));
     assert!(is_known_forge_env("FORGE_CGU_CACHE"));
     assert!(is_known_forge_env("FORGE_ALLOCATOR"));
     assert!(is_known_forge_env("FORGE_NO_ALLOC_REDIRECT"));
