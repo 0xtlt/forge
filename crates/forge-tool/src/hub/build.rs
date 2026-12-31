@@ -285,6 +285,17 @@ impl Build<'_> {
         };
         let bindings = Bindings::new(&imports, own);
         match m.lang.as_str() {
+            "js" | "ts" | "php" => {
+                // Keep the runtime ABI in a native companion. The providers
+                // still participate in the ordinary Hub LTO link.
+                let source = if m.lang == "php" {
+                    String::new()
+                } else {
+                    node_addon(&imports)?
+                };
+                let bridge = generated("client.c", source)?;
+                self.c(&format!("{n}.contract"), &bridge, &dir, &[], &imports)?;
+            }
             "go" => {}
             "blood" => {
                 let guard_name = (!imports.is_empty()).then(|| {
@@ -378,7 +389,7 @@ impl Build<'_> {
                     cmd.arg("-parse-as-library");
                 }
                 cmd.arg("-import-objc-header").arg(header).arg(bindings);
-                for source in &m.sources {
+                for source in m.sources() {
                     let path = self.base.join(source);
                     cmd.arg(&path);
                     inputs.push(path);
@@ -431,7 +442,7 @@ impl Build<'_> {
                             i.native_types(lang)
                         },
                     )?);
-                    let source = self.base.join(m.header.as_ref().unwrap_or(&m.sources[0]));
+                    let source = self.base.join(m.header.as_ref().unwrap_or(&m.sources()[0]));
                     let include = format!("#include \"{}\"\n", source_path(&source)?);
                     let shim = generated(&format!("export.{ext}"), include + &i.generate(lang, Side::Export))?;
                     self.c(n, &shim, &dir, &headers, &imports)?;
@@ -442,7 +453,7 @@ impl Build<'_> {
                 }
                 #[cfg(target_os = "macos")]
                 let mut cpp = Vec::new();
-                for (j, p) in m.sources.iter().enumerate() {
+                for (j, p) in m.sources().iter().enumerate() {
                     let label = if j == 0 && own.is_none() {
                         n.into()
                     } else {
@@ -450,7 +461,12 @@ impl Build<'_> {
                     };
                     let path = self.base.join(p);
                     #[cfg(target_os = "macos")]
-                    if lang == Language::Cpp && self.release && headers.is_empty() && imports.is_empty() && m.sources.len() > 1 {
+                    if lang == Language::Cpp
+                        && self.release
+                        && headers.is_empty()
+                        && imports.is_empty()
+                        && m.sources().len() > 1
+                    {
                         let (_, cmd, _) = self.c_command(&label, &path, &dir, &headers, &imports)?;
                         let dest = self.dir.join(format!("obj/{label}.o"));
                         self.objects.push(dest.clone());
@@ -557,7 +573,7 @@ pub use implementation::fh1_start;"#
             }
             "zig" => {
                 let mut text = self.client_guard(Language::Zig, n, &imports);
-                if m.zig_allocator {
+                if m.zig_allocator == Some(true) {
                     let sdk = bundled_str!("crates/forge-allocator-abi/include/forge_alloc.zig");
                     generated("forge_alloc.zig", sdk.into())?;
                     text.push_str("pub const forge_alloc = @import(\"forge_alloc.zig\");\n");
@@ -1029,7 +1045,7 @@ pub fn execute(project: &Project, plan: &Plan, manifest: &Path, output: &Path, o
     } else {
         None
     };
-    if opt.check && !go.as_ref().is_some_and(|g| g.external) {
+    if opt.check && plan.client.is_none() && !go.as_ref().is_some_and(|g| g.external) {
         return Ok(b.dir);
     }
     let rust = b.compose()?;

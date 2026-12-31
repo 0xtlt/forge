@@ -93,7 +93,14 @@ pub fn validate_c_symbols<'a>(interfaces: impl IntoIterator<Item = &'a Interface
     Ok(())
 }
 
-fn declare(i: &Interface, published: bool, n: &str, seen: &mut BTreeSet<String>, s: &mut String) {
+#[derive(Clone, Copy, PartialEq)]
+enum Header {
+    Private,
+    Published,
+    Cdef,
+}
+
+fn declare(i: &Interface, header: Header, n: &str, seen: &mut BTreeSet<String>, s: &mut String) {
     if scalar(n) || !seen.insert(n.into()) {
         return;
     }
@@ -105,12 +112,12 @@ fn declare(i: &Interface, published: bool, n: &str, seen: &mut BTreeSet<String>,
             let tag = i.tag(n);
             // Two libraries can each embed a private copy of the same
             // dependency. Share its wire typedef, never its runtime binding.
-            let helper = if published && n.contains('.') {
+            let helper = if header == Header::Published && n.contains('.') {
                 format!("{}_{name}", i.module())
             } else {
                 name.clone()
             };
-            let api = if published {
+            let api = if header == Header::Published {
                 format!("{}_fh1.", i.module())
             } else {
                 "fh1_".into()
@@ -135,8 +142,10 @@ static inline void {helper}_close({name} *h) {{{api}close(h);}}
         }
         Definition::Enum(cases) => {
             writeln!(body, "typedef uint32_t {name};").unwrap();
-            for (v, k) in cases {
-                writeln!(body, "#define {name}_{k} UINT32_C({v})").unwrap()
+            if header != Header::Cdef {
+                for (v, k) in cases {
+                    writeln!(body, "#define {name}_{k} UINT32_C({v})").unwrap()
+                }
             }
         }
         Definition::Variant(cases) => {
@@ -144,10 +153,12 @@ static inline void {helper}_close({name} *h) {{{api}close(h);}}
             let mut payload = String::new();
             for (tag, case) in cases {
                 let k = &case.name;
-                writeln!(body, "#define {name}_{k} UINT32_C({tag})").unwrap();
+                if header != Header::Cdef {
+                    writeln!(body, "#define {name}_{k} UINT32_C({tag})").unwrap();
+                }
                 if let Some(t) = &case.payload {
                     let t = t.pod().unwrap();
-                    declare(i, published, t, seen, s);
+                    declare(i, header, t, seen, s);
                     writeln!(payload, "        {} {k};", ty(i, t)).unwrap();
                 }
             }
@@ -166,7 +177,7 @@ static inline void {helper}_close({name} *h) {{{api}close(h);}}
             writeln!(body, "typedef struct {{").unwrap();
             for f in fields {
                 let t = f.ty.pod().unwrap();
-                declare(i, published, t, seen, s);
+                declare(i, header, t, seen, s);
                 writeln!(body, "    {} {};", ty(i, t), f.name).unwrap();
             }
             writeln!(body, "}} {name};").unwrap();
@@ -179,6 +190,10 @@ static inline void {helper}_close({name} *h) {{{api}close(h);}}
                 .unwrap();
             }
         }
+    }
+    if header == Header::Cdef {
+        s.push_str(&body);
+        return;
     }
     let l = &i.layouts[n];
     writeln!(
@@ -205,8 +220,9 @@ fn header_types(i: &Interface, published: bool) -> String {
         i.ownership_header(&mut s, published);
     }
     let mut seen = BTreeSet::new();
+    let header = if published { Header::Published } else { Header::Private };
     for n in i.contract.types.keys() {
-        declare(i, published, n, &mut seen, &mut s)
+        declare(i, header, n, &mut seen, &mut s)
     }
     s.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
     for t in i.validators() {
@@ -307,6 +323,39 @@ pub(super) fn bounds(i: &Interface, t: &str, v: &str) -> String {
 fn args(a: Vec<String>) -> String {
     if a.is_empty() { "void".into() } else { a.join(", ") }
 }
+fn raw_args(i: &Interface, l: &LoweredFunction) -> String {
+    args(
+        l.params
+            .iter()
+            .map(|p| {
+                let t = ty(i, &p.ty);
+                let v = format!("fh1_{}", p.name);
+                match p.mode {
+                    Mode::Read => format!("const {t} *{v}"),
+                    Mode::Take | Mode::Write => format!("{t} *{v}"),
+                    Mode::Value => format!("{t} {v}"),
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The same physical declarations, without system headers, macros, inline
+/// functions or compile-time assertions that FFI::cdef cannot parse.
+pub(super) fn cdef(i: &Interface) -> String {
+    let mut s = String::new();
+    let mut seen = BTreeSet::new();
+    for n in i.contract.types.keys() {
+        declare(i, Header::Cdef, n, &mut seen, &mut s);
+    }
+    for t in i.validators() {
+        writeln!(s, "void {t}(const void *, size_t);").unwrap();
+    }
+    for l in i.lowered.values() {
+        writeln!(s, "{} {}({});", ty(i, &l.returns), l.symbol, raw_args(i, l)).unwrap();
+    }
+    s
+}
 impl Generator<'_> {
     pub(super) fn c(&self, lang: Language) -> String {
         if !self.export && lang == Language::C {
@@ -325,20 +374,6 @@ impl Generator<'_> {
         for (n, f) in &i.contract.functions {
             let l = &i.lowered[n];
             let raw_ret = ty(i, &l.returns);
-            let raw_args = args(
-                l.params
-                    .iter()
-                    .map(|p| {
-                        let t = ty(i, &p.ty);
-                        let v = format!("fh1_{}", p.name);
-                        match p.mode {
-                            Mode::Read => format!("const {t} *{v}"),
-                            Mode::Take | Mode::Write => format!("{t} *{v}"),
-                            Mode::Value => format!("{t} {v}"),
-                        }
-                    })
-                    .collect(),
-            );
             let mut params = vec![];
             let mut call = vec![];
             let mut before = String::new();
@@ -404,7 +439,7 @@ impl Generator<'_> {
                 }
             }
             let params = args(params);
-            let raw = format!("{raw_ret} {}({raw_args})", l.symbol);
+            let raw = format!("{raw_ret} {}({})", l.symbol, raw_args(i, l));
             let callee = if self.export && lang != Language::C {
                 let helper = format!("fh1_bridge_{n}");
                 writeln!(s, "static {ret} {helper}({params}) {{").unwrap();

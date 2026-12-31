@@ -8,6 +8,10 @@ pub use blood::{BloodEntry, blood_bridge, blood_bridge_ffi_symbols, blood_entry_
 mod c;
 mod ownership;
 pub use ownership::{go_ownership, ownership_runtime};
+mod js;
+mod php;
+pub use js::{js_bindings, node_addon, validate_js_bindings};
+pub use php::{php_bindings, validate_php_bindings};
 mod clang;
 mod go;
 pub use go::{go_handles, go_main};
@@ -74,6 +78,19 @@ impl Bindings {
 }
 
 impl Interface {
+    /// Script clients borrow inputs for a single call. Do this before code
+    /// generation so even an unused ownership function fails at plan time.
+    fn validate_script_contract(&self) -> Result<(), String> {
+        if self.uses_ownership() {
+            return Err(format!(
+                "{}: JS/TS/PHP clients in Phase 1 do not support ownership \
+                 (OwnedBytes, OwnedString, OwnedVec, Own, Borrow or resource)",
+                self.module()
+            ));
+        }
+        Ok(())
+    }
+
     pub fn generate(&self, lang: Language, side: Side) -> String {
         self.emit(lang, side, None)
     }

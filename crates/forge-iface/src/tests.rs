@@ -731,3 +731,126 @@ fn blood_variant_byte_decodes_all_non_numeric_payloads() {
     assert!(src.contains(".Some(u.count)"));
     assert!(src.contains(".Some(u.ratio)"));
 }
+
+#[test]
+fn node_api_and_typescript_share_the_same_contract() {
+    let i = resolve(&format!(
+        "{API}
+        variant Item {{ empty=0, sample(Sample)=5 }}
+        fn echo_item(x:Item)->Item
+        fn flags(x:Slice<bool>, bytes:BytesView, n:isize)->usize
+        fn done()->Result<unit,Fault>"
+    ))
+    .unwrap();
+    let files = js_bindings(&[&i], "app.node").unwrap();
+    let js = &files["dsp.mjs"];
+    assert!(
+        js.contains("from 'node:module'") && js.contains("_module.createRequire(import.meta.url)('../app.node').dsp")
+    );
+    assert!(js.contains("throw new FaultError(value[0])"));
+    let types = &files["dsp.d.ts"];
+    assert_eq!(types, &files["dsp.d.mts"]);
+    for line in [
+        "run(x: Sample, s: string, xs: Int16Array): Sample | null",
+        "flags(x: Uint8Array, bytes: Uint8Array, n: bigint): bigint",
+        "type Item = { tag: 0 } | { tag: 5; payload: Sample }",
+        "readonly code: Fault",
+        "done(): void",
+    ] {
+        assert!(types.contains(line), "{types}");
+    }
+    let addon = node_addon(&[&i]).unwrap();
+    assert!(addon.contains("node_api_module_get_api_version_v1(void) { return 8; }"));
+    assert!(addon.contains("napi_register_module_v1") && addon.contains("napi_get_typedarray_info"));
+    assert!(addon.contains(&i.lowered["run"].symbol));
+    assert!(!addon.contains("#include <node") && !addon.contains("v8::"));
+    assert!(js_bindings(&[&i], "../bad.node").is_err());
+}
+
+#[test]
+fn php_ffi_uses_physical_signatures_and_typed_facades() {
+    let i = resolve(&format!(
+        "{API}
+        variant Item {{ empty=0, sample(Sample)=5 }}
+        fn echo_item(x:Item)->Item
+        fn wide(x:u64)->u64"
+    ))
+    .unwrap();
+    let files = php_bindings(&[&i], "libapp.so").unwrap();
+    let init = &files["autoload.php"];
+    assert!(init.contains("enum Fault: int") && init.contains("public readonly int|string $b"));
+    assert!(init.contains("public static function sample(\\Forge\\dsp\\Sample $value): self"));
+    let php = &files["dsp.php"];
+    assert!(php.contains("FFI::cdef") && php.contains("__DIR__ . '/../libapp.so'"));
+    assert!(php.contains("function wide(int|string $x): int|string"));
+    assert!(php.contains("function run(\\Forge\\dsp\\Sample $x, string $s, array $xs): \\Forge\\dsp\\Sample|null"));
+    assert!(php.contains("throw new FaultError") && php.contains("uint8_t *fh1_present, dsp_Sample *fh1_out"));
+    assert!(php.contains(&i.lowered["run"].symbol) && php.contains("union {"));
+    assert!(!php.contains("#include") && !php.contains("#define") && !php.contains("_Static_assert"));
+    assert!(php_bindings(&[&i], "lib'app.so").is_err());
+}
+
+#[test]
+fn script_clients_reject_ownership_before_emission() {
+    for spec in [
+        "fn f(b:OwnedBytes)->unit",
+        "fn f()->OwnedString",
+        "fn f()->Option<OwnedVec<u64>>",
+        "resource File fn f()->Own<File>",
+        "resource File fn f(x:Borrow<File>)->unit",
+    ] {
+        let i = resolve(spec).unwrap();
+        assert!(node_addon(&[&i]).unwrap_err().contains("Phase 1"));
+        assert!(js_bindings(&[&i], "app.node").is_err());
+        assert!(php_bindings(&[&i], "libapp.dylib").is_err());
+    }
+}
+
+#[test]
+fn script_names_respect_runtime_namespaces_and_keywords() {
+    let i = resolve("record Uint8Array { n:u32 } fn bytes(import:BytesView)->Uint8Array").unwrap();
+    let files = js_bindings(&[&i], "web.node").unwrap();
+    assert!(files["dsp.d.ts"].contains("bytes(_import: globalThis.Uint8Array): Uint8Array"));
+    for spec in ["fn import()->unit", "record number { x:u32 }", "fn globalThis()->bool"] {
+        let i = resolve(spec).unwrap();
+        assert!(validate_js_bindings(&[&i]).unwrap_err().contains("reserved"));
+    }
+    for spec in [
+        "fn echo()->unit",
+        "fn copy(GLOBALS:u32)->u32",
+        "enum State { Class=1 }",
+        "record State { GLOBALS:u32 }",
+        "variant State { Yes=1, yes=2 }",
+        "fn get()->unit fn Get()->unit",
+    ] {
+        let i = resolve(spec).unwrap();
+        assert!(validate_php_bindings(&[&i]).is_err(), "{spec}");
+    }
+}
+
+#[test]
+fn script_facades_share_imported_nominal_types() {
+    let dep = resolve("record Point { x:i32 } record point { x:f32 }").unwrap();
+    let import = |name, ty| {
+        let mut c = parse(&format!("fn origin()->dsp.{ty}")).unwrap();
+        c.imports(&BTreeMap::from([("dsp".into(), &dep)])).unwrap();
+        Interface::resolve("demo", 1, name, dep.target.clone(), c).unwrap()
+    };
+    let a = import("left", "Point");
+    let b = import("right", "Point");
+    let files = php_bindings(&[&a, &b], "libapp.dylib").unwrap();
+    assert_eq!(files["autoload.php"].matches("final class Point").count(), 1);
+    for file in ["left.php", "right.php"] {
+        assert!(files[file].contains("function origin(): \\Forge\\dsp\\Point"));
+    }
+    let files = js_bindings(&[&a, &b], "app.node").unwrap();
+    for file in ["left.d.mts", "right.d.mts"] {
+        assert!(files[file].contains("function origin(): dsp_Point"));
+    }
+    let b = import("right", "point");
+    assert!(
+        validate_php_bindings(&[&a, &b])
+            .unwrap_err()
+            .contains("colliding PHP types")
+    );
+}

@@ -35,19 +35,25 @@ pub struct Module {
     pub root: Option<PathBuf>,
     pub rt_prefix: Option<String>,
     pub namespace: Option<String>,
-    #[serde(default)]
-    pub zig_allocator: bool,
+    pub zig_allocator: Option<bool>,
     pub header: Option<PathBuf>,
     pub standard: Option<String>,
     pub arc: Option<bool>,
-    #[serde(default)]
-    pub frameworks: Vec<String>,
-    #[serde(default)]
-    pub sources: Vec<PathBuf>,
+    pub frameworks: Option<Vec<String>>,
+    pub sources: Option<Vec<PathBuf>>,
     pub iface: Option<PathBuf>,
     pub exports: Option<Vec<String>>,
     #[serde(default)]
     pub deps: Vec<String>,
+}
+impl Module {
+    pub fn sources(&self) -> &[PathBuf] {
+        self.sources.as_deref().unwrap_or_default()
+    }
+
+    pub fn frameworks(&self) -> &[String] {
+        self.frameworks.as_deref().unwrap_or_default()
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +67,7 @@ pub struct Plan<'a> {
     pub name: &'a str,
     pub product: &'a Product,
     pub lto: &'a str,
+    pub client: Option<script::Client<'a>>,
     pub blood: BTreeMap<String, blood::Packages>,
     pub order: Vec<String>,
     pub interfaces: BTreeMap<String, Interface>,
@@ -149,15 +156,23 @@ impl Project {
             self.visit(n, &mut vec![], &mut seen, &mut order)?
         }
         let mut interfaces = BTreeMap::new();
+        let mut client = None;
         for n in &order {
             let m = &self.modules[n];
+            if matches!(m.lang.as_str(), "js" | "ts" | "php") {
+                if product.entry.as_ref() != Some(n) {
+                    return Err(format!("{n}: JS/TS/PHP modules are clients only in Phase 1, use a bin entry").into());
+                }
+                client = Some(script::Client::resolve(base, n, m, &interfaces)?);
+                continue;
+            }
             if m.deps
                 .iter()
                 .any(|d| matches!(d.as_str(), "implementation" | "exports" | "lib" | "root"))
             {
                 return Err(format!("modules.{n}.deps collides with a generated binding name").into());
             }
-            if m.zig_allocator && (m.lang != "zig" || m.deps.iter().any(|d| d == "forge_alloc")) {
+            if m.zig_allocator == Some(true) && (m.lang != "zig" || m.deps.iter().any(|d| d == "forge_alloc")) {
                 return Err(format!("{n}: zig_allocator needs a Zig module without a forge_alloc dependency").into());
             }
             if m.lang != "go" && (m.go_mod.is_some() || m.package.is_some()) {
@@ -168,14 +183,14 @@ impl Project {
             }
             let objc = matches!(m.lang.as_str(), "objc" | "objcpp");
             let cpp = matches!(m.lang.as_str(), "cpp" | "objcpp");
-            if (objc || m.lang == "swift" || !m.frameworks.is_empty()) && !cfg!(target_os = "macos") {
+            if (objc || m.lang == "swift" || !m.frameworks().is_empty()) && !cfg!(target_os = "macos") {
                 return Err(format!("{n}: Swift, Objective-C and frameworks require macOS").into());
             }
             if m.arc.is_some() && (!objc || m.arc == Some(false))
                 || m.standard
                     .as_ref()
                     .is_some_and(|s| !cpp || !matches!(s.as_str(), "c++23" | "gnu++23"))
-                || m.frameworks.iter().any(|f| !identifier(f))
+                || m.frameworks().iter().any(|f| !identifier(f))
             {
                 return Err(format!("{n}: invalid framework, ARC or C++23 settings").into());
             }
@@ -187,7 +202,7 @@ impl Project {
                 _ => &[],
             };
             if !extensions.is_empty()
-                && m.sources
+                && m.sources()
                     .iter()
                     .any(|p| !extensions.contains(&p.extension().and_then(|e| e.to_str()).unwrap_or_default()))
             {
@@ -199,7 +214,7 @@ impl Project {
                         .root
                         .as_ref()
                         .is_some_and(|p| p.ends_with("package.blood"));
-                    if !has_pkg || !m.sources.is_empty() || m.header.is_some() || !m.frameworks.is_empty() {
+                    if !has_pkg || !m.sources().is_empty() || m.header.is_some() || !m.frameworks().is_empty() {
                         return Err(format!(
                             "{n}: Blood requires root = 'path/package.blood' and no sources, header or frameworks"
                         )
@@ -293,7 +308,7 @@ impl Project {
                     });
                     if !valid_package
                         || !m.go_mod.as_ref().is_some_and(|p| p.ends_with("go.mod"))
-                        || !m.sources.is_empty()
+                        || !m.sources().is_empty()
                         || m.header.is_some()
                         || m.root.is_some()
                     {
@@ -308,10 +323,12 @@ impl Project {
                         .into());
                     }
                 }
-                "swift" if m.root.is_none() && !m.sources.is_empty() && m.header.is_none() => {}
+                "swift" if m.root.is_none() && !m.sources().is_empty() && m.header.is_none() => {}
                 "c" | "cpp" | "objc" | "objcpp"
-                    if m.root.is_none() && !m.sources.is_empty() && (m.sources.len() == 1 || m.header.is_some()) => {}
-                "zig" | "rust" if m.root.is_some() && m.sources.is_empty() && m.header.is_none() => {}
+                    if m.root.is_none()
+                        && !m.sources().is_empty()
+                        && (m.sources().len() == 1 || m.header.is_some()) => {}
+                "zig" | "rust" if m.root.is_some() && m.sources().is_empty() && m.header.is_none() => {}
                 "c" | "zig" | "rust" | "swift" | "cpp" | "objc" | "objcpp" => {
                     return Err(format!(
                         "{n}: use root for standalone Rust/Zig, sources for Swift/Clang and header for multiple Clang sources"
@@ -320,12 +337,12 @@ impl Project {
                 }
                 other => {
                     return Err(format!(
-                        "{n}: unsupported language {other}, use blood, c, cpp, objc, objcpp, swift, rust, go or zig"
+                        "{n}: unsupported language {other}, use blood, c, cpp, objc, objcpp, swift, rust, go, zig, js, ts or php"
                     )
                     .into());
                 }
             }
-            for p in m.sources.iter().chain(&m.root).chain(&m.header).chain(&m.go_mod) {
+            for p in m.sources().iter().chain(&m.root).chain(&m.header).chain(&m.go_mod) {
                 if !base.join(p).is_file() {
                     return Err(format!("{n}: missing source {}", p.display()).into());
                 }
@@ -426,6 +443,7 @@ impl Project {
         Ok(Plan {
             name,
             product,
+            client,
             lto,
             blood,
             order,

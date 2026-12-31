@@ -10,7 +10,7 @@ const SUPPORTED_HOST: bool = cfg!(any(
     )
 ));
 
-fn blood_compiler() -> Option<PathBuf> {
+pub(super) fn blood_compiler() -> Option<PathBuf> {
     if !SUPPORTED_HOST {
         return None;
     }
@@ -54,7 +54,7 @@ fn blood_ok(p: &Project, blood: &Path, args: &[&str]) -> Output {
     o
 }
 
-fn put_blood_pkg(p: &Project, dir: &str, name: &str, entry: Option<&str>, file: &str, src: &str) {
+pub(super) fn put_blood_pkg(p: &Project, dir: &str, name: &str, entry: Option<&str>, file: &str, src: &str) {
     fs::create_dir_all(p.0.join(dir)).unwrap();
     let entry_line = entry.map_or(String::new(), |e| format!("    entry: {e:?}\n"));
     p.put(

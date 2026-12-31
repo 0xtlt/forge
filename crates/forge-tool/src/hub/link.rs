@@ -4,7 +4,7 @@ use super::build::{archive, checked, compiler};
 use super::cache::write;
 use super::*;
 use crate::private_tmp::PrivateDir;
-use object::{Object, ObjectSection};
+use object::{Object, ObjectSection, ObjectSymbol};
 use serde::Serialize;
 use std::ffi::OsString;
 
@@ -87,6 +87,8 @@ pub(super) struct LinkPlan {
     pub(super) blood_package: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     blood_image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_digest: Option<String>,
     contracts: BTreeMap<String, String>,
     allocator: &'static str,
     alloc_id: String,
@@ -144,11 +146,14 @@ fn swift_link(text: &str, objects: &[PathBuf], output: &Path) -> Result<Vec<Stri
             "-Xlinker" => {
                 let flag = it.next().ok_or("missing linker flag")?;
                 match flag.as_str() {
-                    "-u" | "-rpath" | "-install_name" | "-exported_symbols_list" | "-add_ast_path" => {
+                    "-u" | "-rpath" | "-install_name" | "-undefined" | "-exported_symbols_list" | "-add_ast_path" => {
                         if it.next().map(String::as_str) != Some("-Xlinker") {
                             return Err(format!("missing argument to {flag}").into());
                         }
-                        it.next().ok_or("missing linker flag value")?;
+                        let value = it.next().ok_or("missing linker flag value")?;
+                        if flag == "-undefined" && value != "dynamic_lookup" {
+                            return Err(format!("unsupported Swift linker option {flag} {value}").into());
+                        }
                     }
                     "-dead_strip" | "-no_warn_duplicate_libraries" => {}
                     _ => return Err(format!("unsupported Swift linker option {flag}").into()),
@@ -291,7 +296,7 @@ impl LinkPlan {
             }
         }
         for name in &plan.order {
-            for framework in &project.modules[name].frameworks {
+            for framework in project.modules[name].frameworks() {
                 libraries.extend(["-framework".into(), framework.clone()]);
             }
         }
@@ -314,17 +319,31 @@ impl LinkPlan {
         }
         let mut exports = BTreeSet::new();
         let mut shared_flags = Vec::new();
-        if matches!(plan.product.kind.as_str(), "cdylib" | "sharedlib" | "c-shared") {
+        let client = plan.client.as_ref();
+        let addon = client.is_some_and(|c| !c.php());
+        let public = client.map_or(&plan.product.public, |c| &c.module.deps);
+        if client.is_some() || matches!(plan.product.kind.as_str(), "cdylib" | "sharedlib" | "c-shared") {
             let prefix = if cfg!(target_os = "macos") { "_" } else { "" };
-            for public in &plan.product.public {
-                exports.extend(plan.interfaces[public].public_symbols().map(|s| format!("{prefix}{s}")));
-            }
+            let image = if addon {
+                for name in ["napi_register_module_v1", "node_api_module_get_api_version_v1"] {
+                    exports.insert(format!("{prefix}{name}"));
+                }
+                format!("{}.node", plan.name)
+            } else {
+                for module in public {
+                    exports.extend(plan.interfaces[module].public_symbols().map(|s| format!("{prefix}{s}")));
+                }
+                format!("lib{}{}", plan.name, env::consts::DLL_SUFFIX)
+            };
             let list = dir.join("exports.list");
             let list_arg = list.to_str().ok_or("non-UTF8 export path")?;
             let symbols = exports.iter().cloned().collect::<Vec<_>>();
             if cfg!(target_os = "macos") {
                 write(&list, symbols.join("\n") + "\n")?;
                 cmd.arg(if swift { "-emit-library" } else { "-dynamiclib" });
+                if addon {
+                    shared_flags.extend(["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"].map(str::to_owned));
+                }
                 shared_flags.extend(
                     [
                         "-Xlinker",
@@ -334,23 +353,36 @@ impl LinkPlan {
                         "-Xlinker",
                         "-install_name",
                         "-Xlinker",
-                        &format!("@rpath/lib{}.dylib", plan.name),
+                        &format!("@rpath/{image}"),
                     ]
                     .map(str::to_owned),
                 );
             } else if cfg!(target_os = "linux") {
-                write(&list, format!("{{ global: {}; local: *; }};\n", symbols.join("; ")))?;
+                let global = if symbols.is_empty() {
+                    String::new()
+                } else {
+                    format!("global: {};", symbols.join("; "))
+                };
+                write(&list, format!("{{ {global} local: *; }};\n"))?;
                 // Keep calls to overlapping public modules in this image's resource registry.
                 cmd.arg("-shared");
+                shared_flags.push("-Wl,-Bsymbolic".into());
+                // The runtime supplies Node-API symbols when loading the addon.
+                if !addon {
+                    shared_flags.push("-Wl,-z,defs".into());
+                }
+                // PHP FFI and addon hosts can dlclose the image while Go's
+                // runtime threads are still running. Match Go's c-shared link.
+                if client.is_some() && has("go") {
+                    shared_flags.push("-Wl,-z,nodelete".into());
+                }
                 shared_flags.extend(
                     [
-                        "-Wl,-Bsymbolic",
-                        "-Wl,-z,defs",
                         "-Xlinker",
                         "--version-script",
                         "-Xlinker",
                         list_arg,
-                        &format!("-Wl,-soname,lib{}.so", plan.name),
+                        &format!("-Wl,-soname,{image}"),
                     ]
                     .map(str::to_owned),
                 );
@@ -387,12 +419,13 @@ impl LinkPlan {
             rust_index: rust.index,
             roots,
             libraries,
-            public: plan.product.public.clone(),
+            public: public.clone(),
             exports,
             shared_flags,
             go_image: None,
             blood_package: None,
             blood_image: None,
+            client_digest: None,
             contracts: plan
                 .interfaces
                 .iter()
@@ -534,12 +567,18 @@ impl LinkPlan {
             )
             .into());
         }
-        if file
-            .imports()?
-            .iter()
-            .any(|i| i.name().strip_prefix(b"_").unwrap_or(i.name()).starts_with(b"fh1_"))
-        {
-            return Err("unresolved Hub import in cdylib".into());
+        // A Node-API reference on Mach-O has DYNAMIC_LOOKUP_ORDINAL.
+        // There is no library to resolve. Check undefined names directly.
+        let symbols = if file.format() == object::BinaryFormat::MachO {
+            file.symbols()
+        } else {
+            file.dynamic_symbols()
+        };
+        for symbol in symbols.filter(|s| s.is_undefined()) {
+            let name = symbol.name_bytes()?;
+            if name.strip_prefix(b"_").unwrap_or(name).starts_with(b"fh1_") {
+                return Err("unresolved Hub import in cdylib".into());
+            }
         }
         Ok(())
     }
@@ -600,15 +639,28 @@ impl LinkPlan {
     ) -> Result<PathBuf> {
         let bin = self.kind == "bin";
         let folder = dir.join(if bin { "bin" } else { "lib" });
-        fs::create_dir_all(&folder)?;
+        let client = plan.client.as_ref();
         let name = plan.name;
-        let output = folder.join(match self.kind.as_str() {
-            "bin" => format!("{name}{}", env::consts::EXE_SUFFIX),
-            "staticlib" => format!("lib{name}.a"),
+        let output = folder.join(match (self.kind.as_str(), client) {
+            (_, Some(client)) => client.library(name),
+            ("bin", _) => format!("{name}{}", env::consts::EXE_SUFFIX),
+            ("staticlib", _) => format!("lib{name}.a"),
             _ => format!("lib{name}{}", env::consts::DLL_SUFFIX),
         });
-        let tmp = PrivateDir::new_in(&folder, "link")?;
-        let path = tmp.path().join(output.file_name().unwrap());
+        let tmp = if client.is_some() {
+            PrivateDir::new_in(dir, "link")?
+        } else {
+            fs::create_dir_all(&folder)?;
+            PrivateDir::new_in(&folder, "link")?
+        };
+        let staged = tmp.path().join("bin");
+        let (publish, out) = if client.is_some() {
+            fs::create_dir(&staged)?;
+            (&staged, staged.as_path())
+        } else {
+            (&folder, tmp.path())
+        };
+        let path = out.join(output.file_name().unwrap());
         self.require_inline.clone_from(&opt.require_inline);
         if !opt.require_inline.is_empty() && lto == "off" {
             return Err("--require-inline requires native LTO".into());
@@ -677,11 +729,21 @@ impl LinkPlan {
             if !fused {
                 checked(&mut self.command(&path))?;
             }
-            if !bin {
+            if !bin || client.is_some() {
                 self.verify_exports(&path)?;
             }
         }
-        for public in &self.public {
+        let entry = if let Some(client) = client {
+            let (entry, digest) = client.stage(plan, &staged, opt.check)?;
+            if opt.check {
+                return Ok(dir.to_owned());
+            }
+            self.client_digest = Some(digest);
+            Some(entry)
+        } else {
+            None
+        };
+        for public in &plan.product.public {
             let i = &plan.interfaces[public];
             write(
                 &folder.join(format!("{public}.h")),
@@ -717,7 +779,22 @@ impl LinkPlan {
         if opt.explain {
             eprintln!("hub link {name} key={} (resolve native libraries)", self.key);
         }
-        write(&folder.join("link.json"), serde_json::to_vec_pretty(&self)?)?;
+        write(&publish.join("link.json"), serde_json::to_vec_pretty(&self)?)?;
+        if let Some(entry) = entry {
+            // Publish the full set together. Removed dependencies must not
+            // leave importable bindings or a stale native image behind.
+            let previous = tmp.path().join("previous");
+            if folder.exists() {
+                fs::rename(&folder, &previous)?;
+            }
+            if let Err(e) = fs::rename(&staged, &folder) {
+                if previous.exists() {
+                    fs::rename(previous, &folder)?;
+                }
+                return Err(e.into());
+            }
+            return Ok(folder.join(entry));
+        }
         fs::rename(path, &output)?;
         Ok(output)
     }
@@ -875,9 +952,11 @@ mod tests {
         assert_eq!(&args[1..5], ["a b.o", "lib.a", "--sysroot", "/x y"]);
         assert_eq!(&args[6..11], ["-L", "a", "-L", "b", "-lswiftCore"]);
         assert!(args.contains(&String::from("@executable_path")));
+        assert!(read(&format!("{command} -dynamiclib -Xlinker -undefined -Xlinker dynamic_lookup")).is_ok());
         for bad in [
             "-unknown",
             "-Xlinker -ObjC",
+            "-Xlinker -undefined -Xlinker suppress",
             "-Xlinker --wrap",
             "@link.rsp",
             "-frontend",

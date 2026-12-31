@@ -6,7 +6,8 @@ proc-macros and lockfiles. `forge --help` lists the commands. Use
 `forge help COMMAND` for the options of a language driver.
 
 [Forge Hub](hub.md) builds standalone graphs with C, C++, Rust, Zig, Go,
-Swift, Objective-C, Objective-C++ and Blood. A local `forge.toml` with
+Swift, Objective-C, Objective-C++ and Blood, plus JavaScript, TypeScript
+and PHP clients. A local `forge.toml` with
 `[hub]` opts into Hub commands.
 
 - [Cargo commands](#cargo-commands) / [Forge flags](#forge-flags) / [Power and CPU use](#power-and-cpu-use) / [Toolchain selection](#toolchain-selection) / [Offline and no-`rustup` environments](#offline-and-no-rustup-environments)
@@ -484,6 +485,17 @@ the other four verbs work without `hub`. Use
 `forge build --manifest-path Cargo.toml` to select Cargo explicitly. `forge iface diff OLD NEW` compares
 two interfaces. See [Forge Hub](hub.md) for a working C and Zig project,
 mixed Blood modules, Go's `--go-mode`, allocator options and link-time optimization.
+
+On macOS and GNU/Linux, [script entries](hub.md#javascript-typescript-and-php-clients)
+use `kind = "bin"` and a module with `lang = "js"`, `"ts"` or `"php"`,
+`root` and optional `deps`. Build publishes a Node-API v8 addon or PHP FFI
+library and typed bindings in the target's `bin/` directory. Check links
+and checks syntax when a runtime is available, without running the entry.
+Run and test pass arguments following `--` to the script and return its exit
+status. Use `FORGE_JS_BIN=bun forge run -- input.txt` to select Bun.
+Node.js 18+ supports JS, and Node.js 22.6+ or Bun can run TS. PHP requires
+64-bit PHP 8.1+ with FFI. Hub enables FFI for the child process and prepends
+the generated autoloader.
 
 ## `forge cc` and `forge c++`
 
@@ -1261,6 +1273,9 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_GO` | `forge` (build default), `cache` or `off` for [`forge go`](#forge-go). `FORGE_GO_MODE` is an alias when `FORGE_GO` is unset. |
 | `FORGE_SWIFT` | `forge` (default), `cache` or `off` for [Swift and SwiftPM](swift.md). `FORGE_SWIFT_MODE` is an alias when `FORGE_SWIFT` is unset. |
 | `FORGE_BLOOD` | `forge` (default for supported executables and `--emit staticlib`), `cache` or `off` for [`forge blood`](#forge-blood). |
+| `FORGE_JS_BIN` | JS and TS runtime executable for Hub. Takes precedence over `FORGE_NODE_BIN`, then automatic detection of `node` and `bun`, in that order. |
+| `FORGE_NODE_BIN` | Fallback executable override for Hub JS and TS clients. |
+| `FORGE_PHP_BIN` | Hub PHP CLI executable, default `php`. |
 | `FORGE_BLOOD_BIN` | Path to the `blood` compiler executable used by `forge blood` and Forge Hub Blood modules. |
 | `FORGE_GO_SDK` | Absolute path to a trusted compiler installation made by `forge go --forge-install-compiler DIR`. Used only in Forge mode. |
 | `FORGE_GO_NOOP` | Set to `0` to run the go command even for a verified unchanged offline build. |
