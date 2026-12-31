@@ -9,7 +9,7 @@ use crate::hash::Hasher;
 use crate::ir_front_end::write_object;
 use crate::store::{self, FileIdentity};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
@@ -241,6 +241,15 @@ impl Executable {
     }
 }
 
+/// `vars` in order, without those that only tell whether Forge was started as
+/// `cargo`: a script does the same build under either name.
+fn environment(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    use crate::cargo_shim::{DEPTH_ENV, ENABLE_ENV};
+    let mut vars: Vec<_> = vars.filter(|(name, _)| name != ENABLE_ENV && name != DEPTH_ENV).collect();
+    vars.sort_unstable();
+    vars
+}
+
 pub(super) struct Receipt {
     slot: PathBuf,
     exe: PathBuf,
@@ -298,9 +307,7 @@ impl Receipt {
             h.field(arg);
         }
         h.field([]);
-        let mut vars: Vec<_> = env::vars_os().collect();
-        vars.sort_unstable();
-        for (key, value) in vars {
+        for (key, value) in environment(env::vars_os()) {
             h.field(key.as_encoded_bytes());
             h.field(value.as_encoded_bytes());
         }
@@ -414,6 +421,18 @@ mod tests {
         ] {
             assert!(!eligible(&base.replace(old, new)), "{new}");
         }
+    }
+
+    #[test]
+    fn a_receipt_does_not_tell_forge_from_a_link_named_cargo() {
+        let vars = |vars: &[(&str, &str)]| environment(vars.iter().map(|(name, value)| (name.into(), value.into())));
+        let plain = vars(&[("GOFLAGS", "-p=2"), ("FORGE_GO", "1")]);
+        assert_eq!(plain, [("FORGE_GO".into(), "1".into()), ("GOFLAGS".into(), "-p=2".into())]);
+        for (shim, depth) in [("0", "0"), ("1", "1"), ("1", "20")] {
+            let below = [("GOFLAGS", "-p=2"), ("__FORGE_CARGO_SHIM_DEPTH", depth), ("FORGE_GO", "1"), ("FORGE_EXPERIMENTAL_CARGO_SHIM", shim)];
+            assert_eq!(vars(&below), plain, "{shim} {depth}");
+        }
+        assert_ne!(vars(&[("GOFLAGS", "-p=2"), ("FORGE_GO", "0")]), plain);
     }
 
     #[test]

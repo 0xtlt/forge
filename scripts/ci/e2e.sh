@@ -42,8 +42,8 @@ if [[ $TARGET == x86_64-unknown-linux-gnu ]]; then
     )
 else
     scripts+=(tests/run_neon_pairwise_abd.sh)
-    # PRs compare O0 and O2 (including disassembly). The full matrix
-    # retains the other optimization levels on both AArch64 runners.
+    # The standard matrix compares O0 and O2 (including disassembly).
+    # The full matrix adds O1 and O3 on both AArch64 runners.
     opts="0 1 2 3"
     if [[ $FULL == false ]]; then opts="0 2"; fi
     OPTS="$opts" scripts/ci/check.sh neon-structured tests/run_neon_structured.sh || failed=1

@@ -2208,6 +2208,90 @@ block0:
     assert!(alloc_bytes >= 8192 + 32, "expected frame >= 8224, got {alloc_bytes}");
 }
 
+/// MSVC's `__chkstk` probes below rsp and returns with rsp unchanged.
+/// The caller must allocate the same number of bytes it passed in rax.
+#[test]
+fn win64_msvc_stack_probe_allocates_after_chkstk() {
+    let ir = r#"
+decl @touch(ptr) import
+func @big() -> i32 export {
+  ss0 = slot 8192 align 16
+block0:
+  p = stack_addr ss0
+  call @touch(p)
+  v = load.i32 p
+  return v
+}
+"#;
+    let msvc = compile(ir, WIN64_MSVC);
+    let code = &msvc.code;
+    let at = msvc
+        .relocs
+        .iter()
+        .find(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinChkstkMsvc))
+        .unwrap_or_else(|| panic!("no __chkstk call: {msvc:?}"))
+        .offset as usize;
+    // `offset` names the imm32 operand of the `call rel32`.
+    assert_eq!(code[at - 1], 0xE8, "the probe is a direct call: {code:02x?}");
+    assert_eq!(code[at..at + 4], [0, 0, 0, 0], "the call's rel32 is the object writer's: {code:02x?}");
+
+    // The allocation right behind it, with the size the probe was given.
+    assert_eq!(&code[at + 4..at + 7], [0x48, 0x81, 0xEC], "expected `sub rsp, imm32`: {code:02x?}");
+    let allocated = u32::from_le_bytes(code[at + 7..at + 11].try_into().unwrap());
+    assert!(allocated >= 8192, "the frame is the slot plus the home space, got {allocated}");
+
+    // The size in rax, in the instruction right before the call: `mov eax,
+    // imm32` (what `cl.exe` writes, zero-extended into rax), `mov rax, imm32`
+    // or `mov rax, imm64`.
+    let before = &code[..at - 1];
+    let probed = if let Some((prefix, size)) = before.split_last_chunk::<4>()
+        && (prefix.ends_with(&[0xB8]) || prefix.ends_with(&[0x48, 0xC7, 0xC0]))
+    {
+        u32::from_le_bytes(*size)
+    } else if let Some((prefix, size)) = before.split_last_chunk::<8>()
+        && prefix.ends_with(&[0x48, 0xB8])
+    {
+        // `mov rax, imm64` must encode the same size, including its high bits.
+        u32::try_from(u64::from_le_bytes(*size)).unwrap()
+    } else {
+        panic!("expected `mov rax, <frame>` before the probe: {code:02x?}");
+    };
+    assert_eq!(probed, allocated, "__chkstk probes the frame the caller then allocates: {code:02x?}");
+
+    // A frame below one page needs no probe at all: 4000 bytes of slot plus
+    // the 32-byte home space of a function that calls makes 4032.
+    let small = r#"
+decl @touch(ptr) import
+func @small() -> i32 export {
+  ss0 = slot 4000 align 16
+block0:
+  p = stack_addr ss0
+  call @touch(p)
+  v = load.i32 p
+  return v
+}
+"#;
+    let without = compile(small, WIN64_MSVC);
+    assert!(
+        !without
+            .relocs
+            .iter()
+            .any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinChkstkMsvc)),
+        "a frame of 4032 bytes stays inside the page it starts in: {:?}",
+        without.relocs
+    );
+    // Growing the slot from 4000 to 4064 bytes brings the frame to 4096.
+    let exactly = compile(&small.replace("slot 4000", "slot 4064"), WIN64_MSVC);
+    assert!(
+        exactly
+            .relocs
+            .iter()
+            .any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinChkstkMsvc)),
+        "a frame of one page probes: {:?}",
+        exactly.relocs
+    );
+}
+
 #[test]
 fn win64_msvc_abi_tls_and_i128_libcall() {
     let tls_ir = r#"

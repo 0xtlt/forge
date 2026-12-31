@@ -196,6 +196,37 @@ for ty in staticlib cdylib; do
         cat "$ty.log"; fail "-Clto $ty: build"
     fi
 done
+
+# Cargo emits metadata and dep-info alongside a suffixed rlib. Rebuild only
+# the cdylib on the second link to check that the first left its input intact.
+size_rustc() {
+    command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=s -Ccodegen-units=1 -Zcodegen-backend="$PLUGIN" "$@"
+}
+mkdir deps
+echo '#[inline(never)] pub fn x(a: u64) -> u64 { a + 1 }' > dep.rs
+echo '#[no_mangle] pub extern "C" fn tiny_inc(a: u64) -> u64 { dep::x(a) }' > tiny.rs
+cat > tiny.c <<'C'
+#include <stdint.h>
+extern uint64_t tiny_inc(uint64_t);
+int main(void) { return tiny_inc(41) != 42; }
+C
+size_rustc --crate-type rlib --emit=dep-info,metadata,link -Clinker-plugin-lto -Cextra-filename=-abc123 --out-dir deps dep.rs
+for pass in cold warm; do
+    if [ ! -s deps/libdep-abc123.forge-lto ]; then
+        fail "-Clto -Copt-level=s cdylib ($pass): missing deps/libdep-abc123.forge-lto"
+        break
+    fi
+    rm -f "libtiny.$EXT"
+    if FORGE_TIME=1 size_rustc --crate-type cdylib -Clto --extern dep=deps/libdep-abc123.rlib tiny.rs 2> tiny.log \
+        && grep -q "whole program of 2 crates" tiny.log \
+        && "${CC:-cc}" tiny.c "./libtiny.$EXT" -Wl,-rpath,"$T" -o tiny && ./tiny; then
+        ok "-Clto -Copt-level=s cdylib ($pass): dependency merged and export callable"
+    else
+        cat tiny.log
+        fail "-Clto -Copt-level=s cdylib ($pass): merge or export"
+    fi
+done
+
 # A single-type staticlib with a `global_asm!` dependency must preserve the
 # upstream `*.rcgu.asm.o` object listed in `lib.rmeta-link` under both
 # `-Clto=fat` and `-Clto=thin`.

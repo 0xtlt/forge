@@ -800,6 +800,19 @@ fn narrow_absdiff(f: &Function, arg: Value, dst: Type) -> Option<(IntCC, Value, 
     (ea == eb).then_some((if ea == UnaryOp::Uext { IntCC::Ult } else { IntCC::Slt }, x, y))
 }
 
+/// Match the carry and the live sum of the same unsigned byte addition.
+/// Compare with the raw result: a replaced sum can alias an unrelated value.
+fn match_u8_sat_add(f: &Function, cond: Value, a: Value, b: Value) -> Option<(Value, Value)> {
+    let ValueDef::Result(i, 1) = f.value_def(cond) else { return None };
+    let InstData::Overflow { op: OverflowOp::Uadd, args: [x, y] } = *f.inst(i) else { return None };
+    if f.resolve(b) != f.first_result(i) || iconst_of(f, a) != Some((Type::I8, 255)) {
+        return None;
+    }
+    // Prefer a constant on the right so its complement is also constant.
+    let (x, y) = (f.resolve(x), f.resolve(y));
+    Some(if iconst_of(f, x).is_some() { (y, x) } else { (x, y) })
+}
+
 /// Matches unsigned saturating subtraction `lhs.saturating_sub(rhs)` in its
 /// lowered IR forms:
 /// * `(val, of) = overflow.usub lhs, rhs; select of, 0, val`
@@ -873,7 +886,8 @@ fn match_uadd_sat(f: &Function, cond: Value, a: Value, b: Value) -> Option<(Valu
     if let ValueDef::Result(ov, 1) = f.value_def(cond)
         && let InstData::Overflow { op: OverflowOp::Uadd, args: [lhs, rhs] } = *f.inst(ov)
         && is_max(a)
-        && b == f.resolve(f.result(ov, 0))
+        // The raw result: a replaced sum can alias an unrelated value.
+        && b == f.first_result(ov)
     {
         return Some((f.resolve(lhs), f.resolve(rhs)));
     }
@@ -1324,7 +1338,8 @@ struct Plan {
     inv: Vec<InvLoad>,
     /// Stores and the bytes of [`Plan::inv`] they must be checked against.
     inv_checks: Vec<(Inst, InvRange)>,
-    /// Target vector register width in bits: 128, 256, or the qword-scan-only 512.
+    /// Active bits per part. The 64-bit byte remainder uses the low half of
+    /// v128. Full parts use 128, 256, or the qword-scan-only 512 bits.
     vec_bits: u32,
     /// Maximum lane width in bits among vectorized values (`8`, `16`, `32`, or `64`).
     w: u32,
@@ -1618,7 +1633,7 @@ impl Plan {
         (self.vec_bits / self.w) / self.group
     }
 
-    /// Bytes per full vector (`16` for `v128`, `32` for `v256`).
+    /// Active bytes per part.
     fn vec_bytes(&self) -> u32 {
         self.vec_bits / 8
     }
@@ -1831,6 +1846,7 @@ struct Analyzer<'a> {
     /// Maximum lane width in bits seen among vectorized values.
     max_w: Option<u32>,
     nvec: usize,
+    has_u8_sat_add: bool,
     target: Target,
     /// `i32` loads whose only in-loop uses are `uext.i64` (eligible for `PackedDwords`).
     uext_only_i32: FxHashMap<Value, ()>,
@@ -2328,14 +2344,17 @@ impl Analyzer<'_> {
                 Some(Kind::Mask(ot.bits()))
             }
             InstData::Select { cond, args: [a, b] } => {
-                if let Some((lhs, rhs)) = match_usub_sat(f, cond, a, b) {
+                let sat_add = if self.target.aarch64 { match_u8_sat_add(f, cond, a, b) } else { None };
+                if let Some((lhs, rhs)) = sat_add.or_else(|| match_usub_sat(f, cond, a, b)) {
                     let kl = self.cls(lhs, depth + 1)?;
                     let kr = self.cls(rhs, depth + 1)?;
                     if let (Kind::Uni { stride: 0, hoist: hl, .. }, Kind::Uni { stride: 0, hoist: hr, .. }) = (kl, kr) {
                         return Some(Kind::Uni { stride: 0, hoist: hl && hr, from_trunc: false });
                     }
                     let shape = Self::shape(ty)?;
-                    vbinary_ok(BinaryOp::Umax, shape)?;
+                    self.has_u8_sat_add |= sat_add.is_some();
+                    let op = if sat_add.is_some() { BinaryOp::Umin } else { BinaryOp::Umax };
+                    vbinary_ok(op, shape)?;
                     self.record_width(ty)?;
                     self.vec_operand(lhs, depth)?;
                     self.vec_operand(rhs, depth)?;
@@ -4054,6 +4073,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         kinds: FxHashMap::default(),
         max_w: None,
         nvec: 0,
+        has_u8_sat_add: false,
         target,
         uext_only_i32,
         rev: Vec::new(),
@@ -4854,6 +4874,10 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         } else {
             1
         }
+    } else if an.has_u8_sat_add && nstores == 1 && nred == 0 && n_ordered_fp_red == 0 && w == 8 {
+        // Two parts would send 16..31 byte maps entirely through the scalar
+        // tail, which no longer gets the original loop's runtime unrolling.
+        1
     } else if an.nvec <= MAX_VEC_FOR_UF2 && !many_wasm_accumulators {
         2
     } else {
@@ -5310,6 +5334,7 @@ fn analyze_grouped(
         kinds: FxHashMap::default(),
         max_w: None,
         nvec: 0,
+        has_u8_sat_add: false,
         target: Target { widen_loads: false, ..target },
         uext_only_i32: FxHashMap::default(),
         rev: Vec::new(),
@@ -7304,6 +7329,18 @@ impl Emitter<'_> {
                             }
                             _ => unreachable!("unexpected mask select"),
                         }
+                    } else if self.plan.aarch64 && let Some((x, y)) = match_u8_sat_add(f, cond, a, b) {
+                        // min(x, 255 - y) + y cannot wrap and equals min(x + y, 255).
+                        // Unlike UQADD this leaves the sticky FPSR.QC flag alone.
+                        let shape = VecShape::I8x16;
+                        let (vx, vy) = (self.vec(f, x, u), self.vec(f, y, u));
+                        let limit = if let Some((_, k)) = iconst_of(f, y) {
+                            self.vsplat_const(f, shape, 255 - k)
+                        } else {
+                            push(f, &mut self.vb_insts, InstData::VUnary { op: UnaryOp::Bnot, shape, arg: vy }, Type::V128)
+                        };
+                        let clamped = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Umin, shape, args: [vx, limit] }, Type::V128);
+                        push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Iadd, shape, args: [clamped, vy] }, Type::V128)
                     } else if let Some((lhs, rhs)) = match_usub_sat(f, cond, a, b) {
                         let shape = self.plan.shape_for(ty);
                         let vty = shape.vec_type();
@@ -7653,6 +7690,75 @@ fn zmm_qred_ok(f: &Function, plan: &Plan) -> bool {
     })
 }
 
+/// Only duplicate a direct in-place byte map with an invariant addend.
+/// Both entries to the remainder must have fewer than 16 iterations left:
+/// the main guard can fail only because there is no full vector.
+fn sat_add_byte_tail(f: &Function, p: &Plan) -> bool {
+    if !p.aarch64 || p.w != 8 || p.uf != 1 || p.group != 1 || p.vec_bits != 128
+        || p.exit.is_some() || !p.guards.is_empty() || !p.checks.is_empty() || !p.inv.is_empty()
+        || !matches!(p.params.as_slice(), [ParamKind::Ind { step: 1 }])
+    {
+        return false;
+    }
+    let iv = f.block_params(p.h)[0];
+    let mut stores = p.body.iter().filter_map(|&i| match *f.inst(i) {
+        InstData::Store { value, addr, offset, .. } => Some((value, f.resolve(addr), offset)),
+        _ => None,
+    });
+    let Some((v, addr, 0)) = stores.next() else { return false };
+    if addr != iv || stores.next().is_some() { return false; }
+    let Some(&InstData::Select { cond, args: [a, b] }) = f.value_inst_data(v) else { return false };
+    let Some((x, y)) = match_u8_sat_add(f, cond, a, b) else { return false };
+    let loaded = |v| matches!(f.value_inst_data(v),
+        Some(&InstData::Load { ty: Type::I8, addr, offset: 0, .. }) if f.resolve(addr) == iv);
+    let invariant = |v| matches!(p.kinds.get(&v), Some(Kind::Uni { stride: 0, hoist: true, .. }));
+    (loaded(x) && invariant(y)) || (loaded(y) && invariant(x))
+}
+
+/// Put the scalar test on its backedge when the byte remainder can
+/// check both entries for us. Only bypass a plain test with no live-outs.
+fn rotate_byte_tail(f: &mut Function, plan: &Plan) -> Option<Block> {
+    let h = plan.h;
+    if plan.cc != IntCC::Ne || plan.inclusive || plan.strided.needs_tail()
+        || f.value_inst(plan.bound).is_some_and(|i| plan.in_loop.contains_key(&i))
+    {
+        return None;
+    }
+    let &[test, branch] = f.block_insts(h) else { return None };
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(branch) else { return None };
+    let InstData::Icmp { cc, .. } = *f.inst(test) else { return None };
+    if f.resolve(cond) != f.first_result(test) { return None; }
+    let (body, exit) = match cc {
+        IntCC::Ne => (then_dest, else_dest),
+        IntCC::Eq => (else_dest, then_dest),
+        _ => return None,
+    };
+    if !body.args.is_empty() || !exit.args.is_empty() || body.block == h || exit.block == h || exit.block == body.block {
+        return None;
+    }
+    let latch = f.terminator(body.block)?;
+    let InstData::Jump { dest } = *f.inst(latch) else { return None };
+    if dest.block != h { return None; }
+    let mut blocks = BitSet::new(f.blocks.len());
+    blocks.insert(h.index());
+    blocks.insert(body.block.index());
+    if crate::unroll::loop_values_used_outside(f, &[h, body.block], &blocks) {
+        return None;
+    }
+    let next = f.list(dest.args)[0];
+    let cmp = f.make_inst(InstData::Icmp { cc: IntCC::Ne, args: [next, plan.bound] }, &[Type::I8]);
+    let cond = f.first_result(cmp);
+    *f.inst_mut(branch) = InstData::Jump { dest: body };
+    *f.inst_mut(latch) = InstData::Brif { cond, then_dest: dest, else_dest: exit };
+    let insts = &mut f.blocks[body.block.index()].insts;
+    insts.insert(insts.len() - 1, cmp);
+    // Keep the vector-only exits together. Only the final one to seven
+    // bytes need the rotated scalar loop.
+    f.blocks[h.index()].aside = true;
+    f.blocks[body.block.index()].aside = true;
+    Some(exit.block)
+}
+
 fn transform(f: &mut Function, plan: &mut Plan, allow_versioning: bool, zmm: bool) {
     if !plan.liveouts.is_empty() {
         let cfg = Cfg::compute(f);
@@ -7668,7 +7774,16 @@ fn transform(f: &mut Function, plan: &mut Plan, allow_versioning: bool, zmm: boo
     // Preserve the original edge arguments even when the ordinary vector
     // guard takes them directly instead of introducing block parameters.
     let entries: Vec<_> = bounded.map(|_| plan.entries.iter().map(|&(t, e)| (edge(f, t, e as usize), t, e)).collect()).unwrap_or_default();
-    let normal = if plan.uf as usize >= WIDE_UF || (plan.narrowed && plan.uf > 1 && plan.vf() * plan.uf >= 32) {
+    let normal = if allow_versioning && sat_add_byte_tail(f, plan) {
+        // Reuse the ordinary guard and exact-width load/store helpers. Both
+        // the skipped main loop and its exit pass the current pointer here.
+        // At most one iteration runs. Unless the scalar test can move
+        // to the backedge, keep the latch for vector-tail recognition.
+        plan.vec_bits = 64;
+        let tail = vector_loop(f, plan, 1, None, None, true);
+        plan.vec_bits = 128;
+        vector_loop(f, plan, 1, Some(tail), None, false)
+    } else if plan.uf as usize >= WIDE_UF || (plan.narrowed && plan.uf > 1 && plan.vf() * plan.uf >= 32) {
         // A wide iteration takes `uf` vectors: the loop after it takes one
         // at a time, so that fewer than `uf` do not run as scalars.
         let tail = vector_loop(f, plan, 1, None, None, true);
@@ -7706,6 +7821,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
     // enter this guard and supply the current scalar induction/reduction.
     let narrow_acc = |k| bounded.is_some_and(|s| s.accumulator == k);
     let rest = rest.unwrap_or(h);
+    let byte_exit = if plan.vec_bits == 64 { rotate_byte_tail(f, plan) } else { None };
 
     // Guard block on the entry edges. With one entry edge it uses the
     // edge's arguments directly (constant starts fold); otherwise it gets
@@ -7896,8 +8012,11 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
         f.blocks[g.index()].insts = std::mem::take(gi);
         gblocks.push(next);
     }
-    let negvw = konst(f, gi, ivt, mask(ivt, (vw as u128).wrapping_neg()));
-    let kv = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [most, negvw] }, ivt);
+    // The half-vector tier sees fewer than sixteen bytes on either
+    // entry. Its rounded count is just bit 3 of the remainder.
+    let round_mask = if byte_exit.is_some() { 8 } else { mask(ivt, (vw as u128).wrapping_neg()) };
+    let round_mask = konst(f, gi, ivt, round_mask);
+    let kv = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [most, round_mask] }, ivt);
     // What the guard has yet to branch on: at first, that there is an
     // iteration, which the bounded range implies.
     let mut guard = None;
@@ -8984,7 +9103,14 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
     }
     let then_dest = f.block_call(vb, &loop_args);
     let else_dest = f.block_call(mid, &[]);
-    let bi = f.make_inst(InstData::Brif { cond: cont, then_dest, else_dest }, &[]);
+    // A full vector leaves at most fifteen bytes. The rotated remainder
+    // therefore performs exactly one half-vector step if it enters at all.
+    let term = if byte_exit.is_some() {
+        InstData::Jump { dest: else_dest }
+    } else {
+        InstData::Brif { cond: cont, then_dest, else_dest }
+    };
+    let bi = f.make_inst(term, &[]);
     em.vb_insts.push(bi);
 
     // Promote a single-base indexed vector loop (`[base + iv * esz]`) to a
@@ -9278,10 +9404,16 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
         }
     }
     let dest = f.block_call(rest, &final_args);
-    let j = match &plan.exit {
-        None => f.make_inst(InstData::Jump { dest }, &[]),
+    let j = match (&plan.exit, byte_exit) {
+        (None, Some(exit)) => {
+            // After eight bytes, only enter the rotated loop if some remain.
+            let cond = push(f, &mut mid_insts, InstData::Icmp { cc: IntCC::Ne, args: [next_iv[plan.iv], n] }, Type::I8);
+            let leave = f.block_call(exit, &[]);
+            f.make_inst(InstData::Brif { cond, then_dest: dest, else_dest: leave }, &[])
+        }
+        (None, None) => f.make_inst(InstData::Jump { dest }, &[]),
         // The test of the last vector iteration, on the value its induction reached.
-        Some(BottomExit { block, args }) => {
+        (Some(BottomExit { block, args }), _) => {
             let stay = push(f, &mut mid_insts, InstData::Icmp { cc: plan.cc, args: [next_iv[plan.iv], n] }, Type::I8);
             let args: SmallVec<[Value; 4]> = args.iter().map(|a| match *a {
                 ExitArg::Inv(v) => v,
@@ -9297,17 +9429,36 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
     let j = f.make_inst(InstData::Jump { dest }, &[]);
     em.vph_insts.push(j);
     // Guard terminator.
+    let guard_block = *gblocks.last().unwrap();
     let then_dest = f.block_call(vph, &[]);
     let t = match guard {
         Some(cond) => {
-            let else_dest = f.block_call(rest, &entry_args);
+            let mut else_dest = f.block_call(rest, &entry_args);
+            if let Some(exit) = byte_exit {
+                // The half-vector test already excludes zero on its taken
+                // edge. On the other edge, skip the scalar body when the
+                // full vectors consumed the entire range.
+                let empty = f.create_block();
+                let cmp = f.make_inst(InstData::Icmp { cc: IntCC::Ne, args: [entry_args[plan.iv], n] }, &[Type::I8]);
+                let leave = f.block_call(exit, &[]);
+                let branch = f.make_inst(InstData::Brif {
+                    cond: f.first_result(cmp), then_dest: else_dest, else_dest: leave,
+                }, &[]);
+                f.blocks[empty.index()].insts.extend([cmp, branch]);
+                gblocks.push(empty);
+                else_dest = f.block_call(empty, &[]);
+                // Keep the exact full-vector finish on the fallthrough path.
+                for b in [vph, vb, mid] {
+                    f.blocks[b.index()].aside = true;
+                }
+            }
             InstData::Brif { cond, then_dest, else_dest }
         }
         None => InstData::Jump { dest: then_dest },
     };
     em.g_insts.push(f.make_inst(t, &[]));
 
-    f.blocks[gblocks[gblocks.len() - 1].index()].insts = std::mem::take(&mut em.g_insts);
+    f.blocks[guard_block.index()].insts = std::mem::take(&mut em.g_insts);
     f.blocks[vph.index()].insts = std::mem::take(&mut em.vph_insts);
     f.blocks[vb.index()].insts = std::mem::take(&mut em.vb_insts);
     f.blocks[mid.index()].insts = mid_insts;
@@ -14942,6 +15093,188 @@ block3:
                 assert_eq!(changed_a, ty != Type::I64, "AArch64 bool reduction expectation mismatch for {ty} {op}");
             }
         }
+    }
+
+    fn sat_add_source() -> String {
+        let data = fold_data(Type::I8, &(0..272).map(|i| (i * 73) & 255).collect::<Vec<_>>());
+        format!(r#"
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64) export {{
+block0(base: i64, n: i64):
+  end = iadd base, n
+  jump block1(base)
+block1(p: i64):
+  go = icmp ne p, end
+  brif go, block2, block3
+block2:
+  x = load.i8 notrap p
+  k = iconst.i8 13
+  sum, carry = uadd_overflow x, k
+  max = iconst.i8 255
+  r = select carry, max, sum
+  store notrap r, p
+  step = iconst.i64 1
+  next = iadd p, step
+  jump block1(next)
+block3:
+  return
+}}
+func @drive(i64, i64) export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  call @kernel(p, n)
+  return
+}}
+"#)
+    }
+
+    #[test]
+    fn aarch64_u8_sat_add_refines() {
+        let src = sat_add_source();
+        let mut cases: Vec<_> = [0, 1, 7].into_iter().flat_map(|skip| {
+            [0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 39, 40, 41, 63, 64, 65, 255, 256, 257]
+                .into_iter().map(move |n| (vec![Val::i64(skip), Val::i64(n)], true))
+        }).collect();
+        // End exactly at the allocation boundary, including the half-vector tail.
+        for n in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33] {
+            cases.push((vec![Val::i64(272 - n), Val::i64(n)], true));
+        }
+        let varying = src.replace("sum, carry = uadd_overflow x, k", "y = isub x, k\n  sum, carry = uadd_overflow x, y");
+        for (input, simple) in [
+            (src.replace("icmp ne p, end", "icmp eq end, p").replace("brif go, block2, block3", "brif go, block3, block2"), true),
+            (src.clone(), true),
+            (src.replace("x, k", "k, x"), true),
+            (src.replace("k = iconst.i8 13", "k = trunc.i8 n"), true),
+            (src.replace("x, k", "x, x"), false),
+            (varying, false),
+        ] {
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let (original, mut optimized, changed) = vectorize_kernel_flags(&input, level, true, false);
+                assert!(changed, "{level:?}: {input}");
+                let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+                // Count only the clamped add. O3 can also turn x - 13 into an add.
+                let clamped_adds = f.layout_insts().filter(|&(_, i)| {
+                    let InstData::VBinary { op: BinaryOp::Iadd, shape: VecShape::I8x16, args } = *f.inst(i) else { return false };
+                    args.iter().any(|&v| matches!(
+                        f.value_inst_data(v), Some(InstData::VBinary { op: BinaryOp::Umin, shape: VecShape::I8x16, .. })
+                    ))
+                }).count();
+                let tail = simple && level == crate::OptLevel::O3;
+                assert_eq!(clamped_adds, 1 + usize::from(tail));
+                let has_load = |ty| f.layout_insts().any(|(_, i)| matches!(
+                    *f.inst(i), InstData::Load { ty: t, .. } if t == ty
+                ));
+                assert!(has_load(Type::V128));
+                assert_eq!(has_load(Type::I64), tail);
+                let partial = f.layout_insts().find_map(|(block, i)| match *f.inst(i) {
+                    InstData::Store { value, .. } if f.value_type(value) == Type::I64 => Some(block),
+                    _ => None,
+                });
+                assert_eq!(partial.is_some(), tail);
+                if tail {
+                    let cfg = Cfg::compute(f);
+                    let scalar_body = f.layout_insts().find_map(|(block, i)| match *f.inst(i) {
+                        InstData::Store { value, .. } if f.value_type(value) == Type::I8 => Some(block),
+                        _ => None,
+                    }).unwrap();
+                    let &[header] = cfg.preds(scalar_body) else { panic!("expected scalar body") };
+                    assert!(f.blocks[partial.unwrap().index()].aside);
+                    assert!(matches!(f.inst(f.terminator(header).unwrap()), InstData::Jump { .. }));
+                    assert!(matches!(f.inst(f.terminator(scalar_body).unwrap()), InstData::Brif { .. }));
+                    let k = optimized.decls.func_by_name("kernel").unwrap();
+                    let cx = PassCtx { decls: &optimized.decls, level, attrs: None };
+                    let f = optimized.bodies[k.index()].as_mut().unwrap();
+                    crate::run_pass("runroll", f, &cx);
+                    let stores = f.layout_insts().filter(|&(_, i)| matches!(
+                        *f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::I8
+                    )).count();
+                    assert_eq!(stores, 1, "the scalar remainder must stay rolled");
+                    verify_module(&optimized).unwrap();
+                }
+                check_kernel_refines(&original, &optimized, &cases);
+            }
+        }
+    }
+
+    #[test]
+    fn byte_remainder_keeps_ordered_tests_and_live_outs() {
+        let src = sat_add_source();
+        let cases: Vec<_> = [0, 1, 7, 8, 9, 15, 16, 17, 24, 25].into_iter()
+            .map(|n| (vec![Val::i64(0), Val::i64(n)], true)).collect();
+        for input in [
+            src.replace("icmp ne p, end", "icmp ult p, end"),
+            src.replace("block3:\n  return", "block3:\n  store notrap p, base\n  return"),
+            src.replace("block2, block3", "block2, block3(p)").replace("block3:\n  return", "block3(last: i64):\n  store notrap last, base\n  return"),
+        ] {
+            let (original, optimized, changed) = vectorize_kernel_flags(&input, crate::OptLevel::O3, true, false);
+            assert!(changed);
+            let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I64, .. })));
+            let scalar = f.layout_insts().find_map(|(b, i)| match *f.inst(i) {
+                InstData::Store { value, .. } if f.value_type(value) == Type::I8 => Some(b),
+                _ => None,
+            }).unwrap();
+            assert!(matches!(f.inst(f.terminator(scalar).unwrap()), InstData::Jump { .. }));
+            check_kernel_refines(&original, &optimized, &cases);
+        }
+    }
+
+    #[test]
+    fn aarch64_u8_sat_add_fallbacks() {
+        let src = sat_add_source();
+        let level = crate::OptLevel::O3;
+        let cases: Vec<_> = [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 64, 65, 256].into_iter()
+            .map(|n| (vec![Val::i64(0), Val::i64(n)], true)).collect();
+        // Other targets, and 16-bit lanes everywhere, take the general form
+        // (`match_uadd_sat`), without the byte remainder.
+        let wide = src.replace(".i8", ".i16").replace("255", "65535").replace("step = iconst.i64 1", "step = iconst.i64 2");
+        let even: Vec<_> = cases.iter().filter(|c| c.0[1].bits % 2 == 0).cloned().collect();
+        for (input, cases, targets) in [
+            (&src, &cases, &[(false, false), (false, true)][..]),
+            (&wide, &even, &[(false, false), (false, true), (true, false)][..]),
+        ] {
+            for &(aarch64, x86) in targets {
+                let (original, optimized, changed) = vectorize_kernel_flags(input, level, aarch64, x86);
+                assert!(changed, "aarch64 {aarch64} x86 {x86}: {input}");
+                let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+                assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::VBinary { op: BinaryOp::Umin, .. })), "{f}");
+                check_kernel_refines(&original, &optimized, cases);
+            }
+        }
+        for input in [
+            src.replace("255", "254"),
+            src.replace("max, sum", "sum, max"),
+            src.replace("uadd_overflow", "sadd_overflow"),
+            src.replace("r = select carry", "other, flag = uadd_overflow x, x\n  r = select flag"),
+            src.replace("store notrap r", "extra = bxor r, carry\n  store notrap extra"),
+            src.replace("store notrap r", "extra = bxor r, sum\n  store notrap extra"),
+        ] {
+            // At O3 the preliminary instcombine/DCE can change the body even
+            // when the vectorizer correctly declines it.
+            for opt in [crate::OptLevel::O2, level] {
+                let (_, optimized, _) = vectorize_kernel_flags(&input, opt, true, false);
+                let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+                assert!(!f.layout_insts().any(|(_, i)| matches!(
+                    *f.inst(i), InstData::VBinary { op: BinaryOp::Umin, .. }
+                )), "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_u8_sat_add_rejects_replaced_sum() {
+        let mut m = parse_module(&sat_add_source()).unwrap();
+        m.decls.aarch64 = true;
+        let id = m.decls.func_by_name("kernel").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let (sum, x) = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+            InstData::Overflow { args: [x, _], .. } => Some((f.first_result(i), x)),
+            _ => None,
+        }).unwrap();
+        f.replace_uses(sum, x);
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(!run(f, &cx));
     }
 
     #[test]

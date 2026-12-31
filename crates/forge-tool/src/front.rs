@@ -63,7 +63,7 @@ pub enum Kind {
     /// Test and bench harnesses (they catch panics): Forge backend +
     /// store, always unwinding.
     Tests,
-    /// Generates no target code. `check`, `clippy`, `doc` and `fix` compile
+    /// Generates no target code. `check`, `clippy`, `doc`, `rustdoc` and `fix` compile
     /// the host code of the build (build scripts, proc-macros and their
     /// libraries) as `build` does, with the Forge backend where `build`
     /// uses it: the units are the same ones in cargo's target directory.
@@ -84,7 +84,7 @@ pub fn kind_of(subcommand: &str) -> Kind {
     }
 }
 
-/// Frontend-only subcommands (`check`, `clippy`, `doc`, `fix`) that do not
+/// Frontend-only subcommands (`check`, `clippy`, `doc`, `rustdoc`, `fix`) that do not
 /// perform full target codegen verification builds (unlike `package`/`publish`).
 pub(crate) fn is_frontend_check(subcommand: Option<&str>) -> bool {
     matches!(subcommand, Some("check" | "c" | "clippy" | "doc" | "d" | "rustdoc" | "fix"))
@@ -354,10 +354,7 @@ fn profile_package_name(spec: &str) -> &str {
 }
 
 fn is_deferred_target(t: &str) -> bool {
-    t.contains("-apple-")
-        || (t.starts_with("x86_64-") && t.contains("-windows-"))
-        || ((t.starts_with("x86_64-") || t.starts_with("aarch64-"))
-            && (t.ends_with("-linux-gnu") || t.ends_with("-linux-musl")))
+    crate::wrapper::is_deferred_target(t)
 }
 
 fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>>>, name: &'a str) -> Profile<'a> {
@@ -1431,19 +1428,79 @@ pub(super) fn proxy(tool: &str) -> PathBuf {
     if p.exists() { p } else { PathBuf::from(tool) }
 }
 
-/// The cargo that commands without compilation receive.
-fn pass_through_cargo() -> PathBuf {
+/// The cargo that commands without compilation receive, or why there is none.
+fn pass_through_cargo() -> Result<PathBuf, String> {
     std::env::var_os("FORGE_CARGO")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| proxy("cargo"))
+        .map_or_else(|| real_cargo(proxy("cargo")), explicit_cargo)
+}
+
+/// Never substitute a different Cargo for the one the user named.
+fn explicit_cargo(cargo: OsString) -> Result<PathBuf, String> {
+    checked_cargo(cargo.into())
+        .ok_or_else(|| format!("FORGE_CARGO leads back to Forge or does not work. {}", crate::cargo_shim::NAME_CARGO))
+}
+
+/// Whether `program` is this Forge, which can be the `cargo` of `PATH` (see
+/// [`crate::cargo_shim`]).
+fn is_forge(program: &Path) -> bool {
+    std::env::current_exe().is_ok_and(|exe| same_program(program, &exe))
+}
+
+/// Whether `cargo` is Cargo. With the shim on, a program that may only find
+/// one (the shim of a version manager, a script) is asked for its version:
+/// it has none when the `cargo` it finds is Forge.
+fn is_real_cargo(cargo: &Path) -> bool {
+    !is_forge(cargo)
+        && (!crate::cargo_shim::enabled()
+            || is_rustup_proxy(cargo)
+            || direct_toolchain_binary(cargo).is_some()
+            || cargo_works(cargo))
+}
+
+/// A Cargo command that can be run without going back through the shim.
+fn checked_cargo(cargo: PathBuf) -> Option<PathBuf> {
+    let shim = crate::cargo_shim::enabled();
+    // Windows looks for a name beside the running program first, and that may
+    // be the shim: there, only what `PATH` has counts.
+    match resolve_tool(cargo.as_os_str()) {
+        Some(found) if is_real_cargo(&found) => Some(if cfg!(windows) && shim { found } else { cargo }),
+        // Without the shim, leave a missing command for the OS to report.
+        None if !shim => Some(cargo),
+        _ => None,
+    }
+}
+
+/// `cargo`, or if that is Forge, what to run in its place: rustup's proxy, the
+/// next one on `PATH`, or the toolchain's. With none of them, `cargo` would
+/// only start Forge again: the error says so instead.
+pub(crate) fn real_cargo(cargo: PathBuf) -> Result<PathBuf, String> {
+    if let Some(cargo) = checked_cargo(cargo) {
+        return Ok(cargo);
+    }
+    Some(proxy("cargo"))
+        .filter(|proxy| proxy.is_file() && is_real_cargo(proxy))
+        .or_else(cargo_on_path)
+        .or_else(|| find_toolchain(None).ok().map(|tc| tc.cargo))
+        .ok_or_else(|| format!("no Cargo to run: every `cargo` found is Forge itself or does not work. {}", crate::cargo_shim::NAME_CARGO))
+}
+
+/// Reports the error of [`real_cargo`], with the code Cargo has for its own.
+pub(crate) fn no_cargo(why: &str) -> i32 {
+    eprintln!("forge: error: {why}");
+    101
+}
+
+/// The first `cargo` on `PATH` that is Cargo.
+fn cargo_on_path() -> Option<PathBuf> {
+    on_path(OsStr::new("cargo")).find(|cargo| is_real_cargo(cargo))
 }
 
 /// What the cargo other commands pass through to prints for `args`
 /// (`--version`, `+nightly -vV`...), without the last newline. None when that
 /// cargo is missing or fails; its errors go to our stderr.
 pub(crate) fn cargo_version(args: &[String]) -> Option<String> {
-    let mut cmd = Command::new(pass_through_cargo());
+    let mut cmd = Command::new(pass_through_cargo().ok()?);
     cmd.args(args).stdin(Stdio::null()).stderr(Stdio::inherit());
     let out = crate::child::output(&mut cmd).ok()?;
     let text = String::from_utf8(out.stdout).ok().filter(|text| out.status.success() && !text.trim().is_empty())?;
@@ -1849,11 +1906,17 @@ fn tool_version_with_direct(
     {
         return Some(v);
     }
+    // Forge under the name of `tool` has none to tell: it would ask the Cargo
+    // it finds, which can be itself again, and never end.
+    if resolve_tool(tool.as_os_str()).is_some_and(|found| is_forge(&found)) {
+        return None;
+    }
     let mut cmd = Command::new(tool);
     cmd.arg("-vV");
     if let Some(dir) = dir.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
+    crate::cargo_shim::never_nested(&mut cmd);
     let out = crate::child::output(&mut cmd).ok()?;
     let v = String::from_utf8(out.stdout).ok().filter(|v| out.status.success() && valid(v))?;
     if let Some(cache) = &cache {
@@ -1965,22 +2028,23 @@ fn resolve_tool(spec: &OsStr) -> Option<PathBuf> {
     if p.components().count() > 1 || p.is_absolute() {
         return p.is_file().then(|| p.to_path_buf());
     }
-    let path_var = std::env::var_os("PATH")?;
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    on_path(spec).next()
+}
+
+/// The executables named `name` on `PATH`, in its order.
+fn on_path(name: &OsStr) -> impl Iterator<Item = PathBuf> {
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
     #[cfg(unix)]
     {
-        crate::native_cache::find(&dirs, spec)
+        dirs.into_iter().filter_map(move |dir| crate::native_cache::find(&[dir], name))
     }
     #[cfg(not(unix))]
     {
-        let exe = if p.extension().is_none() && !std::env::consts::EXE_SUFFIX.is_empty() {
-            let mut s = spec.to_os_string();
-            s.push(std::env::consts::EXE_SUFFIX);
-            PathBuf::from(s)
-        } else {
-            p.to_path_buf()
-        };
-        dirs.iter().map(|d| d.join(&exe)).find(|c| c.is_file())
+        let mut exe = name.to_os_string();
+        if Path::new(name).extension().is_none() {
+            exe.push(std::env::consts::EXE_SUFFIX);
+        }
+        dirs.into_iter().map(move |dir| dir.join(&exe)).filter(|file| file.is_file())
     }
 }
 
@@ -2004,13 +2068,10 @@ fn resolve_rustup(rustup_home: &Path) -> Option<PathBuf> {
 /// `forge` itself (for example, inside a third-party Cargo subcommand launched
 /// by `forge <subcmd>`).
 fn cargo_from_env() -> Option<PathBuf> {
-    let path = std::env::var_os("CARGO")
+    std::env::var_os("CARGO")
         .filter(|v| !v.is_empty())
-        .and_then(|v| resolve_tool(&v))?;
-    if std::env::current_exe().ok().is_some_and(|exe| same_program(&path, &exe)) {
-        return None;
-    }
-    Some(path)
+        .and_then(|v| resolve_tool(&v))
+        .filter(|cargo| is_real_cargo(cargo))
 }
 
 /// Resolve a pre-installed `rustc` + `cargo` from `RUSTC` / `CARGO` / `PATH`
@@ -2025,9 +2086,9 @@ fn find_path_toolchain(source: Source, dir: Option<&Path>) -> Option<Toolchain> 
     let cargo = cargo_from_env()
         .or_else(|| {
             let sibling = rustc.with_file_name(format!("cargo{}", std::env::consts::EXE_SUFFIX));
-            sibling.is_file().then_some(sibling)
+            (sibling.is_file() && is_real_cargo(&sibling)).then_some(sibling)
         })
-        .or_else(|| resolve_tool(OsStr::new("cargo")))?;
+        .or_else(cargo_on_path)?;
     let cargo = unwrap_rustup_proxy(cargo, "cargo", dir);
     let cargo = unwrap_shim_cargo(cargo, &rustc, dir, false);
     Toolchain::new_in(cargo, rustc, source, dir)
@@ -2045,7 +2106,8 @@ pub(crate) fn toolchain_installed(rustup_home: &Path, name: &str) -> bool {
 }
 
 fn find_toolchain_for(explicit: Option<&str>, plugins: &[PathBuf], project_channel: Option<&str>, dir: Option<&Path>) -> Result<Toolchain, String> {
-    if let Some(cargo) = std::env::var_os("FORGE_CARGO").map(PathBuf::from) {
+    if let Some(cargo) = std::env::var_os("FORGE_CARGO") {
+        let cargo = explicit_cargo(cargo)?;
         let rustc = std::env::var_os("FORGE_RUSTC")
             .map(PathBuf::from)
             .unwrap_or_else(|| cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX)));
@@ -2062,11 +2124,10 @@ fn find_toolchain_for(explicit: Option<&str>, plugins: &[PathBuf], project_chann
         let rustc = unwrap_shim_rustc(rustc, dir);
         let cargo = {
             let sibling = rustc.with_file_name(format!("cargo{}", std::env::consts::EXE_SUFFIX));
-            sibling
-                .is_file()
+            (sibling.is_file() && is_real_cargo(&sibling))
                 .then_some(sibling)
                 .or_else(cargo_from_env)
-                .or_else(|| resolve_tool(OsStr::new("cargo")))
+                .or_else(cargo_on_path)
         }
         .map(|cargo| {
             let cargo = unwrap_rustup_proxy(cargo, "cargo", dir);
@@ -2933,10 +2994,9 @@ pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &s
     }))
 }
 
-/// The `CARGO_PKG_*` variables cargo sets when it runs a package's tests
-/// and binaries, by manifest path, for the workspace containing `manifest`.
-/// Fields a manifest leaves out are empty, as with cargo.
-pub(crate) fn package_env(args: &CargoArgs, tc: &Toolchain, manifest: &Path) -> HashMap<PathBuf, Vec<(String, String)>> {
+/// With no override, query the invocation's manifest so Cargo reports the
+/// same default workspace members as the original test command.
+pub(crate) fn test_metadata(args: &CargoArgs, tc: &Toolchain, manifest: Option<&Path>) -> Option<serde_json::Value> {
     let mut query = Command::new(&tc.cargo);
     if let Some(dir) = &args.config_args.directory {
         query.current_dir(dir);
@@ -2944,17 +3004,20 @@ pub(crate) fn package_env(args: &CargoArgs, tc: &Toolchain, manifest: &Path) -> 
     for flag in &args.config_args.unstable {
         query.arg("-Z").arg(flag);
     }
-    query.env("RUSTC", &tc.rustc).args(["metadata", "--format-version=1", "--no-deps", "--offline", "--manifest-path"]).arg(manifest);
+    query.env("RUSTC", &tc.rustc).args(["metadata", "--format-version=1", "--no-deps", "--offline"]);
+    let project = args.project.as_ref().map(|dir| dir.join("Cargo.toml"));
+    if let Some(path) = manifest.or(project.as_deref()) {
+        query.arg("--manifest-path").arg(path);
+    }
     for value in &args.config_args.overrides {
         query.arg("--config").arg(value);
     }
-    let Some(metadata) = crate::child::output(&mut query).ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok()) else {
-        return HashMap::new();
-    };
-    package_env_of(&metadata)
+    let output = crate::child::output(&mut query).ok().filter(|o| o.status.success())?;
+    serde_json::from_slice(&output.stdout).ok()
 }
 
-fn package_env_of(metadata: &serde_json::Value) -> HashMap<PathBuf, Vec<(String, String)>> {
+/// The `CARGO_PKG_*` variables Cargo sets for each workspace manifest.
+pub(crate) fn package_env_of(metadata: &serde_json::Value) -> HashMap<PathBuf, Vec<(String, String)>> {
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     metadata["packages"].as_array().into_iter().flatten().filter_map(|p| {
         let authors = p["authors"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect::<Vec<_>>().join(":");
@@ -3106,10 +3169,28 @@ fn query_targets(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace) -> Resu
 enum Llvm {
     /// Nothing to generate.
     NoCode,
-    /// The user asked for it, or the target is not one of Forge's.
+    /// The user asked for `--llvm`.
+    Requested,
+    /// Forge cannot build it: an unsupported target, disabled bootstrap, or
+    /// a toolchain that cannot load the backend.
     Expected(String),
     /// The plugin is missing or not this rustc's: `forge doctor`.
     Broken(String),
+}
+
+enum LlvmIssue<'a> {
+    Requested,
+    Unavailable(&'a str),
+}
+
+impl Llvm {
+    fn issue(&self) -> Option<LlvmIssue<'_>> {
+        match self {
+            Llvm::NoCode => None,
+            Llvm::Requested => Some(LlvmIssue::Requested),
+            Llvm::Expected(why) | Llvm::Broken(why) => Some(LlvmIssue::Unavailable(why)),
+        }
+    }
 }
 
 impl From<String> for Llvm {
@@ -3139,7 +3220,7 @@ pub(crate) fn host_mismatch(host: &str) -> Option<String> {
 /// and says nothing of it.
 fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathBuf, Vec<String>), Llvm> {
     if args.llvm {
-        return Err(Llvm::Expected("--llvm".into()));
+        return Err(Llvm::Requested);
     }
     match kind {
         Kind::Codegen | Kind::Tests => forge_backend(args, tc),
@@ -3195,10 +3276,28 @@ fn forge_backend(args: &CargoArgs, tc: &Toolchain) -> Result<(PathBuf, Vec<Strin
     Ok((checked, targets))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuildStdAction {
+    Ignore,
+    Refuse,
+    Build,
+}
+
+fn build_std_action(parsed: &CargoArgs, kind: Kind) -> BuildStdAction {
+    if matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r")) {
+        BuildStdAction::Build
+    } else if kind == Kind::Check && is_frontend_check(parsed.subcommand.as_deref()) {
+        BuildStdAction::Ignore
+    } else {
+        BuildStdAction::Refuse
+    }
+}
+
 /// `FORGE_BUILD_STD=1`: the cargo arguments that also build the standard
 /// library (`-Zbuild-std`) with the profile of the build, so that Forge
 /// compiles it too. The store shares it like any dependency: one build per
-/// toolchain, target and set of flags, whatever the project.
+/// toolchain, target and set of flags, whatever the project. An error stops
+/// the build instead of silently linking the toolchain's std.
 ///
 /// Opt-in: measured on synbench and realworld, a Forge-built std makes the
 /// binary larger and slower than the toolchain's LLVM-built one today.
@@ -3206,15 +3305,13 @@ fn build_std_args(parsed: &CargoArgs, tc: &Toolchain, targets: &[String], wasm_u
     if !tc.nightly() {
         return Err("requires a nightly toolchain".into());
     }
-    if !matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r")) {
-        return Err("only for `build` and `run`".into());
-    }
-    if parsed.cargo.iter().any(|a| a.starts_with("-Zbuild-std") || a == "build-std") {
-        return Ok(parsed.cargo.clone());
-    }
-    let sysroot = tc.rustc.parent().and_then(Path::parent).unwrap_or(Path::new(""));
-    if !sysroot.join("lib/rustlib/src/rust/library/std/Cargo.toml").exists() {
+    if !tc.sysroot().join("lib/rustlib/src/rust/library/std/Cargo.toml").is_file() {
         return Err("the toolchain has no `rust-src` component (`rustup component add rust-src`)".into());
+    }
+    // Only Cargo's own `-Z build-std[=...]` supplies the list. Neither
+    // `-Zbuild-std-features` nor arguments after `run --` request a build.
+    if parsed.config_args.unstable.iter().any(|z| z == "build-std" || z.starts_with("build-std=")) {
+        return Ok(parsed.cargo.clone());
     }
     // WebAssembly aborts unless the build unwinds with exception handling
     // (`wasm_unwind`): `panic_unwind` does not build there otherwise, and
@@ -3384,7 +3481,7 @@ fn target_cfg_atom_matches(atom: &str, target: &str) -> bool {
             "windows" => target.contains("-windows-"),
             "macos" => target.contains("-apple-darwin"),
             "ios" => target.contains("-apple-ios"),
-            "linux" => target.contains("-linux-"),
+            "linux" => target.contains("-linux-") && !target.contains("-android"),
             "android" => target.contains("-android"),
             "freebsd" => target.contains("-freebsd"),
             "wasi" => target.contains("-wasi"),
@@ -3483,12 +3580,12 @@ fn collect_config_docs_with_includes(
     out.push(doc);
 }
 
-fn config_docs_for_thread_scan(
+fn config_docs_for_scan(
     cwd: &Path,
     overrides: &[String],
     config_texts: &[(PathBuf, String)],
+    mentions_hint: impl Fn(&str) -> bool,
 ) -> Vec<toml_edit::Document<String>> {
-    let mentions_hint = |s: &str| s.contains("jobs-frontend") || s.contains("threads") || s.contains("include");
     let maybe_relevant = config_texts.iter().any(|(_, text)| mentions_hint(text))
         || overrides.iter().any(|o| !o.contains('=') || mentions_hint(o));
     if !maybe_relevant {
@@ -3515,6 +3612,36 @@ fn config_docs_for_thread_scan(
         }
     }
     docs
+}
+
+/// Cargo's target linker and [env] settings must take precedence over
+/// defaults supplied in the environment of the Cargo process itself.
+fn configure_android(
+    cmd: &mut Command,
+    cwd: &Path,
+    overrides: &[String],
+    config_texts: &[(PathBuf, String)],
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<String>, String> {
+    use crate::android_ndk::{ANDROID_TARGET, LINKER, inject_cargo_env};
+    let docs = config_docs_for_scan(cwd, overrides, config_texts, |_| true);
+    let linker_flag = |flag: &str| flag.starts_with("-Clinker=") || flag.starts_with("linker=") || flag.starts_with("--codegen=linker=");
+    let sets_linker = |table: &toml_edit::Item| {
+        table.get("rustflags").and_then(toml_rustflags).is_some_and(|flags| flags.iter().any(|f| linker_flag(f)))
+    };
+    let linker = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS"]
+        .into_iter().filter_map(&env).any(|s| s.to_string_lossy().split([' ', '\x1f']).any(linker_flag))
+        || docs.iter().any(|doc| {
+            doc.get("build").is_some_and(sets_linker)
+                || doc.get("target").and_then(|t| t.as_table_like()).is_some_and(|targets| {
+                    targets.iter().any(|(target, table)| {
+                        target_table_key_matches(target, ANDROID_TARGET) && (table.get("linker").is_some() || sets_linker(table))
+                    })
+                })
+        });
+    inject_cargo_env(cmd, env, |key| {
+        (key == LINKER && linker) || docs.iter().any(|doc| doc.get("env").and_then(|vars| vars.get(key)).is_some())
+    })
 }
 
 fn profile_rustflags_from_docs(docs: &[toml_edit::Document<String>], profile_name: &str) -> Option<ExplicitFrontendThreads> {
@@ -3560,7 +3687,9 @@ fn explicit_rustflags_frontend_threads_with(
     host: &str,
     env: impl Fn(&str) -> Option<String>,
 ) -> Option<ExplicitFrontendThreads> {
-    let docs = config_docs_for_thread_scan(cwd, overrides, config_texts);
+    let docs = config_docs_for_scan(cwd, overrides, config_texts, |s| {
+        s.contains("jobs-frontend") || s.contains("threads") || s.contains("include")
+    });
 
     // 1. Base rustflags (Cargo precedence: CARGO_ENCODED_RUSTFLAGS > RUSTFLAGS > target > build).
     let mut result = if let Some(val) = env("CARGO_ENCODED_RUSTFLAGS") {
@@ -3940,6 +4069,108 @@ fn probe_parallel_frontend_in(rustc: &Path, dir: Option<&Path>, timeout: Duratio
     }
 }
 
+fn parse_z_help_flag(stdout: &str, name: &str) -> bool {
+    stdout.lines().any(|line| {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("-Z") else { return false };
+        let token = rest.split_whitespace().next().unwrap_or("");
+        let key = token.split_once('=').map_or(token, |(k, _)| k);
+        crate::wrapper::same_flag_name(key, name)
+    })
+}
+
+fn dep_info_probe_cache(rustc: &Path, version: &str, nightly: bool) -> Option<PathBuf> {
+    let canon = rustc.canonicalize().ok()?;
+    let mut h = Hasher::derive_key("forge store v1 rustc dep-info-omit");
+    h.field(version);
+    h.field(if nightly { "nightly" } else { "bootstrap" });
+    tool_file_identity(&canon, &mut h)?;
+    if let Some((_, drivers)) = direct_toolchain_binary(&canon) {
+        for driver in drivers {
+            h.field(driver);
+        }
+    }
+    Some(store::forge_home().join("cache").join(format!("rustc-dep-info-omit-{}", &h.hex()[..24])))
+}
+
+fn probe_dep_info_omit_in(
+    rustc: &Path,
+    dir: Option<&Path>,
+    nightly: bool,
+    timeout: Duration,
+) -> Option<bool> {
+    let mut cmd = Command::new(rustc);
+    cmd.args(["-Z", "help"])
+        .env_remove("MAKEFLAGS")
+        .env_remove("MFLAGS")
+        .env_remove("CARGO_MAKEFLAGS")
+        .env_remove("RUSTC_LOG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !nightly {
+        cmd.env("RUSTC_BOOTSTRAP", "1");
+    }
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    let mut child = crate::child::spawn(&mut cmd).ok()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut stdout) = stdout {
+            let _ = stdout.read_to_end(&mut text);
+        }
+        text
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut stderr) = stderr {
+            let _ = stderr.read_to_end(&mut text);
+        }
+        text
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Err(_) => return None,
+        }
+    };
+    status.code()?;
+    let out_bytes = out_reader.join().unwrap_or_default();
+    let err_bytes = err_reader.join().unwrap_or_default();
+    if !status.success() {
+        let err_text = String::from_utf8_lossy(&err_bytes);
+        if err_text.contains("only accepted on the nightly compiler")
+            || err_text.contains("unknown unstable option")
+            || err_text.contains("Unrecognized option")
+        {
+            return Some(false);
+        }
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out_bytes);
+    Some(parse_z_help_flag(&text, "dep-info-omit-d-target"))
+}
+
+/// Check for `-Zdep-info-omit-d-target` once per compiler and bootstrap mode.
+/// Leave transient failures uncached so the next build can retry.
+fn supports_dep_info_omit(rustc: &Path, version: &str, dir: &Path, nightly: bool) -> bool {
+    let probe = || probe_dep_info_omit_in(rustc, Some(dir), nightly, THREADS_PROBE_TIMEOUT);
+    match dep_info_probe_cache(rustc, version, nightly) {
+        Some(cache) => remembered_answer(&cache, probe),
+        None => probe().unwrap_or(false),
+    }
+}
+
 /// The line that says a crate is compiled with LLVM because the Forge
 /// backend failed on it: now (`earlier` false) or in a build before this
 /// one. A panic of the plugin is named as such, with its message.
@@ -4232,6 +4463,10 @@ fn refuse(errors: Vec<String>, link_tools: LinkTools, rustc_version: String) -> 
     CargoRun { code: 101, stdout: String::new(), rustc_version }
 }
 
+fn refuse_build_std(why: String, link_tools: LinkTools, rustc_version: String) -> CargoRun {
+    refuse(vec![format!("forge: error: FORGE_BUILD_STD: {why}")], link_tools, rustc_version)
+}
+
 /// Does this command run doc tests? As cargo decides: `test`, without
 /// `--no-run`, and either `--doc` or no selection of other targets.
 fn runs_doctests(parsed: &CargoArgs) -> bool {
@@ -4253,10 +4488,9 @@ fn runs_doctests(parsed: &CargoArgs) -> bool {
 /// The error of a `--no-llvm-fallback` build for a whole build LLVM would
 /// get; `None` when there is no code to generate.
 fn whole_build_refusal(llvm: &Llvm) -> Option<String> {
-    match llvm {
-        Llvm::NoCode => None,
-        Llvm::Expected(why) if why == "--llvm" => Some("forge: error: --llvm and --no-llvm-fallback contradict each other".into()),
-        Llvm::Expected(why) | Llvm::Broken(why) => Some(refused_error(&format!("this build would compile everything with LLVM ({why})"))),
+    match llvm.issue()? {
+        LlvmIssue::Requested => Some("forge: error: --llvm and --no-llvm-fallback contradict each other".into()),
+        LlvmIssue::Unavailable(why) => Some(refused_error(&format!("this build would compile everything with LLVM ({why})"))),
     }
 }
 
@@ -4469,6 +4703,8 @@ fn collect_after_build(store_root: &Path) {
     let mut cmd = Command::new(exe);
     cmd.args(["store", "gc", "--auto"])
         .env("FORGE_STORE", store_root)
+        // Of a Forge named `cargo`, this is no command of Cargo's.
+        .env_remove(crate::cargo_shim::ENABLE_ENV)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -4533,8 +4769,7 @@ fn clear_plugin_env(cmd: &mut Command) {
         cmd.env_remove(snapshot);
     }
     if let Some(cargo) = std::env::var_os("CARGO").filter(|v| !v.is_empty())
-        && let Ok(exe) = std::env::current_exe()
-        && resolve_tool(&cargo).is_some_and(|p| same_program(&p, &exe))
+        && resolve_tool(&cargo).is_some_and(|p| is_forge(&p))
     {
         cmd.env_remove("CARGO");
     }
@@ -4679,6 +4914,18 @@ fn exec_pass_through_cargo(
     finish(crate::child::status(&mut cmd))
 }
 
+/// Runs Cargo itself for `args`.
+pub(crate) fn plain_cargo(args: &[OsString]) -> i32 {
+    let cargo = match pass_through_cargo() {
+        Ok(cargo) => cargo,
+        Err(why) => return no_cargo(&why),
+    };
+    let mut cmd = Command::new(cargo);
+    cmd.args(args);
+    clear_plugin_env(&mut cmd);
+    finish(crate::child::status(&mut cmd))
+}
+
 /// [`cargo`], with `FORGE_TIMINGS_LOG` set to `timings_log` in the
 /// environment of cargo (and so of every process it starts).
 pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
@@ -4722,7 +4969,10 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
             );
             return 101;
         }
-        let cargo_bin = pass_through_cargo();
+        let cargo_bin = match pass_through_cargo() {
+            Ok(cargo) => cargo,
+            Err(why) => return no_cargo(&why),
+        };
         return exec_pass_through_cargo(args, &parsed, &cargo_bin, timings_log, true);
     }
     if kind == Kind::Plain {
@@ -4734,7 +4984,10 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         // external plugins, matching Cargo's own precedence, while aliases that
         // expand to an external plugin still launch that plugin via Forge.
         let builtin = parsed.subcommand.as_deref().is_some_and(|sub| PLAIN_BUILTINS.contains(&sub));
-        let cargo_bin = pass_through_cargo();
+        let cargo_bin = match pass_through_cargo() {
+            Ok(cargo) => cargo,
+            Err(why) => return no_cargo(&why),
+        };
         let resolve_tc_bin = |tc: Option<&str>| {
             tc.and_then(|tc| {
                 let dir = invocation_dir(&parsed);
@@ -4814,7 +5067,7 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
             return 101;
         }
         let args = if builtin { without_forge_flags(args) } else { args.to_vec() };
-        if !from_plugin() && !parsed.quiet && non_proxy_cargo(&cargo_bin) {
+        if !from_plugin() && !parsed.quiet && !crate::cargo_shim::active() && non_proxy_cargo(&cargo_bin) {
             let dir = invocation_dir(&parsed);
             if let Ok(tc) = find_toolchain_in(parsed.toolchain.as_deref(), &dir)
                 && let Some(notice) = cargo_notice(tc.cargo(), &cargo_bin)
@@ -5951,20 +6204,30 @@ fn compilation_config<'a>(
     let mut h = Hasher::derive_key(context);
     // Invalidate pre-content dep-info once, even in an existing target.
     h.field("content dep-info v1");
+    // Cargo cannot see the wrapper dropping its speed-profile sharing and
+    // MIR overrides. Recheck existing LTO targets even with the same backend.
+    let get = |name: &str| vars.get(name).and_then(|v| v.to_str());
+    let lto_generics = set("__FORGE_BACKEND_ID") && crate::wrapper::can_share_lto_generics(get("FORGE_LTO"), get("FORGE_OPT"));
+    if lto_generics {
+        h.field("LTO generic sharing v2");
+    }
     for &name in settings {
         h.field(name);
         // Where a cross build changes nothing, it has the id of a build
         // for this machine, which keeps the one it always had.
-        let value = vars.get(name).and_then(|v| v.to_str()).unwrap_or_default();
+        let value = get(name).unwrap_or_default();
         h.field(if name == "__FORGE_CROSS" && !cross { "" } else { value });
     }
     for &name in options {
-        if let Some(value) = vars.get(name).and_then(|v| v.to_str()) {
+        if let Some(value) = get(name) {
             h.field(name);
             h.field(value);
         }
     }
     for (name, value) in vars {
+        if name == crate::wrapper::SHARE_GENERICS_ENV && (!lto_generics || value != "1") {
+            continue;
+        }
         if codegen(&name) && let Some(value) = value.to_str() {
             h.field(name);
             h.field(value);
@@ -8364,7 +8627,8 @@ fn run_cargo_traced(
         }
     };
     if !parsed.quiet
-        && let Some(notice) = cargo_notice(tc.cargo(), &pass_through_cargo())
+        && let Ok(pass_through) = pass_through_cargo()
+        && let Some(notice) = cargo_notice(tc.cargo(), &pass_through)
     {
         emit_note(&mut replay_notes, parsed.quiet, &notice);
     }
@@ -8638,6 +8902,31 @@ fn run_cargo_traced(
     let mut cached_ws_root: Option<Option<PathBuf>> = None;
     let mut cached_build_dir: Option<Result<PathBuf, BuildDirUnresolved>> = None;
     let mut profile_rustflags: Option<Vec<String>> = None;
+    let build_std = if std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
+        build_std_action(parsed, kind)
+    } else {
+        BuildStdAction::Ignore
+    };
+    if build_std == BuildStdAction::Refuse {
+        return refuse_build_std("only for `build` and `run`".into(), link_tools, tc.version);
+    }
+    let build_std_requested = build_std == BuildStdAction::Build;
+    cmd.env_remove("FORGE_AUTO_SEED");
+    // Seeding populates the target directory. Wait until the backend and
+    // build-std checks accept the build, before invalidating fingerprints.
+    #[cfg(unix)]
+    let mut auto_seed = || crate::worktree::maybe_auto_seed(parsed, &project_dir, &store_root, || {
+        let ws = cached_ws_root.get_or_insert_with(|| workspace_root(&project_dir)).clone()?;
+        let target = cached_build_dir
+            .get_or_insert_with(|| resolve_build_dir_exact(parsed, &cwd, &project_dir, Some(&ws), Some(&tc)))
+            .as_ref()
+            .ok()?
+            .clone();
+        let prof = profile_dir_name(&parsed.profile)?;
+        let targets = configured_targets_in(parsed, &cwd, Some(&tc))?;
+        let profiles = all_profile_dirs(&target, prof, &targets, tc.host())?;
+        Some((ws, target, profiles))
+    });
     trace.enter(FrontSpan::ChooseBackend);
     let backend_choice = choose_backend(parsed, kind, &tc);
     trace.enter(FrontSpan::ManifestAndProfile);
@@ -8691,6 +8980,12 @@ fn run_cargo_traced(
             // and Forge compiles that with exception handling.
             let wasm_unwind = wasm_target && wasm_panic_unwind(&cwd, &parsed.config_args.overrides, &targets);
             let wasm_eh = wasm_unwind && wasm_exception_handling_possible(&cwd, &parsed.cargo);
+            if build_std_requested {
+                cargo_args = match build_std_args(parsed, &tc, &targets, wasm_eh) {
+                    Ok(args) => args,
+                    Err(why) => return refuse_build_std(why, link_tools, tc.version),
+                };
+            }
             if generates_code && wasm_unwind && !wasm_eh {
                 llvm_units.push("wasm32 units with -Cpanic=unwind without -Ctarget-feature=+exception-handling use LLVM");
             }
@@ -8708,9 +9003,14 @@ fn run_cargo_traced(
                     _ => {}
                 }
             }
+            if build_std_requested && !llvm_units.is_empty() {
+                return refuse_build_std(format!("cannot fall back to LLVM ({})", llvm_units.join("; ")), link_tools, tc.version);
+            }
             if strict && !llvm_units.is_empty() {
                 return refuse(llvm_units.into_iter().map(refused_error).collect(), link_tools, tc.version);
             }
+            #[cfg(unix)]
+            auto_seed();
             for why in llvm_units {
                 emit_note(&mut replay_notes, parsed.quiet, why);
             }
@@ -8866,12 +9166,6 @@ fn run_cargo_traced(
                     }
                 }
             }
-            if generates_code && !install_bins && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
-                match build_std_args(parsed, &tc, &targets, wasm_eh) {
-                    Ok(args) => cargo_args = args,
-                    Err(why) => emit_note(&mut replay_notes, parsed.quiet, &format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
-                }
-            }
             // Apply after build_std_args, which replaces the argument list.
             lto_plan.apply_cargo_lto(&mut cmd, &mut cargo_args, parsed, &lto_var);
             if lto_plan.force_cargo_lto_false && kind == Kind::Tests {
@@ -8899,7 +9193,7 @@ fn run_cargo_traced(
                         &forge_home,
                         &cwd,
                         &tc.rustc,
-                        tc.cargo(),
+                        || Ok(tc.cargo().to_path_buf()),
                         tc.sysroot(),
                         tc.host(),
                         &rustc_id,
@@ -8941,11 +9235,21 @@ fn run_cargo_traced(
                     tc.version,
                 );
             }
+            if build_std_requested && let Some(issue) = llvm.issue() {
+                let why = match issue {
+                    LlvmIssue::Requested => "cannot be used with `--llvm`".to_string(),
+                    LlvmIssue::Unavailable(why) => format!("cannot fall back to LLVM ({why})"),
+                };
+                return refuse_build_std(why, link_tools, tc.version);
+            }
             if strict && let Some(error) = whole_build_refusal(&llvm) {
                 return refuse(vec![error], link_tools, tc.version);
             }
+            #[cfg(unix)]
+            auto_seed();
             match &llvm {
                 Llvm::NoCode => {}
+                Llvm::Requested => emit_note(&mut replay_notes, parsed.quiet, "compiling with LLVM: --llvm"),
                 Llvm::Expected(why) => emit_note(&mut replay_notes, parsed.quiet, &format!("compiling with LLVM: {why}")),
                 // Even with --quiet.
                 Llvm::Broken(why) => {
@@ -8961,11 +9265,22 @@ fn run_cargo_traced(
             }
         }
     }
+    // Reuse the resolved Cargo targets, including build.target. An explicit
+    // --target overrides CARGO_BUILD_TARGET even on the LLVM fallback path.
+    let android = |targets: &[String]| targets.iter().any(|t| t == crate::android_ndk::ANDROID_TARGET);
+    if backend_targets.as_deref().map_or_else(|| android(&build_targets(parsed, &tc)), android) {
+        let texts = get_config_texts(&mut cached_config_texts, &cwd);
+        match configure_android(&mut cmd, &cwd, &parsed.config_args.overrides, texts, |k| std::env::var_os(k)) {
+            Ok(Some(note)) => emit_note(&mut replay_notes, parsed.quiet, &note),
+            Ok(None) => {}
+            Err(why) => return refuse(vec![format!("forge: error: {why}")], link_tools, tc.version),
+        }
+    }
     trace.enter(FrontSpan::ColdAndFrontend);
     let inject_json = noop_state.is_some()
         && !install_bins
         && !cargo_args.iter().any(|a| a == "--message-format" || a.starts_with("--message-format="));
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if noop_state.as_ref().is_some_and(|s| s.inv.test_plan) && inject_json {
         cmd.env("__FORGE_TEST_PLAN", "1");
     } else {
@@ -9099,8 +9414,13 @@ fn run_cargo_traced(
     // carry `--jobs-frontend` or `-Zthreads` in rustflags keep their own flag
     // (`wrapper::frontend_threads_arg`), leaving host/dep store keys intact.
     let asked = std::env::var("FORGE_THREADS").is_ok_and(|v| !v.is_empty());
-    let threads = frontend_threads(budget.threads, asked, broken);
-    let llvm_threads = frontend_threads(budget.llvm_threads, asked, broken);
+    // The resulting -Zthreads flag is in K1 because the output bytes can
+    // differ. FORGE_THREADS pins it across builds with different job limits.
+    let job_cap = power::inherited_jobserver_limit(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+        .map_or(jobs.count, |limit| jobs.count.min(limit));
+    let effective_budget = if asked { budget } else { budget.clamp_threads_to_jobs(job_cap) };
+    let threads = frontend_threads(effective_budget.threads, asked, broken);
+    let llvm_threads = frontend_threads(effective_budget.llvm_threads, asked, broken);
     let (threads, llvm_threads) = match frontend_threads_scope(tc.nightly(), stable_bootstrap, crate::wrapper::rustc_bootstrap_disabled()) {
         ThreadsScope::Every => (threads, llvm_threads),
         // Asked of the rustc only when it would get more than one thread.
@@ -9116,7 +9436,7 @@ fn run_cargo_traced(
     if asked || broken {
         cmd.env_remove("__FORGE_ADAPTIVE_THREADS");
     } else {
-        let effective_cores = Host.cores().min(jobs.count);
+        let effective_cores = Host.cores().min(job_cap);
         let packages = if effective_cores <= power::LOW_CORE_LIMIT {
             resolve_ws_root().map_or(0, |root| power::lockfile_packages(&root.join("Cargo.lock")))
         } else {
@@ -9124,6 +9444,13 @@ fn run_cargo_traced(
         };
         let apple_release = tc.host() == "aarch64-apple-darwin" && parsed.profile == "release";
         cmd.env("__FORGE_ADAPTIVE_THREADS", power::adaptive_threads_env(effective_cores, packages, apple_release));
+    }
+    cmd.env_remove("__FORGE_Z_DEP_INFO_OMIT");
+    if !crate::wrapper::rustc_bootstrap_disabled()
+        && (tc.nightly() || stable_bootstrap)
+        && supports_dep_info_omit(&tc.rustc, &tc.version, &cwd, tc.nightly())
+    {
+        cmd.env("__FORGE_Z_DEP_INFO_OMIT", "1");
     }
     trace.enter(FrontSpan::SchedulerStart);
     // Every build of the machine shares its cores. A number of jobs the user
@@ -9201,6 +9528,8 @@ fn run_cargo_traced(
         )
     });
     crate::inputs::configure(&mut cmd, followed.as_deref(), input_profiles.as_deref());
+    let mut s3_uploader: Option<crate::s3::BackgroundUploader> = None;
+    cmd.env_remove(crate::s3::UPLOAD_QUEUE_ENV);
     match &current_exe {
         Ok(exe) => {
             if !parsed.quiet && let Some(other) = configured_rustc_wrapper(parsed, &tc) {
@@ -9213,6 +9542,26 @@ fn run_cargo_traced(
             cmd.env("__FORGE_STORE", &store_root);
             if let Some(path) = session {
                 cmd.env("__FORGE_SESSION", path);
+                if !parsed.no_store
+                    && !parsed.offline
+                    && !offline_mode()
+                    && !crate::s3::is_offline()
+                    && !crate::s3::sync_upload_requested()
+                    && let Ok(Some(s3_cfg)) = crate::s3::resolve_active_config(&store::forge_home())
+                    && !s3_cfg.is_read_only()
+                    && s3_cfg.has_credentials()
+                {
+                    let queue_dir = crate::wrapper::memo_dir(path).join("s3-uploads");
+                    if let Ok(uploader) = crate::s3::BackgroundUploader::start(
+                        s3_cfg,
+                        store_root.clone(),
+                        queue_dir,
+                        path.to_path_buf(),
+                    ) {
+                        cmd.env(crate::s3::UPLOAD_QUEUE_ENV, uploader.queue_dir());
+                        s3_uploader = Some(uploader);
+                    }
+                }
             } else {
                 cmd.env_remove("__FORGE_SESSION");
             }
@@ -9322,11 +9671,15 @@ fn run_cargo_traced(
         // goes on with the libraries compiled whole, and the next builds
         // of this directory start that way.
         let persist_eager = log.lines().any(|l| l.starts_with("eager\t"));
-        let wants_eager = !eager && (persist_eager || log.lines().any(|l| l.starts_with("repair\t")));
+        let repair = log.lines().any(|l| l.starts_with("repair\t"));
+        let wants_eager = !eager && (persist_eager || repair);
         if (new.is_empty() && !wants_eager) || status.as_ref().is_ok_and(|s| s.success()) {
             break;
         }
         if wants_eager {
+            if repair {
+                eprintln!("forge: warning: FORGE_LTO: a deferred library module is unavailable. Rebuilding the libraries with native code");
+            }
             eager = true;
             cmd.env("FORGE_LAZY_LIBS", "0");
             if persist_eager && let Some(p) = &eager_note {
@@ -9355,6 +9708,13 @@ fn run_cargo_traced(
     }
     if let Some(copy) = time_copy {
         copy.finish();
+    }
+    // Cargo and all retries have exited. Uploads only need the store and
+    // session files, so release the scheduler before waiting on the network.
+    drop(scheduled);
+    if let Some(uploader) = s3_uploader {
+        uploader.finish();
+        log = read_log();
     }
     if status.as_ref().is_ok_and(std::process::ExitStatus::success) {
         for marker in seeded_markers {
@@ -9592,7 +9952,7 @@ fn run_cargo_traced(
             alloc_seal: &prepared_alloc_seal,
             replay_notes,
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if ns.inv.test_plan {
             crate::noop_seal::test_plan::finish(&seal_ctx, session);
         }
@@ -9609,7 +9969,6 @@ fn run_cargo_traced(
         let _ = fs::remove_dir_all(crate::wrapper::memo_dir(path));
     }
     link_tools.remove();
-    drop(scheduled);
     // The store keeps what was compiled; dropping the directory removes it.
     drop(temp_target);
     trace.finish();
@@ -11976,8 +12335,16 @@ mod tests {
         let key = |pairs: &[(&str, &str)]| compilation_config(ConfigScope::Target, pairs.iter().map(|(k, v)| (k.into(), v.into())), std::iter::empty());
         let base = [("__FORGE_BACKEND_ID", "forge:old"), ("FORGE_LTO", "auto")];
         assert_eq!(key(&base), key(&[base[1], base[0]]));
-        // The content dep-info version also invalidates pre-upgrade targets.
-        assert_eq!(key(&base), "db76ebd993a49c552b245f68161350e9e008d916162d4afe17a6ccd375253a5c");
+        // The content dep-info and LTO policy versions invalidate old targets.
+        assert_eq!(key(&base), "a9208c3dc5ec591a955184b1a3ef9d05ccc43f0aac73f809740b86b816aed722");
+        let share = crate::wrapper::SHARE_GENERICS_ENV;
+        assert_eq!(key(&base), key(&[base[0], base[1], (share, "0")]));
+        for lto in ["auto", "1", "local", "0"] {
+            let mode = ("FORGE_LTO", lto);
+            assert_eq!(key(&[base[0], mode]) != key(&[base[0], mode, (share, "1")]), matches!(lto, "auto" | "1"));
+        }
+        let off = ("FORGE_OPT", "0");
+        assert_eq!(key(&[base[0], base[1], off]), key(&[base[0], base[1], off, (share, "1")]));
         for extra in [
             ("__FORGE_BACKEND_ID", "forge:new"),
             ("__FORGE_UNWIND", "1"),
@@ -12525,6 +12892,7 @@ mod tests {
         let plugin = [
             ("__FORGE_BACKEND_ID", "forge:new"), ("__FORGE_EAGER_CRATES", "syn"), ("__FORGE_NO_LLVM_FALLBACK", "1"),
             ("FORGE_LTO", "0"), ("FORGE_LTO_C", "0"), ("FORGE_LAZY_LIBS", "0"), ("FORGE_OPT", "0"),
+            ("FORGE_EXPERIMENTAL_SHARE_GENERICS", "1"),
         ];
         for extra in plugin {
             assert_ne!(key(ConfigScope::Target, &base), key(ConfigScope::Target, &with(extra)), "{extra:?}");
@@ -12926,6 +13294,49 @@ mod tests {
         assert!(!wasm(&["-Ctarget-feature=+bulk-memory,-bulk-memory"]));
         // Another target's flags are not read as WebAssembly's.
         assert!(keeps_backend(msvc, &["-Ctarget-cpu=mvp", "-Ctarget-feature=-sign-ext"]));
+    }
+
+    #[test]
+    fn android_ndk_preserves_cargo_linker_and_build_script_tools() {
+        use crate::android_ndk::LINKER;
+        let temp = crate::private_tmp::PrivateDir::new("android-config").unwrap();
+        let parent = temp.path().join("project");
+        let cwd = parent.join("member");
+        let home = temp.path().join("cargo-home");
+        let bin = temp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let clang = if cfg!(windows) { "aarch64-linux-android29-clang.cmd" } else { "aarch64-linux-android29-clang" };
+        fs::write(bin.join(clang), []).unwrap();
+        fs::write(bin.join(format!("llvm-ar{}", std::env::consts::EXE_SUFFIX)), []).unwrap();
+        let configure = |have_ndk: bool, overrides: &[String]| {
+            let mut cmd = Command::new("cargo");
+            let texts = read_cargo_config_texts(&cwd, &home);
+            let env = |key: &str| (have_ndk && key == "ANDROID_NDK_BIN").then(|| bin.clone().into_os_string());
+            let note = configure_android(&mut cmd, &cwd, overrides, &texts, env).unwrap();
+            let keys: Vec<_> = cmd.get_envs().map(|(name, _)| name.to_owned()).collect();
+            (keys, note)
+        };
+        let config = "[target.aarch64-linux-android]\nlinker = 'mine'\n[env]\nTARGET_CC = 'cc'\nAR = { value = 'ar' }\n";
+        for dir in [cwd.join(".cargo"), parent.join(".cargo"), home.clone()] {
+            fs::create_dir_all(&dir).unwrap();
+            for name in ["config.toml", "config"] {
+                let file = dir.join(name);
+                fs::write(&file, config).unwrap();
+                for have_ndk in [true, false] {
+                    let (keys, note) = configure(have_ndk, &[]);
+                    assert!(keys.is_empty() && note.is_none(), "{file:?}: {keys:?} {note:?}");
+                }
+                fs::remove_file(file).unwrap();
+            }
+        }
+        for setting in ["target.aarch64-linux-android.linker='mine'", "target.'cfg(target_os = \"android\")'.linker='mine'"] {
+            let (keys, note) = configure(true, &[setting.into()]);
+            assert!(!keys.iter().any(|key| key == LINKER) && note.is_none());
+            assert_eq!(keys.len(), 2);
+            assert!(configure(false, &[setting.into()]).1.is_none());
+        }
+        let (keys, note) = configure(true, &["target.'cfg(target_os = \"linux\")'.linker='host'".into()]);
+        assert!(keys.iter().any(|key| key == LINKER) && note.unwrap().contains("API 29"));
     }
 
     #[test]
@@ -13721,6 +14132,11 @@ mod tests {
             "run --target aarch64-apple-darwin -Zbuild-std=std,panic_unwind,panic_abort -- --flag x"
         );
         assert_eq!(args("build -Zbuild-std=core --target x").unwrap(), "build -Zbuild-std=core --target x");
+        assert_eq!(args("build -Z build-std=core --target x").unwrap(), "build -Z build-std=core --target x");
+        assert_eq!(
+            args("run --target x -Zbuild-std-features=backtrace -- -Zbuild-std").unwrap(),
+            "run --target x -Zbuild-std-features=backtrace -Zbuild-std=std,panic_unwind,panic_abort -- -Zbuild-std"
+        );
         let wasm = build_std_args(&parse("build --release"), &tc, &["wasm32-wasip1".into()], false).unwrap();
         assert_eq!(wasm.join(" "), "build --release -Zbuild-std=std,panic_abort");
         // A wasm32 build that unwinds (exception handling) needs it too.
@@ -13732,7 +14148,6 @@ mod tests {
         assert!(mixed.unwrap_err().contains("wasm32 and native"));
         let both = build_std_args(&parse("build"), &tc, &["wasm32-unknown-unknown".into(), "wasm32-wasip1".into()], false).unwrap();
         assert_eq!(both.join(" "), "build -Zbuild-std=std,panic_abort");
-        assert!(args("test").is_err() && args("install --path .").is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -16134,5 +16549,64 @@ mod tests {
             );
             assert_eq!(base, with_alloc, "{scope:?} must ignore raw FORGE_ALLOCATOR");
         }
+    }
+
+    #[test]
+    fn unstable_flag_help_parsing() {
+        let sample = "\
+    -Z                        dep-info-omit-d-target=val -- omit targets for dep-info files\n\
+    -Z                                share-generics=val -- share generic instantiations\n";
+        assert!(parse_z_help_flag(sample, "dep-info-omit-d-target"));
+        assert!(parse_z_help_flag("    -Z dep_info_omit_d_target=val -- alt\n", "dep-info-omit-d-target"));
+        assert!(parse_z_help_flag(sample, "share-generics"));
+        assert!(!parse_z_help_flag(sample, "embed-metadata"));
+        // Echoing `-Z help` (fake rustc scripts) never triggers a false positive.
+        assert!(!parse_z_help_flag("-Z help\n", "dep-info-omit-d-target"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dep_info_probe_distinguishes_unsupported_flags_from_transient_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = store::test_dir("zflags-probe");
+        let make_rustc = |name: &str, body: &str| {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        // Stable/non-nightly compiler: requires RUSTC_BOOTSTRAP=1, strips jobserver/log env.
+        let stable = make_rustc(
+            "stable",
+            r#"[ "$1" = -Z ] && [ "$2" = help ] || exit 2
+[ "$RUSTC_BOOTSTRAP" = 1 ] || { echo 'error: the option `Z` is only accepted on the nightly compiler' >&2; exit 1; }
+[ -z "${MAKEFLAGS:-}${MFLAGS:-}${CARGO_MAKEFLAGS:-}${RUSTC_LOG:-}" ] || exit 3
+printf '    -Z dep-info-omit-d-target=val -- omit\n'"#,
+        );
+        let missing = make_rustc("missing", r"printf '    -Z share-generics=val -- share\n'");
+        // Compiler that rejects `-Z` even with bootstrap.
+        let refuses = make_rustc(
+            "refuses",
+            "echo 'error: the option `Z` is only accepted on the nightly compiler' >&2; exit 1",
+        );
+        // Transient failure / signal kill / timeout: must return None so cache is not poisoned.
+        let transient = make_rustc("transient", "echo 'error: unknown error loading rustc_driver' >&2; exit 1");
+        let unknown = make_rustc("unknown", "echo 'error: unknown unstable option: `help`' >&2; exit 1");
+        let unrecognized = make_rustc("unrecognized", "echo 'error: Unrecognized option: Z' >&2; exit 1");
+        let killed = make_rustc("killed", "kill -9 $$");
+        let hangs = make_rustc("hangs", "exec sleep 30");
+
+        let timeout = Duration::from_secs(10);
+        assert_eq!(probe_dep_info_omit_in(&stable, None, false, timeout), Some(true));
+        // Without bootstrap the stable script rejects `-Z` cleanly.
+        assert_eq!(probe_dep_info_omit_in(&stable, None, true, timeout), Some(false));
+        for compiler in [missing, refuses, unknown, unrecognized] {
+            assert_eq!(probe_dep_info_omit_in(&compiler, None, false, timeout), Some(false));
+        }
+        assert_eq!(probe_dep_info_omit_in(&transient, None, false, timeout), None);
+        assert_eq!(probe_dep_info_omit_in(&killed, None, false, timeout), None);
+        assert_eq!(probe_dep_info_omit_in(&hangs, None, false, Duration::from_millis(200)), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -123,7 +123,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::explain;
@@ -156,7 +156,7 @@ pub const FORGE_TARGETS: &[&str] = &[
     "aarch64-apple-darwin", "x86_64-apple-darwin",
     "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl",
-    "aarch64-linux-android",
+    crate::android_ndk::ANDROID_TARGET,
     "aarch64-apple-ios", "aarch64-apple-ios-sim", "aarch64-apple-ios-macabi",
     "aarch64-apple-tvos", "aarch64-apple-tvos-sim",
     "aarch64-apple-watchos", "aarch64-apple-watchos-sim",
@@ -267,12 +267,28 @@ pub fn host_supported(host: &str) -> bool {
     NATIVE_HOSTS.contains(&host) || is_experimental_windows(host)
 }
 
+/// Targets where Forge supports deferred native library codegen and whole-program
+/// LTO across Linux, Apple/macOS, and Windows.
+pub(crate) fn is_deferred_target(t: &str) -> bool {
+    t.contains("-apple-")
+        || (t.starts_with("x86_64-") && t.contains("-windows-"))
+        || ((t.starts_with("x86_64-") || t.starts_with("aarch64-"))
+            && (t.ends_with("-linux-gnu") || t.ends_with("-linux-musl")))
+}
+
 /// Can a build with these `FORGE_LTO` and `FORGE_LAZY_LIBS` have libraries
 /// without native code ([`Invocation::deferred_side`])? Otherwise
 /// `FORGE_LAZY_LIBS=0` changes nothing in what is compiled.
 pub(crate) fn defers_native_code(lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
     (lto == Some("auto") && lazy_libs != Some("0")) || (lto == Some("1") && lazy_libs == Some("1"))
 }
+
+/// Builds where the wrapper can change the generic sharing policy.
+pub(super) fn can_share_lto_generics(lto: Option<&str>, opt: Option<&str>) -> bool {
+    matches!(lto, Some("auto" | "1")) && opt != Some("0")
+}
+
+pub(super) const SHARE_GENERICS_ENV: &str = "FORGE_EXPERIMENTAL_SHARE_GENERICS";
 
 pub fn is_linux_gnu_host(host: &str) -> bool {
     matches!(host, "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu")
@@ -378,6 +394,11 @@ pub struct Ctx {
     /// That record, for the units it applies to ([`shared_installation`]).
     /// Their keys hold the identity of the contents instead of `rustc_id`.
     installation: Option<std::sync::Arc<Installation>>,
+    /// Active `rustc` supports `-Zdep-info-omit-d-target` (`__FORGE_Z_DEP_INFO_OMIT`).
+    pub z_dep_info_omit: bool,
+    /// Build-scoped directory for non-blocking background S3 uploads
+    /// (`__FORGE_S3_UPLOAD_QUEUE`), when configured by the front-end.
+    pub s3_upload_queue: Option<PathBuf>,
 }
 
 /// How `FORGE_NO_LLD=1` controls Linux GNU linker selection in the wrapper.
@@ -598,14 +619,19 @@ fn resolve_incremental_warming(
 }
 
 impl Ctx {
+    /// May this unit receive safe unstable `-Z` flags? Allowed on nightly
+    /// `rustc` or on stable when Forge already enables `RUSTC_BOOTSTRAP=1` for
+    /// its own codegen backend; never on plain stable `--llvm` builds or when
+    /// `RUSTC_BOOTSTRAP=-1`.
+    fn can_use_unstable_flags(&self, uses_forge: bool) -> bool {
+        !rustc_bootstrap_disabled() && (self.rustc_nightly || (uses_forge && self.rustc_bootstrap))
+    }
+
     /// Only allow `-Zremap-cwd-prefix` when `rustc` is nightly OR when Forge is
     /// already enabling `RUSTC_BOOTSTRAP=1` for its own codegen backend.
     /// Ordinary stable `--llvm` builds must never inject `RUSTC_BOOTSTRAP=1`.
     fn can_use_remap_cwd_prefix(&self, uses_forge: bool) -> bool {
-        if rustc_bootstrap_disabled() || !self.allow_unstable_remap {
-            return false;
-        }
-        self.rustc_nightly || (uses_forge && self.rustc_bootstrap)
+        self.allow_unstable_remap && self.can_use_unstable_flags(uses_forge)
     }
 
     /// May a unit get `-Zthreads`? On a nightly `rustc`, yes. On a stable
@@ -613,7 +639,7 @@ impl Ctx {
     /// backend compiles. LLVM's units and checks on stable never get it, and
     /// `RUSTC_BOOTSTRAP=-1` turns it off everywhere.
     fn can_use_frontend_threads(&self, uses_forge: bool) -> bool {
-        !rustc_bootstrap_disabled() && (self.rustc_nightly || (uses_forge && self.rustc_bootstrap))
+        self.can_use_unstable_flags(uses_forge)
     }
 
     /// May `dev_dylib` pass `-Zunstable-options --extern force:...` on this
@@ -621,7 +647,7 @@ impl Ctx {
     /// `RUSTC_BOOTSTRAP=1` for its own backend; never on plain stable `--llvm`
     /// builds or when `RUSTC_BOOTSTRAP=-1`.
     pub(crate) fn can_use_dev_dylib_unstable(&self, uses_forge: bool) -> bool {
-        !rustc_bootstrap_disabled() && (self.rustc_nightly || (uses_forge && self.rustc_bootstrap))
+        self.can_use_unstable_flags(uses_forge)
     }
 
     pub fn from_env() -> Option<Ctx> {
@@ -677,6 +703,8 @@ impl Ctx {
             no_relocate: var(crate::dev_dylib::INTERNAL_NO_RELOCATE_ENV).is_some(),
             rustc_contents: var("__FORGE_RUSTC_CONTENTS").map(PathBuf::from),
             installation: None,
+            z_dep_info_omit: !bootstrap_disabled && var("__FORGE_Z_DEP_INFO_OMIT").is_some(),
+            s3_upload_queue: var(crate::s3::UPLOAD_QUEUE_ENV).map(PathBuf::from),
         })
     }
 }
@@ -1306,18 +1334,21 @@ impl<'a> Invocation<'a> {
         matches!(last, Some("2" | "3" | "s" | "z"))
     }
 
-    /// Inlining MIR with unwind cleanup paths duplicates work in each
-    /// downstream crate. Let the whole-program inliner and value numbering
-    /// see the shared instantiations and their cleanup edges together.
-    /// Keep rustc's normal MIR pipeline for other profiles and targets, and
-    /// leave explicit MIR, instrumentation and generic sharing choices alone.
-    /// A cold store lookup strips Cargo's incremental flag and clears
-    /// `uncacheable`. The session it saves must use the same MIR options
-    /// as the first edit that restores it.
-    fn share_lto_generics(&self, has_bin_name: bool, cargo_incr_dir: Option<&Path>) -> bool {
-        if self.effective_target() != "x86_64-unknown-linux-gnu"
-            || !self.can_defer_native_code()
-            || self.panic_abort
+    fn has_explicit_z_flag(&self, name: &str) -> bool {
+        self.hashed.iter().any(|&(flag, value)| {
+            if flag != "-Z" {
+                return false;
+            }
+            let key = value.split_once('=').map_or(value, |(key, _)| key);
+            same_flag_name(key, name)
+        })
+    }
+
+    /// Share by default only for size. A shared instance can live in the
+    /// prebuilt sysroot, outside Forge LTO, or arrive from another library
+    /// after the caller's early inlining and heap-copy optimizations.
+    fn share_lto_generics(&self, has_bin_name: bool, cargo_incr_dir: Option<&Path>, share_for_speed: bool) -> bool {
+        if !is_deferred_target(self.effective_target())
             || self.is_test
             || cargo_incr_dir.is_some()
             || self.uncacheable.is_some()
@@ -1337,14 +1368,21 @@ impl<'a> Invocation<'a> {
                 _ => {}
             }
         }
-        opt == Some("3") && !self.hashed.iter().any(|&(flag, value)| {
-            if flag != "-Z" {
-                return false;
-            }
-            let key = value.split_once('=').map_or(value, |(key, _)| key);
-            same_flag_name(key, "share-generics") || key.starts_with("mir-") || key.starts_with("mir_")
-                || key.starts_with("inline-mir") || key.starts_with("inline_mir")
-        })
+        let share = match opt {
+            Some("s" | "z") => true,
+            Some("2" | "3") => share_for_speed,
+            _ => false,
+        };
+        share && !self.has_explicit_z_flag("share-generics")
+    }
+
+    /// Omit the redundant `<stem>.d: <sources...>` rule in dep-info files when
+    /// another artifact target (`metadata`, `link`, etc.) is emitted alongside
+    /// `dep-info` and the user did not explicitly set `-Zdep-info-omit-d-target`.
+    fn should_omit_dep_info_d_target(&self) -> bool {
+        self.emit.contains(&"dep-info")
+            && self.emit.iter().any(|e| *e != "dep-info")
+            && !self.has_explicit_z_flag("dep-info-omit-d-target")
     }
 
     /// The link argument that makes this wasm32 unit's link
@@ -2806,7 +2844,9 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 /// deps, audit, install) and never reach a compilation.
 pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", HOST_LINKER_ENV, "FORGE_DEV_DYLIB", "FORGE_ALLOCATOR", "FORGE_ALLOC_ARCHIVE", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
-    "FORGE_TURBO",
+    crate::cargo_shim::ENABLE_ENV, crate::cargo_shim::DEPTH_ENV,
+    crate::test_cache::ENABLE_ENV, crate::test_cache::EXCLUDE_ENV, crate::test_cache::MAX_BYTES_ENV,
+    "FORGE_TURBO", "FORGE_AUTO_SEED", crate::android_ndk::API_ENV,
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
     "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
     "FORGE_CC", "FORGE_CC_CLANG", "FORGE_CC_LINK_PLAN", "FORGE_CC_EMBED_IR", "FORGE_CC_ALLOW", "FORGE_CC_TIMEOUT",
@@ -2880,7 +2920,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
 
 /// The environment variables in a unit's key: the tracked ones
 /// ([`tracks_env`]) and the contents of the PGO profile
-/// ([`PGO_USE_ID_ENV`]), but not these two, each in the key only of the units
+/// ([`PGO_USE_ID_ENV`]), except the following, each in the key only of the units
 /// it changes.
 ///
 /// * `FORGE_LAZY_LIBS`: the plugin reads it only for a library the wrapper
@@ -2892,12 +2932,14 @@ pub(super) fn tracks_env(name: &str) -> bool {
 /// * `FORGE_LTO_NATIVE`, or `FORGE_LTO_C`: only what links reads it, and its
 ///   key says when the C stays out (`forge:no-c-lto`, see
 ///   [`Invocation::leaves_c_out`]).
+/// * `FORGE_EXPERIMENTAL_SHARE_GENERICS` reaches the key through the injected
+///   `-Zshare-generics=yes` on eligible units.
 ///
-/// Both stay in the target code's configuration id
-/// (`front::compilation_config`): cargo must compile again a library whose
-/// native code an earlier build deferred, and link again without the C.
+/// These stay in the target code's configuration id
+/// (`front::compilation_config`) so Cargo rechecks the affected units.
 pub(super) fn keys_env(name: &str) -> bool {
-    (tracks_env(name) && !matches!(name, "FORGE_LAZY_LIBS" | "FORGE_LTO_C" | "FORGE_LTO_NATIVE")) || name == PGO_USE_ID_ENV
+    (tracks_env(name) && !matches!(name, "FORGE_LAZY_LIBS" | "FORGE_LTO_C" | "FORGE_LTO_NATIVE" | SHARE_GENERICS_ENV))
+        || name == PGO_USE_ID_ENV
 }
 
 /// Whether what links merges the C and C++ of its dependencies, as the plugin
@@ -3885,16 +3927,19 @@ fn external_lib_dir_key(dir: &Path, inv: &Invocation, memo: Option<&Path>, nativ
 /// Native search directories (`-L native=` or a linker `-L`) that match
 /// neither use [`external_lib_dir_key`] above; other kinds (framework/crate/all)
 /// stay conservative and return false when the old keys do not apply.
-fn hash_search_dir(h: &mut Hasher, dir: &Path, paths: &Paths, inv: &Invocation, memo: Option<&Path>, native: bool) -> bool {
-    let state = if dir.starts_with(&paths.target_dir) {
+fn search_dir_state(dir: &Path, paths: &Paths, inv: &Invocation, memo: Option<&Path>, native: bool) -> Option<(String, bool)> {
+    if dir.starts_with(&paths.target_dir) {
         memoized_tree_state(dir, memo)
     } else {
         system_lib_dir_key(dir, inv)
             .or_else(|| external_archive_dir(dir, memo))
             .or_else(|| external_lib_dir_key(dir, inv, memo, native))
             .map(|digest| (digest, true))
-    };
-    match state {
+    }
+}
+
+fn hash_search_dir(h: &mut DualHasher, dir: &Path, paths: &Paths, inv: &Invocation, memo: Option<&Path>, native: bool) -> bool {
+    match search_dir_state(dir, paths, inv, memo, native) {
         Some((digest, complete)) => {
             h.field(digest);
             complete
@@ -5035,10 +5080,49 @@ fn unit_id(k1: &str, content_sha: &str) -> String {
     h.hex()
 }
 
+/// Feeds identical length-prefixed key fields into a primary `Hasher` and an
+/// optional secondary path-key `Hasher` in a single pass, eliminating
+/// duplicate filesystem and extern hashing when `ctx.installation.is_some()`.
+struct DualHasher {
+    primary: Hasher,
+    secondary: Option<Hasher>,
+}
+
+impl DualHasher {
+    fn new(primary: Hasher, secondary: Option<Hasher>) -> Self {
+        Self { primary, secondary }
+    }
+
+    fn field(&mut self, data: impl AsRef<[u8]>) {
+        let bytes = data.as_ref();
+        self.primary.field(bytes);
+        if let Some(sec) = &mut self.secondary {
+            sec.field(bytes);
+        }
+    }
+
+    fn trace_len(&self) -> usize {
+        self.primary.trace.as_ref().map_or(0, String::len)
+    }
+
+    fn finish(self) -> (String, Option<String>, Option<String>) {
+        let mut primary = self.primary;
+        let trace = primary.trace.take();
+        let key = primary.hex();
+        let path_key = self.secondary.map(Hasher::hex);
+        (key, path_key, trace)
+    }
+}
+
 /// K1, dependency completeness, a reason to skip reuse, and the inputs
 /// that must still match before publishing under K1.
 type Level1Key = (String, bool, Option<&'static str>, Option<BuildScriptInputs>);
 
+/// [`Level1Key`] plus the optional installation-path fallback key computed in
+/// the same pass when `ctx.installation.is_some()`.
+type Level1KeyWithPath = (String, Option<String>, bool, Option<&'static str>, Option<BuildScriptInputs>);
+
+#[cfg(test)]
 fn level1_key(
     ctx: &Ctx,
     inv: &Invocation,
@@ -5048,7 +5132,22 @@ fn level1_key(
     extra: &[String],
     uses_forge: bool,
 ) -> Level1Key {
-    key_with_items(ctx, inv, cwd, paths, env, extra, uses_forge, None)
+    let (k1, _, complete, uncacheable, bs) = key_with_items_and_path(ctx, inv, cwd, paths, env, extra, uses_forge, None, false);
+    (k1, complete, uncacheable, bs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn level1_key_with_path(
+    ctx: &Ctx,
+    inv: &Invocation,
+    cwd: &str,
+    paths: &Paths,
+    env: &BTreeMap<String, String>,
+    extra: &[String],
+    uses_forge: bool,
+    want_path_key: bool,
+) -> Level1KeyWithPath {
+    key_with_items_and_path(ctx, inv, cwd, paths, env, extra, uses_forge, None, want_path_key)
 }
 
 /// [`level1_key`], and what went into it, input by input, in `items`.
@@ -5063,20 +5162,43 @@ fn key_with_items(
     uses_forge: bool,
     items: Option<&mut Vec<explain::Item>>,
 ) -> Level1Key {
+    let (k1, _, complete, uncacheable, bs) = key_with_items_and_path(ctx, inv, cwd, paths, env, extra, uses_forge, items, false);
+    (k1, complete, uncacheable, bs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn key_with_items_and_path(
+    ctx: &Ctx,
+    inv: &Invocation,
+    cwd: &str,
+    paths: &Paths,
+    env: &BTreeMap<String, String>,
+    extra: &[String],
+    uses_forge: bool,
+    items: Option<&mut Vec<explain::Item>>,
+    want_path_key: bool,
+) -> Level1KeyWithPath {
     // Installations of rustc with the same contents have the same keys.
-    let shared;
-    let ctx = match &ctx.installation {
-        Some(installation) => {
-            let rustc_version_digest = explain::by_contents(&ctx.rustc_version_digest);
-            shared = Ctx { rustc_id: installation.id(inv.is_link()), rustc_version_digest, installation: None, ..ctx.clone() };
-            &shared
-        }
-        None => ctx,
+    // When `want_path_key` is requested alongside a content-addressed
+    // installation, compute the legacy path-based key in lockstep using a
+    // second in-memory BLAKE3 hasher (zero extra filesystem or extern work).
+    let (primary_rustc_id, rustc_version_digest, path_rustc_id) = match &ctx.installation {
+        Some(installation) => (
+            Cow::Owned(installation.id(inv.is_link())),
+            Cow::Owned(explain::by_contents(&ctx.rustc_version_digest)),
+            want_path_key.then_some(ctx.rustc_id.as_str()),
+        ),
+        None => (
+            Cow::Borrowed(ctx.rustc_id.as_str()),
+            Cow::Borrowed(ctx.rustc_version_digest.as_str()),
+            None,
+        ),
     };
-    let mut h = Hasher::derive_key("forge store v2 unit");
+    let mut primary = Hasher::derive_key("forge store v2 unit");
+    let mut secondary = path_rustc_id.map(|_| Hasher::derive_key("forge store v2 unit"));
     let mut complete = true;
     let mut uncacheable = None;
-    let mut hash_inputs = |h: &mut Hasher, digest: Option<String>| {
+    let mut hash_inputs = |h: &mut DualHasher, digest: Option<String>| {
         match digest {
             Some(digest) => h.field(digest),
             None => uncacheable = Some("untracked build input"),
@@ -5087,20 +5209,24 @@ fn key_with_items(
     // each input.
     let trace_dir = std::env::var_os("FORGE_KEY_TRACE");
     let explain = items.is_some();
-    h.trace = (trace_dir.is_some() || explain).then(String::new);
+    primary.trace = (trace_dir.is_some() || explain).then(String::new);
     // Each input, and where its fields start in the trace. A section's
     // name (no dimension) belongs to no input: whatever precedes it is the
     // same whether or not the section has inputs.
     let mut starts: Vec<((&'static str, String, String), usize)> = Vec::new();
-    let mut input = |h: &Hasher, what: &dyn Fn() -> (&'static str, String, String)| {
+    let mut input = |h: &DualHasher, what: &dyn Fn() -> (&'static str, String, String)| {
         if explain {
-            starts.push((what(), h.trace.as_ref().map_or(0, String::len)));
+            starts.push((what(), h.trace_len()));
         }
     };
     let named = |dim, key: &str| (dim, key.to_owned(), String::new());
     let section = || ("", String::new(), String::new());
-    input(&h, &|| (explain::RUSTC.0, explain::RUSTC.1.into(), ctx.rustc_version_digest.clone()));
-    h.field(&ctx.rustc_id);
+    let mut h = DualHasher::new(primary, secondary.take());
+    input(&h, &|| (explain::RUSTC.0, explain::RUSTC.1.into(), rustc_version_digest.as_ref().to_owned()));
+    h.primary.field(primary_rustc_id.as_ref());
+    if let (Some(sec), Some(path_id)) = (&mut h.secondary, path_rustc_id) {
+        sec.field(path_id);
+    }
     // The plugin only matters to the units it compiles; the others (host
     // code, checks, tests) are shared with LLVM-only builds.
     input(&h, &|| ("backend", "backend".into(), if uses_forge { "forge" } else { "llvm" }.into()));
@@ -5230,7 +5356,8 @@ fn key_with_items(
         } else {
             let manifest_dir = env.get("CARGO_MANIFEST_DIR").map(String::as_str);
             let Some(script) = build_script_inputs(Path::new(out), paths, manifest_dir, None) else {
-                return (h.hex(), false, Some("untracked build input"), None);
+                let (key, path_key, _) = h.finish();
+                return (key, path_key, false, Some("untracked build input"), None);
             };
             Some(script)
         };
@@ -5287,8 +5414,7 @@ fn key_with_items(
             h.field(paths.norm(v).as_bytes());
         }
     }
-    let trace = h.trace.take();
-    let key = h.hex();
+    let (key, path_key, trace) = h.finish();
     if let (Some(items), Some(trace)) = (items, &trace) {
         let ends = starts.iter().skip(1).map(|(_, start)| *start).chain([trace.len()]).collect::<Vec<_>>();
         for (((dim, key, shown), start), end) in starts.into_iter().zip(ends).filter(|(((dim, ..), _), _)| !dim.is_empty()) {
@@ -5299,7 +5425,7 @@ fn key_with_items(
     if let (Some(dir), Some(trace)) = (trace_dir, trace) {
         let _ = fs::write(Path::new(&dir).join(format!("{}{}-{}", inv.crate_name, inv.extra_filename, &key[..12])), trace);
     }
-    (key, complete && uncacheable.is_none(), uncacheable, build_out.and_then(|(_, script)| script))
+    (key, path_key, complete && uncacheable.is_none(), uncacheable, build_out.and_then(|(_, script)| script))
 }
 
 /// The dimension, name and shown value (settings only) of an argument of
@@ -5975,8 +6101,8 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     if let Some(sdk) = sdkroot {
         cmd.env("SDKROOT", sdk);
     }
-    // The plugin's LLVM switch is for a retry only (`run_rustc` sets it):
-    // with it, LLVM's code would be stored under the keys of Forge's.
+    // Only run_rustc may select an LLVM mode for this invocation. An
+    // inherited switch could store LLVM's code under the keys of Forge's.
     cmd.env_remove(LLVM_CODEGEN_ENV);
     // `forge timings`: the plugin tags its lines with this wrapper's id.
     if crate::timings::enabled() {
@@ -7031,8 +7157,8 @@ struct Forward<'a> {
     hidden: Option<&'a Path>,
     /// Set by `run_rustc`: what it held back.
     held: Option<Held>,
-    /// A retry's: LLVM generates the code ([`LLVM_CODEGEN_ENV`]).
-    llvm_codegen: bool,
+    /// The plugin's LLVM mode for this rustc only (see [`LLVM_CODEGEN_ENV`]).
+    llvm_mode: Option<&'static str>,
 }
 
 /// What [`run_rustc`] held back of the stderr it returns: from `from` on,
@@ -7116,8 +7242,8 @@ fn run_rustc<T>(
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire_for(job);
     let (mut cmd, _args_file) = command(compiler, args, extra, sdkroot, bootstrap);
-    if forward.llvm_codegen {
-        cmd.env(LLVM_CODEGEN_ENV, "1");
+    if let Some(mode) = forward.llvm_mode {
+        cmd.env(LLVM_CODEGEN_ENV, mode);
     }
     let mut child = lease.spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
@@ -7454,6 +7580,14 @@ impl HostRecord {
     /// code is compiled for this machine.
     fn artifact(&self) -> PathBuf {
         self.dir.join(format!("{}.{}", self.lib, if self.proc_macro { std::env::consts::DLL_EXTENSION } else { "rlib" }))
+    }
+
+    /// rustc can name a re-exported macro by its own crate name or a
+    /// direct one by the alias this invocation gives its artifact.
+    fn named_by(&self, inv: &Invocation, name: &str) -> bool {
+        self.crate_name == name || inv.externs.iter().any(|e| {
+            e.spec.rsplit(':').next() == Some(name) && e.path.map(Path::new) == Some(self.artifact().as_path())
+        })
     }
 
     /// The record's text: a head of tab-separated fields (the format's
@@ -7822,16 +7956,26 @@ fn demote_host_macros(ctx: &Ctx, macros: &[HostRecord], reason: &str) -> Demotio
     done
 }
 
-/// The crates rustc says it cannot load, each with what it says.
+/// The crates rustc says it cannot load, each with what it says. A missing
+/// dependency of the injected dylib calls for a static retry, even if a
+/// host macro happens to have the same name.
 fn unloadable_crates(stderr: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
     for what in ["can't find crate for `", "found invalid metadata files for crate `"] {
-        for (at, _) in stderr.match_indices(what) {
-            let name = &stderr[at + what.len()..];
-            if let Some(end) = name.find('`')
-                && !found.iter().any(|(n, _)| n == &name[..end])
+        for line in stderr.lines().filter(|line| line.contains(what)) {
+            // JSON also contains the error explanation and its examples.
+            let message = json_string_field(line, "message");
+            let message = message.as_deref().unwrap_or(line);
+            let Some((_, rest)) = message.split_once(what) else { continue };
+            // Retry without the dylib first, even if rustc reported more
+            // than one missing crate in this invocation.
+            if message.contains("`forge_devdeps`") {
+                return Vec::new();
+            }
+            if let Some((name, _)) = rest.split_once('`')
+                && !found.iter().any(|(n, _)| n == name)
             {
-                found.push((name[..end].to_string(), format!("{what}{}`", &name[..end])));
+                found.push((name.to_owned(), format!("{what}{name}`")));
             }
         }
     }
@@ -7920,15 +8064,8 @@ fn note_host_failure(ctx: &Ctx, inv: &Invocation, own_marker: Option<&Path>, exi
         let record = HostRecord::of(inv, own_marker);
         ("link".into(), record.has_forge_code().then_some(record).into_iter().collect(), format!("did not link ({said})"))
     } else if !unloadable.is_empty() {
-        // rustc names the crate it cannot load: by the name this crate
-        // gives it (`--extern`), or by its own (a re-exported proc-macro).
-        // (The text also holds the example of the error's explanation.)
-        let names = |r: &HostRecord, name: &str| {
-            let direct = |e: &Extern<'_>| e.spec.rsplit(':').next() == Some(name) && e.path.map(Path::new) == Some(r.artifact().as_path());
-            r.crate_name == name || inv.externs.iter().any(direct)
-        };
-        let named: Vec<HostRecord> = reach.iter().filter(|r| unloadable.iter().any(|(name, _)| names(r, name))).cloned().collect();
-        let said: Vec<&str> = unloadable.iter().filter(|(name, _)| reach.iter().any(|r| names(r, name))).map(|(_, said)| said.as_str()).collect();
+        let named: Vec<HostRecord> = reach.iter().filter(|r| unloadable.iter().any(|(name, _)| r.named_by(inv, name))).cloned().collect();
+        let said: Vec<&str> = unloadable.iter().filter(|(name, _)| reach.iter().any(|r| r.named_by(inv, name))).map(|(_, said)| said.as_str()).collect();
         let crates: Vec<&str> = unloadable.iter().map(|(name, _)| name.as_str()).collect();
         (format!("load {}", crates.join(" ")), named, format!("could not be loaded by rustc ({}, compiling `{}`)", said.join(", "), inv.crate_name))
     } else if crashed_expanding(inv, exit, &text, started) {
@@ -8032,8 +8169,8 @@ fn note_failure(ctx: &Ctx, inv: &Invocation, marker: Option<&Path>, exit: Exit, 
     }
 }
 
-/// The plugin's switch: with it, LLVM generates the code of the crate the
-/// plugin was loaded for (see `rustc_codegen_forge`'s `ForgeCodegenBackend`).
+/// The plugin uses LLVM with Forge's configuration for a codegen retry
+/// (`1`), or LLVM's own configuration for a metadata-only check (`guard`).
 pub(crate) const LLVM_CODEGEN_ENV: &str = "__FORGE_LLVM_CODEGEN";
 
 /// The session log's kind for a unit the backend failed on and LLVM then
@@ -8058,11 +8195,15 @@ fn retries_inline(ctx: &Ctx, inv: &Invocation, uses_forge: bool) -> bool {
 /// would load the same proc-macros, so no inline retry for that: the
 /// proc-macros go back to LLVM first.
 fn host_may_be_to_blame(ctx: &Ctx, inv: &Invocation, exit: Exit, stderr: &[u8], started: SystemTime) -> bool {
-    if !ctx.host_macros {
+    if !ctx.host_macros || ctx.backend.is_none() {
         return false;
     }
     let text = String::from_utf8_lossy(stderr);
-    (crashed_expanding(inv, exit, &text, started) || !unloadable_crates(&text).is_empty()) && !host_macros_in_reach(inv).is_empty()
+    let unloadable = unloadable_crates(&text);
+    if unloadable.is_empty() {
+        return crashed_expanding(inv, exit, &text, started) && !host_macros_in_reach(inv).is_empty();
+    }
+    host_macros_in_reach(inv).iter().any(|r| unloadable.iter().any(|(name, _)| r.named_by(inv, name)))
 }
 
 /// A rustc command, as [`run_rustc`] ran it, to run again.
@@ -8197,7 +8338,7 @@ fn retry_with_llvm(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held: &Hel
         }
         None => None,
     };
-    let mut forward = Forward { llvm_codegen: true, hidden: own.as_ref().map(|(dir, ..)| dir.path()), ..Forward::default() };
+    let mut forward = Forward { llvm_mode: Some("1"), hidden: own.as_ref().map(|(dir, ..)| dir.path()), ..Forward::default() };
     for line in told {
         *forward.seen.entry(line).or_default() += 1;
     }
@@ -9030,7 +9171,7 @@ struct Unit<'a> {
     /// What went into `k1`, with `--explain-misses` only: the unit then
     /// stores its key record (see `explain.rs`). `None` costs nothing.
     key_parts: Option<KeyParts<'a>>,
-    /// What the plugin reports on the compile (Forge units only).
+    /// What the plugin reports for Forge compiles and guarded LLVM checks.
     report: Option<&'a UnitReport>,
     /// The unit can see an impure proc-macro, and is only stored when the
     /// dylib guard proves its compile ran none.
@@ -9233,12 +9374,18 @@ const IMPURE_MACRO_UNPROVEN: &str = "loads impure proc-macro (the dylib guard pr
 /// ever stored after a guarded compile, under keys no other unit has.
 const DYLIB_GUARD_KEY: &str = "forge:dylib-guard=1";
 
-/// Can the dylib guard decide whether this unit, which can see an impure
-/// proc-macro, is stored whole? Only for what the Forge plugin compiles,
-/// not for clippy or wasm. Otherwise the unit bypasses the store as before,
-/// and still reuses backend outputs.
-fn dylib_guard_applies(inv: &Invocation, uses_forge: bool, clippy: bool) -> bool {
-    uses_forge && !clippy && !is_wasm32(inv.effective_target())
+/// Only nightly can load the plugin for a metadata-only check. Stable
+/// checks never get RUSTC_BOOTSTRAP, even when Forge compiles host code.
+/// The guard delegates to LLVM so an explicit LLVM selection is safe.
+fn dylib_guard_applies(ctx: &Ctx, inv: &Invocation, uses_forge: bool, clippy: bool) -> bool {
+    if uses_forge {
+        !clippy && !is_wasm32(inv.effective_target())
+    } else {
+        inv.is_check()
+            && ctx.rustc_nightly
+            && ctx.backend.is_some()
+            && inv.explicit_codegen_backend().is_none_or(|b| b == "llvm")
+    }
 }
 
 /// The first of the `expanded` dylibs that is not known to be a pure
@@ -9686,12 +9833,7 @@ impl<'a> Unit<'a> {
         let clock = Instant::now();
         let target_needles = if why_not.is_none() { target_leak_needles(target_dir, self.inv.named_dirs()) } else { Vec::new() };
         let ws_scanner = self.paths.workspace.as_ref().map(Workspace::leak_scanner);
-        #[derive(Clone, Copy)]
-        enum Leak {
-            Target,
-            WorkspaceHard,
-            WorkspaceCheckout,
-        }
+        type Leak = SidecarLeak;
         let check_leaks = |data: &[u8]| -> Option<Leak> {
             if target_needles.iter().any(|n| contains(data, n)) {
                 Some(Leak::Target)
@@ -9835,6 +9977,7 @@ impl<'a> Unit<'a> {
         let mut forward = Forward {
             hold_failure: self.inline_retry || restored.is_some() || linker_fallback.is_some() || dev_dylib_fallback.is_some(),
             hold_metadata: restored.is_some() && self.survives_restored_crash(),
+            llvm_mode: (self.guarded && !self.uses_forge).then_some("guard"),
             ..Forward::default()
         };
         // A check restores no session (see `can_warm`), so running rustc again
@@ -10178,7 +10321,6 @@ impl<'a> Unit<'a> {
         let mut recorded: Vec<RecordedOutput> = Vec::with_capacity(output_count);
         let mut bytes = 0;
         let mut pipelined = pipelined.into_inner();
-        let need_leak_check = why_not.is_none();
         let mut workspace_leaked = false;
         let mut installation_named = false;
         let mut record_leak = |leak: Option<Leak>, why_not: &mut Option<&'static str>| match leak {
@@ -10205,6 +10347,15 @@ impl<'a> Unit<'a> {
             }
             pending_outputs.push((rel, path, exec));
         }
+        // Compute after pipelined outputs so a hard leak already caught on
+        // `.rmeta` skips scanning and decompressing remaining outputs.
+        let need_leak_check = why_not.is_none();
+        let max_leak_needle = max_leak_needle_len(&target_needles, ws_scanner.as_ref(), installation);
+        let sidecar_policy = (need_leak_check && max_leak_needle > 0).then(|| {
+            sidecar_scan_policy_digest(&target_needles, ws_scanner.as_ref(), installation)
+        });
+        let sidecar_clean_dir = sidecar_policy.as_ref().map(|_| store::forge_home().join("cache").join("sidecar-clean"));
+        let hard_leak_found = AtomicBool::new(false);
         let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(RecordedOutput, Option<Leak>, bool)> {
             let (data, stamp, expected_md) = read_with_stamp_and_metadata(&path).ok()?;
             output_hashes.fetch_add(1, Ordering::Relaxed);
@@ -10215,21 +10366,38 @@ impl<'a> Unit<'a> {
             note_impure_provenance(&path, self.inv, Some(hashed.bytes()));
             let size = hashed.len() as u64;
             let sha = hashed.sha().to_owned();
-            let (leak, named, kept) = if need_leak_check {
-                // A compressed IR body can still name the old target directory.
-                // Its content address covers the exact on-disk bytes.
-                if store::is_ir_sidecar(&path) {
-                    let decoded = forge::ir::sidecar::decode(hashed.into_bytes()).ok()?;
-                    (check_leaks(&decoded), names_installation(&decoded), None)
+            let (leak, named, kept) = if need_leak_check && !hard_leak_found.load(Ordering::Relaxed) {
+                let (leak, named) = if store::is_ir_sidecar(&path) {
+                    // Avoid decompressing IR sidecars when no leak needles apply,
+                    // when uncompressed (raw/text), when the uncompressed header
+                    // already leaks, or when this exact `(sha, policy)` was
+                    // already verified clean. Stream chunked sidecars block by
+                    // block instead of allocating up to 256 MiB up front.
+                    scan_ir_sidecar(
+                        hashed.bytes(),
+                        &sha,
+                        sidecar_policy.as_deref(),
+                        sidecar_clean_dir.as_deref(),
+                        max_leak_needle,
+                        &check_leaks,
+                        &names_installation,
+                    )?
                 } else {
-                    let leak = check_leaks(hashed.bytes());
-                    let named = names_installation(hashed.bytes());
-                    let kept = (buffer_outputs
-                        && hashed.len() <= MAX_BUFFERED_INGEST_BYTES
-                        && !matches!(leak, Some(Leak::Target | Leak::WorkspaceHard)))
-                        .then_some(hashed);
-                    (leak, named, kept)
+                    (check_leaks(hashed.bytes()), names_installation(hashed.bytes()))
+                };
+                if matches!(leak, Some(Leak::Target | Leak::WorkspaceHard)) {
+                    hard_leak_found.store(true, Ordering::Relaxed);
                 }
+                let kept = if buffer_outputs
+                    && hashed.len() <= MAX_BUFFERED_INGEST_BYTES
+                    && !matches!(leak, Some(Leak::Target | Leak::WorkspaceHard))
+                {
+                    Some(hashed)
+                } else {
+                    drop(hashed.into_bytes());
+                    None
+                };
+                (leak, named, kept)
             } else {
                 (None, false, None)
             };
@@ -10574,7 +10742,7 @@ impl<'a> Unit<'a> {
             }
             self.store.maybe_gc_incremental(self.incr.max_bytes);
         }
-        self.upload_s3(&key, &k2, &m);
+        self.enqueue_or_upload_s3(&key, &k2, &m);
         Ok((method, shared))
     }
 
@@ -10779,97 +10947,418 @@ impl<'a> Unit<'a> {
         false
     }
 
-    /// Uploads a newly cached local L1 unit to S3 (blobs FIRST, unit manifest
-    /// LAST). Always probes S3 with `HEAD` before `PUT` (never relying on stale
-    /// local upload markers that break under bucket lifecycle expiration).
-    /// Strictly fail-open: never fails a build.
+    /// Enqueues a newly cached local L1 unit for the build's non-blocking
+    /// background S3 uploader when active, or uploads synchronously when
+    /// `FORGE_STORE_S3_SYNC_UPLOAD=1` or no build-scoped uploader is running.
+    fn enqueue_or_upload_s3(&self, key: &str, k2: &str, m: &Manifest) {
+        if self.ctx.no_store
+            || self.inv.is_link()
+            || self.inv.is_target_cpu_native()
+            || crate::s3::is_offline()
+            || crate::s3::is_breaker_tripped(self.ctx.session.as_deref())
+        {
+            return;
+        }
+        if !crate::s3::sync_upload_requested()
+            && let Some(queue_dir) = &self.ctx.s3_upload_queue
+            && crate::s3::enqueue_upload(queue_dir, key, k2, m).is_ok()
+        {
+            return;
+        }
+        self.upload_s3(key, k2, m);
+    }
+
+    /// Synchronously uploads a newly cached local L1 unit to S3 (blobs FIRST,
+    /// unit manifest LAST). Strictly fail-open: never fails a build.
     fn upload_s3(&self, key: &str, k2: &str, m: &Manifest) {
         let Some(client) = self.resolve_s3_client() else {
             return;
         };
-        if client.is_read_only() || !client.has_credentials() {
-            return;
-        }
-        let referenced = crate::s3::manifest_referenced_blobs(m);
-        // Skip the entire unit cleanly if any referenced blob exceeds the remote
-        // download cap so unreadable blobs or dangling manifests are never uploaded.
-        for (sha, expected_size) in &referenced {
-            let size = expected_size.or_else(|| self.store.blob_size(sha));
-            if size.is_some_and(|sz| sz > crate::s3::MAX_BLOB_DECOMPRESSED as u64) {
-                return;
-            }
-        }
-        let mut total_wire_bytes = 0u64;
-
-        // Upload every missing blob BEFORE uploading the unit manifest so no
-        // concurrent reader can observe a manifest referencing missing blobs.
-        for (sha, _) in &referenced {
-            match client.head_blob(sha) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(e) => {
-                    self.note_s3_error(&e);
-                    return;
-                }
-            }
-            // If the blob is stored locally only as a cold `.zst` frame,
-            // verify its decompressed BLAKE3 and upload the compressed frame
-            // directly without re-compressing.
-            match self.store.read_verified_compressed_blob(
-                sha,
-                crate::s3::MAX_BLOB_DECOMPRESSED,
-                crate::s3::MAX_BLOB_COMPRESSED,
-            ) {
-                Ok(Some(zst_bytes)) => {
-                    match client.put_compressed_blob(sha, zst_bytes) {
-                        Ok(wire_bytes) => {
-                            total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
-                        }
-                        Err(crate::s3::S3Error::Integrity(_)) => {
-                            return;
-                        }
-                        Err(e) => {
-                            self.note_s3_error(&e);
-                            return;
-                        }
-                    }
-                    continue;
-                }
-                Ok(None) => {}
-                Err(_) => return,
-            }
-            let Ok(raw) = self.store.read_blob(sha) else {
-                return;
-            };
-            if raw.len() > crate::s3::MAX_BLOB_DECOMPRESSED {
-                return;
-            }
-            match client.put_blob(sha, &raw) {
-                Ok(wire_bytes) => {
-                    total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
-                }
-                Err(crate::s3::S3Error::Integrity(_)) => {
-                    return;
-                }
-                Err(e) => {
-                    self.note_s3_error(&e);
-                    return;
-                }
-            }
-        }
-
-        match client.put_unit_manifest(key, k2, m) {
-            Ok(wire_bytes) => {
-                total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
+        match crate::s3::upload_unit(&client, self.store, key, k2, m, None) {
+            Ok(Some(total_wire_bytes)) => {
                 self.store.log_stat("s3-put", total_wire_bytes, 0, Method::Copy);
                 session_log(self.ctx, "s3-put", self.inv, total_wire_bytes, 0, "s3");
             }
-            Err(crate::s3::S3Error::Integrity(_)) => {}
+            Ok(None) | Err(crate::s3::S3Error::Integrity(_)) => {}
             Err(e) => {
                 self.note_s3_error(&e);
             }
         }
     }
+}
+
+/// Maximum number of verified-clean compressed IR sidecar markers kept in
+/// `$FORGE_HOME/cache/sidecar-clean/`.
+const MAX_SIDECAR_CLEAN_ENTRIES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidecarLeak {
+    Target,
+    WorkspaceHard,
+    WorkspaceCheckout,
+}
+
+fn max_leak_needle_len(
+    target_needles: &[Vec<u8>],
+    ws_scanner: Option<&WorkspaceLeakScanner>,
+    installation: Option<&Installation>,
+) -> usize {
+    let mut max_len = target_needles.iter().map(Vec::len).max().unwrap_or(0);
+    if let Some(ws) = ws_scanner {
+        // `names_root` inspects one trailing byte past the root needle.
+        let ws_max = ws
+            .hard
+            .iter()
+            .chain(&ws.checkout)
+            .map(|n| n.len().saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        max_len = max_len.max(ws_max);
+    }
+    if let Some(inst) = installation {
+        let inst_len = match inst.root().file_name().and_then(OsStr::to_str) {
+            Some(name) => {
+                if cfg!(windows) { name.len().saturating_mul(2) } else { name.len() }
+            }
+            // `Installation::named_in` fails closed (`true`) when the root has
+            // no UTF-8 file name; keep `max_len >= 1` so scanning never
+            // bypasses `names_installation`.
+            None => 1,
+        };
+        max_len = max_len.max(inst_len);
+    }
+    max_len
+}
+
+fn sidecar_scan_policy_digest(
+    target_needles: &[Vec<u8>],
+    ws_scanner: Option<&WorkspaceLeakScanner>,
+    installation: Option<&Installation>,
+) -> String {
+    let mut h = Hasher::derive_key("forge sidecar leak scan policy v1");
+    h.field("target");
+    for needle in target_needles {
+        h.field(needle);
+    }
+    h.field("workspace-hard");
+    if let Some(ws) = ws_scanner {
+        for needle in &ws.hard {
+            h.field(needle);
+        }
+    }
+    h.field("workspace-checkout");
+    if let Some(ws) = ws_scanner {
+        for needle in &ws.checkout {
+            h.field(needle);
+        }
+    }
+    h.field("installation");
+    if let Some(inst) = installation {
+        match inst.root().file_name() {
+            Some(name) => {
+                h.field("name");
+                h.field(name.as_encoded_bytes());
+            }
+            None => h.field("unnamed"),
+        }
+    }
+    h.hex()
+}
+
+fn sidecar_clean_marker_path(cache_dir: &Path, sha: &str, policy_digest: &str) -> PathBuf {
+    let mut h = Hasher::derive_key("forge sidecar clean entry v1");
+    h.field(sha);
+    h.field(policy_digest);
+    cache_dir.join(&h.hex()[..32])
+}
+
+fn has_sidecar_clean_marker(cache_dir: Option<&Path>, sha: &str, policy_digest: Option<&str>) -> bool {
+    let (Some(dir), Some(policy)) = (cache_dir, policy_digest) else {
+        return false;
+    };
+    fs::symlink_metadata(sidecar_clean_marker_path(dir, sha, policy)).is_ok_and(|md| md.is_file())
+}
+
+static SIDECAR_CLEAN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn write_sidecar_clean_marker(cache_dir: Option<&Path>, sha: &str, policy_digest: Option<&str>) {
+    let (Some(dir), Some(policy)) = (cache_dir, policy_digest) else {
+        return;
+    };
+    if store::create_private_dir_all(dir).is_err() {
+        return;
+    }
+    let path = sidecar_clean_marker_path(dir, sha, policy);
+    if fs::symlink_metadata(&path).is_ok() {
+        return;
+    }
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else { return };
+    let seq = SIDECAR_CLEAN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.tmp-{}-{seq}", std::process::id()));
+    if fs::write(&tmp, b"").is_ok() {
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        // Amortize pruning to ~1/16th of new marker inserts so hot builds stay O(1).
+        if name.starts_with('0') {
+            prune_sidecar_clean_cache(dir);
+        }
+    }
+}
+
+fn prune_sidecar_clean_cache(cache_dir: &Path) {
+    let Ok(entries) = fs::read_dir(cache_dir) else { return };
+    let mut kept: Vec<(PathBuf, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else { continue };
+        if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(md) = entry.metadata() else { continue };
+        if !md.is_file() {
+            continue;
+        }
+        kept.push((path, md.modified().unwrap_or(UNIX_EPOCH)));
+    }
+    if kept.len() > MAX_SIDECAR_CLEAN_ENTRIES {
+        kept.sort_by_key(|(_, mtime)| *mtime);
+        let drop_count = kept.len() - MAX_SIDECAR_CLEAN_ENTRIES;
+        for (path, _) in kept.into_iter().take(drop_count) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Validate an independent LZ4 block without materializing its output.
+/// Each sequence has literals followed by an optional backward match. Only
+/// the number of bytes produced so far is needed to validate a match offset.
+fn validate_sidecar_block(mut input: &[u8], size: usize) -> Option<()> {
+    fn length(input: &mut &[u8], nibble: u8) -> Option<usize> {
+        let mut len = usize::from(nibble);
+        if nibble == 15 {
+            loop {
+                let (&extra, rest) = input.split_first()?;
+                *input = rest;
+                len = len.checked_add(usize::from(extra))?;
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        Some(len)
+    }
+
+    let mut remaining = size;
+    loop {
+        let (&token, rest) = input.split_first()?;
+        input = rest;
+        let literals = length(&mut input, token >> 4)?;
+        input = input.get(literals..)?;
+        remaining = remaining.checked_sub(literals)?;
+        if input.is_empty() {
+            return (remaining == 0).then_some(());
+        }
+        let (offset, rest) = input.split_first_chunk::<2>()?;
+        let offset = usize::from(u16::from_le_bytes(*offset));
+        if offset == 0 || offset > size - remaining {
+            return None;
+        }
+        input = rest;
+        remaining = remaining.checked_sub(4)?.checked_sub(length(&mut input, token & 15)?)?;
+    }
+}
+
+/// Validates and scans an IR sidecar (`.forge-lto` / `.forge-c-ir`) for path
+/// leaks and installation references without unnecessary full decompression.
+///
+/// Fast paths that avoid full decompression:
+/// - No active leak needles (`max_needle_len == 0`)
+/// - Uncompressed sidecars (plain text or `\xffRAW`): scanned directly in-place
+/// - Hard leak already present in the uncompressed header/symbol table
+/// - Verified-clean cache hit for exact `(sha, policy_digest)`
+/// - Chunked `\xffLZB` sidecars: streamed 1 MiB chunk at a time with overlap
+///   and immediate early exit on hard leaks
+#[allow(clippy::too_many_arguments)]
+fn scan_ir_sidecar<L>(
+    bytes: &[u8],
+    sha: &str,
+    policy_digest: Option<&str>,
+    clean_cache_dir: Option<&Path>,
+    max_needle_len: usize,
+    check_leaks: &impl Fn(&[u8]) -> Option<L>,
+    names_installation: &impl Fn(&[u8]) -> bool,
+) -> Option<(Option<L>, bool)>
+where
+    L: Copy + Into<SidecarLeak>,
+{
+    const SIDECAR_LZ4: &[u8] = b"\xffLZ4";
+    const SIDECAR_LZB: &[u8] = b"\xffLZB";
+    const SIDECAR_RAW: &[u8] = b"\xffRAW";
+    const MAX_BODY: usize = 64 << 20;
+    const CHUNK: usize = 1 << 20;
+    const MAX_CHUNKED: usize = 256 << 20;
+
+    let is_hard = |leak: Option<L>| matches!(leak.map(Into::into), Some(SidecarLeak::Target | SidecarLeak::WorkspaceHard));
+    let merge_leak = |cur: Option<L>, next: Option<L>| -> Option<L> {
+        if is_hard(cur) {
+            cur
+        } else if is_hard(next) || cur.is_none() {
+            next
+        } else {
+            cur
+        }
+    };
+
+    let binary = [&b"forge-lto 3 "[..], b"forge-lto 7 ", b"forge-lto 9 "].iter().any(|magic| bytes.starts_with(magic));
+    let Some(marker_pos) = bytes.iter().position(|&b| b == 0xff) else {
+        if binary {
+            return None;
+        }
+        if max_needle_len == 0 {
+            return Some((None, names_installation(bytes)));
+        }
+        return Some((check_leaks(bytes), names_installation(bytes)));
+    };
+    if marker_pos == 0 || bytes[marker_pos - 1] != b'\n' {
+        return None;
+    }
+    let header = &bytes[..marker_pos];
+    if binary {
+        let prefix = std::str::from_utf8(header).ok()?;
+        let (hdr_line, names) = prefix.split_once('\n')?;
+        let mut counts = hdr_line.split_ascii_whitespace().skip(2);
+        let mut count = || counts.next().and_then(|n| n.parse::<usize>().ok());
+        let expected = count()?.checked_add(count()?)?;
+        if names.bytes().filter(|&b| b == b'\n').count() != expected {
+            return None;
+        }
+    }
+
+    let tail = &bytes[marker_pos..];
+    if let Some(raw_body) = tail.strip_prefix(SIDECAR_RAW) {
+        if max_needle_len == 0 {
+            return Some((None, names_installation(header)));
+        }
+        let leak = check_leaks(header);
+        if is_hard(leak) {
+            return Some((leak, false));
+        }
+        let mut named = names_installation(header);
+        let leak = merge_leak(leak, check_leaks(raw_body));
+        if is_hard(leak) {
+            return Some((leak, named));
+        }
+        named |= names_installation(raw_body);
+        return Some((leak, named));
+    }
+
+    // Without needles, validate sizes and framing but never allocate a
+    // decompression buffer or mark an unscanned payload as clean.
+    let scan = max_needle_len != 0;
+    let mut leak = if scan { check_leaks(header) } else { None };
+    if is_hard(leak) {
+        return Some((leak, false));
+    }
+    let mut named = names_installation(header);
+
+    // If this exact `(sha, scan_policy)` was already verified clean, skip
+    // decompression completely.
+    if scan && leak.is_none() && !named && has_sidecar_clean_marker(clean_cache_dir, sha, policy_digest) {
+        return Some((None, false));
+    }
+
+    let overlap = max_needle_len.saturating_sub(1);
+    let hdr_tail = &header[header.len().saturating_sub(overlap)..];
+
+    if let Some(mut blocks) = tail.strip_prefix(SIDECAR_LZB) {
+        let read_u32 = |input: &mut &[u8]| -> Option<usize> {
+            let (sz, rest) = input.split_first_chunk::<4>()?;
+            *input = rest;
+            Some(u32::from_le_bytes(*sz) as usize)
+        };
+        let total_size = read_u32(&mut blocks)?;
+        if total_size > MAX_CHUNKED || total_size > blocks.len().saturating_mul(255) {
+            return None;
+        }
+        let mut buf = if scan {
+            Vec::with_capacity(overlap.saturating_add(total_size.min(CHUNK)))
+        } else {
+            Vec::new()
+        };
+        buf.extend_from_slice(hdr_tail);
+        let mut remaining = total_size;
+        while remaining > 0 {
+            let chunk = remaining.min(CHUNK);
+            let packed = read_u32(&mut blocks)?;
+            if packed > chunk || chunk > packed.saturating_mul(255) {
+                return None;
+            }
+            let (block, rest) = blocks.split_at_checked(packed)?;
+            blocks = rest;
+            remaining -= chunk;
+            if !scan {
+                if packed != chunk {
+                    validate_sidecar_block(block, chunk)?;
+                }
+                continue;
+            }
+            let keep = buf.len().min(overlap);
+            if buf.len() > keep {
+                let start = buf.len() - keep;
+                buf.copy_within(start.., 0);
+                buf.truncate(keep);
+            }
+            if packed == chunk {
+                buf.extend_from_slice(block);
+            } else {
+                buf.resize(keep + chunk, 0);
+                if lz4_flex::block::decompress_into(block, &mut buf[keep..]).ok()? != chunk {
+                    return None;
+                }
+            }
+            leak = merge_leak(leak, check_leaks(&buf));
+            if is_hard(leak) {
+                return Some((leak, named));
+            }
+            if !named {
+                named = names_installation(&buf);
+            }
+        }
+        if !blocks.is_empty() {
+            return None;
+        }
+    } else {
+        let block = tail.strip_prefix(SIDECAR_LZ4)?;
+        let (size, body) = lz4_flex::block::uncompressed_size(block).ok()?;
+        if size > MAX_BODY || size > body.len().saturating_mul(255) {
+            return None;
+        }
+        if !scan {
+            validate_sidecar_block(body, size)?;
+            return Some((None, named));
+        }
+        let mut buf = Vec::with_capacity(hdr_tail.len().checked_add(size)?);
+        buf.extend_from_slice(hdr_tail);
+        let start = buf.len();
+        buf.resize(start + size, 0);
+        if lz4_flex::block::decompress_into(body, &mut buf[start..]).ok()? != size {
+            return None;
+        }
+        leak = merge_leak(leak, check_leaks(&buf));
+        if is_hard(leak) {
+            return Some((leak, named));
+        }
+        if !named {
+            named = names_installation(&buf);
+        }
+    }
+
+    if scan && leak.is_none() && !named {
+        write_sidecar_clean_marker(clean_cache_dir, sha, policy_digest);
+    }
+    Some((leak, named))
 }
 
 /// A crate of the standard library's build (`cargo -Zbuild-std` passes
@@ -11190,7 +11679,7 @@ pub fn run(args: &[String]) -> i32 {
     // A cold test plan owns its first incremental session. The plan
     // freezes it before the private directory is dropped. Each checkout
     // gets its own writable copy on the first actual recompilation.
-    let rargs = if cfg!(target_os = "macos") && inv.is_test && ctx.cold && !ctx.no_store
+    let rargs = if cfg!(any(target_os = "macos", target_os = "linux")) && inv.is_test && ctx.cold && !ctx.no_store
         && ctx.backend.is_some() && inv.uncacheable == Some("incremental") && !is_response_file
         && !user_asks_incremental && std::env::var_os("__FORGE_TEST_PLAN").is_some()
         && std::env::var_os("FORGE_STORE_INCREMENTAL").is_none()
@@ -11981,7 +12470,10 @@ fn run_unit(
     let incr_max_size = store::resolve_incr_max_size(&store::forge_home());
     let (incr_enabled, portable) =
         resolve_incremental_warming(uses_forge, incr_max_size, |name| std::env::var_os(name));
-    let planned_test = cfg!(target_os = "macos") && inv.is_test && uses_forge && std::env::var_os("__FORGE_TEST_PLAN").is_some();
+    let planned_test = cfg!(any(target_os = "macos", target_os = "linux"))
+        && inv.is_test
+        && uses_forge
+        && std::env::var_os("__FORGE_TEST_PLAN").is_some();
     let warm_workspace = if (warm_cargo_incr || planned_test) && incr_enabled && !ctx.no_store && !clippy && workspace.is_none() {
         Workspace::of_relocatable(ctx, inv, &cwd_path, manifest_dir).filter(|ws| filter_ws(ws.clone()))
     } else {
@@ -12099,15 +12591,27 @@ fn run_unit(
         extra.push("-Copt-level=2".to_string());
     }
     let has_bin_name = std::env::var_os("CARGO_BIN_NAME").is_some();
-    // Include both flags in K1, before the untracked diagnostic flags.
+    // Include unstable frontend/codegen flags in K1, before the untracked
+    // diagnostic flags.
     // Eager and deferred libraries feed the same whole-program optimizer.
-    // FORGE_LAZY_LIBS must not change the MIR or its shared instantiations.
-    if uses_forge && !sysroot && !clippy && ctx.rustc_nightly && !rustc_bootstrap_disabled()
-        && inv.target_code(ctx) && inv.share_lto_generics(has_bin_name, cargo_incr_dir)
-        && !inv.is_eager_crate() && std::env::var("FORGE_LTO").as_deref() == Ok("auto")
-        && std::env::var_os("FORGE_OPT").is_none()
+    // FORGE_LAZY_LIBS must not change which instantiations are shared.
+    if uses_forge
+        && !sysroot
+        && !clippy
+        && ctx.can_use_unstable_flags(uses_forge)
+        && inv.target_code(ctx)
+        && !inv.is_eager_crate()
+        && can_share_lto_generics(std::env::var("FORGE_LTO").ok().as_deref(), std::env::var("FORGE_OPT").ok().as_deref())
+        && inv.share_lto_generics(has_bin_name, cargo_incr_dir, std::env::var(SHARE_GENERICS_ENV).as_deref() == Ok("1"))
     {
-        extra.extend(["-Zmir-opt-level=1".to_owned(), "-Zshare-generics=yes".to_owned()]);
+        extra.push("-Zshare-generics=yes".to_owned());
+    }
+    if ctx.z_dep_info_omit
+        && !clippy
+        && ctx.can_use_unstable_flags(uses_forge)
+        && inv.should_omit_dep_info_d_target()
+    {
+        extra.push("-Zdep-info-omit-d-target".to_owned());
     }
     default_cross_linker(ctx, inv, &mut extra);
     let mut hashed_extra = extra.clone();
@@ -12316,7 +12820,7 @@ fn run_unit(
     let sdkroot = link_step(ctx, inv, expanded, &mut extra);
     let sdkroot = sdkroot.as_deref();
     let bootstrap = uses_forge && ctx.rustc_bootstrap;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if planned_test && !ctx.no_store && !clippy && !ctx.dev_dylib
         && !is_response_file && compiler.len() == 1 && inv.input_is_relative()
         && !inv.loads_impure_macro().is_impure() && !inv.loads_manifest_reader()
@@ -12450,13 +12954,17 @@ fn run_unit(
     // dylib guard proves when no impure macro ran; such units are stored
     // under keys of their own. Otherwise the unit bypasses the store, and
     // still reuses backend outputs.
-    let exposed = !warm_incr_fast && inv.loads_impure_macro().is_impure();
-    let guarded = exposed && dylib_guard_applies(inv, uses_forge, clippy);
+    let exposed = why_not.is_none() && inv.loads_impure_macro().is_impure();
+    let guarded = exposed && dylib_guard_applies(ctx, inv, uses_forge, clippy);
     if exposed && !guarded {
-        why_not = why_not.or(Some("loads impure proc-macro"));
+        why_not = Some("loads impure proc-macro");
     }
     if guarded {
         hashed_extra.push(DYLIB_GUARD_KEY.to_owned());
+        if !uses_forge {
+            // A check otherwise keys only on LLVM, even if the plugin changes.
+            hashed_extra.push(format!("forge:llvm-guard={}", ctx.backend_id));
+        }
     }
     if target_dir.is_none() {
         why_not = why_not.or(Some("no target directory"));
@@ -12481,9 +12989,15 @@ fn run_unit(
         }
         None => ctx,
     };
+    // Apply cached linker fallback before computing K1 so a cached fallback
+    // never hashes `level1_key` twice.
+    let linker_fallback = linker_fallback_spec.and_then(|spec| {
+        let marker_path = linker_fallback_marker_path(&cache_dir, ctx, inv, &spec.primary_tag);
+        apply_linker_fallback_if_cached(spec, marker_path, &mut extra, Some(&mut hashed_extra))
+    });
     let mut resolved = None;
-    let (mut k1, mut complete, mut build_script) = if skip_store_work {
-        (String::new(), false, None)
+    let (k1, path_k1, complete, build_script) = if skip_store_work {
+        (String::new(), None, false, None)
     } else {
         if clippy {
             // Run the file the key describes.
@@ -12496,24 +13010,15 @@ fn run_unit(
                 Err(reason) => why_not = why_not.or(Some(reason)),
             }
         }
-        let (k1, complete, missing_inputs, build_script) = level1_key(ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge);
+        let want_path_key = why_not.is_none() && ctx.installation.is_some();
+        let (k1, path_k1, complete, missing_inputs, build_script) =
+            level1_key_with_path(ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge, want_path_key);
         why_not = why_not.or(missing_inputs);
         if inv.is_link() && !complete {
             why_not = why_not.or(Some("a dependency was not built by forge"));
         }
-        (k1, complete, build_script)
+        (k1, path_k1, complete, build_script)
     };
-    let linker_fallback = linker_fallback_spec.and_then(|spec| {
-        let marker_path = linker_fallback_marker_path(&cache_dir, ctx, inv, &spec.primary_tag);
-        let kept = apply_linker_fallback_if_cached(spec, marker_path, &mut extra, Some(&mut hashed_extra));
-        if kept.is_none() && !skip_store_work {
-            let (new_k1, new_complete, _, new_bs) = level1_key(ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge);
-            k1 = new_k1;
-            complete = new_complete;
-            build_script = new_bs;
-        }
-        kept
-    });
     let extern_hashes = take_extern_hash_count();
     let store = Store::new(&ctx.store_root);
     // The backend keys whole-program objects and local library outputs on
@@ -12562,9 +13067,13 @@ fn run_unit(
     // Only with `--explain-misses`: without it, no unit hashes its key again
     // or writes a key record.
     let key_parts = ctx.explain.then(|| KeyParts { cwd: &cwd, env: &env, extra: &hashed_extra, key_known: AtomicBool::new(false) });
-    // The plugin's report on this rustc: the dylib guard, and reused
-    // backend outputs.
-    let report = if uses_forge { UnitReport::new(&store) } else { None };
+    // Key construction can still rule out storing this unit, for example
+    // when an input is missing. Only load the guard if it can help.
+    let guarded = guarded && why_not.is_none();
+    if guarded && !uses_forge {
+        extra.push(format!("-Zcodegen-backend={}", ctx.backend.as_deref().unwrap()));
+    }
+    let report = if uses_forge || guarded { UnitReport::new(&store) } else { None };
     match &report {
         Some(report) => report.export(),
         None => UnitReport::unexport(),
@@ -12619,9 +13128,10 @@ fn run_unit(
             return UnitResult { code: 0, backend: initial_backend };
         }
         // What earlier Forge versions stored for this installation is under
-        // its path. It is no proof for another one: a unit found there keeps
-        // that key, and so do the ones built on it.
-        let by_path = path_ctx.as_ref().map(|path_ctx| (level1_key(path_ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge).0, path_ctx));
+        // its path (computed in lockstep with `k1` above to avoid re-hashing
+        // externs and search directories). It is no proof for another one: a
+        // unit found there keeps that key, and so do the ones built on it.
+        let by_path = path_k1.zip(path_ctx.as_ref());
         if let Some((path_key, path_ctx)) = &by_path {
             let shared_key = std::mem::replace(&mut unit.k1, path_key.clone());
             unit.ctx = path_ctx;
@@ -12902,29 +13412,62 @@ mod tests {
 
     #[test]
     fn shared_lto_generics_respect_the_unit_and_explicit_rustc_flags() {
-        let eligible = |ty: &str, target: &str, flags: &str| {
+        let eligible = |ty: &str, target: &str, flags: &str, opt_in: bool| {
             let out = std::env::temp_dir();
             let args = ["--crate-name", "example", "--crate-type", ty, "src/lib.rs", "--out-dir",
                 out.to_str().unwrap(), "--target", target, "--emit", "dep-info,link", "-Copt-level=3"];
-            Invocation::parse(args.into_iter().chain(flags.split_whitespace())).unwrap().share_lto_generics(false, None)
+            let inv = Invocation::parse(args.into_iter().chain(flags.split_whitespace())).unwrap();
+            inv.share_lto_generics(false, None, opt_in)
         };
         let target = "x86_64-unknown-linux-gnu";
         for ty in ["bin", "lib", "rlib"] {
-            assert!(eligible(ty, target, ""));
-            assert!(!eligible(ty, "aarch64-unknown-linux-gnu", ""));
+            for supported in [
+                "x86_64-unknown-linux-gnu",
+                "aarch64-unknown-linux-gnu",
+                "x86_64-unknown-linux-musl",
+                "aarch64-unknown-linux-musl",
+                "aarch64-apple-darwin",
+                "x86_64-apple-darwin",
+                "x86_64-pc-windows-msvc",
+                "x86_64-pc-windows-gnu",
+            ] {
+                for flags in ["", "-Cpanic=abort", "-C opt-level=2", "-Copt-level=z -Copt-level=3"] {
+                    assert!(!eligible(ty, supported, flags, false), "{ty} {supported} {flags}");
+                    assert!(eligible(ty, supported, flags, true), "{ty} {supported} {flags}");
+                }
+                for flags in ["-Copt-level=s", "-Copt-level=z"] {
+                    assert!(eligible(ty, supported, flags, false), "{ty} {supported} {flags}");
+                    assert!(eligible(ty, supported, flags, true), "{ty} {supported} {flags}");
+                }
+            }
+            for unsupported in ["wasm32-unknown-unknown", "wasm32-wasip1", "i686-unknown-linux-gnu"] {
+                assert!(!eligible(ty, unsupported, "", true), "{ty} {unsupported}");
+                assert!(!eligible(ty, unsupported, "-Copt-level=s", false), "{ty} {unsupported}");
+            }
             for flag in [
-                "--test", "-Copt-level=s", "-C opt-level=2", "-Cincremental=tmp", "-Cprefer-dynamic", "-Cpanic=abort",
+                "--test", "-Copt-level=0", "-Copt-level=1", "-Cincremental=tmp", "-Cprefer-dynamic",
                 "-Clto=off", "-Clinker-plugin-lto", "-Cprofile-generate",
                 "-Clto", "-Cprofile-use=data", "-Cinstrument-coverage", "-Zsanitizer=address",
-                "-Zshare-generics=no", "-Z share_generics=y", "-Zinline-mir=yes", "-Zinline_mir_threshold=5",
-                "-Z mir-opt-level=3", "-Zmir_enable_passes=-Inline",
+                "-Zshare-generics=no", "-Z share_generics=y", "-Copt-level=z -Zshare-generics=no",
             ] {
-                assert!(!eligible(ty, target, flag), "{ty} {flag}");
+                assert!(!eligible(ty, target, flag, true), "{ty} {flag}");
             }
+            assert!(eligible(ty, target, "-Z mir-opt-level=3", true));
         }
-        assert!(!eligible("bin", target, "--crate-name build_script_build"));
+        // Native host builds without `--target` also qualify for `-Zshare-generics=yes`
+        // when the host is a supported deferred target.
+        let out = std::env::temp_dir();
+        let native_args = [
+            "--crate-name", "example", "--crate-type", "rlib", "src/lib.rs",
+            "--out-dir", out.to_str().unwrap(), "--emit", "dep-info,link", "-Copt-level=3",
+        ];
+        let native_inv = Invocation::parse(native_args).unwrap();
+        assert!(!native_inv.share_lto_generics(false, None, false));
+        assert_eq!(native_inv.share_lto_generics(false, None, true), is_deferred_target(HOST_TARGET));
+
+        assert!(!eligible("bin", target, "--crate-name build_script_build", true));
         for ty in ["proc-macro", "staticlib", "cdylib", "dylib", "rlib,cdylib"] {
-            assert!(!eligible(ty, target, ""), "{ty}");
+            assert!(!eligible(ty, target, "", true), "{ty}");
         }
     }
 
@@ -12938,10 +13481,10 @@ mod tests {
         let (stripped, dir) = take_cargo_incremental(&args(&cold), inv.out_dir).unwrap();
         assert_eq!(stripped, args(&plain));
         assert_eq!(inv.uncacheable, Some("incremental"));
-        assert!(!inv.share_lto_generics(true, None));
+        assert!(!inv.share_lto_generics(true, None, true));
         inv.uncacheable = None;
-        assert!(!inv.share_lto_generics(true, Some(&dir)));
-        assert!(parse_invocation(&plain).unwrap().share_lto_generics(true, None));
+        assert!(!inv.share_lto_generics(true, Some(&dir), true));
+        assert!(parse_invocation(&plain).unwrap().share_lto_generics(true, None, true));
     }
 
     #[test]
@@ -13183,6 +13726,8 @@ mod tests {
                     no_relocate: false,
                     rustc_contents: None,
                     installation: None,
+                    z_dep_info_omit: false,
+                    s3_upload_queue: None,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None, unmap_workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
@@ -15010,6 +15555,43 @@ mod tests {
     }
 
     #[test]
+    fn android_ndk_cmd_linker_and_page_align_flags_stay_on_forge() {
+        // Cross-compiling for Android from Windows uses the NDK's `.cmd`
+        // clang wrapper as the linker and `-Wl,-z,max-page-size=16384` for
+        // Android 15+ 16 KiB-page devices. Neither may push the unit to LLVM,
+        // and the flag must reach the linker unchanged.
+        let f = Fixture::new("android-ndk");
+        let cross = Ctx { cross: true, ..f.ctx.clone() };
+        let strict = Ctx { cross: true, no_llvm_fallback: true, ..f.ctx.clone() };
+        let ndk = r"C:\android-sdk\ndk\27.0.12077973\toolchains\llvm\prebuilt\windows-x86_64\bin";
+        let cmd = format!(
+            "{} --target aarch64-linux-android -Clinker={ndk}/aarch64-linux-android29-clang.cmd \
+             -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--gc-sections \
+             -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--as-needed",
+            f.cmdline()
+        );
+        let inv = parse_invocation(&cmd).expect("a compilation");
+        // An explicit linker and extra link args also work under --no-llvm-fallback.
+        assert!(inv.uses_forge(&cross), "the NDK .cmd linker must not trigger an LLVM fallback");
+        assert!(inv.has_explicit_linker());
+        assert_eq!(inv.refused(&strict), None, "no refusal under --no-llvm-fallback");
+        // The 16 KiB page-alignment flag survives linker-args parsing intact.
+        let args: Vec<&str> = linker_args(inv.hashed.iter().copied()).collect();
+        assert!(args.contains(&"-Wl,-z,max-page-size=16384"), "{args:?}");
+        assert!(args.contains(&"-Wl,--gc-sections"), "{args:?}");
+        assert!(args.contains(&"-Wl,--icf=safe"), "{args:?}");
+        assert!(args.contains(&"-Wl,--as-needed"), "{args:?}");
+        // A JNI cdylib link is covered too, with or without the .cmd wrapper.
+        let cdylib = cmd.replace("--crate-type lib", "--crate-type cdylib");
+        assert!(parse_invocation(&cdylib).unwrap().uses_forge(&cross));
+        // The selected linker carries the API level into the key.
+        assert!(!tracks_env(crate::android_ndk::API_ENV));
+        assert_ne!(f.key_of(&cdylib), f.key_of(&cdylib.replace("android29", "android35")));
+        let bare = cdylib.replace("-clang.cmd", "-clang");
+        assert!(parse_invocation(&bare).unwrap().uses_forge(&cross));
+    }
+
+    #[test]
     fn wasm_default_panic_abort_uses_forge_and_explicit_unwind_gates() {
         let f = Fixture::new("wasm-unwind");
         let ctx = Ctx { cross: true, unwind: true, ..f.ctx.clone() };
@@ -15407,6 +15989,14 @@ mod tests {
         let off = Ctx { host_macros: false, ..f.ctx.clone() };
         let unloadable = b"error[E0463]: can't find crate for `uno`\n";
         assert!(host_may_be_to_blame(&f.ctx, &user, KILLED, b"", before) && host_may_be_to_blame(&f.ctx, &user, FAILED, unloadable, before));
+        let suspect = |message: &str| host_may_be_to_blame(&f.ctx, &user, FAILED, message.as_bytes(), before);
+        assert!(suspect("found invalid metadata files for crate `two`"));
+        assert!(!suspect("can't find crate for `elsewhere`"));
+        assert!(!suspect(r#"{"message":"can't find crate for `elsewhere`","code":{"explanation":"can't find crate for `two`"}}"#));
+        assert!(!suspect("can't find crate for `tracing` which `forge_devdeps` depends on"));
+        assert!(!suspect("can't find crate for `two` which `forge_devdeps` depends on"));
+        assert!(!suspect("can't find crate for `forge_devdeps`"));
+        assert!(!suspect("can't find crate for `uno`\ncan't find crate for `helper` which `forge_devdeps` depends on"));
         assert!(!host_may_be_to_blame(&off, &user, KILLED, b"", before) && !host_may_be_to_blame(&f.ctx, &shared, KILLED, b"", before));
         let expanded = b"{\"$message_type\":\"artifact\",\"artifact\":\"user.d\",\"emit\":\"dep-info\"}\n";
         assert!(!host_may_be_to_blame(&f.ctx, &user, KILLED, expanded, before), "a crash after macro expansion is the backend's");
@@ -18031,6 +18621,7 @@ mod tests {
         assert_ne!(a.key_in(&a.cmd, &a.root), b.key_in(&b.cmd, &b.root));
         assert!(!tracks_env("FORGE_RELOCATE_WORKSPACE") && !tracks_env("__FORGE_WORKSPACE_ROOT"));
         assert!(!tracks_env("FORGE_OFFLINE"));
+        assert!(!tracks_env("FORGE_AUTO_SEED") && !keys_env("FORGE_AUTO_SEED"));
         assert!(!tracks_env("FORGE_SINGLE_FLIGHT"));
         assert!(!tracks_env("FORGE_MAX_MEMORY"));
         assert!(!tracks_env("FORGE_SCHEDULER_MEM"));
@@ -21122,7 +21713,12 @@ mod tests {
         assert!(!keys_env("FORGE_DEV_DYLIB"));
         assert!(FRONT_END_ONLY_ENV.contains(&"FORGE_DEV_DYLIB"));
 
-        let f = Fixture::new("dev-dylib-fallback");
+        let mut f = Fixture::new("dev-dylib-fallback");
+        f.ctx.host_macros = true;
+        let mac = host_cmdline(&f, "helper_mac", "proc-macro", &[]);
+        let mac = parse_invocation(&mac).unwrap();
+        host_unit(&f, &mac);
+        let dependency = format!("dependency={}", mac.out_dir.display());
         let log_file = f.dir.join("invocations.log");
         let script = f.dir.join("fake-rustc.sh");
         let body = format!(
@@ -21149,7 +21745,7 @@ mod tests {
                  exit 1\n\
                  ;;\n\
                *\"force:forge_devdeps=\"*)\n\
-                 echo 'error: cannot satisfy dependencies so `foo` only shows up once' >&2\n\
+                 echo \"error[E0463]: can't find crate for \\`helper\\` which \\`forge_devdeps\\` depends on\" >&2\n\
                  exit 1\n\
                  ;;\n\
              esac\n\
@@ -21161,9 +21757,10 @@ mod tests {
 
         let args = [
             "--crate-name", "app", "src/main.rs", "--crate-type", "bin",
-            "--emit=dep-info,link", "--out-dir", &f.paths.out_dir,
+            "--emit=dep-info,link", "--out-dir", &f.paths.out_dir, "-L", &dependency,
         ];
         let inv = Invocation::parse(args).unwrap();
+        assert_eq!(host_macros_in_reach(&inv).len(), 1);
         let store = Store::new(&f.ctx.store_root);
         let unit = Unit {
             llvm_only_marker: None,
@@ -21186,10 +21783,12 @@ mod tests {
         let injected = vec![
             "-Zunstable-options".to_string(),
             "--extern=force:forge_devdeps=/tmp/libforge_devdeps-0123456789abcdef.dylib".to_string(),
+            "-Ldependency=helper-out".to_string(),
             "-Clink-arg=-Wl,-rpath,@loader_path".to_string(),
         ];
 
-        // 1. Dependency-format conflict -> retries once statically, succeeds, writes negative cache marker.
+        // 1. A missing dependency of forge_devdeps still gets one static
+        // retry with a Forge-built macro in reach. Success writes a marker.
         let marker = crate::dev_dylib::fallback_marker_path(&cache_dir, "0123456789abcdef0123456789abcdef");
         let fb = crate::dev_dylib::DevDylibFallback {
             injected_flags: injected.clone(),
@@ -21212,6 +21811,8 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("force:forge_devdeps="));
         assert!(!lines[1].contains("force:forge_devdeps="));
+        assert!(lines[0].contains("-Ldependency=helper-out"));
+        assert!(!lines[1].contains("-Ldependency=helper-out"));
 
         // 2. User type error -> NO retry and NO negative cache marker.
         let _ = fs::remove_file(&log_file);
@@ -22638,26 +23239,51 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The guard decides for libraries, programs and test harnesses the
-    /// plugin compiles; clippy, wasm and LLVM units keep bypassing the store.
     #[test]
-    fn dylib_guard_covers_what_forge_compiles() {
-        fn parse<'a>(extra: &[&'a str]) -> Invocation<'a> {
+    fn dylib_guard_covers_forge_compiles_and_nightly_checks() {
+        fn parse<'a>(emit: &'a str, extra: &[&'a str]) -> Invocation<'a> {
             let out = if cfg!(windows) { "C:/t/deps" } else { "/t/deps" };
-            let mut cmd = vec!["--crate-name", "quiet", "--edition=2021", "--emit=dep-info,metadata,link", "--out-dir", out];
+            let mut cmd = vec!["--crate-name", "quiet", "--edition=2021", emit, "--out-dir", out];
             cmd.extend_from_slice(extra);
             cmd.push("src/lib.rs");
             Invocation::parse(cmd).unwrap()
         }
-        let lib = parse(&["--crate-type", "lib"]);
-        assert!(dylib_guard_applies(&lib, true, false));
-        assert!(dylib_guard_applies(&parse(&["--crate-type", "rlib", "--target", "x86_64-unknown-linux-gnu"]), true, false));
-        for extra in [&["--crate-type", "bin"][..], &["--test"], &["--crate-type", "lib", "--crate-type", "cdylib"]] {
-            assert!(dylib_guard_applies(&parse(extra), true, false), "{extra:?}");
+        let f = Fixture::new("dylib-guard-coverage");
+        let nightly = Ctx { rustc_nightly: true, ..f.ctx.clone() };
+        let stable = Ctx { rustc_bootstrap: true, ..f.ctx.clone() };
+        let llvm = Ctx { backend: None, ..nightly.clone() };
+        let link = "--emit=dep-info,metadata,link";
+        let metadata = "--emit=dep-info,metadata";
+        let lib = parse(link, &["--crate-type", "lib"]);
+        assert!(dylib_guard_applies(&stable, &lib, true, false));
+        assert!(!dylib_guard_applies(&nightly, &lib, false, false), "LLVM link");
+        assert!(!dylib_guard_applies(&nightly, &lib, true, true), "clippy link");
+        let wasm = parse(link, &["--crate-type", "lib", "--target", "wasm32-unknown-unknown"]);
+        assert!(!dylib_guard_applies(&nightly, &wasm, true, false), "wasm codegen");
+        for extra in [
+            &["--crate-type", "rlib", "--target", "x86_64-unknown-linux-gnu"][..],
+            &["--crate-type", "bin"],
+            &["--test"],
+            &["--crate-type", "lib", "--crate-type", "cdylib"],
+        ] {
+            assert!(dylib_guard_applies(&nightly, &parse(link, extra), true, false), "{extra:?}");
         }
-        assert!(!dylib_guard_applies(&lib, false, false), "LLVM");
-        assert!(!dylib_guard_applies(&lib, true, true), "clippy");
-        assert!(!dylib_guard_applies(&parse(&["--crate-type", "lib", "--target", "wasm32-unknown-unknown"]), true, false), "wasm");
+        for clippy in [false, true] {
+            for extra in [
+                &["--crate-type", "lib"][..],
+                &["--crate-type", "bin"],
+                &["--test"],
+                &["--crate-type", "lib", "--target", "wasm32-unknown-unknown"],
+                &["--crate-type", "lib", "-Zcodegen-backend=llvm"],
+            ] {
+                let check = parse(metadata, extra);
+                assert!(dylib_guard_applies(&nightly, &check, false, clippy), "{extra:?}");
+                assert!(!dylib_guard_applies(&stable, &check, false, clippy), "stable {extra:?}");
+                assert!(!dylib_guard_applies(&llvm, &check, false, clippy), "--llvm {extra:?}");
+            }
+            let explicit = parse(metadata, &["--crate-type", "lib", "-Zcodegen-backend=cranelift"]);
+            assert!(!dylib_guard_applies(&nightly, &explicit, false, clippy));
+        }
     }
 
     /// `--explain-misses` names the provider of an impure macro, the
@@ -23151,5 +23777,271 @@ mod tests {
         let text3 = fs::read_to_string(&dep_path).unwrap();
         assert!(text3.contains(&format!("# env-dep:{env_name}\n")));
         assert!(!text3.contains("alloc123"));
+    }
+
+    #[test]
+    fn level1_key_with_path_matches_separate_calls_in_single_pass() {
+        let f = Fixture::new("single-pass-path-key");
+        // Create a synthetic installation record so `ctx.installation.is_some()`.
+        let tc_root = f.dir.join("toolchains/nightly-test");
+        fs::create_dir_all(tc_root.join("bin")).unwrap();
+        fs::create_dir_all(tc_root.join("lib")).unwrap();
+        let rustc = tc_root.join(format!("bin/rustc{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&rustc, b"fake rustc").unwrap();
+        let record_path = f.dir.join("rustc-contents");
+        let rustc_sha = hash::hex_of(b"fake rustc");
+        let record_text = format!(
+            "forge toolchain contents 1\n{}\n{HOST_TARGET}\nrustc 1.102.0-nightly\n{rustc_sha}\t1\t0:10\tbin/rustc{}\nend\n",
+            tc_root.display(),
+            std::env::consts::EXE_SUFFIX,
+        );
+        fs::write(&record_path, record_text).unwrap();
+        let loaded = Installation::read(&record_path).unwrap();
+
+        let shared_ctx = Ctx {
+            rustc_id: "path-based-rustc-id".into(),
+            installation: Some(std::sync::Arc::new(loaded)),
+            ..f.ctx.clone()
+        };
+        let path_ctx = Ctx { installation: None, ..shared_ctx.clone() };
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+
+        reset_hash_counts();
+        let (k1_pair, path_k1_pair, complete_pair, reason_pair, _) =
+            level1_key_with_path(&shared_ctx, &inv, "/reg/foo-1.2.3", &f.paths, &f.env, &["-Zshare-generics=yes".into()], true, true);
+        let pair_hashes = take_extern_hash_count();
+
+        reset_hash_counts();
+        let (k1_sep, complete_sep, reason_sep, _) =
+            level1_key(&shared_ctx, &inv, "/reg/foo-1.2.3", &f.paths, &f.env, &["-Zshare-generics=yes".into()], true);
+        let (path_k1_sep, _, _, _) =
+            level1_key(&path_ctx, &inv, "/reg/foo-1.2.3", &f.paths, &f.env, &["-Zshare-generics=yes".into()], true);
+        let sep_hashes = take_extern_hash_count();
+
+        assert_eq!(k1_pair, k1_sep);
+        assert_eq!(path_k1_pair.as_deref(), Some(path_k1_sep.as_str()));
+        assert_ne!(k1_pair, path_k1_sep);
+        assert_eq!(complete_pair, complete_sep);
+        assert_eq!(reason_pair, reason_sep);
+        assert_eq!(pair_hashes, 1, "single-pass dual hash should hash extern once");
+        assert_eq!(sep_hashes, 2, "separate calls hash the extern twice");
+
+        // When `want_path_key` is false or `installation` is None, secondary is omitted.
+        let (k1_no_path, none_path, _, _, _) =
+            level1_key_with_path(&shared_ctx, &inv, "/reg/foo-1.2.3", &f.paths, &f.env, &[], true, false);
+        assert!(none_path.is_none());
+        assert_eq!(k1_no_path, level1_key(&shared_ctx, &inv, "/reg/foo-1.2.3", &f.paths, &f.env, &[], true).0);
+        let (_, none_no_inst, _, _, _) =
+            level1_key_with_path(&path_ctx, &inv, "/reg/foo-1.2.3", &f.paths, &f.env, &[], true, true);
+        assert!(none_no_inst.is_none());
+    }
+
+    #[test]
+    fn dep_info_omit_policy_and_injected_flag_keys() {
+        let f = Fixture::new("zflags-policy");
+        let out = &f.paths.out_dir;
+
+        // `-Zdep-info-omit-d-target`: active when dep-info is paired with another emit target.
+        let lib_cmd = format!("--crate-name demo --crate-type lib src/lib.rs --out-dir {out} --emit=dep-info,metadata,link");
+        let check_cmd = format!("--crate-name demo --crate-type lib src/lib.rs --out-dir {out} --emit=dep-info,metadata");
+        let dep_only_cmd = format!("--crate-name demo --crate-type lib src/lib.rs --out-dir {out} --emit=dep-info");
+        let no_dep_cmd = format!("--crate-name demo --crate-type lib src/lib.rs --out-dir {out} --emit=link");
+        let explicit_no = format!("{lib_cmd} -Zdep-info-omit-d-target=no");
+        let explicit_under = format!("{lib_cmd} -Z dep_info_omit_d_target=yes");
+
+        assert!(parse_invocation(&lib_cmd).unwrap().should_omit_dep_info_d_target());
+        assert!(parse_invocation(&check_cmd).unwrap().should_omit_dep_info_d_target());
+        assert!(!parse_invocation(&dep_only_cmd).unwrap().should_omit_dep_info_d_target());
+        assert!(!parse_invocation(&no_dep_cmd).unwrap().should_omit_dep_info_d_target());
+        assert!(!parse_invocation(&explicit_no).unwrap().should_omit_dep_info_d_target());
+        assert!(!parse_invocation(&explicit_under).unwrap().should_omit_dep_info_d_target());
+
+        // Only the injected flag reaches K1. The setting still tells Cargo
+        // to reconsider a build when the user toggles it.
+        assert!(tracks_env(SHARE_GENERICS_ENV) && !keys_env(SHARE_GENERICS_ENV));
+        // Both injected flags must participate in K1.
+        let lib = parse_invocation(&lib_cmd).unwrap();
+        let key = |extra: &[String]| level1_key(&f.ctx, &lib, "/demo", &f.paths, &f.env, extra, true).0;
+        let base = key(&[]);
+        let omit = key(&["-Zdep-info-omit-d-target".into()]);
+        let share = key(&["-Zshare-generics=yes".into()]);
+        assert_ne!(base, omit);
+        assert_ne!(base, share);
+        assert_ne!(omit, share);
+    }
+
+    #[test]
+    fn ir_sidecar_scan_skips_unnecessary_decompression_and_catches_chunk_boundary_leaks() {
+        let dir = crate::store::test_dir("sidecar-scan");
+        let clean_cache = dir.join("sidecar-clean");
+        let target_needle = b"/tmp/forge-secret-target".to_vec();
+        let target_needles = vec![target_needle.clone()];
+        let check_leaks = |data: &[u8]| -> Option<SidecarLeak> {
+            contains(data, &target_needle).then_some(SidecarLeak::Target)
+        };
+        let no_inst = |_: &[u8]| false;
+        let policy = sidecar_scan_policy_digest(&target_needles, None, None);
+        let max_len = max_leak_needle_len(&target_needles, None, None);
+
+        // 1. Uncompressed `\xffRAW` sidecar: scanned directly without decode allocation.
+        let mut raw_clean = b"forge-lto 7 0 0\n\xffRAW".to_vec();
+        raw_clean.extend_from_slice(b"clean body payload");
+        assert_eq!(
+            scan_ir_sidecar(&raw_clean, "sha-raw", Some(&policy), Some(&clean_cache), max_len, &check_leaks, &no_inst),
+            Some((None, false))
+        );
+        let mut raw_leaked = b"forge-lto 7 0 0\n\xffRAW".to_vec();
+        raw_leaked.extend_from_slice(b"prefix /tmp/forge-secret-target/deps/x suffix");
+        assert_eq!(
+            scan_ir_sidecar(&raw_leaked, "sha-raw-leak", Some(&policy), Some(&clean_cache), max_len, &check_leaks, &no_inst),
+            Some((Some(SidecarLeak::Target), false))
+        );
+
+        // 2. Compressed `\xffLZ4` sidecar: header hard leak short-circuits BEFORE body decompression
+        //    (proven by attaching intentionally corrupt LZ4 bytes after the header!).
+        let mut header_leak = b"forge-lto 7 1 0\n/tmp/forge-secret-target/sym\n\xffLZ4".to_vec();
+        header_leak.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            scan_ir_sidecar(&header_leak, "sha-hdr", Some(&policy), Some(&clean_cache), max_len, &check_leaks, &no_inst),
+            Some((Some(SidecarLeak::Target), false))
+        );
+
+        // 3. Even without needles, reject malformed blocks and chunk tables.
+        let without_needles = |bytes: &[u8]| {
+            scan_ir_sidecar(bytes, "sha-none", None, None, 0, &|_| -> Option<SidecarLeak> { panic!("unexpected scan") }, &no_inst)
+        };
+        for tail in [
+            &b"\xffLZ4"[..],                                     // missing size
+            b"\xffLZ4\xff\xff\xff\xffx",                        // excessive size
+            b"\xffLZ4\x01\0\0\0\x20a",                          // short literal
+            b"\xffLZ4\x02\0\0\0\x10a",                          // wrong decoded length
+            b"\xffLZ4\x05\0\0\0\x10a\x02\0\0",                  // invalid match offset
+            b"\xffLZB\xff\xff\xff\xff",                         // excessive size
+            b"\xffLZB\x01\0\0\0",                               // missing chunk length
+            b"\xffLZB\x02\0\0\0\x02\0\0\0a",                   // truncated raw chunk
+            b"\xffLZB\x02\0\0\0\x03\0\0\0abc",                 // oversized chunk
+            b"\xffLZB\x02\0\0\0\x01\0\0\0\xff",                // malformed compressed chunk
+            b"\xffLZB\x01\0\0\0\x01\0\0\0ab",                  // trailing bytes
+        ] {
+            let frame = [b"forge-lto 7 0 0\n", tail].concat();
+            assert_eq!(without_needles(&frame), None, "{tail:?}");
+        }
+        assert_eq!(without_needles(b"forge-lto 7 0 0\n\xffLZB\x01\0\0\0\x01\0\0\0a"), Some((None, false)));
+
+        // 4. Clean `\xffLZ4` sidecar records a clean marker so a subsequent scan with
+        //    the same `(sha, policy)` skips decompression completely!
+        let clean_body = vec![b'a'; 32 * 1024];
+        let mut lz4_clean = b"forge-lto 7 0 0\n".to_vec();
+        forge::ir::sidecar::write_binary_body(&mut lz4_clean, &clean_body).unwrap();
+        assert!(lz4_clean.windows(4).any(|w| w == b"\xffLZ4"));
+        assert_eq!(without_needles(&lz4_clean), Some((None, false)));
+        let clean_sha = hash::hex_of(&lz4_clean);
+        assert_eq!(
+            scan_ir_sidecar(&lz4_clean, &clean_sha, Some(&policy), Some(&clean_cache), max_len, &check_leaks, &no_inst),
+            Some((None, false))
+        );
+        assert!(has_sidecar_clean_marker(Some(&clean_cache), &clean_sha, Some(&policy)));
+        // Prove the clean cache skips decompression: passing a bogus LZ4 payload with the
+        // already-verified `(clean_sha, policy)` returns clean without decompressing.
+        let mut poison = b"forge-lto 7 0 0\n\xffLZ4".to_vec();
+        poison.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(
+            scan_ir_sidecar(&poison, &clean_sha, Some(&policy), Some(&clean_cache), max_len, &check_leaks, &no_inst),
+            Some((None, false))
+        );
+        // Changing the scan policy invalidates the clean marker and forces real decompression.
+        let other_policy = sidecar_scan_policy_digest(&[b"/other/target".to_vec()], None, None);
+        assert_eq!(
+            scan_ir_sidecar(&poison, &clean_sha, Some(&other_policy), Some(&clean_cache), max_len, &check_leaks, &no_inst),
+            None
+        );
+
+        // 5. Chunked `\xffLZB` sidecar:
+        //    (a) Detects a path needle split right across the 1 MiB chunk boundary!
+        const CHUNK: usize = 1 << 20;
+        let split = target_needle.len() / 2;
+        let mut chunk1 = vec![b'x'; CHUNK];
+        chunk1[CHUNK - split..].copy_from_slice(&target_needle[..split]);
+        let mut chunk2 = vec![b'y'; 4096];
+        chunk2[..target_needle.len() - split].copy_from_slice(&target_needle[split..]);
+        let build_lzb = |chunks: &[&[u8]]| -> Vec<u8> {
+            let total: usize = chunks.iter().map(|c| c.len()).sum();
+            let mut out = b"forge-lto 7 0 0\n\xffLZB".to_vec();
+            out.extend_from_slice(&(total as u32).to_le_bytes());
+            for c in chunks {
+                let comp = lz4_flex::block::compress(c);
+                let payload = if comp.len() < c.len() { comp.as_slice() } else { *c };
+                out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                out.extend_from_slice(payload);
+            }
+            out
+        };
+        let boundary_lzb = build_lzb(&[&chunk1, &chunk2]);
+        assert_eq!(without_needles(&boundary_lzb), Some((None, false)));
+        assert_eq!(without_needles(&boundary_lzb[..boundary_lzb.len() - 1]), None);
+        assert_eq!(
+            scan_ir_sidecar(&boundary_lzb, "sha-lzb-boundary", Some(&policy), Some(&clean_cache), max_len, &check_leaks, &no_inst),
+            Some((Some(SidecarLeak::Target), false))
+        );
+
+        //    (b) Early exit on chunk 1 hard leak NEVER decompresses chunk 2 (proven
+        //        by appending corrupt bytes as chunk 2).
+        let mut leaked_c1 = vec![b'z'; CHUNK];
+        leaked_c1[100..100 + target_needle.len()].copy_from_slice(&target_needle);
+        let mut early_lzb = b"forge-lto 7 0 0\n\xffLZB".to_vec();
+        early_lzb.extend_from_slice(&((CHUNK + 4096) as u32).to_le_bytes());
+        let comp_c1 = lz4_flex::block::compress(&leaked_c1);
+        early_lzb.extend_from_slice(&(comp_c1.len() as u32).to_le_bytes());
+        early_lzb.extend_from_slice(&comp_c1);
+        early_lzb.extend_from_slice(&4u32.to_le_bytes());
+        early_lzb.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(
+            scan_ir_sidecar(&early_lzb, "sha-lzb-early", Some(&policy), Some(&clean_cache), max_len, &check_leaks, &no_inst),
+            Some((Some(SidecarLeak::Target), false))
+        );
+
+        // 6. Unnamed `Installation` (root without a UTF-8 `file_name`): `Installation::named_in`
+        //    fails closed (`true`), so `max_leak_needle_len` stays >= 1 and `scan_ir_sidecar`
+        //    still reports `named == true`.
+        {
+            let rec_path = dir.join("unnamed-inst.record");
+            fs::write(
+                &rec_path,
+                format!("forge toolchain contents 1\n/\n{HOST_TARGET}\nrustc 1.102.0-nightly\nend\n"),
+            )
+            .unwrap();
+            let inst = Installation::read(&rec_path).unwrap();
+            assert!(inst.named_in(b"clean"));
+            let inst_max = max_leak_needle_len(&[], None, Some(&inst));
+            assert!(inst_max >= 1, "unnamed installation must keep max_leak_needle_len >= 1");
+            assert_eq!(
+                scan_ir_sidecar(
+                    &lz4_clean,
+                    "sha-unnamed-inst",
+                    None,
+                    None,
+                    inst_max,
+                    &|_| -> Option<SidecarLeak> { None },
+                    &|data| inst.named_in(data),
+                ),
+                Some((None, true))
+            );
+            // Defense in depth: even with `max_needle_len == 0`, fail closed when `names_installation` is true.
+            assert_eq!(
+                scan_ir_sidecar(
+                    &lz4_clean,
+                    "sha-unnamed-inst-zero",
+                    None,
+                    None,
+                    0,
+                    &|_| -> Option<SidecarLeak> { None },
+                    &|data| inst.named_in(data),
+                ),
+                Some((None, true))
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

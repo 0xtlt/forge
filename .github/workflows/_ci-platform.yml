@@ -9,6 +9,9 @@ on:
       target:
         required: true
         type: string
+      scope:
+        required: true
+        type: string
       full:
         required: true
         type: boolean
@@ -102,7 +105,7 @@ jobs:
   test-tool:
     name: test-tool (${{ matrix.shard }})
     needs: build-tests
-    if: "!cancelled() && needs.build-tests.outputs.archive == 'success'"
+    if: "!cancelled() && inputs.scope != 'crates_only' && needs.build-tests.outputs.archive == 'success'"
     runs-on: ${{ inputs.os }}
     timeout-minutes: 60
     strategy:
@@ -118,7 +121,7 @@ jobs:
         with:
           name: tests-${{ inputs.target }}
       - uses: actions/setup-node@v4
-        if: startsWith(matrix.shard, 'mac-')
+        if: startsWith(matrix.shard, 'mac-') || matrix.shard == 'hub'
         with:
           node-version: 22
       - uses: actions/setup-go@v6
@@ -131,13 +134,13 @@ jobs:
         with:
           version: 0.17.1
       - name: Install Blood for the macOS integration tests
-        if: matrix.shard == 'mac-go'
+        if: matrix.shard == 'mac-go' || matrix.shard == 'mac-hub'
         run: |
           dir=$(mktemp -d "$RUNNER_TEMP/blood.XXXXXXXX")
           cd "$dir"
-          asset=blood-0.0.26-macos-arm64.tar.gz
-          curl --proto '=https' -fsSLO --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.26/$asset"
-          printf '%s  %s\n' d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 "$asset" | shasum -a 256 -c -
+          asset=blood-0.0.28-macos-arm64.tar.gz
+          curl --proto '=https' -fsSLO --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.28/$asset"
+          printf '%s  %s\n' 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 "$asset" | shasum -a 256 -c -
           tar -xzf "$asset"
           ./blood --version
           echo "CI_FORGE_BLOOD_BIN=$dir/blood" >> "$GITHUB_ENV"
@@ -155,11 +158,14 @@ jobs:
           target: ${{ inputs.target }}
           shard: ${{ matrix.shard }}
 
-  # macOS runs these partitions on the mac-hub and mac-go workers.
+  # On macOS, mac-hub and mac-go already run both partitions. When the
+  # tool workers are omitted, run the partitions here on every host.
   test-crates:
     name: test-crates (${{ matrix.shard }})
     needs: build-tests
-    if: "!cancelled() && inputs.os != 'macos-15' && needs.build-tests.outputs.archive == 'success'"
+    if: >-
+      !cancelled() && needs.build-tests.outputs.archive == 'success' &&
+      inputs.scope != 'forge-tool' && (inputs.os != 'macos-15' || inputs.scope == 'crates_only')
     runs-on: ${{ inputs.os }}
     timeout-minutes: 45
     strategy:
@@ -185,6 +191,8 @@ jobs:
           shard: ${{ matrix.shard }}
 
   build-release:
+    # Both consumers require this archive. Release and stable exercise the CLI.
+    if: inputs.scope != 'crates_only'
     runs-on: ${{ inputs.os }}
     timeout-minutes: 60
     outputs:
@@ -293,8 +301,8 @@ jobs:
         with:
           target: ${{ inputs.target }}
 
-  # On a PR the stable worker takes over Clippy's slot even if Clippy
-  # failed. Three test workers plus E2E and stable fit on five Macs.
+  # In the standard matrix, the stable worker takes over Clippy's slot even
+  # if Clippy failed. Three test workers plus E2E and stable fit on five Macs.
   test-stable:
     name: test-stable (${{ matrix.version }})
     needs: [build-release, clippy]

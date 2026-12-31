@@ -3,9 +3,15 @@
 use super::*;
 use std::fmt::Write;
 
+mod blood;
+pub use blood::{BloodEntry, blood_bridge, blood_bridge_ffi_symbols, blood_entry_launcher};
 mod c;
 mod ownership;
 pub use ownership::{go_ownership, ownership_runtime};
+mod js;
+mod php;
+pub use js::{js_bindings, node_addon, validate_js_bindings};
+pub use php::{php_bindings, validate_php_bindings};
 mod clang;
 mod go;
 pub use go::{go_handles, go_main};
@@ -25,6 +31,7 @@ pub enum Language {
     ObjCpp,
     Swift,
     Go,
+    Blood,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -71,6 +78,19 @@ impl Bindings {
 }
 
 impl Interface {
+    /// Script clients borrow inputs for a single call. Do this before code
+    /// generation so even an unused ownership function fails at plan time.
+    fn validate_script_contract(&self) -> Result<(), String> {
+        if self.uses_ownership() {
+            return Err(format!(
+                "{}: JS/TS/PHP clients in Phase 1 do not support ownership \
+                 (OwnedBytes, OwnedString, OwnedVec, Own, Borrow or resource)",
+                self.module()
+            ));
+        }
+        Ok(())
+    }
+
     pub fn generate(&self, lang: Language, side: Side) -> String {
         self.emit(lang, side, None)
     }
@@ -97,6 +117,7 @@ impl Interface {
             Language::Cpp | Language::ObjC | Language::ObjCpp => g.clang(lang),
             Language::Swift => g.swift(),
             Language::Go => g.go(),
+            Language::Blood => g.blood(),
             Language::Rust => g.rust(),
             Language::Zig => g.zig(),
         }
@@ -214,7 +235,7 @@ pub fn guard(lang: Language, name: &str, imports: &[&Interface]) -> String {
         let symbol = &i.sentinel;
         match lang {
             Language::Cpp | Language::ObjCpp => writeln!(s, "extern \"C\" const unsigned char {symbol};"),
-            Language::Swift | Language::Go | Language::ObjC | Language::C => {
+            Language::Swift | Language::Go | Language::Blood | Language::ObjC | Language::C => {
                 writeln!(s, "extern const unsigned char {symbol};")
             }
             Language::Rust => writeln!(s, "unsafe extern \"C\" {{ static {symbol}: u8; }}"),
@@ -228,7 +249,7 @@ pub fn guard(lang: Language, name: &str, imports: &[&Interface]) -> String {
         s.push_str("extern \"C\"\n");
     }
     match lang {
-        Language::Go | Language::Swift | Language::Cpp | Language::ObjC | Language::ObjCpp | Language::C => writeln!(
+        Language::Go | Language::Blood | Language::Swift | Language::Cpp | Language::ObjC | Language::ObjCpp | Language::C => writeln!(
             s,
             "#ifdef __ELF__\n__attribute__((used,retain))\n#else\n__attribute__((used))\n#endif\nconst void *const {name}[] = {{ {refs} }};"
         ),

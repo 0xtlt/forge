@@ -138,11 +138,14 @@ left untouched.
 
 ## Source audit
 
-The wrapper adds `-Zthreads=4`, backend selection, path remapping and macOS
-linker settings. It does not add the proposed `always-encode-mir`,
-`share-generics`, `inline-mir`, or `mir-opt-level` flags, nor add metadata
-emission or debuginfo flags. This workload's profile supplies the LTO and
-codegen-unit settings.
+In the 2026-11-25 measurements at `3959c16`, the wrapper added `-Zthreads=4`,
+backend selection, path remapping and macOS linker settings. It left
+`always-encode-mir`, `share-generics`, `inline-mir`, `mir-opt-level`, metadata
+emission and debuginfo unchanged. The workload's profile supplied the LTO
+and codegen-unit settings.
+
+The measurements above predate the generic sharing experiment described
+[below](#generic-sharing-and-runtime).
 
 In this nightly, `rustc_interface::passes` calls
 `rustc_metadata::fs::encode_and_write_metadata` before entering
@@ -161,4 +164,46 @@ exclude indirect scheduling or memory contention between compiler phases.
 
 The workspace release build passed. All 57 `forge-tool` tests passed with
 `cargo +nightly test -p forge-tool --release --locked --target-dir target-plugin`.
-No compiler or wrapper implementation was changed.
+That investigation used the unmodified compiler and wrapper.
+
+## Generic sharing and runtime
+
+At `af76e738`, Forge requested generic sharing for optimized whole-program
+LTO builds. It also lowered the MIR optimization level for some nightly
+x86-64 Linux builds with unwinding. An explicit `-Zshare-generics=no`
+suppressed both changes. To isolate them, we varied the two flags
+independently on the same eligible units.
+
+These are medians of 51 interleaved runs pinned to one core of a Ryzen 7
+2700X on x86-64 Linux with nightly-2026-11-13. We used the repository's
+Synbench input and Realworld workload at `af76e738`. Both release fixtures
+use `panic = "abort"`, so the second row reproduces the previous default.
+We counted `malloc` calls separately from timing.
+
+| Injected flags | Synbench (ms) | Synbench malloc calls | Realworld (ms) |
+|---|---:|---:|---:|
+| Neither | 46.05 | 349,736 | 23.13 |
+| `-Zshare-generics=yes` | 57.65 | 587,868 | 24.08 |
+| `-Zmir-opt-level=1` | 46.88 | 352,438 | 23.12 |
+| Both | 58.79 | 587,868 | 24.96 |
+
+With sharing, `syn` imports the `Box<str>` clone from `proc_macro2` and
+`[u8]::starts_with` from the prebuilt sysroot. In `peek_keyword` the early
+inliner cannot see the copy and the optimizer cannot prove that the source
+stays unchanged through the prefix check. That path accounts for 213,856
+extra allocations. Underscore lookahead adds 2,702. Disabling `heapfwd`
+without sharing brings back exactly those 216,558 allocations. Literal
+parse errors account for another 10,767 pairs of allocations. The last 40
+come from expression and lifetime lookahead.
+
+Realworld makes nearly the same number of allocations either way. With
+sharing, 81,181 of them pass through a prebuilt
+`RawVecInner::try_allocate_in`. The whole-program inliner cannot see this
+body in the `.forge-lto` files. In a separate experiment, excluding
+prebuilt sysroot instances brought Realworld from 24.27 to 23.04 ms but
+left all 587,868 Synbench allocations in place.
+
+Forge now leaves the MIR optimization level to rustc. Eligible whole-program
+LTO builds still request sharing at `s` and `z`. At `2` and `3`, the wrapper
+only requests it with [`FORGE_EXPERIMENTAL_SHARE_GENERICS=1`](../docs/cli.md#sharing-generic-instantiations).
+Explicit `-Zshare-generics` settings take precedence.

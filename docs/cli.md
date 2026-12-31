@@ -6,8 +6,9 @@ proc-macros and lockfiles. `forge --help` lists the commands. Use
 `forge help COMMAND` for the options of a language driver.
 
 [Forge Hub](hub.md) builds standalone graphs with C, C++, Rust, Zig, Go,
-Swift, Objective-C and Objective-C++. It also builds standalone Blood
-packages. A local `forge.toml` with `[hub]` opts into Hub commands.
+Swift, Objective-C, Objective-C++ and Blood, plus JavaScript, TypeScript
+and PHP clients. A local `forge.toml` with
+`[hub]` opts into Hub commands.
 
 - [Cargo commands](#cargo-commands) / [Forge flags](#forge-flags) / [Power and CPU use](#power-and-cpu-use) / [Toolchain selection](#toolchain-selection) / [Offline and no-`rustup` environments](#offline-and-no-rustup-environments)
 - [Language drivers](#language-drivers) / [`cc` and `c++`](#forge-cc-and-forge-c) / [`zig`](#forge-zig) / [`go`](#forge-go) / [`swift` and `swiftc`](#forge-swift-and-forge-swiftc) / [`blood`](#forge-blood)
@@ -170,6 +171,10 @@ Headless Linux means Linux (including containers) without `DISPLAY` or `WAYLAND_
 
 Forge takes the first job limit set by `-j` / `--jobs`, `FORGE_JOBS`, `CARGO_BUILD_JOBS`, or `build.jobs`, in that order. The effective core count is the smaller of this job count and the available cores. For multi-source commands, `forge cc` and `forge c++` use at most one worker per available core. A positive `FORGE_JOBS` caps their worker count.
 
+Forge caps the automatic frontend thread counts in the table at the job limit, including any lower numeric limit from an inherited jobserver. For example, `--power max -j2` uses at most two frontend threads per crate. With `-j1`, Forge omits `-Zthreads`. A unit's own `-Zthreads` or `--jobs-frontend` flag takes precedence.
+
+The effective `-Zthreads` flag is part of the store key (K1) because changing it can change output bytes. Different job limits can therefore cause a cache miss on a clean target directory. Cargo can still reuse a fresh local artifact. To share keys across machines with different job limits, set the same `FORGE_THREADS=<n>` on each machine. This overrides both the job cap and the small-crate policy, so choose a value that fits the smallest job budget.
+
 Build scripts and crates with less than 150 kB of Rust source normally get one frontend thread. Standalone targets in `examples/`, `tests/`, `benches/`, and `src/bin/` count only their own sources and shared helpers. Large primary packages and optimized final binaries can use parallel frontend threads. A primary executable with less than 4 KiB of estimated source uses one frontend thread even in release builds. Each derive attribute adds 4 KiB to this estimate.
 
 - With up to four effective cores and at least 40 packages in `Cargo.lock`, Forge uses one frontend thread for transitive dependencies, proc-macros, tests and standalone targets.
@@ -261,6 +266,71 @@ forge watch -- test -p app -- --nocapture
 | `-- <forge args>` | One more command, passed as is |
 
 Always ignored: target directories (anything with a `CACHEDIR.TAG`), `.git`, `.hg`, `.svn`, `.jj`, `.forge`, `node_modules`, and editors' temporary files. An edit during a run stops it (SIGTERM to the process group) and starts again.
+
+## Experimental flags
+
+Forge uses `FORGE_EXPERIMENTAL_<FEATURE>` environment variables for experimental features. They are **off by default** and may change or be removed. Set the variable to `1` to opt in for a command. Unset it or set it to `0` to opt out.
+
+### Sharing generic instantiations
+
+For whole-program LTO, Forge leaves generic sharing to rustc at `opt-level = 2` or `3`. Set `FORGE_EXPERIMENTAL_SHARE_GENERICS=1` to request `-Zshare-generics=yes` at these levels. Sharing can reduce compile time and binary size, but calls to shared code can prevent inlining and leave more heap allocations at runtime. Measure both build and runtime performance on your workload.
+
+At `opt-level = "s"` or `"z"`, Forge still requests sharing by default. Setting the experimental variable to `0` leaves this size policy in place. Explicit `-Zshare-generics` settings take precedence. Forge leaves the MIR optimization level to rustc in all cases.
+
+Both policies apply to eligible non-incremental target libraries and executables with `FORGE_LTO=auto` or `1` and optimization enabled. The wrapper skips build scripts, test targets, sanitizers and coverage builds. It also skips units with `-Cprefer-dynamic`, `-Cprofile-generate`, `-Cprofile-use`, `-Clto` or `-Clinker-plugin-lto`.
+
+### Test verdict cache
+
+With `FORGE_EXPERIMENTAL_TEST_CACHE=1`, Forge builds the tests and reuses a passing result for a whole test binary when its inputs match. With `--fast`, Forge also caches test lists and can reuse individual passing tests. A hit replays the captured output and skips execution, including any side effects. Plain `forge test` still runs selected doctests through Cargo each time.
+
+Forge keeps the original package selection for doctests so that features enabled by other workspace members remain active. If a plain run includes doctests and also selects a library with `doctest = false`, Cargo runs the whole command without verdict caching.
+
+```sh
+FORGE_EXPERIMENTAL_TEST_CACHE=1 forge test --workspace
+FORGE_EXPERIMENTAL_TEST_CACHE=1 FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE='network,slow::*' forge test --fast
+FORGE_EXPERIMENTAL_TEST_CACHE=0 forge test
+```
+
+| Setting | Effect |
+|---|---|
+| `FORGE_EXPERIMENTAL_TEST_CACHE=1` | Reuse tests that passed on the first attempt. `--no-store` always disables reuse and storage |
+| `FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE` | Comma- or newline-separated, case-sensitive substrings or `*` globs. Plain mode matches binary IDs and arguments, including filters. With `--fast` it matches binary IDs and individual test names. Matching tests run normally |
+| `FORGE_EXPERIMENTAL_TEST_CACHE_MAX_BYTES` | Space for verdicts and test lists in the local store, default 256 MiB. Accepts bytes or sizes such as `64MiB` |
+
+Use the **binary ID** (for example `demo::network`) to exclude a whole integration suite in plain mode. Without a filter, plain mode does not inspect individual test names. Failures, timeouts, retry passes, incomplete captures, custom target runners and unseeded shuffles bypass result caching.
+
+The key covers the executable, linked local libraries, `CARGO_BIN_EXE_*` programs, executables in the same profile directory, test arguments, working directory and effective environment. It also covers package files, including runtime fixtures, excluding the package's `target/` and `.git/` directories. Forge runs uncached if the walk exceeds 4,096 entries or 64 MiB, encounters a symlink or special file, or cannot read the inputs. The separate limit for helper executables is 128 files totaling at most 512 MiB. A change detected during execution prevents saving the result.
+
+Forge includes `PWD` in the key because tests can see the caller's directory even when they run in the package root. The key excludes the three cache settings above, `FORGE_EXPERIMENTAL_CARGO_SHIM`, `CARGO_MAKEFLAGS`, `MAKEFLAGS`, `MFLAGS`, `OLDPWD`, `SHLVL` and `_`. Disable caching for tests that depend on any of these values.
+
+**Only cache deterministic tests.** Forge cannot track the network, clock, random sources, external files outside the package, arbitrary files under `target/`, or libraries opened at runtime by name. For system libraries resolved to files, Forge records path, size and modification time. Virtual Windows API sets and macOS libraries available only in the system shared cache have no individual file identity. Use `FORGE_EXPERIMENTAL_TEST_CACHE=0` or `FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE` for tests that depend on those inputs or must perform a side effect every run.
+
+### Cargo shim
+
+With `FORGE_EXPERIMENTAL_CARGO_SHIM=1`, a link named `cargo` to `forge` stands in for Cargo. Scripts, Makefiles and editors that run `cargo build` then build with Forge, without a change. Create the link yourself, in a directory of its own ahead of Cargo's on `PATH`:
+
+```sh
+mkdir -p ~/.forge/shims
+ln -sf ../bin/forge ~/.forge/shims/cargo
+export PATH="$HOME/.forge/shims:$PATH"
+export FORGE_EXPERIMENTAL_CARGO_SHIM=1
+
+cargo build                       # forge build
+~/.cargo/bin/cargo build          # Cargo itself
+```
+
+Link to the binary's own name if you installed Forge with `--bin-name`. The installer still refuses to install Forge as `cargo`. On Windows, copy `forge.exe` to `shims\cargo.exe`, and again after each `forge self-update`.
+
+| Command | What runs |
+|---|---|
+| `cargo build`, `check`, `test`, `run`, ... | The same `forge` command. Forge's flags work too, such as `--no-store` or `test --fast` |
+| `cargo --version`, `--help`, `metadata`, `add`, ... | Cargo, with its own output |
+| `cargo size`, `watch`, `audit`, ... | The `cargo-size`, ... plugin. Forge's commands of those names stay with `forge` |
+| `cargo` in a build script | Cargo. The build around it already uses Forge for its compilers |
+
+Forge skips links and shims that lead back to it on `PATH`, in `CARGO` and in `$CARGO_HOME/bin`. An explicit `FORGE_CARGO` that leads back to Forge is an error. Forge also stops if it finds no Cargo or calls still nest 20 deep. Set `FORGE_CARGO` to the path printed by `rustup which cargo` to use Cargo directly.
+
+The variable is in no store key, no-op seal or test verdict: `cargo build` and `forge build` share their units, and turning the shim on or off rebuilds nothing. Without it, or with `0`, the link is another name for `forge` and Cargo gets the same environment as from `forge`. Take its directory off `PATH` to get Cargo back.
 
 ## `forge test --fast`
 
@@ -421,10 +491,13 @@ strip   = true
 forge cross <TARGET> [build|check|test|run|...] [cargo args]
 forge cross linux-musl                 # build
 forge cross wasm32 check
+forge cross android-arm64 build --release
 forge cross --target windows-x64 build --release
 ```
 
 Runs that Cargo command with `--target <TRIPLE>`, using the same short names as `forge dist`. Without a target, `forge cross` behaves like `forge dist`.
+
+`android-arm64` expands to `aarch64-linux-android`. Forge discovers the [Android NDK](cross-compilation.md#android) and fills in unset linker, C compiler and archiver settings. `forge doctor` lists the tools it finds.
 
 ## Language drivers
 
@@ -444,7 +517,7 @@ generation. Each driver defines its own supported inputs and fallback rules.
 | Zig | [`forge zig`](#forge-zig) | Forge for supported objects, Zig for linking |
 | Go | [`forge go`](#forge-go) | Forge for eligible Go functions, with the Go toolchain and store |
 | Swift | [`forge swift` and `forge swiftc`](#forge-swift-and-forge-swiftc) | Forge for supported optimized objects and SwiftPM release builds |
-| Blood | [`forge blood`](#forge-blood) | Forge for application objects, Blood for linking |
+| Blood | [`forge blood`](#forge-blood) | Forge for application objects (executables and `--emit staticlib`), Blood for linking |
 
 Rust uses [Cargo flags and Forge options](#forge-flags) and Hub uses
 [its own project options](#forge-hub).
@@ -465,7 +538,18 @@ to select a different file. With a local `[hub]` table, `forge build` and
 the other four verbs work without `hub`. Use
 `forge build --manifest-path Cargo.toml` to select Cargo explicitly. `forge iface diff OLD NEW` compares
 two interfaces. See [Forge Hub](hub.md) for a working C and Zig project,
-Go's `--go-mode`, allocator options and link-time optimization.
+mixed Blood modules, Go's `--go-mode`, allocator options and link-time optimization.
+
+On macOS and GNU/Linux, [script entries](hub.md#javascript-typescript-and-php-clients)
+use `kind = "bin"` and a module with `lang = "js"`, `"ts"` or `"php"`,
+`root` and optional `deps`. Build publishes a Node-API v8 addon or PHP FFI
+library and typed bindings in the target's `bin/` directory. Check links
+and checks syntax when a runtime is available, without running the entry.
+Run and test pass arguments following `--` to the script and return its exit
+status. Use `FORGE_JS_BIN=bun forge run -- input.txt` to select Bun.
+Node.js 18+ supports JS, and Node.js 22.6+ or Bun can run TS. PHP requires
+64-bit PHP 8.1+ with FFI. Hub enables FFI for the child process and prepends
+the generated autoloader.
 
 ## `forge cc` and `forge c++`
 
@@ -637,13 +721,16 @@ Use `forge help swift` or `forge help swiftc` for Forge options.
 
 ## `forge blood`
 
-Use `forge blood --forge-explain build --release -o app` in a Blood package or
-`forge blood run --release hello.blood` for a script. Blood v0.0.26,
-v0.0.25 or v0.0.19 handles the language, standard library and link.
-Forge generates eligible application objects by default. An explicit
-`--forge-mode=forge` makes this strict and requires a verified link. `forge help blood` shows Forge options and `forge blood --help`
-shows Blood's own help. See [Blood](blood.md) for the default fallback
-policy, supported jobs and cache behavior.
+Use `forge blood --forge-explain build --release -o app` in a Blood package,
+`forge blood build --release --emit staticlib --rt-prefix dsp_rt --emit-header dsp.h -o libdsp.a`
+for a PIC static archive, or `forge blood run --release hello.blood` for a
+script. Blood v0.0.28, v0.0.26, v0.0.25 or v0.0.19 handles the language,
+standard library and link. Forge generates eligible application objects by
+default. An explicit `--forge-mode=forge` makes this strict and requires a
+verified link or static archive. `forge help blood` shows Forge options and
+`forge blood --help` shows Blood's own help. See [Blood](blood.md) for the
+default fallback policy, staticlib receipts, supported jobs and cache behavior,
+and [Forge Hub](hub.md#blood-packages) for mixed-language Blood modules.
 
 ## `forge go`
 
@@ -845,6 +932,10 @@ another process that chooses which ones to remove.
 
 Forge can layer an S3-compatible bucket behind the local L1 store (AWS S3, Cloudflare R2, MinIO, Tigris, Garage, Wasabi, Backblaze B2, DigitalOcean Spaces, Ceph RGW, LocalStack) using an embedded `object_store` + `rustls` (backed by `aws-lc-rs`) client and statically linked `zstd`. It has no system `curl` or `openssl-sys` runtime dependency (100% self-contained runtime binary), with HTTP/2 keep-alive, automatic retries on `429`/`503`, size-aware operation timeouts, and multipart uploads for large blobs. Local L1 is always checked first with zero network or async runtime overhead; on an L1 miss, Forge queries S3 for the Zstandard-compressed (level 3) unit manifest (`<prefix>/v2/units/<aa>/<unit_key>.json.zst`), streams missing blobs (`<prefix>/v2/blobs/<aa>/<blob_blake3>.zst`) to staged files on disk while verifying every blob's BLAKE3 digest before publishing into local L1, and restores outputs normally. After a local compile, Forge checks each blob with `HEAD` and uploads missing blobs (up to 512 MiB) before the unit manifest so concurrent readers never observe incomplete manifests. Any network, TLS, auth, or remote error fails open to local compilation.
 
+By default, up to eight workers upload units in the background while Cargo builds dependent crates. Workers share each blob upload within the build. Every manifest waits for all its blobs to be available. Once Cargo finishes, Forge releases its scheduler allocation and waits for pending uploads before printing the summary.
+
+The queue belongs to one build. A crash or forced termination can leave completed units only in the local store and pending tickets on disk. A later build does not replay those tickets. Set `FORGE_STORE_S3_SYNC_UPLOAD=1` to make each compiler wrapper wait for its own upload attempt before returning to Cargo. This can delay dependent crates. In either mode, an S3 failure leaves the local build usable.
+
 **Scope and semantics:**
 - **Non-link units only (`rlib`, `lib`, `rmeta`).** Only library/metadata compilation units are fetched from or uploaded to S3. Host-linked artifacts (executables, test binaries, `dylib`/`cdylib`/`staticlib`, proc-macros, and build scripts) stay in local L1 because system libraries, glibc, and SDKs are keyed by path rather than content. Units built with `-C target-cpu=native` also skip S3 fetch and upload.
 - **Manifest keying (`k1`).** Remote unit manifests are keyed by `k1` (`<prefix>/v2/units/<aa>/<k1>.json.zst`), so last writer wins across branches with identical `k1` (same flags and dependencies) and different `k2` (different source files); a mismatched `k2` is rejected on fetch and compiles locally.
@@ -891,9 +982,15 @@ forge: hint: key records are kept only for the units a build with --explain-miss
 
 A unit counts under every dimension it differs in, except the ones that follow from other units: `only dependencies differ` means a crate below it was compiled differently, and `metadata` (Cargo's hash, `OUT_DIR`'s path) is never counted on its own. Three explanations of `toolchain` mean that `rustc -vV` prints the same for both builds, which does not prove that the two compilers are the same. `files of rustc's installation changed`: another standard library or component, for example, at the same path or not. `rustc path or launcher changed`: rustc has another path or is started another way (a wrapper script, for example), and both keys hold the path (see "Rust installations" above for when they do). `rustc's installation, path or environment may have changed`: one key holds the path, the other the contents of the installation. `rustc changed` means that the output differs, or that the stored unit was recorded by a Forge version that did not keep it. `nothing stored to compare with` means no unit of that package version and target is stored with a record: the units were stored by builds without `--explain-misses`. Build once with the option in the checkout that stored them (it records the units it reuses), and later misses are explained. `sources or env!() values` means the same key with other sources; `not stored` gives the reason a unit could not be stored. With `FORGE_VERBOSE=1`, each unit's explanation is printed as well. `forge store explain` says the same when a package has no record. A store can be shared with other users, so the explanation and `forge store explain` print control characters, Unicode direction overrides and line separators from records escaped (`\u{1b}`), never as terminal escape sequences or reordered text.
 
-For impure proc-macros (macros that perform network/socket I/O or write untracked side-effect files), Forge detects impure capabilities dynamically without hardcoded crate lists or environment variables: compiled proc-macro dylibs (Mach-O, ELF, and PE) are scanned for external network/socket imports, OS filesystem-mutation imports, and defined Rust `std::fs` write/create/rename/remove symbols, and units that directly load a proc-macro also watch non-Cargo subdirectories of `target/` during compilation misses and skip storing that single unit when untracked writes occur (never poisoning sibling or future pure proc-macros). Impure status propagates transitively through re-exporting library sidecars (`.forge-ids/<artifact>.impure-macro`). Compilation units that expand an impure proc-macro, whether called directly or through a re-export, another macro, a derive or an attribute, bypass both shared-store reads and writes so `rustc` always re-runs cleanly. Units that only have one among their dependencies are stored like any other when Forge's backend compiles them: it knows which macros a crate expanded. Clippy, wasm32, incremental and LLVM units (`--llvm`, crates left to LLVM) bypass the store as soon as an impure proc-macro is among their dependencies. Pure proc-macros (including read-only manifest readers and macros that spawn read-only subprocesses, even under forwarded third-party `cargo-*` plugins), the impure proc-macro crate itself, and all unrelated dependencies continue hitting the shared store normally.
+Forge identifies impure proc-macros without a list of crate names or extra configuration. It scans compiled proc-macro dylibs (Mach-O, ELF and PE) for network and socket imports, filesystem mutation imports and Rust `std::fs` symbols that write, create, rename or remove files. When compiling a unit that loads a proc-macro directly, Forge also watches non-Cargo subdirectories of `target/` for untracked writes. Such a write prevents storing that compilation only. Forge tracks impure macros through re-exports in `.forge-ids/<artifact>.impure-macro` sidecars.
 
-On Unix, when a reflink clone fails with `EXDEV` because the store and `target/` are on different filesystems, Forge falls back to copying and emits a once-per-build note pointing to `forge store config set --project <path>`. `forge doctor` and `forge store status` also check for a cross-filesystem mismatch.
+A unit that expands an impure macro must run again on every build, including calls through a re-export, another macro, a derive or an attribute. If the macro is only a dependency, the dylib guard lets Forge store the unit when it can prove that no impure macro ran. The guard covers Forge code generation outside wasm32. On **nightly**, `forge check` and `forge clippy` also use the plugin for otherwise cacheable metadata-only units with an impure macro in reach. The plugin delegates to LLVM, including when a profile explicitly selects `-Zcodegen-backend=llvm`. Cached Clippy diagnostics are replayed on a hit.
+
+On **stable**, Forge never sets `RUSTC_BOOTSTRAP` for metadata-only units of `forge check` or `forge clippy`. These units bypass the store when they depend on an impure macro. The same applies on nightly with `--llvm`, `RUSTC_BOOTSTRAP=-1`, a non-LLVM backend selected explicitly or an unavailable plugin. LLVM and wasm32 code generation also bypass the store in this case. Incremental code generation keeps its existing cache restrictions.
+
+Pure proc-macros, the impure proc-macro crate itself and unrelated dependencies can still hit the shared store. This includes read-only manifest readers and macros that spawn read-only subprocesses, even under forwarded third-party `cargo-*` commands.
+
+On Unix, when a reflink clone fails with `EXDEV` because the store and `target/` are on different filesystems, Forge falls back to copying and emits a once-per-build note pointing to `forge store config set --project <path>`. `forge doctor` and `forge store status` also check for a cross-filesystem mismatch. On Linux, the subvolumes of one btrfs filesystem (often `/` and `/home`) are not a mismatch: Forge clones files between them. Both commands try a clone to find out. If a directory takes no file to try it with (another user's, or a read-only mount), they report nothing between two btrfs directories. Hardlinks cannot leave a subvolume, so `FORGE_STORE_LINK_MODE=hardlink` still copies there and keeps the warning.
 
 On Unix without `ccache` on `PATH` (or with `FORGE_NATIVE_CACHE=1`), Forge caches C/C++ and assembly objects from build scripts in `$FORGE_HOME/native-cache`. For cached `-c` compiles (when the compiler supports `-ffile-prefix-map` and no prefix-map or coverage/profile flag is passed), Forge passes `-ffile-prefix-map=<target_dir>/=/forge-target/` so generated files under `target/` are shared across worktrees; workspace C/C++ files keep their real paths, and pass-through compiles (links, sanitizers, coverage/profiling) run unchanged. To debug generated files under `target/`, map `/forge-target` back to `<target_dir>` in your debugger (for example `settings set target.source-map /forge-target <target_dir>` in `lldb` or `set substitute-path /forge-target <target_dir>` in `gdb`).
 
@@ -964,13 +1061,20 @@ On Unix, `forge c++` can keep a preamble per source, working directory and compi
 
 ## `forge worktree seed`
 
+On Unix, `forge build`, `forge check`, `forge test` and `forge run` automatically seed a linked Git worktree from the main checkout's `target/`. Forge fills only missing or empty profile directories for the requested build. For example, a first `--release` build can reuse dependencies even if you have already built the debug profile.
+
 ```sh
 git worktree add ../feature && cd ../feature
-forge worktree seed               # or: forge worktree seed ../other-checkout
-forge build
+forge build                       # automatically reuse eligible dependencies
 ```
 
-Run in a git worktree that has no target directory yet. It clones the dependencies that another checkout has already built (default: the main worktree), so the first build in the new worktree skips their build scripts. Files are copy-on-write clones on APFS and on Linux filesystems with reflinks, and copies elsewhere. Only registry and git dependencies bring Cargo fingerprints. Cargo checks workspace crates and path dependencies in the new checkout. `--force` replaces an existing target directory. Unix only.
+If seeding fails, Cargo still runs. Set `FORGE_VERBOSE=1` for a summary or an error message. Set `FORGE_AUTO_SEED=0` to skip automatic seeding.
+
+To seed all profiles before the first build, run `forge worktree seed [FROM]` in the new worktree. The source defaults to the main checkout. To choose another source, run `forge worktree seed ../other-checkout`. The explicit command requires an absent or empty `target/` unless you pass `--force` to replace it.
+
+Both modes reuse Cargo fingerprints and build script results only for eligible registry and Git dependencies. Cargo checks workspace crates and path dependencies in the new checkout.
+
+Forge tries copy-on-write clones first. When cloning is unavailable, non-root users on the same filesystem can share immutable `.rlib`, `.forge-lto` and `.forge-c-ir` files through hardlinks. **The linked files become read-only (`0444`) in both the source and destination checkouts.** Forge copies the remaining files. Set `FORGE_STORE_LINK_MODE=copy` to force separate copies and leave source permissions unchanged.
 
 If the source build stored portable incremental sessions, seeding also works for a workspace with no external dependencies. The seed contains small references to the shared store. An unchanged crate can hit the store and defer loading its session until the first edit. A crate edited before the first build can start from its snapshot, in a private incremental directory. Set `FORGE_VERBOSE=1` on the build to see `incr-pack` restores. Missing or incompatible snapshots leave the build cold.
 
@@ -1201,12 +1305,13 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 |---|---|
 | `FORGE_HOME` | Forge's directory (default `~/.forge`) |
 | `FORGE_STORE` | Store location (overrides `$FORGE_HOME/config.toml`; default `$FORGE_HOME/store`) |
+| `FORGE_AUTO_SEED=0` | Disable [automatic seeding](#forge-worktree-seed) in linked Git worktrees on Unix. Enabled by default. Also accepts `false`, `off` or `no` to disable it, ignoring case and surrounding whitespace. Explicit `forge worktree seed` still works |
 | `FORGE_BACKEND` | Path to a plugin file (`librustc_codegen_forge.dylib`, `librustc_codegen_forge.so`, `rustc_codegen_forge.dll`) or a backend directory containing it (directly or under `<toolchain>/`) |
 | `FORGE_CARGO`, `FORGE_RUSTC` | Use this `cargo` / `rustc` |
 | `FORGE_OFFLINE=1` | Disable Forge's own network access (`self-update`, `audit`/`outdated` fetches) and default `CARGO_NET_OFFLINE=true` (does not sandbox build scripts or proc-macros) |
 | `FORGE_POWER` | `auto`, `eco` or `max` |
 | `FORGE_JOBS` | Cargo's `-j` and the worker limit for multi-source `forge cc` and `forge c++` commands |
-| `FORGE_THREADS` | rustc `-Zthreads` for every unit (on a stable toolchain, every unit the Forge backend compiles; `1` turns the parallel frontend off) |
+| `FORGE_THREADS` | Pin rustc frontend threads across job limits for consistent K1 keys. Applies to every eligible unit, including small crates. Use `1` to disable the parallel frontend. See [Power and CPU use](#power-and-cpu-use) |
 | `FORGE_CODEGEN_THREADS` | Most threads one rustc's optimizer and code generator use |
 | `FORGE_SCHEDULER=0` | Do not share the CPU budget with other builds on the machine |
 | `FORGE_SCHEDULER_MEM=0` | Disable memory-aware concurrency gating (fewer rustc at once while memory is low; a build that it held back ends with a note) and per-crate RSS weight tracking |
@@ -1215,7 +1320,8 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_NO_JOBSERVER_THREADS=1` | One backend thread per rustc under a pipe or Windows named-semaphore jobserver |
 | `FORGE_HOST_MACROS=0` | Same as `--no-host-macros` (also `false`, `no`, `off`); any other non-empty value is `--host-macros`. A command-line flag wins |
 | `FORGE_NO_LLVM_FALLBACK=1` | Same as `--no-llvm-fallback` |
-| `FORGE_BUILD_STD=1` | `build` and `run`: compile std with Forge too (`-Zbuild-std`; `std,panic_abort` on `wasm32-*`), stored once per toolchain and flags. Requires a **nightly** toolchain with the `rust-src` component. On a stable toolchain, or without `rust-src`, it is skipped with a note and the program links the toolchain's std |
+| `FORGE_ANDROID_API=<level>` | Select the NDK clang wrapper for `android-arm64`. Defaults to the lowest installed level of 29 or later. Lower levels lack the native TLS support Forge requires |
+| `FORGE_BUILD_STD=1` | Compile std with Forge for `build` and `run`, including the builds behind `size` and Forge-managed `install --path`. The store shares the result per toolchain, target and flags. Requires the Forge backend and a **nightly** toolchain with `rust-src`. When Forge adds `-Zbuild-std`, build `wasm32` and native targets separately (`std,panic_abort` by default on `wasm32-*`). Missing prerequisites, `--llvm`, a known LLVM fallback for target code, or another code-generating command such as `test`, `bench`, `package` or `publish` cause an error (`forge: error: FORGE_BUILD_STD: ...`, exit 101) before compilation. `check`, `clippy`, `doc`, `rustdoc`, and `fix` ignore it. Unset `FORGE_BUILD_STD` to link the toolchain's std |
 | `FORGE_LTO` | `0` off (keeps `lto = "off"`), `local` per-crate CGU merge without whole-program LTO (overrides `lto = "off"` to `false` under Forge while leaving plain `cargo` / `--llvm` on `lto = "off"`), `1` on anywhere, `auto` (default for release executables). `local`, `1`, and `auto` override a profile's `lto = "off"`. See [Architecture](architecture.md#whole-program-lto) |
 | `FORGE_LTO_NATIVE=0` | With `FORGE_CC=forge`, `FORGE_CXX=forge` or a build script that runs [`forge zig`](zig.md#zig-in-a-rust-program): leave the C, C++ and Zig of the program and its dependencies out of whole-program LTO. By default the executable optimizes it together with the Rust code, so a small C function is inlined into its Rust caller. Only the crates that link are built again when it changes. `FORGE_LTO_C=0` is the old name |
 | `FORGE_PGO_GEN=<dir>` | Build a program that counts what it runs and writes `.fprof` profiles into `<dir>` when it exits. See [Profile-guided optimization](#profile-guided-optimization-pgo) |
@@ -1227,6 +1333,11 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_CXX` | The same for the C++ of build scripts. Without it, C++ stays with the C++ compiler, through the object cache, except that `FORGE_CC=off` turns the cache off for both |
 | `FORGE_GO` | `forge` (build default), `cache` or `off` for [`forge go`](#forge-go). `FORGE_GO_MODE` is an alias when `FORGE_GO` is unset. |
 | `FORGE_SWIFT` | `forge` (default), `cache` or `off` for [Swift and SwiftPM](swift.md). `FORGE_SWIFT_MODE` is an alias when `FORGE_SWIFT` is unset. |
+| `FORGE_BLOOD` | `forge` (default for supported executables and `--emit staticlib`), `cache` or `off` for [`forge blood`](#forge-blood). |
+| `FORGE_JS_BIN` | JS and TS runtime executable for Hub. Takes precedence over `FORGE_NODE_BIN`, then automatic detection of `node` and `bun`, in that order. |
+| `FORGE_NODE_BIN` | Fallback executable override for Hub JS and TS clients. |
+| `FORGE_PHP_BIN` | Hub PHP CLI executable, default `php`. |
+| `FORGE_BLOOD_BIN` | Path to the `blood` compiler executable used by `forge blood` and Forge Hub Blood modules. |
 | `FORGE_GO_SDK` | Absolute path to a trusted compiler installation made by `forge go --forge-install-compiler DIR`. Used only in Forge mode. |
 | `FORGE_GO_NOOP` | Set to `0` to run the go command even for a verified unchanged offline build. |
 | `FORGE_GO_PROFILE` | A CPU profile: `forge go` gives Forge's code to its hot functions only. `off`: to every function, whatever `-pgo` says. See [which functions get Forge's code](#which-functions-get-forges-code) |
@@ -1238,10 +1349,13 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_STORE_VERIFY=1` | Quarantine and report store entries that fail verification during builds |
 | `FORGE_STORE_LINK_MODE` | `auto` (default), `hardlink`, or `copy`. On Unix filesystems without reflinks (such as Linux `ext4`), `auto` falls back for non-root users to read-only `0444` hardlinks for `.rlib` archives and `.forge-lto` and `.forge-c-ir` sidecars (safe with plain `cargo` and `rust-analyzer`, while build scripts, proc-macros, binaries, and `.rmeta` stay writable copies). Explicit `FORGE_STORE_LINK_MODE=hardlink` additionally opts into `0555` hardlinks for build-script executables (`build_script_*`) and proc-macro shared libraries (`.so`/`.dylib`) on initial ingest and fresh-profile restores whose dependencies are no newer than the cached blob (intended for pure-`forge` worktrees/CI; falls back to `0755` copies when a transitive dependency ran a `build.rs` in the current worktree or during incremental/partial rebuilds; final user binaries, test binaries, `cdylib`/`dylib`, and `.rmeta` files are always copied). Switching back from `hardlink` to `auto` leaves existing `0555` links in the worktree, so plain `cargo` may still hit permission errors on them until `forge` recompiles those outputs or `cargo clean` is run |
 | `FORGE_STORE_S3_*` | Configure or override the S3-compatible remote L2 build cache (`BUCKET`, `REGION`, `ENDPOINT`, `PREFIX`, `PATH_STYLE`, `READ_ONLY`, `ALLOW_HTTP`, `TIMEOUT_SECS`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`); excluded from cache keys and stripped from child `rustc` / `rustdoc` environments |
+| `FORGE_STORE_S3_SYNC_UPLOAD=1` | Wait for each unit's S3 upload in its compiler wrapper. The default [background queue](#remote-s3-compatible-cache-l2) drains at build exit and is never replayed after interruption |
 | `FORGE_STORE_INCREMENTAL` | Outside CI, portable zstd incremental session caching (`v2/incr/` and `v2/incr-packs/`, bounded by `store.incr_max_size` = 384 MiB default) is ON by default for eligible workspace crates on nightly or Forge plugin builds, and OFF by default in CI. `0`/`false`/`no`/`off` disables both local warming and session pack caching everywhere; `1`/`true`/`yes`/`on` enables it even in CI (unless `incr_max_size` is `0`). Forge automatically selects a solid pack or shared 1 MiB blocks based on session size, likely reuse and hard-link support. The raw limits are 256 MiB for solid packs and 1 GiB for blocks. Both share the same compressed budget. Registry dependencies never enter `v2/incr/` or `v2/incr-packs/`. A `CARGO_TARGET_DIR` outside the workspace is fine, on Unix and Windows (MSVC targets). Sessions that name the checkout or the target directory stay local, as do those of crates with a build script and, for MSVC with LLVM, of crates with debug info; `FORGE_VERBOSE=1` and `forge timings` say which crates and why. While warming is active, warm edits keep workspace debug paths relative to `.` (resolving zero-config from the workspace root in LLDB, GDB, CodeLLDB, and `dsymutil`; set `FORGE_STORE_INCREMENTAL=0` to revert to unmapped absolute paths). Respects `RUSTC_BOOTSTRAP=-1`; never enables `RUSTC_BOOTSTRAP=1` on stable `--llvm`. |
 | `FORGE_STORE_INCR_MAX_SIZE` | Override `[store] incr_max_size` LRU budget for `v2/incr-packs/` (e.g. `512M`, `1G`, or `0` to disable pack caching; default 384 MiB). Excluded from cache keys |
 | `FORGE_ALLOW_UNTRUSTED_BACKEND=1` | Load a plugin that other users could have replaced (with a warning) |
 | `FORGE_EXPERIMENTAL_WINDOWS=1` | Enable the x64 Windows targets and hosts |
+| `FORGE_EXPERIMENTAL_SHARE_GENERICS=1` | Request [shared generic instantiations](#sharing-generic-instantiations) at optimization levels 2 and 3 under whole-program LTO |
+| `FORGE_EXPERIMENTAL_CARGO_SHIM=1` | Let a link named `cargo` to `forge` stand in for Cargo. See [Cargo shim](#cargo-shim) |
 | `FORGE_RELOCATE_WORKSPACE=0` | Keep workspace crates tied to their checkout (no sharing across worktrees) |
 | `FORGE_TURBO` | Meta-flag (`1`/`true`/`yes`/`on` to enable; `0`/`false`/`no`/`off` or unset to disable) enabling `FORGE_FAST_NOOP=1`, `FORGE_CGU_CACHE=1`, and `FORGE_LINKER=auto` unless individually overridden. Excluded from store keys and stripped before Cargo/`rustc` |
 | `FORGE_FAST_NOOP` | Direct no-op build seal (`1` / `true` / `yes` / `on` / `enforce`, `shadow`, or `0`). When enabled, skips spawning Cargo on provably clean `build`/`check` no-ops after two consecutive settled no-ops verify identical file identities; `shadow` verifies the seal while still running Cargo and logs any disagreement to `$FORGE_HOME/noop-shadow.log` (surfaced by `forge doctor`). Excluded from store keys and stripped before Cargo |

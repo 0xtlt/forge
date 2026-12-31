@@ -62,6 +62,7 @@
 pub(crate) mod c_ir;
 pub(crate) mod library;
 mod pruned;
+pub(crate) mod record;
 
 use std::path::{Path, PathBuf};
 
@@ -842,9 +843,8 @@ fn bitcode_requested(sess: &rustc_session::Session) -> bool {
         || (sess.opts.cg.embed_bitcode && !explicitly_disabled())
 }
 
-/// A module the step cannot use leaves the crate to be built the usual
-/// way, without a word: under `forge`'s automatic mode and under `-C lto`
-/// (`FORGE_LTO=1` asks for the step by name and fails instead).
+/// Automatic mode and `-C lto` can link native objects when a module is
+/// unavailable. Explicit `FORGE_LTO=1` requires the recorded modules.
 pub(crate) fn lenient() -> bool {
     auto() || !enabled()
 }
@@ -1035,7 +1035,7 @@ pub(crate) fn filter_dylib_link_exports(
 /// `FORGE_LTO=auto`, what `forge` sets for a release build whose profile
 /// does not ask for LTO: the mode is on for executables, not for test
 /// harnesses (a package can have dozens, each one the whole program
-/// again), and an executable that cannot use it is built without a word.
+/// again). Forge warns if a library loses a recorded module.
 /// Only for the targets where the mode is measured and tested
 /// ([`auto_target`]); elsewhere `FORGE_LTO=1` asks for it.
 pub(crate) fn auto() -> bool {
@@ -1142,6 +1142,16 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         && !tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Object)
         && drops_upstream_objects(tcx.sess);
     let sysroot_libs = tcx.sess.opts.sysroot.path().join("lib").join("rustlib");
+    let include_native = !staticlib && c_ir::enabled(tcx.sess);
+    let rlibs = tcx.crates(()).iter().copied()
+        .filter(|&cnum| matches!(list.get(cnum), Some(Linkage::Static)))
+        .filter_map(|cnum| {
+            let src = tcx.used_crate_source(cnum);
+            let rlib = src.rlib.as_ref()?;
+            (!rlib.starts_with(&sysroot_libs)).then(|| (cnum, rlib.clone(), tcx.stable_crate_id(cnum).as_u64()))
+        })
+        .collect();
+    let damaged = record::verify(tcx, rlibs, include_native);
     for &cnum in tcx.crates(()) {
         match list.get(cnum) {
             Some(Linkage::Static) => {}
@@ -1155,7 +1165,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         let src = tcx.used_crate_source(cnum);
         let Some(rlib) = src.rlib.as_ref() else { continue };
         let ir = sidecar(rlib);
-        if ir.is_file() {
+        if !damaged.contains(&cnum) && record::available(&ir) {
             if cli_requested(tcx.sess) {
                 match assembly_helper(rlib, &ir, allow_helpers) {
                     Ok(Some(bytes)) => {
@@ -1213,8 +1223,8 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         }
     }
     // (A staticlib's archive holds every object of the libraries it bundles.)
-    if !staticlib && c_ir::enabled(tcx.sess) {
-        let c: Vec<PathBuf> = deps.iter().map(|p| c_ir::beside(p)).filter(|p| p.is_file()).collect();
+    if include_native {
+        let c: Vec<PathBuf> = deps.iter().map(|p| c_ir::beside(p)).filter(|p| record::available(p)).collect();
         deps.extend(c);
         if !dylib
             && let rustc_session::config::OutFileName::Real(output) =
@@ -1363,6 +1373,10 @@ fn wire_magic(decls: &ir::ModuleDecls) -> &'static str {
     if decls.needs_wire_9() { MAGIC_WIRE_CXX } else { MAGIC_WIRE }
 }
 
+fn header_of(bytes: &[u8]) -> Option<Header<'_>> {
+    parse_header(std::str::from_utf8(bytes.split(|&b| b == b'\n').next()?).ok()?)
+}
+
 fn parse_header(line: &str) -> Option<Header<'_>> {
     let (format, rest) = if let Some(r) = std::iter::once(MAGIC_WIRE)
         .chain(std::iter::once(MAGIC_WIRE_CXX))
@@ -1410,7 +1424,7 @@ fn parse_header(line: &str) -> Option<Header<'_>> {
 // the target directory can receive another complete sidecar in the meantime.
 static ARCHIVE_IDS: std::sync::OnceLock<rustc_hash::FxHashMap<PathBuf, String>> = std::sync::OnceLock::new();
 
-fn archive_id(path: &Path) -> Option<&str> {
+fn archive_id(path: &Path) -> Option<&'static str> {
     ARCHIVE_IDS.get()?.get(path).map(String::as_str)
 }
 
@@ -1442,7 +1456,7 @@ pub(crate) fn deferred_deps(tcx: TyCtxt<'_>) -> Vec<(String, PathBuf)> {
                 let Some(id) = deferred_identity(&ir).filter(|id| {
                     if id.is_empty() { actual == marker } else { actual == format!("{marker}_{id}") }
                 }) else {
-                    missing_native_code(tcx.sess, format!("{} requires a matching deferred module at {}", rlib.display(), ir.display()));
+                    lost_deferred(tcx, cnum, &ir, "is missing or does not match its library");
                 };
                 archive_ids.insert(ir.clone(), id);
                 out.push((tcx.crate_name(cnum).to_string(), ir));
@@ -1452,6 +1466,19 @@ pub(crate) fn deferred_deps(tcx: TyCtxt<'_>) -> Vec<(String, PathBuf)> {
     let _ = ARCHIVE_IDS.set(archive_ids);
     out.sort();
     out
+}
+
+fn lost_deferred(tcx: TyCtxt<'_>, cnum: rustc_hir::def_id::CrateNum, path: &Path, why: &str) -> ! {
+    let msg = format!(
+        "FORGE_LTO: the deferred module of crate `{}` {why}: {}. Rebuild the dependency",
+        tcx.crate_name(cnum), path.display(),
+    );
+    // The wrapper normally retries with native libraries on a repair.
+    // An explicit LTO build must surface the original link failure.
+    if !lenient() {
+        tcx.dcx().fatal(msg);
+    }
+    missing_native_code(tcx.sess, msg);
 }
 
 /// Rustdoc links doctests outside the rustc wrapper. Notify the owning Forge
@@ -1484,6 +1511,9 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     let mut key = Key::new();
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
+    // A PIE test binary and a cdylib can link the same deferred rlib.
+    // Both are PIC, but local-exec TLS relocations only work in the former.
+    key.field(&[base.tls.shared as u8, base.tls.local_definitions as u8, base.tls.model as u8]);
     key.field(&[base.verify as u8, base.function_sections as u8, base.section_groups as u8, inline_policy as u8, base.static_reloc as u8, base.no_unique_section_names as u8, base.fold_identical as u8, base.share_bodies as u8, base.relocatable_jump_tables as u8, base.unwind_info as u8]);
     key_pgo_into(&base.pgo, &mut key);
     // The configuration includes the plugin identity and backend flags.
@@ -1643,9 +1673,9 @@ pub(crate) fn write_as_with_digest(
     compute_digest: bool,
 ) -> Result<(String, Option<[u8; 32]>), String> {
     use std::fmt::Write as _;
-    use std::io::Write as _;
     let level_tag = format_opt_level(level, opt_size);
     let text_mode = text_sidecar_fits(crate::env_flag("FORGE_LTO_TEXT"), module, private, asm_syms);
+    let compute_digest = compute_digest || (deferred_target.is_none() && record::active());
     let mut id = String::new();
     let tmp = path.with_extension(format!("forge-lto.tmp{}", std::process::id()));
     if text_mode {
@@ -1660,17 +1690,9 @@ pub(crate) fn write_as_with_digest(
             header.push_str(n);
             header.push('\n');
         }
-        let save = || -> std::io::Result<()> {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(header.as_bytes())?;
-            forge_ir::sidecar::write_body(&mut f, &text)?;
-            std::fs::rename(&tmp, path)
-        };
-        if let Err(e) = save() {
-            let _ = std::fs::remove_file(tmp);
-            return Err(format!("cannot write {}: {e}", path.display()));
-        }
-        return Ok((id, None));
+        let mut framed = Vec::new();
+        forge_ir::sidecar::write_body(&mut framed, &text).map_err(|e| format!("cannot encode {}: {e}", path.display()))?;
+        return save_module(path, &tmp, header.as_bytes(), &framed, id, compute_digest);
     }
     let payload = forge_ir::sidecar::encode_wire_module(module)
         .map_err(|e| format!("cannot encode {}: {e}", path.display()))?;
@@ -1695,22 +1717,33 @@ pub(crate) fn write_as_with_digest(
         header.push_str(n);
         header.push('\n');
     }
-    let digest = if compute_digest && header.len().saturating_add(framed.len()) <= library::MAX_RECORD {
-        Some(blake3_two_slices(header.as_bytes(), &framed))
-    } else {
-        None
-    };
+    save_module(path, &tmp, header.as_bytes(), &framed, id, compute_digest)
+}
+
+fn save_module(
+    path: &Path,
+    tmp: &Path,
+    header: &[u8],
+    framed: &[u8],
+    id: String,
+    compute_digest: bool,
+) -> Result<(String, Option<[u8; 32]>), String> {
+    use std::io::Write as _;
+    let digest = compute_digest.then(|| blake3_two_slices(header, framed));
     let save = || -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(header.as_bytes())?;
-        f.write_all(&framed)?;
-        std::fs::rename(&tmp, path)
+        let mut f = std::fs::File::create(tmp)?;
+        f.write_all(header)?;
+        f.write_all(framed)?;
+        std::fs::rename(tmp, path)
     };
     if let Err(e) = save() {
         let _ = std::fs::remove_file(tmp);
         return Err(format!("cannot write {}: {e}", path.display()));
     }
-    Ok((id, digest))
+    if let Some(digest) = digest {
+        record::written(path, header, digest);
+    }
+    Ok((id, digest.filter(|_| header.len().saturating_add(framed.len()) <= library::MAX_RECORD)))
 }
 
 pub(crate) struct Loaded {
@@ -1967,20 +2000,21 @@ fn read_bytes_for(
     expected: Option<&str>,
 ) -> Result<(Vec<u8>, Option<String>), String> {
     let err = |e| format!("cannot read {}: {e}", path.display());
-    let bytes = std::fs::read(path).map_err(err)?;
+    let (bytes, deferred_checked) = record::read(path).map_err(err)?;
     let key = if keyed || expected.is_some() {
-        let header = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
-        let id = std::str::from_utf8(header).ok().and_then(parse_header).and_then(|h| h.deferred);
+        let id = header_of(&bytes).and_then(|h| h.deferred);
         if expected.is_some() && id != expected {
             return Err(format!("{}: deferred module no longer matches its rlib", path.display()));
         }
         keyed.then(|| match id {
             Some(id) if !id.is_empty() => format!("deferred-{id}"),
-            _ => file_key(&bytes),
+            _ => record::key(path).unwrap_or_else(|| file_key(&bytes)),
         })
     } else { None };
     check_lto_magic(path, &bytes)?;
-    verify_wire_deferred(path, &bytes)?;
+    if !deferred_checked {
+        verify_wire_deferred(path, &bytes)?;
+    }
     let bytes = forge_ir::sidecar::decode(bytes).map_err(err)?;
     Ok((bytes, key))
 }
@@ -2712,6 +2746,9 @@ fn is_known_forge_env(name: &str) -> bool {
         "FORGE_LTO", "FORGE_LTO_C", "FORGE_LTO_NATIVE", "FORGE_DYLIB_LTO", "FORGE_DYLIB_EXPORTS", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_VERIFY", "FORGE_STORE_INCREMENTAL", "FORGE_HOME", "FORGE_BACKEND",
         "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_TOOLCHAIN",
         "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_BUILD_STD", "FORGE_EXPERIMENTAL_WINDOWS",
+        // The wrapper selects generic sharing before lowering. The cache
+        // already keys on the resulting executable and dependency modules.
+        "FORGE_EXPERIMENTAL_SHARE_GENERICS",
         // These configure Cargo's native compiler cache or the Docker linker
         // and runner. The cached object precedes native assembly and linking.
         "FORGE_NATIVE_CACHE", "FORGE_NATIVE_ALLOW", "FORGE_NATIVE_TIMEOUT",
@@ -2796,9 +2833,14 @@ fn file_key(bytes: &[u8]) -> String {
 
 fn deps_key_of(paths: &[PathBuf]) -> Option<String> {
     let hashes: Vec<Option<String>> = par_map(paths.iter().collect(), |_, p| {
-        // The stub names this identity. A cache miss validates the body
-        // in `scan` before compiling it. A hit uses the object for that
-        // exact generation, so the IR need not be read again.
+        if let Some(key) = record::key(p) {
+            return Some(key);
+        }
+        // A stub's header alone cannot vouch for the body. Older formats
+        // need a real scan before a cached link can use their identity.
+        if archive_id(p).is_some_and(|id| !id.is_empty()) {
+            return None;
+        }
         let id = deferred_identity(p);
         let expected = archive_id(p);
         if expected.is_some() && expected != id.as_deref() { return None; }
@@ -2953,6 +2995,7 @@ fn store_link_mode_env_does_not_disable_lto_cache() {
     assert!(is_known_forge_env("FORGE_MAX_MEMORY"));
     assert!(is_known_forge_env("FORGE_SCHEDULER_MEM"));
     assert!(is_known_forge_env("FORGE_STORE_INCREMENTAL"));
+    assert!(is_known_forge_env("FORGE_EXPERIMENTAL_SHARE_GENERICS"));
     assert!(is_known_forge_env("FORGE_CGU_CACHE"));
     assert!(is_known_forge_env("FORGE_ALLOCATOR"));
     assert!(is_known_forge_env("FORGE_NO_ALLOC_REDIRECT"));
@@ -3258,6 +3301,41 @@ fn the_archive_index_identifies_a_stub_even_without_its_module() {
     }
     assert_eq!(deferred_symbol(&dir.join("absent.rlib"), None), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "backend")]
+#[test]
+fn cached_native_code_respects_tls_options_at_link_time() {
+    use crate::backend::{CompileOptions, TlsModel, TlsOptions};
+    use object::{Object as _, ObjectSection as _, RelocationFlags, elf};
+
+    let dir = std::env::temp_dir().join(format!("forge-native-tls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let module = dir.join("libtls.forge-lto");
+    let output = dir.join("tls.o");
+    let m = ir::parse::parse_module(
+        "data @key export tls align 4 zero 4\nfunc @address() -> i64 export {\nblock0:\n  p = tls_addr @key\n  return p\n}\n",
+    ).unwrap();
+    write_as(&module, &m, &[], &[], 2, ir::OptSize::None, Some("x86_64-unknown-linux-gnu")).unwrap();
+    let build = |tls| {
+        let opts = CompileOptions { tls, ..CompileOptions::default() };
+        native_object(&module, &opts, &output, true, Some("test".as_ref())).unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        file.sections().flat_map(|s| s.relocations()).filter_map(|(_, r)| match r.flags() {
+            RelocationFlags::Elf { r_type } if matches!(r_type, elf::R_X86_64_TPOFF32 | elf::R_X86_64_GOTTPOFF | elf::R_X86_64_TLSGD) => Some(r_type),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let exe = TlsOptions::executable();
+    let shared = TlsOptions::default();
+    // Change one field at a time, keeping the sidecar and driver id fixed.
+    assert_eq!(build(exe), [elf::R_X86_64_TPOFF32]);
+    assert_eq!(build(TlsOptions { shared: false, ..shared }), [elf::R_X86_64_GOTTPOFF]);
+    assert_eq!(build(shared), [elf::R_X86_64_TLSGD]);
+    assert_eq!(build(TlsOptions { model: TlsModel::InitialExec, ..shared }), [elf::R_X86_64_GOTTPOFF]);
+    assert_eq!(build(exe), [elf::R_X86_64_TPOFF32]);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(feature = "backend")]

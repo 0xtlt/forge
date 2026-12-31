@@ -1667,6 +1667,34 @@ pub(crate) fn lto_assembly_objects(outputs: &rustc_session::config::OutputFilena
     }).collect())
 }
 
+/// The rlib's unreferenced marker is a separate member so linking the
+/// crate's native code never pulls the record into the program.
+#[cfg(feature = "backend")]
+pub(crate) fn module_record_object(
+    sess: &Session,
+    outputs: &rustc_session::config::OutputFilenames,
+    symbol: &str,
+) -> Result<CompiledModule, String> {
+    let triple = rustc_codegen_ssa::back::versioned_llvm_target(sess);
+    let bytes = forge::lookup_isa(&triple).and_then(|isa| forge::stub_object(&*isa, symbol))
+        .map_err(|e| format!("cannot record the library's LTO modules: {e}"))?;
+    let name = "forge-lto-module".to_owned();
+    let object = outputs.temp_path_for_cgu(OutputType::Object, &name);
+    std::fs::write(&object, bytes).map_err(|e| format!("cannot write {}: {e}", object.display()))?;
+    Ok(CompiledModule {
+        name,
+        kind: ModuleKind::Regular,
+        object: Some(object),
+        global_asm_object: None,
+        dwarf_object: None,
+        bytecode: None,
+        assembly: None,
+        llvm_ir: None,
+        #[cfg(not(forge_rustc_1_100))]
+        links_from_incr_cache: Vec::new(),
+    })
+}
+
 type DeferredDeps = (Vec<(String, PathBuf)>, crate::backend::CompileOptions);
 
 /// What [`deferred_objects`] needs, found while the `TyCtxt` is there.
@@ -4366,6 +4394,8 @@ fn whole_program_speed_only_for_optimized_rust_lto() {
     m.opts.opt_level = OptLevel::O3;
     m.opts.pgo = PgoMode::Gen { output_path: "profile".into(), atomic: false };
     assert!(matches!(inline_policy(&m), InlinePolicy::Default));
+    m.opts.pgo = PgoMode::Use(Default::default());
+    assert!(matches!(inline_policy(&m), InlinePolicy::Default));
     m.opts.pgo = PgoMode::Off;
     m.opts.triple = "aarch64-unknown-linux-gnu".into();
     assert!(matches!(inline_policy(&m), InlinePolicy::Default));
@@ -4381,9 +4411,11 @@ fn inline_policy(module: &ForgeModule) -> crate::backend::InlinePolicy {
     }
     let decls = &module.module.decls;
     let triple = &module.opts.triple;
-    // Specializing shared wrappers can remove their stack slots and
-    // temporary allocations. Apply the policy when writing the sidecar
-    // too: the linker reuses its pre-optimized bodies.
+    // Specializing shared wrappers can remove stack slots and temporary
+    // allocations. Apply the policy to the sidecar too, since the linker
+    // reuses its pre-optimized bodies. Keep PGO generation and use on the
+    // same policy. At the final link, Default can revisit small helpers
+    // with counts and still reward large inlines.
     if triple == "x86_64-unknown-linux-gnu"
         && (decls.whole_program || (module.whole_crate && matches!(module.lto, crate::lto::Role::Write(_))))
         && matches!(module.opts.opt_level, crate::backend::OptLevel::O3)
@@ -4928,7 +4960,7 @@ fn emit_module(
         // A unit the store will not keep never puts its sidecar in the
         // store's blobs: keep both outputs in one local record instead.
         if crate::lto::library::local_records() {
-            entry.publish_local(path, bytes);
+            entry.publish_local(path, bytes, written_digest.get());
         } else if let Some(digest) = written_digest.get() {
             entry.publish_with_digest(&digest, bytes);
         } else {

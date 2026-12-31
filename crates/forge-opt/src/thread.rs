@@ -32,6 +32,14 @@ mod boolean_join;
 mod guarded_loads;
 mod lexicographic;
 
+/// Bypassing a loop header can give the cycle a second entry. On wasm32
+/// even a single such cycle forces a dispatcher for the whole function.
+/// Ignore unreachable predecessors, which every block dominates.
+fn is_loop_header(ana: &Analyses, b: Block) -> bool {
+    let dt = ana.dt();
+    ana.cfg.preds(b).iter().any(|&p| dt.is_reachable(p) && dt.dominates(b, p))
+}
+
 #[derive(Default)]
 struct ThreadScratch {
     use_block: Vec<u32>,
@@ -244,6 +252,7 @@ pub fn ord_switch_dup(f: &mut Function) -> bool {
     let mut sc = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     let mut has_incoming = false;
     let mut home: Option<Vec<Block>> = None;
+    let mut dom = None;
     // Of the function as it was on entry: a param's own uses do not change.
     let mut has_uses = false;
     let mut changed = false;
@@ -315,6 +324,9 @@ pub fn ord_switch_dup(f: &mut Function) -> bool {
             }
             let a = f.resolve(f.list(here.args)[0]);
             let Some((x, y, signed, vals)) = crate::instcombine::ord3(f, a, 0) else { continue };
+            if f.ptr_32 && is_loop_header(dom.get_or_insert_with(|| analyses_dom(f)), j) {
+                break;
+            }
             if f.value_type(a) != f.value_type(p) {
                 continue;
             }
@@ -493,6 +505,9 @@ pub fn fact_thread(f: &mut Function) -> bool {
     // side of a `brif`.
     let mut fact: Vec<Option<(Value, bool)>> = vec![None; nb];
     for &p in &f.layout {
+        if f.ptr_32 && test[p.index()].is_some() && is_loop_header(&ana, p) {
+            test[p.index()] = None;
+        }
         let Some(t) = f.terminator(p) else { continue };
         let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { continue };
         if then_dest.block == else_dest.block {
@@ -1902,6 +1917,10 @@ fn eq_thread_inner(f: &mut Function, precomputed_use_block: Option<&[u32]>) -> (
     // Branch or switch fact established on entry to each single-pred block.
     let mut fact: Vec<Option<DomFact>> = vec![None; nb];
     for &b in &f.layout {
+        // Exclude headers from the entire chain, including its interior.
+        if f.ptr_32 && q[b.index()].is_some() && is_loop_header(&ana, b) {
+            q[b.index()] = None;
+        }
         let [p] = cfg.preds(b) else { continue };
         if *p == b {
             continue;
@@ -2124,6 +2143,10 @@ pub fn branch_tail_dup(f: &mut Function) -> bool {
             cands.push(b);
         }
     }
+    if f.ptr_32 && !cands.is_empty() {
+        let ana = analyses_dom(f);
+        cands.retain(|&mut b| !is_loop_header(&ana, b));
+    }
     if cands.is_empty() {
         return false;
     }
@@ -2317,8 +2340,7 @@ fn thread_closed(f: &mut Function, incoming: &mut IncomingEdges) -> bool {
         }
         // Skipping the header of a loop gives the loop a second way in.
         let ana = crate::util::analyses_dom(f);
-        let (cfg, dt) = (&ana.cfg, ana.dt());
-        cands.retain(|&mut b| dt.is_reachable(b) && !cfg.preds(b).iter().any(|&p| dt.is_reachable(p) && dt.dominates(b, p)));
+        cands.retain(|&mut b| ana.dt().is_reachable(b) && !is_loop_header(&ana, b));
         drop(ana);
         let mut round = false;
         for &b in &cands {
@@ -3307,10 +3329,7 @@ fn thread_one(
             InstData::Switch { arg, .. } => arg,
             _ => continue,
         };
-        // Not a loop header, no self-successor. (A predecessor that an
-        // earlier round left unreachable is no back edge: `dominates` says
-        // yes for every unreachable block.)
-        if cfg.preds(b).iter().any(|&p| dt.is_reachable(p) && dt.dominates(b, p)) || cfg.succs(b).contains(&b) {
+        if is_loop_header(&ana, b) || cfg.succs(b).contains(&b) {
             continue;
         }
         let mut threads: SmallVec<[(Inst, u32, usize); 4]> = SmallVec::new();
@@ -4033,9 +4052,7 @@ fn dup_correlated_join_one(f: &mut Function, wanted: impl Fn(&Function, &Cfg, Bl
                 continue;
             }
             // Never duplicate a loop header or self-looping join.
-            if cfg.preds(join).iter().any(|&p| dt.is_reachable(p) && dt.dominates(join, p))
-                || cfg.succs(join).contains(&join)
-            {
+            if is_loop_header(&ana, join) || cfg.succs(join).contains(&join) {
                 continue;
             }
             // Check region size and side-effect restrictions.
@@ -4462,6 +4479,103 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn ptr32_threading_preserves_the_single_entry_to_loops() {
+        // Check the individual rewrites before one_entry has a chance to
+        // repair a small cycle. Larger versions exceed its cloning budget.
+        fn check(src: &str, rewrite: fn(&mut Function) -> bool) -> bool {
+            let mut m = parse_module(&format!("ptr32\n{src}")).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let mut f = m.body(id).unwrap().clone();
+            assert!(analyses_dom(&f).dt().is_reducible());
+            let changed = rewrite(&mut f);
+            assert!(analyses_dom(&f).dt().is_reducible(), "{f}");
+            // The very same edge is still eligible on native targets.
+            let mut native = m.body(id).unwrap().clone();
+            native.ptr_32 = false;
+            assert!(rewrite(&mut native), "{native}");
+
+            crate::optimize_module(&mut m, crate::OptLevel::O3);
+            verify_module(&m).unwrap();
+            assert!(analyses_dom(m.body(id).unwrap()).dt().is_reducible(), "{m}");
+            changed
+        }
+
+        let branch = r#"
+decl @next(i32) -> i32 import nounwind
+func @f(i32) -> i32 export {
+block0(start: i32):
+  jump block1(start)
+block1(c: i32):
+  brif c, block2, block3
+block2:
+  a = call @next(start)
+  jump block1(a)
+block3:
+  b = call @next(start)
+  brif b, block1(b), block4
+block4:
+  return b
+}
+"#;
+        assert!(!check(branch, branch_tail_dup));
+
+        // The known condition lets block5 bypass block7. Both threading
+        // passes must stop at block1 even in the middle of this chain.
+        let repeated_test = r#"
+decl @next(i32) -> i32 import nounwind
+decl @right(i32) -> i32 import nounwind
+func @f(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  brif a, block1, block5
+block5:
+  v = call @next(b)
+  jump block7
+block7:
+  brif a, block4, block1
+block1:
+  brif a, block2, block3
+block2:
+  x = call @next(a)
+  jump block6(x)
+block3:
+  y = call @right(b)
+  jump block6(y)
+block6(z: i32):
+  k = call @next(z)
+  brif k, block1, block4
+block4:
+  return b
+}
+"#;
+        assert!(check(repeated_test, eq_thread));
+        assert!(check(repeated_test, fact_thread));
+
+        let ordering = r#"
+decl @next(i32) -> i8 import nounwind
+decl @right(i32) -> i8 import nounwind
+func @f(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  gt = icmp ugt a, b
+  lt = icmp ult a, b
+  ord = isub gt, lt
+  jump block1(ord)
+block1(c: i8):
+  switch c, block2 [0: block3, 1: block4]
+block2:
+  x = call @next(a)
+  jump block1(x)
+block3:
+  y = call @right(b)
+  jump block1(y)
+block4:
+  return a
+}
+"#;
+        assert!(!check(ordering, ord_switch_dup));
+    }
 
     #[test]
     fn hot_mask_pairs_refines_all_bytes_and_respects_profile() {

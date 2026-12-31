@@ -26,6 +26,119 @@ fn ok(out: Output) -> String {
     text
 }
 
+#[test]
+fn debug_info_preserves_cpp_inline_assembly_fallbacks() {
+    let Some(f) = Fixture::new("cpp-asm-debug") else {
+        return;
+    };
+    for (source, detail) in [
+        #[cfg(target_arch = "x86_64")]
+        (
+            r#"void f(int* p) { asm volatile("incl %0" : "+m"(*p)); }"#,
+            r#""incl $0""#,
+        ),
+        (
+            r#"asm(".pushsection \".note.x\", \"\",%progbits\n.byte 0\n.popsection");
+int f() { return 1; }"#,
+            "module-level inline assembly",
+        ),
+    ] {
+        fs::write(f.src("repro.cpp"), source).unwrap();
+        let compile = |flags: &[&str]| {
+            let text = ok(command(&f, true)
+                .args(["-std=c++20", "-c", "repro.cpp"])
+                .args(flags)
+                .output()
+                .unwrap());
+            assert_eq!(text.matches("fallback (").count(), 1, "{text}");
+            assert!(
+                text.contains("fallback (unsupported: inline-asm: "),
+                "{text}"
+            );
+            assert!(text.contains(detail), "{text}");
+            assert!(f.payload("repro.o").is_none());
+            let [_, ir, native] = f.runs();
+            assert_eq!((ir, native), (1, 1), "{text}");
+            text.lines()
+                .find(|line| line.contains("fallback ("))
+                .unwrap()
+                .to_owned()
+        };
+        let reason = compile(&[]);
+        let before = f.stored();
+        for flag in ["-g1", "-g"] {
+            assert_eq!(compile(&[flag]), reason);
+            assert_eq!(
+                f.stored(),
+                before,
+                "unkeyed input must stay out of the cache"
+            );
+        }
+        f.assert_clean();
+    }
+}
+
+#[test]
+fn explaining_opaque_assembly_does_not_cache_assembler_inputs() {
+    let Some(f) = Fixture::new("cpp-asm-input") else {
+        return;
+    };
+    // Only the assembler reads the payload. Concatenation hides the
+    // directive from a scan of the unexpanded string literals.
+    fs::write(
+        f.src("embed.cpp"),
+        r#"asm(".pushsection .note.test, \"\",%progbits\n.inc" "bin \"payload.bin\"\n.popsection");"#,
+    )
+    .unwrap();
+    for payload in ["first payload", "other payload"] {
+        fs::write(f.src("payload.bin"), payload).unwrap();
+        let text = ok(command(&f, true)
+            .args(["-std=c++20", "-g1", "-c", "embed.cpp"])
+            .output()
+            .unwrap());
+        assert!(
+            text.contains("unsupported: inline-asm: module-level inline assembly"),
+            "{text}"
+        );
+        let bytes = fs::read(f.src("embed.o")).unwrap();
+        assert!(
+            bytes
+                .windows(payload.len())
+                .any(|s| s == payload.as_bytes())
+        );
+        assert!(f.stored().is_empty(), "{text}");
+    }
+    f.assert_clean();
+}
+
+#[test]
+fn a_supported_barrier_in_a_raw_string_is_only_a_cache_rejection() {
+    let Some(f) = Fixture::new("cpp-asm-barrier") else {
+        return;
+    };
+    fs::write(
+        f.src("barrier.cpp"),
+        r#"void f() { asm volatile(R"()" ::: "memory"); }"#,
+    )
+    .unwrap();
+    let text = ok(command(&f, true)
+        .args(["-std=c++20", "-g", "-c", "barrier.cpp"])
+        .args(["-MMD", "-MF", "out.d", "-MT", "out"])
+        .output()
+        .unwrap());
+    assert!(
+        text.contains("fallback (the object cache has no key for it)"),
+        "{text}"
+    );
+    assert!(!text.contains("unsupported: inline-asm:"), "{text}");
+    assert_eq!(
+        fs::read_to_string(f.src("out.d")).unwrap().trim(),
+        "out: barrier.cpp"
+    );
+    assert!(f.stored().is_empty(), "{text}");
+    f.assert_clean();
+}
+
 const DRIVER: [&str; 4] = [
     "-v",
     "-print-prog-name=cc1",

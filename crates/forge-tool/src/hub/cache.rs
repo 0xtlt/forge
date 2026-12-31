@@ -35,6 +35,8 @@ pub struct Cache {
     c_identity: OnceLock<Option<String>>,
     #[cfg(unix)]
     cxx_identity: OnceLock<Option<String>>,
+    #[cfg(unix)]
+    blood_cc_identity: OnceLock<Option<String>>,
     explain: bool,
     context: String,
     #[cfg(unix)]
@@ -49,6 +51,7 @@ pub enum Driver {
     RustEntry,
     RustIr { required: bool },
     Zig,
+    Blood { cacheable: bool, jobs: usize },
     Compose,
 }
 
@@ -102,6 +105,8 @@ impl Cache {
             c_identity: OnceLock::new(),
             #[cfg(unix)]
             cxx_identity: OnceLock::new(),
+            #[cfg(unix)]
+            blood_cc_identity: OnceLock::new(),
             #[cfg(unix)]
             base: base.to_owned(),
             explain: opt.explain,
@@ -200,8 +205,56 @@ impl Cache {
         if driver == Driver::Zig && zig.is_none() {
             cacheable = false;
         }
+        if let Driver::Blood {
+            cacheable: blood_cacheable,
+            ..
+        } = driver
+        {
+            cacheable &= blood_cacheable;
+            let blood_bin = super::blood::blood_program();
+            cacheable &= super::blood::toolchain_identity(&blood_bin, &mut h);
+            #[cfg(unix)]
+            {
+                if crate::native_objects::OPAQUE_ENV
+                    .iter()
+                    .any(|name| env::var_os(name).is_some())
+                {
+                    cacheable = false;
+                }
+                let clang = crate::ir_front_end::program(
+                    "clang",
+                    env::var("BLOOD_CC")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .as_deref(),
+                );
+                let c_id = self
+                    .blood_cc_identity
+                    .get_or_init(|| crate::native_cache::compiler_identity(&clang))
+                    .clone();
+                cacheable &= c_id.is_some();
+                h.field(c_id.unwrap_or_default());
+            }
+            for name in [
+                "FORGE_BLOOD_BIN",
+                "BLOOD_CPU",
+                "BLOOD_OPT",
+                "BLOOD_STD_STORE",
+                "BLOOD_TOOLCHAIN",
+                "BLOOD_TOOLCHAIN_AUTO",
+                "BLOOD_CC",
+                "BLOOD_LD",
+                "LLD_VERSION",
+                "BLOOD_KEEP_SYMS",
+                "CCC_OVERRIDE_OPTIONS",
+                "CC_PRINT_OPTIONS",
+            ] {
+                h.field(name);
+                h.field(env::var_os(name).unwrap_or_default().as_encoded_bytes());
+            }
+        }
         h.field(identity.unwrap_or_default());
-        if wrapped {
+        if wrapped && !matches!(driver, Driver::Blood { .. }) {
             // The frontend driver owns compiler fingerprinting and fallback
             // provenance. Never bypass it with a wrapper-only key.
             cacheable = false;
@@ -403,6 +456,17 @@ impl Cache {
             Driver::Zig => {
                 cmd.arg(format!("-femit-bin={}", output.display()));
             }
+            Driver::Blood { .. } => {
+                // Keep `-o staticlib.a` deterministic inside the module's
+                // private workspace dir so `forge blood`'s private DB can
+                // reuse retained archives without triggering a clean retry.
+                let _ = fs::remove_file(
+                    cmd.get_current_dir()
+                        .expect("Blood workspace dir")
+                        .join("staticlib.a"),
+                );
+                cmd.arg("-o").arg("staticlib.a");
+            }
             Driver::Compose => {
                 cmd.arg("--emit=link")
                     .arg(format!(
@@ -477,7 +541,44 @@ impl Cache {
             _ => false,
         };
         if !compiled {
-            let status = jobs::status(&mut cmd).map_err(|e| format!("{label}: {cmd:?}: {e}"))?;
+            let status = if let Driver::Blood { jobs, .. } = driver {
+                // Pass `BLOOD_JOBS` and `--forge-explain` after key computation
+                // so parallelism and logging flags never split Blood's cache key,
+                // and route stdout to stderr so `forge run` stdout stays clean.
+                let mut run_cmd = Command::new(cmd.get_program());
+                if let Some(dir) = cmd.get_current_dir() {
+                    run_cmd.current_dir(dir);
+                }
+                for (k, v) in cmd.get_envs() {
+                    match v {
+                        Some(v) => {
+                            run_cmd.env(k, v);
+                        }
+                        None => {
+                            run_cmd.env_remove(k);
+                        }
+                    }
+                }
+                run_cmd.env("BLOOD_JOBS", jobs.to_string());
+                let mut args: Vec<_> = cmd.get_args().map(|a| a.to_os_string()).collect();
+                if self.explain {
+                    args.insert(1, std::ffi::OsString::from("--forge-explain"));
+                }
+                run_cmd.args(args);
+                let out = crate::child::output(&mut run_cmd)
+                    .map_err(|e| format!("{label}: {run_cmd:?}: {e}"))?;
+                jobs::forward_to_stderr(&out)?;
+                if out.status.success() {
+                    let staged_out = cmd
+                        .get_current_dir()
+                        .expect("Blood workspace dir")
+                        .join("staticlib.a");
+                    fs::rename(&staged_out, &output)?;
+                }
+                out.status
+            } else {
+                jobs::status(&mut cmd).map_err(|e| format!("{label}: {cmd:?}: {e}"))?
+            };
             if !status.success() {
                 return Err(format!("{label}: compiler rejected module ({status})").into());
             }
@@ -528,7 +629,15 @@ impl Cache {
             let (paths, vars) = wrapper::parse_depinfo(&text);
             m.env = vars;
             for path in paths {
-                let p = PathBuf::from(path.as_ref());
+                // GCC and Clang quote make metacharacters in -MD output.
+                // rustc writes these characters literally.
+                let p = if matches!(driver, Driver::C | Driver::Cxx)
+                    && (path.contains("$$") || path.contains("\\#"))
+                {
+                    PathBuf::from(path.replace("$$", "$").replace("\\#", "#"))
+                } else {
+                    PathBuf::from(path.as_ref())
+                };
                 if let Entry::Vacant(input) = inputs.entry(p) {
                     let (sha, settled) = discovered(input.key())?;
                     reusable &= settled;
@@ -652,6 +761,7 @@ mod tests {
             store: Some(store),
             c_identity: OnceLock::new(),
             cxx_identity: OnceLock::new(),
+            blood_cc_identity: OnceLock::new(),
             explain: false,
             context: "test".into(),
             base: base.to_owned(),

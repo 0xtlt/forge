@@ -123,8 +123,8 @@ fn finish(report: &Report) {
     let _ = append(report, &format!("clean {}\n", report.token));
 }
 
-/// Names the proc-macro dylibs this crate expanded a macro of. Called when
-/// code generation starts: every macro is expanded, and no error was found.
+/// Names the proc-macro dylibs this crate expanded a macro of. Called after
+/// metadata encoding, once every macro is expanded and no error was found.
 /// Writes nothing when that cannot be told.
 pub(crate) fn expanded(tcx: TyCtxt<'_>) {
     if let Some(report) = report()
@@ -206,8 +206,8 @@ pub(crate) struct GuardedLoader {
 }
 
 impl GuardedLoader {
-    /// `arm`: this rustc compiles with Forge (not LLVM through the plugin),
-    /// so a clean report means something.
+    /// Arm for Forge compiles and guarded LLVM checks. A codegen retry
+    /// cannot authorize storing the unit.
     pub(crate) fn new(inner: Box<MetadataLoaderDyn>, arm_guard: bool) -> GuardedLoader {
         if arm_guard && let Some(report) = report() {
             arm(report);

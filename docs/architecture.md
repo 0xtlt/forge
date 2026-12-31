@@ -102,13 +102,15 @@ Full design notes: [Engineering notes -> Design](engineering-notes.md#design).
 
 Forge has its own whole-program mode instead of LLVM's LTO. Each library writes its optimized Forge IR module next to its rlib (`lib<name>.forge-lto`, with large bodies as LZ4 blocks). The executable links every library module into its own, internalizes every function that only Rust code can reach, and optimizes and compiles that one module in parallel.
 
+When a build stages or caches a dependency compiled with `-C linker-plugin-lto`, keep `libdep-<hash>.forge-lto` alongside the matching `libdep-<hash>.rlib` on both the first build and cache hits. A native `cdylib` built with `-C lto` needs the IR of every static dependency outside the sysroot. If the link reports `missing Forge LTO IR`, rebuild the affected dependency and preserve both files together.
+
 On x86-64 Linux with glibc, Rust O3 whole-program builds specialize shared helpers in the library sidecars as well as in the final module. This lets the optimizer remove temporary allocations before it saves the library bodies for reuse. With unwinding, both stages use the same inlining budget to account for cleanup paths. With `panic = "abort"`, the library uses the normal O3 call-site and code growth budgets and the linker uses the O3 loop budget. Size profiles, profile-guided builds and explicit inlining thresholds keep their own policies.
 
 For automatic whole-program builds with unwinding, the nightly wrapper shares generic instantiations across crates and uses MIR optimization level 1. This avoids repeating MIR inlining and value numbering on cleanup paths before Forge runs its O3 passes. Both flags enter the unit cache key. Explicit MIR and generic-sharing options take precedence. Incremental builds, test harnesses, build scripts and aborting profiles keep rustc's usual pipeline.
 
 | Setting | Effect |
 |---|---|
-| Release profile with no `lto` key | `FORGE_LTO=auto`: whole-program mode for executables on Darwin, Linux (AArch64 and x86-64, glibc and musl) and x64 Windows. Not for test harnesses. No warning when a dependency has no IR |
+| Release profile with no `lto` key | `FORGE_LTO=auto` enables whole-program mode for executables on Darwin, Linux (AArch64 and x86-64, glibc and musl) and x64 Windows. Tests are excluded. Libraries that never produced IR stay native without a warning |
 | `lto = true` / `"fat"` / `"thin"` in the profile | `FORGE_LTO=1` (rustc itself is told nothing) |
 | `lto = false` | Off |
 | `lto = "off"` | Off, and rustc gets `-C lto=off`, so it skips the per-crate merge of an optimized crate's codegen units too (each is optimized alone): larger binaries. `forge` warns unless `FORGE_LTO` is set |
@@ -118,6 +120,10 @@ For automatic whole-program builds with unwinding, the nightly wrapper shares ge
 | `FORGE_DYLIB_EXPORTS=<list>` | With `FORGE_DYLIB_LTO=1`, narrows every Rust `dylib` crate in the build to comma-separated exact canonical symbol names or trailing-`*` prefixes (without Mach-O's leading `_`, e.g. `__rustc_codegen_backend,rust_metadata_*`), restricting both the LTO export contract and linker exports across normal, cached, fallback, and `-Zno-link`/`-Zlink-only` split builds while preserving `#[used]` constructors and unmerged dependencies |
 | `FORGE_LTO_NATIVE=0` | Leaves the C and C++ that `FORGE_CC=forge` and `FORGE_CXX=forge` compiled, and the Zig of `forge zig`, out of the step (see below) |
 | `FORGE_LAZY_LIBS=0` | Libraries keep their native objects. By default under `forge`, a plain rlib on Darwin and x64 Windows stops after writing its module, and its object becomes a stub. A link that needs its code compiles the module on demand |
+
+A plain rlib records the modules it wrote, including `.forge-c-ir` for bundled native code. Keep them alongside the matching rlib when copying build products. If a required module is missing, corrupt or from another build, `FORGE_LTO=1` fails the link. With `FORGE_LTO=auto`, Forge warns on stderr and uses the library's native code when available. It can still optimize the other dependencies if it can scan the library's native objects.
+
+A deferred library has no native Rust object. In `auto` mode, if its Rust module is unavailable, Forge retries with native libraries. If only its `.forge-c-ir` is unavailable, Forge compiles the Rust module on demand and skips whole-program LTO for that link. Rebuild the affected library to restore whole-program optimization.
 
 A dependency without a module (the prebuilt std) is a boundary. With `FORGE_BUILD_STD=1`, std becomes part of the program as well. Each whole-program object is also stored (`lto/<key>/<key>.o`), so relinking an unchanged program skips the optimizer and code generator. After an edit of the program's own crate, the functions it did not change come from a cache next to that object (`crates/forge-ir/src/body_cache.rs`). A function is found again as long as its body and the declarations it reaches are the same: a new function elsewhere compiles alone. `FORGE_TIME=1` prints the hits of each phase, and `FORGE_CGU_CACHE=verify` compiles everything again without the cache, even when the object is stored, and fails when a byte differs. Implementation: `crates/rustc_codegen_forge/src/lto.rs`.
 

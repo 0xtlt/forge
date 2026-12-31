@@ -148,7 +148,8 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
     Ok(())
 }
 
-const MAX_SLOT_ALIGN: u32 = 1 << 29;
+/// Largest alignment in bytes that a stack slot can request.
+pub const MAX_SLOT_ALIGN: u32 = 1 << 29;
 
 /// Every entity a function names is in range: values, instructions,
 /// blocks, value lists, stack slots, signatures, switch tables and (with

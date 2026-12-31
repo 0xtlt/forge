@@ -1492,6 +1492,12 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
             // Match each remaining candidate by count of common eligible store keys.
             let mut cands: Vec<(usize, usize)> = Vec::new();
             for &ci in avail.iter().take(MAX_CANDS) {
+                // Sharing an intermediate block between a back edge and a
+                // loop entry can give the cycle a second entry if another
+                // predecessor still jumps straight to the header.
+                if f.ptr_32 && dt.dominates(j, jp[lead_idx]) != dt.dominates(j, jp[ci]) {
+                    continue;
+                }
                 let common = jp_keys[lead_idx].iter().filter(|k| jp_keys[ci].contains(k)).count();
                 if common > 0 {
                     cands.push((common, ci));
@@ -3436,6 +3442,51 @@ block2:
     }
 
     #[test]
+    fn ptr32_store_sinking_keeps_loop_entries_separate_from_latches() {
+        // The direct edge from block0 to block2 bypasses the stores. A
+        // common store block for block1 and the latches would give the
+        // cycle two entries. The two latches can still share their stores.
+        let src = r#"
+decl @next(i32) -> i32 import nounwind
+func @f(PTR, i32, i32) -> i32 export {
+block0(out: PTR, n: i32, flag: i32):
+  brif flag, block1, block2(n)
+block1:
+  store n, out
+  store n, out+16
+  jump block2(n)
+block2(x: i32):
+  y = call @next(x)
+  brif y, block3, block6
+block3:
+  brif flag, block4, block5
+block4:
+  store y, out
+  store y, out+16
+  jump block2(y)
+block5:
+  z = iadd y, n
+  store z, out
+  store z, out+16
+  jump block2(z)
+block6:
+  return x
+}
+"#;
+        let (mut orig, opt, id, changed) = merge(&format!("ptr32\n{}", src.replace("PTR", "i32")));
+        assert!(crate::util::analyses_dom(orig.body(id).unwrap()).dt().is_reducible());
+        assert!(changed && crate::util::analyses_dom(opt.body(id).unwrap()).dt().is_reducible(), "{opt}");
+        assert_eq!(stores(opt.body(id).unwrap()).len(), 4, "{opt}");
+        crate::optimize_module(&mut orig, OptLevel::O3);
+        verify_module(&orig).unwrap();
+        assert!(crate::util::analyses_dom(orig.body(id).unwrap()).dt().is_reducible(), "{orig}");
+
+        // Native targets can share all three store sequences.
+        let (_, native, id, _) = merge(&src.replace("PTR", "i64"));
+        assert_eq!(stores(native.body(id).unwrap()).len(), 2, "{native}");
+    }
+
+    #[test]
     fn ptr32_tailmerge_preserves_cfg_reducibility() {
         // `block1` (preheader outside loop) and `block3` (inside loop) have
         // identical tails jumping to `block2` (the loop header). Merging them
@@ -3468,21 +3519,6 @@ block5(res: i32):
 "#;
         let (_, opt, id, changed) = merge(src);
         assert!(!changed, "must not merge loop preheader with loop latch on ptr32:\n{opt}");
-        // Verify CFG stays reducible: every back-edge target dominates its source.
-        let f = opt.body(id).unwrap();
-        let ana = crate::util::analyses_loops(f);
-        let dom = ana.dt();
-        let mut rpo_pos = vec![u32::MAX; f.blocks.len()];
-        for (pos, &b) in ana.rpo().iter().enumerate() {
-            rpo_pos[b.index()] = pos as u32;
-        }
-        for &b in &f.layout {
-            let Some(term) = f.terminator(b) else { continue };
-            f.for_each_dest(term, |bc| {
-                if rpo_pos[bc.block.index()] <= rpo_pos[b.index()] {
-                    assert!(dom.dominates(bc.block, b), "irreducible back-edge {b} -> {}:\n{opt}", bc.block);
-                }
-            });
-        }
+        assert!(crate::util::analyses_dom(opt.body(id).unwrap()).dt().is_reducible(), "{opt}");
     }
 }

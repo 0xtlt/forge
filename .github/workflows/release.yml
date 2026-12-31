@@ -132,10 +132,12 @@ jobs:
               exit 1
             fi
 
-            existing_tag_count=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" | jq -r --arg ref "refs/tags/$tag" '[.[] | select(.ref == $ref)] | length')
-            if [ "$existing_tag_count" -ne 0 ]; then
-              echo "::error::Tag refs/tags/$tag already exists on origin. Release tags are immutable; bump Cargo.toml to a new version instead."
-              exit 1
+            if [ "$dry_run" != "true" ]; then
+              existing_tag_count=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" | jq -r --arg ref "refs/tags/$tag" '[.[] | select(.ref == $ref)] | length')
+              if [ "$existing_tag_count" -ne 0 ]; then
+                echo "::error::Tag refs/tags/$tag already exists on origin. Release tags are immutable; bump Cargo.toml to a new version instead."
+                exit 1
+              fi
             fi
           elif [ "$EVENT_NAME" = "push" ]; then
             if [ "$GITHUB_REF_TYPE" != "tag" ]; then
@@ -163,7 +165,7 @@ jobs:
             exit 1
           fi
 
-          if gh release view "$tag" >/dev/null 2>&1; then
+          if [ "$dry_run" != "true" ] && gh release view "$tag" >/dev/null 2>&1; then
             echo "::error::Release $tag already exists. Stable releases are immutable and must never be overwritten or re-uploaded."
             exit 1
           fi

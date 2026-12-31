@@ -236,7 +236,7 @@ impl Group {
         // main.go must still be compiled only by its native Hub action.
         for n in &plan.order {
             let m = &project.modules[n];
-            for file in m.sources.iter().chain(&m.header) {
+            for file in m.sources().iter().chain(&m.header) {
                 let path = base.join(file).canonicalize()?;
                 if package_dirs.contains(path.parent().unwrap()) {
                     overlay.insert(path, PathBuf::new());

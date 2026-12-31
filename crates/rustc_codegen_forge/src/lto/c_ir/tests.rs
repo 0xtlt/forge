@@ -995,6 +995,129 @@ fn run(cmd: &mut Command) -> Vec<u8> {
     out.stdout
 }
 
+/// Cargo may keep a fresh rlib after a copy, cleanup or cache restore loses
+/// a companion file. Check both kinds with actual rlibs and a native link.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn recorded_modules_are_required_in_strict_mode_and_warn_in_auto() {
+    use super::super::clean_rustc_cmd;
+    use std::fs;
+
+    let Some(plugin) = crate::source_tests::plugin() else { return };
+    let version = String::from_utf8(run(clean_rustc_cmd().arg("-vV"))).unwrap();
+    let host = version.lines().find_map(|s| s.strip_prefix("host: ")).unwrap();
+    let dir = std::env::temp_dir().join(format!("forge-recorded-modules-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let native = object(host, &function("native_value", 37), true);
+    fs::write(dir.join("libnative.a"), archive(Style::Gnu, &[("native.o", &native)])).unwrap();
+    let rustc = |mode: &str| {
+        let mut cmd = clean_rustc_cmd();
+        cmd.current_dir(&dir)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-O", "-Cpanic=abort", "-Lnative=."])
+            .env("FORGE_LTO", mode);
+        cmd
+    };
+    for (name, mode, source) in [
+        ("dep", "1", r#"#[link(name = "native", kind = "static")]
+            unsafe extern "C" { fn native_value() -> i32; }
+            #[inline(never)] pub fn value() -> i32 { unsafe { native_value() } }"#),
+        ("other", "1", "#[inline(never)] pub fn plus(a: i32) -> i32 { a + 4 }"),
+        ("off", "0", "#[inline(never)] pub fn one() -> i32 { 1 }"),
+    ] {
+        let source_path = dir.join(format!("{name}.rs"));
+        fs::write(&source_path, source).unwrap();
+        run(rustc(mode).arg("--crate-type=rlib").arg(source_path));
+    }
+    fs::write(dir.join("app.rs"), "fn main() { assert_eq!(other::plus(dep::value()) + off::one(), 42); }").unwrap();
+    let app = dir.join("app");
+    let link = |mode: &str, native: bool, success: bool, trace: bool| {
+        let _ = fs::remove_file(&app);
+        let mut cmd = rustc(mode);
+        cmd.args(["app.rs", "--extern", "dep=libdep.rlib", "--extern", "other=libother.rlib", "--extern", "off=liboff.rlib"])
+            .env("FORGE_LTO_NATIVE", if native { "1" } else { "0" })
+            .env("__FORGE_LTO_CACHE", dir.join("cache"))
+            .env("__FORGE_LTO_CACHE_ID", "record-test");
+        if trace {
+            cmd.env("FORGE_TIME", "1");
+        }
+        let out = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.success(), success, "FORGE_LTO={mode}: {err}");
+        assert_eq!(app.is_file(), success, "{err}");
+        if success {
+            run(&mut Command::new(&app));
+        }
+        err
+    };
+    let diagnostic = "FORGE_LTO: the whole-program module of crate `dep`";
+    let err = link("auto", true, true, true);
+    assert!(err.contains("whole program of 3 crates") && !err.contains("warning:"), "{err}");
+    assert!(!dir.join("liboff.forge-lto").exists());
+
+    for ext in ["forge-lto", "forge-c-ir"] {
+        let name = format!("libdep.{ext}");
+        let path = dir.join(&name);
+        let original = fs::read(&path).unwrap();
+        let mut changed = original.clone();
+        let at = changed.len() * 3 / 4;
+        changed[at] ^= 0xff;
+        fs::remove_file(&path).unwrap();
+        let err = link("0", true, true, false);
+        assert!(!err.contains(diagnostic), "{err}");
+        if ext == "forge-c-ir" {
+            let err = link("1", false, true, false);
+            assert!(!err.contains(diagnostic), "{err}");
+        }
+        let extended = [original.as_slice(), b"\n"].concat();
+        let cases = [None, Some(&original[..original.len() / 2]), Some(&changed), Some(&extended)];
+        for (i, damage) in cases.into_iter().enumerate() {
+            if let Some(bytes) = damage {
+                fs::write(&path, bytes).unwrap();
+            }
+            let why = if damage.is_some() { "corrupt" } else { "missing" };
+            for (mode, level) in [("1", "error:"), ("auto", "warning:")] {
+                let err = link(mode, true, mode == "auto", i == 0);
+                assert!(err.lines().any(|s| [level, diagnostic, why, &name].iter().all(|word| s.contains(word))), "{err}");
+                if mode == "auto" {
+                    assert!(err.contains("Using native code"), "{err}");
+                    if i == 0 && ext == "forge-lto" {
+                        assert!(err.contains("whole program of 2 crates"), "{err}");
+                    }
+                }
+            }
+        }
+        fs::write(&path, original).unwrap();
+        let err = link("1", true, true, false);
+        assert!(!err.contains(diagnostic), "{err}");
+    }
+
+    // A deferred Rust module has a separate identity in the stub. A hit
+    // on the whole-program object must still check the body, even if the
+    // header and the length are unchanged. The C record still applies.
+    run(rustc("1").args(["--crate-type=rlib", "dep.rs"]).env("FORGE_LAZY_LIBS", "1").env("__FORGE_LAZY_LIB", "1"));
+    link("1", true, true, true);
+    let err = link("1", true, true, true);
+    assert!(err.contains("whole program from the store"), "{err}");
+    let path = dir.join("libdep.forge-lto");
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let err = link("1", true, false, false);
+    assert!(err.contains("the deferred module of crate `dep` is corrupt"), "{err}");
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(path, bytes).unwrap();
+    fs::remove_file(dir.join("libdep.forge-c-ir")).unwrap();
+    let err = link("1", true, false, false);
+    assert!(err.contains(diagnostic) && err.contains("libdep.forge-c-ir"), "{err}");
+    let err = link("auto", true, true, true);
+    assert!(err.contains("warning:") && err.contains("libdep.forge-c-ir"), "{err}");
+    assert!(err.contains("Skipping whole-program LTO for this link"), "{err}");
+    assert!(!err.contains("whole program of") && !err.contains("whole program from the store"), "{err}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// The signatures the plugin gives `extern "C"` functions against the ones the
 /// C front end gives their definitions: equal, or with a conversion that makes
 /// every call between the two direct. The values are checked by running the

@@ -1,0 +1,17 @@
+enum Kind { none=0, first=1, last=4294967295 }
+record Sample { yes:bool, small:i8, wide:u64, kind:Kind, value:f32 }
+variant Item { empty=0, number(i32)=1, sample(Sample)=2 }
+fn echo_item(item:Item)->Item
+fn echo_kind(k:Kind)->Kind
+fn echo_bool(b:bool)->bool
+fn signed64(n:i64)->i64
+fn unsigned64(n:u64)->u64
+fn offset(n:isize)->isize
+fn floats(x:f32,y:f64)->f64
+fn narrow(a:u8,b:i16,c:u16,d:i32)->i32
+fn flags(b:Slice<bool>,k:Slice<Kind>)->bool
+fn records(s:Slice<Sample>)->Option<Sample>
+fn words(w:Slice<i64>,b:BytesView,s:Sample)->u64
+fn last_item(items:Slice<Item>)->Option<Item>
+fn mixed(xs:Slice<f32>,ys:Slice<f64>,ids:Slice<u64>)->f64
+fn noop()->unit

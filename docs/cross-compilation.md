@@ -22,7 +22,7 @@ rustup target add --toolchain nightly-2026-11-13 <triple>
 | `wasm32-wasip1` | `wasi`, `wasip1` | **Nothing** (defaults to `panic = "abort"` in `rustc`) |
 | `wasm32-wasip1-threads` | - | **Nothing** (defaults to `panic = "abort"` in `rustc`). Threads over a shared memory (see [WebAssembly](#webassembly)) |
 | `wasm32-wasip2` | `wasip2` | **Nothing** (defaults to `panic = "abort"` in `rustc`). The output is a component (see [WASI 0.2 components](#wasi-02-components)) |
-| `aarch64-linux-android` | - | Android NDK, API level 29 or later |
+| `aarch64-linux-android` | `android-arm64` | [Android NDK](#android), API level 29 or later |
 | `aarch64-apple-ios` / `aarch64-apple-ios-sim` | - | Xcode's iOS SDK |
 | `aarch64-apple-ios-macabi` | - | Xcode's macOS SDK (Mac Catalyst) |
 | `aarch64-apple-tvos` / `aarch64-apple-tvos-sim` | - | Xcode's tvOS SDK |
@@ -194,14 +194,24 @@ For Mac Catalyst, use `--target aarch64-apple-ios-macabi`. `IPHONEOS_DEPLOYMENT_
 
 ## Android
 
+Install the NDK in Android Studio and add the target to Forge's toolchain.
+
 ```sh
 rustup target add --toolchain nightly-2026-11-13 aarch64-linux-android
-export ANDROID_NDK_BIN=<ndk>/toolchains/llvm/prebuilt/<host-tag>/bin
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_BIN/aarch64-linux-android29-clang"
-forge build --release --target aarch64-linux-android
+forge cross android-arm64 build --release
 ```
 
-Use API level 29 or later, both for the linker and for the app's `minSdkVersion`, because Forge emits native ELF thread-local storage. Package a `cdylib` as an `arm64-v8a` library. `tests/android-arm64/check.sh` verifies the output against the NDK.
+This runs `forge build --release --target aarch64-linux-android`. Forge looks for the NDK's LLVM tools in this order.
+
+1. `ANDROID_NDK_BIN`, the directory containing the clang wrappers.
+2. `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`, the root of an NDK installation.
+3. The newest NDK for the host under `ndk/` in `ANDROID_HOME`, `ANDROID_SDK_ROOT` or Android Studio's default SDK directory (`~/Android/Sdk` on Linux, `~/Library/Android/sdk` on macOS, `%LOCALAPPDATA%\Android\Sdk` on Windows).
+
+Run `forge doctor` to see the available tools. Forge chooses the **lowest installed API level of 29 or later** in that NDK. To select a specific installed wrapper, run `FORGE_ANDROID_API=31 forge cross android-arm64 build --release`. Forge emits native ELF thread-local storage (TLSDESC), which requires Android 10 (API 29). A lower override is an error. Set the app's `minSdkVersion` to at least the API level you link against.
+
+Forge supplies the clang wrapper as Cargo's linker and as the C compiler for build scripts, plus `llvm-ar` when available. A linker set in `[target.aarch64-linux-android]` or `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` takes precedence. The same applies to target-specific compiler and archiver variables, `TARGET_CC`, `CC`, `TARGET_AR` and `AR`. You can still supply your own tools without installing an SDK.
+
+Package a `cdylib` as an `arm64-v8a` library. For 16 KiB pages, add `-C link-arg=-Wl,-z,max-page-size=16384` to the target's rustflags if the linker does not already align the load segments. `tests/android-arm64/check.sh` verifies native TLS against the NDK.
 
 ## `forge cross`
 

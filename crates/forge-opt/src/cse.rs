@@ -4172,12 +4172,22 @@ fn process_block(
                     continue;
                 }
             }
-            // One hash of the key for the lookup and the insertion.
             // In a leaf block, the last non-terminator instruction cannot be
             // matched by any subsequent instruction, so only look up without inserting.
             let dt = st.dt;
             let insert_pure = !(is_leaf && idx + 2 >= insts.len());
-            let hit = if let Some(pk) = pack_pure_key(&key) {
+            // A cast of nonnull(x) can reuse a dominating cast of x. Never
+            // insert the annotated cast under the plain key. LICM may hoist
+            // nonnull above its guard, where x can still be zero.
+            let hit = if let InstData::Unary { op: op @ (UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc), ty, arg } = key
+                && let Some(&InstData::Unary { op: UnaryOp::NonNull, arg: x, .. }) = f.value_inst_data(arg)
+                && let Some(pk) = pack_pure_key(&InstData::Unary { op, ty, arg: f.resolve(x) })
+                && let Some(&(prev, pb)) = st.pure.get(&pk)
+                && st.dominates(pb, b)
+            {
+                Some(prev)
+            } else if let Some(pk) = pack_pure_key(&key) {
+                // One hash of the exact key for lookup and insertion.
                 if insert_pure {
                     match st.pure.entry(pk) {
                         Entry::Occupied(e) if e.get().1 == b || dt.is_none_or(|d| d.dominates(e.get().1, b)) => Some(e.get().0),

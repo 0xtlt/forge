@@ -63,11 +63,13 @@ macro_rules! bundled_str {
 }
 
 mod allocator;
+mod android_ndk;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod arm64_link;
 mod audit;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cache_disk;
+mod cargo_shim;
 mod child;
 #[cfg(windows)]
 mod child_job;
@@ -114,6 +116,7 @@ mod size;
 mod sshsig;
 mod std_lib;
 mod store;
+mod test_cache;
 mod test_runner;
 mod timings;
 mod toolchain_id;
@@ -204,6 +207,7 @@ fn usage_text() -> &'static str {
          \x20 forge watch [-x CMD]... [-s SHELL]... [-w PATH]... [-i GLOB]... [--debounce-ms N] [--clear]\n\
          \x20             [--postpone] [--once] [--poll] [--no-vcs-ignores] [-- ARGS]   run `forge CMD` (default: check) again\n\
          \x20                  when the sources change (forge watch --help)\n\
+         \x20 forge test [cargo test options]   run tests and doctests with Cargo\n\
          \x20 forge test --fast [-j N] [--retries N] [--timeout SECS] [--no-fail-fast] [--junit PATH]\n\
          \x20             [--filter SUBSTR] [--ignored | --include-ignored] [--list] [--no-capture]\n\
          \x20             [--slow SECS] [--build-jobs N]\n\
@@ -255,7 +259,7 @@ fn usage_text() -> &'static str {
          environment: FORGE_STORE (overrides $FORGE_HOME/config.toml; default ~/.forge/store), FORGE_HOME, FORGE_BACKEND, FORGE_THREADS,\n\
          \x20 FORGE_JOBS (cargo's -j), FORGE_CODEGEN_THREADS (per rustc), FORGE_SCHEDULER=0 (do not\n\
          \x20 share the CPU budget with the other builds of the machine),\n\
-         \x20 FORGE_BUILD_STD=1 (build and run, nightly with rust-src: compile std with Forge too, once per toolchain and flags),\n\
+         \x20 FORGE_BUILD_STD=1 (compile std with Forge for build/run or fail. Requires nightly, rust-src and the Forge backend),\n\
          \x20 FORGE_PGO_GEN=<dir> (the program writes .fprof profiles there when it runs), FORGE_PGO_USE=<file|dir> (optimize with them),\n\
          \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: use the built-in cache even when ccache is installed),\n\
          \x20 FORGE_CC=off|cache|forge (the C of build scripts: no cache, the object cache (default), or compiled by\n\
@@ -272,6 +276,13 @@ fn usage_text() -> &'static str {
          \x20 FORGE_ZIG=off|cache|forge (forge zig: zig alone, the store for build-obj, or Forge's code, the default),\n\
          \x20 FORGE_ZIG_BIN=PATH (the zig forge zig runs),\n\
          \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
+         \x20 FORGE_EXPERIMENTAL_TEST_CACHE=1 (reuse first-attempt passes per binary or per test with --fast.\n\
+         \x20 Unset, 0 or --no-store disables it. Doctests always run through Cargo. Cache hits skip side effects.\n\
+         \x20 Use only for deterministic tests. Network, clock, files outside the package and some system libraries are untracked),\n\
+         \x20 FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE=<patterns> (comma-separated substrings or * globs for binary IDs\n\
+         \x20 and test filters, or individual test names with --fast),\n\
+         \x20 FORGE_EXPERIMENTAL_TEST_CACHE_MAX_BYTES (default 256 MiB),\n\
+         \x20 FORGE_EXPERIMENTAL_CARGO_SHIM=1 (forge started through a link named cargo stands in for Cargo),\n\
          \x20 FORGE_TURBO=true|1 (enable preview speedups: FORGE_FAST_NOOP=1, FORGE_CGU_CACHE=1, FORGE_LINKER=auto; explicit flags override),\n\
          \x20 FORGE_FAST_NOOP=1|shadow|0 (skip spawning cargo on provably clean build/check no-ops; shadow logs disagreements),\n\
          \x20 FORGE_CGU_CACHE=1|verify|0 (per-CGU function opt/codegen cache at O1+; verify checks byte parity),\n\
@@ -911,6 +922,17 @@ fn wrapper_recognizes_workspace_wrappers_with_any_name() {
     assert!(!wrapped_invocation(&args(&["/w/my-wrapper", &rustc, "src/lib.rs"])));
 }
 
+/// Runs a command of Cargo's with Forge.
+fn cargo_command(argv: &[String]) -> i32 {
+    if test_runner::wanted(argv) {
+        test_runner::run(argv)
+    } else if test_runner::plain_wanted(argv) {
+        test_runner::run_plain(argv)
+    } else {
+        front::cargo(argv)
+    }
+}
+
 fn child_exit_code(code: i32) -> ExitCode {
     // ExitStatus exposes the Windows DWORD as i32. Stable ExitCode can only
     // represent a byte, so forward wider values after the command has returned.
@@ -1179,6 +1201,9 @@ fn main() -> ExitCode {
     if let Some(status) = argv0.as_deref().and_then(|name| native_cache::run(name, &mut args)) {
         return ExitCode::from(status);
     }
+    if let Some(code) = argv0.as_deref().and_then(cargo_shim::stand_in) {
+        return child_exit_code(code);
+    }
     let mut args = args.peekable();
     if let Some(rustdoc) = std::env::var_os("__FORGE_RUSTDOC")
         && args.peek().is_some_and(|arg| starts_rustdoc(arg))
@@ -1207,7 +1232,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         let compiler = if std::env::var_os("__FORGE_WRAPPER").is_some() { args.next() } else { None };
-        let status = Command::new(compiler.as_deref().unwrap_or(std::ffi::OsStr::new("cargo"))).args(args).status();
+        let program = match compiler.map_or_else(|| front::real_cargo("cargo".into()), |compiler| Ok(compiler.into())) {
+            Ok(program) => program,
+            Err(why) => return child_exit_code(front::no_cargo(&why)),
+        };
+        let status = Command::new(program).args(args).status();
         return child_exit_code(status.ok().and_then(|s| s.code()).unwrap_or(1));
     };
     // Cargo runs us as `forge <rustc> <args>` or
@@ -1312,8 +1341,7 @@ fn main() -> ExitCode {
             return child_exit_code(timings::cmd(&rest[1..]));
         }
         Some("watch") => return child_exit_code(watch::cmd_with_toolchain(tc_name, &rest[1..])),
-        Some(_) if test_runner::wanted(&argv) => return child_exit_code(test_runner::run(&argv)),
-        Some(_) => return child_exit_code(front::cargo(&argv)),
+        Some(_) => return child_exit_code(cargo_command(&argv)),
     }
     let cmd = argv[0].clone();
     let a = match parse_args(argv.into_iter()) {

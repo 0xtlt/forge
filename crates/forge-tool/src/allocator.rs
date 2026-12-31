@@ -790,7 +790,8 @@ fn archive_build_command(
     cmd
 }
 
-/// Ensures a content-addressed allocator archive exists for `target`.
+/// Ensures a content-addressed allocator archive exists for `target`. Only one
+/// built from its sources asks for a `cargo`.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_archive(
     kind: ArchiveKind,
@@ -800,7 +801,7 @@ pub fn prepare_archive(
     forge_home: &Path,
     cwd: &Path,
     rustc_path: &Path,
-    cargo_path: &Path,
+    cargo: impl FnOnce() -> Result<PathBuf, String>,
     sysroot: &Path,
     host_target: &str,
     rustc_id: &str,
@@ -912,7 +913,7 @@ pub fn prepare_archive(
     let build_result = (|| -> Result<PreparedArchive, String> {
         let mut cmd = archive_build_command(
             kind,
-            cargo_path,
+            &cargo()?,
             &ws_root,
             policy,
             target,
@@ -1202,7 +1203,7 @@ mod tests {
                 home.path(),
                 home.path(),
                 &rustc,
-                Path::new(env!("CARGO")),
+                || Ok(env!("CARGO").into()),
                 home.path(),
                 target,
                 "test",

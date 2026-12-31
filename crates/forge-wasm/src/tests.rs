@@ -1210,7 +1210,12 @@ fn wasm_checks_stack_frame_size_and_alignment() {
     let ir = "ptr32\nfunc @f() -> i32 export {\n  ss0 = slot SIZE align ALIGN\nblock0:\n  p = stack_addr ss0\n  return p\n}\n";
     for (size, align, error) in [
         ("0", "16", None),
-        ("0", "32", Some("alignment 32")),
+        ("0", "32", None),
+        ("64", "64", None),
+        ("16", "536870912", None),
+        ("16", "1073741824", Some("invalid wasm32 stack slot alignment")),
+        // The fixed size fits, but the worst-case realignment does not.
+        ("4294967280", "32", Some("stack frame exceeds")),
         ("4294967295", "16", Some("stack frame exceeds")),
     ] {
         let m = forge_ir::parse::parse_module(&ir.replace("SIZE", size).replace("ALIGN", align)).unwrap();
@@ -1222,6 +1227,79 @@ fn wasm_checks_stack_frame_size_and_alignment() {
             assert!(matches!(result.unwrap().unwind, forge_codegen::UnwindInfo::Wasm { uses_stack_pointer: true, .. }));
         }
     }
+}
+
+#[test]
+fn unused_overaligned_slots_do_not_change_the_frame() {
+    let ir = r#"
+func @f() -> i32 export {
+  ss0 = slot 4 align 4
+  ss1 = slot 64 align 64
+block0:
+  p = stack_addr ss0
+  return p
+}
+"#;
+    let ordinary = lowered(&ir.replace("ss1 = slot 64 align 64", ""));
+    assert!(uses_stack_pointer(&ordinary));
+    assert_eq!(lowered(ir).code, ordinary.code);
+    assert!(!uses_stack_pointer(&lowered(&ir.replace("stack_addr ss0", "iconst.i32 0"))));
+}
+
+#[test]
+fn runtime_realigned_frames_restore_the_incoming_stack_pointer() {
+    let ir = r#"
+func @mixed(i32) -> i32 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 32 align 32
+  ss2 = slot 64 align 64
+block0(which: i32):
+  base = stack_addr ss0
+  a = stack_addr ss1
+  b = stack_addr ss2
+  store which, base
+  store a, a
+  store b, b
+  brif which, block1, block2
+block1:
+  x = load.i32 a
+  return x
+block2:
+  y = load.i32 b
+  return y
+}
+func @deferred(i32) -> i32 export {
+  ss0 = slot 32 align 32
+block0(take: i32):
+  brif take, block1, block2(take)
+block1:
+  a = stack_addr ss0
+  jump block2(a)
+block2(v: i32):
+  return v
+}
+"#;
+    // The three slots fit in 128 bytes, with a single mask for the frame.
+    let code = lowered(ir).code;
+    assert!(contains(&code, &[0x41, 0x80, 0x01, 0x6B, 0x41, 0x40, 0x71]), "{code:02x?}");
+    run_in_node("realigned-frame", ir, r#"
+        const sp = e.__stack_pointer;
+        const top = sp.value;
+        for (let offset = 0; offset < 64; offset += 16) {
+            const incoming = top - offset;
+            sp.value = incoming;
+            const frame = (incoming - 128) & -64;
+            assert.equal(e.mixed(1), frame + 32);
+            assert.equal(sp.value, incoming);
+            assert.equal(e.mixed(0), frame + 64);
+            assert.equal(sp.value, incoming);
+            assert.equal(e.deferred(0), 0);
+            assert.equal(sp.value, incoming);
+            assert.equal(e.deferred(1), (incoming - 32) & -32);
+            assert.equal(sp.value, incoming);
+        }
+        sp.value = top;
+    "#);
 }
 
 /// Swift's `self` and error registers, in a function and in a call.
@@ -6728,7 +6806,7 @@ block2:
 }
 func @odd(i32) -> i32 local {
   sig0 = (i32) -> i32
-  ss0 = slot 64 align 8
+  ss0 = slot 64 align 64
 block0(n: i32):
   brif n, block1, block2
 block1:
@@ -6800,6 +6878,8 @@ block0:
         "tail-calls",
         ir,
         r#"
+        // The incoming SP meets the ABI but needs realigning in odd.
+        e.__stack_pointer.value = (e.__stack_pointer.value & -64) - 16;
         const sp = e.__stack_pointer.value;
         assert.equal(e.even(10000000), 1);
         assert.equal(e.even(10000001), 0);
@@ -7087,7 +7167,7 @@ block2:
   return e
 }}
 func @framed(i32, i32) -> i32 export {{
-  ss0 = slot 64 align 8
+  ss0 = slot 64 align 64
 block0(x: i32, depth: i32):
   s = stack_addr ss0
   store x, s
@@ -7098,12 +7178,13 @@ block1(v: i32):
 block2:
   e = landingpad
   s2 = stack_addr ss0
+  call @host(s2)
   kept = load.i32 s2
   both = iadd e, kept
   return both
 }}
 func @cleans(i32, i32) -> i32 export {{
-  ss0 = slot 48 align 8
+  ss0 = slot 48 align 32
 block0(x: i32, depth: i32):
   s = stack_addr ss0
   store depth, s
@@ -7133,9 +7214,17 @@ block2:
         ),
         r#"
         const log = () => memory.getInt32(e.log.value, true);
+        e.__stack_pointer.value = (sp() & -64) - 16;
         const base = sp();
+        // The pad restores the aligned body SP. Only returning to the
+        // caller restores the original, less aligned SP.
+        host.host = frame => {
+            assert.equal(frame, (base - 64) & -64);
+            assert.equal(sp(), frame);
+        };
         assert.equal(e.frameless(0, 10), 55);
         assert.equal(e.framed(0, 10), 55);
+        assert.equal(sp(), base);
         for (let i = 0; i < 2000; i++) {
             assert.equal(e.frameless(7, 100), 7);
             assert.equal(sp(), base);
