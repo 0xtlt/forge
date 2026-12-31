@@ -10,9 +10,9 @@
 //!
 //! What Forge runs as Cargo must not be Forge again:
 //!
-//! * A `cargo` that is this program is passed over wherever its name comes
-//!   from: `PATH`, `CARGO`, `FORGE_CARGO` or `$CARGO_HOME/bin`. With no other,
-//!   that is the error (`front::real_cargo`).
+//! * Forge skips itself on `PATH`, in `CARGO` and in `$CARGO_HOME/bin`. With
+//!   no other Cargo, or if `FORGE_CARGO` leads back to Forge, it reports an
+//!   error.
 //! * Another tool's shim can run the next `cargo` on `PATH`, which is Forge.
 //!   It has to print its version first, and Forge does not start under that
 //!   question ([`never_nested`]).

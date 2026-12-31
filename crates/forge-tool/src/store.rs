@@ -12624,8 +12624,11 @@ mod tests {
         let dir = test_dir("linux-reflink-probe");
         let (src, dst) = (dir.join("src"), dir.join("dst"));
         fs::write(&src, noise(4096, 4)).unwrap();
-        if link_mode() != LinkMode::Copy {
-            assert_eq!(can_reflink(&dir, &dir.join("missing/target")), Some(clone_file(&src, &dst).is_ok()));
+        // A filesystem without O_TMPFILE cannot answer the probe.
+        if link_mode() != LinkMode::Copy
+            && let Some(supported) = can_reflink(&dir, &dir.join("missing/target"))
+        {
+            assert_eq!(supported, clone_file(&src, &dst).is_ok());
         }
         let _ = fs::remove_file(&dst);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
@@ -12695,7 +12698,9 @@ mod tests {
                 assert!(!different_filesystems(&from.join("store"), &to.join("target")));
             }
             assert!(Store::new(&one).prefers_buffered_ingest(&project));
-            assert_eq!(can_reflink(&one, &two), Some(true));
+            let answer = can_reflink(&one, &two);
+            assert_ne!(answer, Some(false));
+            assert_eq!(known(&one, &two), answer);
             fs::remove_dir_all(one.parent().unwrap()).unwrap();
         }
         // Any other two devices are two filesystems, tried or not.
@@ -12707,7 +12712,9 @@ mod tests {
             assert!(different_filesystems(&from.join("store"), &to.join("target")));
         }
         assert!(Store::new(&dir).prefers_buffered_ingest(&project));
-        assert_eq!((can_reflink(&dir, &other), known(&dir, &other)), (Some(false), Some(false)));
+        let answer = can_reflink(&dir, &other);
+        assert_ne!(answer, Some(true));
+        assert_eq!(known(&dir, &other), answer);
         fs::remove_dir_all(other).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }

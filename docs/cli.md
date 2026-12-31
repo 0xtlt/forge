@@ -312,7 +312,7 @@ Link to the binary's own name if you installed Forge with `--bin-name`. The inst
 | `cargo size`, `watch`, `audit`, ... | The `cargo-size`, ... plugin. Forge's commands of those names stay with `forge` |
 | `cargo` in a build script | Cargo. The build around it already uses Forge for its compilers |
 
-Forge never takes the link for Cargo: it passes over itself on `PATH` and in `CARGO`, `FORGE_CARGO` and `$CARGO_HOME/bin`, and over any other `cargo` shim that only leads back to it. If that leaves no Cargo, or if calls still nest 20 deep, Forge stops with an error. Set `FORGE_CARGO` to the path of Cargo in that case.
+Forge skips links and shims that lead back to it on `PATH`, in `CARGO` and in `$CARGO_HOME/bin`. An explicit `FORGE_CARGO` that leads back to Forge is an error. Forge also stops if it finds no Cargo or calls still nest 20 deep. Set `FORGE_CARGO` to the path printed by `rustup which cargo` to use Cargo directly.
 
 The variable is in no store key, no-op seal or test verdict: `cargo build` and `forge build` share their units, and turning the shim on or off rebuilds nothing. Without it, or with `0`, the link is another name for `forge` and Cargo gets the same environment as from `forge`. Take its directory off `PATH` to get Cargo back.
 

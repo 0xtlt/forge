@@ -248,18 +248,11 @@ fn a_plugin_keeps_its_name_and_builds_with_forge() {
 #[test]
 fn forge_never_takes_the_link_for_cargo() {
     let sandbox = Sandbox::new("resolve");
-    // First on `PATH`, where rustup has its own `cargo`, and in the variables.
+    // First on `PATH`, where rustup has its own `cargo`, and in `CARGO`.
     symlink(FORGE, sandbox.path("cargo-home/bin/cargo")).unwrap();
     let link = sandbox.path("shims/cargo");
     let link = link.to_str().unwrap();
-    let cases: [&[(&str, &str)]; 6] = [
-        &[],
-        &[("CARGO", link)],
-        &[("CARGO", "cargo")],
-        &[("FORGE_CARGO", link)],
-        &[("FORGE_CARGO", "cargo")],
-        &[("CARGO", link), ("FORGE_CARGO", link)],
-    ];
+    let cases: [&[(&str, &str)]; 3] = [&[], &[("CARGO", link)], &[("CARGO", "cargo")]];
     for program in [link, FORGE] {
         for vars in cases {
             for args in [&["metadata", "--no-deps", "--format-version=1"][..], &["build", "--no-store"]] {
@@ -271,6 +264,32 @@ fn forge_never_takes_the_link_for_cargo() {
             }
         }
     }
+}
+
+#[test]
+fn forge_cargo_must_not_lead_back_to_forge() {
+    let sandbox = Sandbox::new("override");
+    let link = sandbox.path("shims/cargo");
+    let runs = sandbox.path("runs");
+    let wrapper = sandbox.script("wrapper", &format!("echo \"$*\" >> {runs:?}\nexec cargo \"$@\""));
+    // Even with a working Cargo next on PATH, an explicit choice must stand.
+    for program in [&link, Path::new(FORGE)] {
+        for cargo in [&wrapper, &link, Path::new("cargo"), Path::new(FORGE)] {
+            for command in ["metadata", "build"] {
+                let out = ends(sandbox.command(program).arg(command).env("FORGE_CARGO", cargo));
+                let stderr = text(&out.stderr);
+                assert_eq!(out.status.code(), Some(101), "{program:?} {cargo:?} {command}: {stderr}");
+                assert!(stderr.contains("FORGE_CARGO") && !stderr.contains("calls deep"), "{stderr}");
+                if cargo == wrapper {
+                    assert_eq!(fs::read_to_string(&runs).unwrap(), "-vV\n");
+                    fs::remove_file(&runs).unwrap();
+                }
+            }
+        }
+    }
+    let out = ok(sandbox.cargo().arg("--version").env("FORGE_CARGO", env!("CARGO")));
+    assert!(out.stdout.starts_with(b"cargo "), "{}", text(&out.stdout));
+    assert!(sandbox.cargo_calls().is_empty());
 }
 
 #[test]
@@ -365,6 +384,17 @@ fn a_cargo_that_finds_the_link_is_passed_over() {
 
 const NO_CARGO: &str = "forge: error: no Cargo to run: every `cargo` found is Forge itself or does not work. \
                         Set FORGE_CARGO to the path of Cargo itself (`rustup which cargo` prints it)\n";
+
+#[test]
+fn an_absolute_shim_with_no_cargo_reports_the_resolution_error() {
+    let sandbox = Sandbox::new("empty-path");
+    let empty = sandbox.path("empty");
+    fs::create_dir(&empty).unwrap();
+    let mut cmd = sandbox.cargo();
+    cmd.env("PATH", "").env("CARGO_HOME", &empty).env("RUSTUP_HOME", &empty).env_remove("FORGE_RUSTC");
+    let out = ends(cmd.arg("--version"));
+    assert_eq!((out.status.code(), text(&out.stderr)), (Some(101), NO_CARGO.to_owned()));
+}
 
 #[test]
 fn with_no_other_cargo_the_first_call_says_so() {

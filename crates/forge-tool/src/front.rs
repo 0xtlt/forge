@@ -886,7 +886,7 @@ pub(crate) fn cargo_workspace_root(dir: &Path) -> Result<PathBuf, String> {
     };
     // Tools that the user names are used as given, or not at all: a broken one
     // is not replaced. rustup's own proxies ask rustup, like no name at all.
-    let cargo = forge_cargo();
+    let cargo = std::env::var_os("FORGE_CARGO").map(PathBuf::from);
     let rustc = std::env::var_os("FORGE_RUSTC").map(PathBuf::from);
     let rustc = rustc.or_else(|| Some(cargo.as_ref()?.with_file_name("rustc")));
     let named = cargo.iter().chain(&rustc).any(|tool| !resolve_tool(tool.as_os_str()).is_some_and(|tool| is_rustup_proxy(&tool)));
@@ -1430,13 +1430,15 @@ pub(super) fn proxy(tool: &str) -> PathBuf {
 
 /// The cargo that commands without compilation receive, or why there is none.
 fn pass_through_cargo() -> Result<PathBuf, String> {
-    forge_cargo().filter(|v| !v.as_os_str().is_empty()).map_or_else(|| real_cargo(proxy("cargo")), Ok)
+    std::env::var_os("FORGE_CARGO")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| real_cargo(proxy("cargo")), explicit_cargo)
 }
 
-/// `FORGE_CARGO`, unless that is Forge itself.
-fn forge_cargo() -> Option<PathBuf> {
-    let cargo = PathBuf::from(std::env::var_os("FORGE_CARGO")?);
-    (!resolve_tool(cargo.as_os_str()).is_some_and(|found| is_forge(&found))).then_some(cargo)
+/// Never substitute a different Cargo for the one the user named.
+fn explicit_cargo(cargo: OsString) -> Result<PathBuf, String> {
+    checked_cargo(cargo.into())
+        .ok_or_else(|| format!("FORGE_CARGO leads back to Forge or does not work. {}", crate::cargo_shim::NAME_CARGO))
 }
 
 /// Whether `program` is this Forge, which can be the `cargo` of `PATH` (see
@@ -1456,18 +1458,25 @@ fn is_real_cargo(cargo: &Path) -> bool {
             || cargo_works(cargo))
 }
 
+/// A Cargo command that can be run without going back through the shim.
+fn checked_cargo(cargo: PathBuf) -> Option<PathBuf> {
+    let shim = crate::cargo_shim::enabled();
+    // Windows looks for a name beside the running program first, and that may
+    // be the shim: there, only what `PATH` has counts.
+    match resolve_tool(cargo.as_os_str()) {
+        Some(found) if is_real_cargo(&found) => Some(if cfg!(windows) && shim { found } else { cargo }),
+        // Without the shim, leave a missing command for the OS to report.
+        None if !shim => Some(cargo),
+        _ => None,
+    }
+}
+
 /// `cargo`, or if that is Forge, what to run in its place: rustup's proxy, the
 /// next one on `PATH`, or the toolchain's. With none of them, `cargo` would
 /// only start Forge again: the error says so instead.
 pub(crate) fn real_cargo(cargo: PathBuf) -> Result<PathBuf, String> {
-    // Windows looks for a name beside the running program first, and that may
-    // be the shim: there, only what `PATH` has counts.
-    let by_path = cfg!(windows) && crate::cargo_shim::enabled();
-    match resolve_tool(cargo.as_os_str()) {
-        Some(found) if is_real_cargo(&found) => return Ok(if by_path { found } else { cargo }),
-        // No program has the name. Running it says that.
-        None if !by_path => return Ok(cargo),
-        _ => {}
+    if let Some(cargo) = checked_cargo(cargo) {
+        return Ok(cargo);
     }
     Some(proxy("cargo"))
         .filter(|proxy| proxy.is_file() && is_real_cargo(proxy))
@@ -2087,7 +2096,7 @@ fn find_path_toolchain(source: Source, dir: Option<&Path>) -> Option<Toolchain> 
 
 /// Whether the environment names the toolchain, which may not work.
 pub(crate) fn toolchain_chosen() -> bool {
-    forge_cargo().is_some()
+    std::env::var_os("FORGE_CARGO").is_some()
         || std::env::var_os("FORGE_RUSTC").is_some()
         || toolchain_from_env(&rustup_home(), &find_plugins()).is_some()
 }
@@ -2097,7 +2106,8 @@ pub(crate) fn toolchain_installed(rustup_home: &Path, name: &str) -> bool {
 }
 
 fn find_toolchain_for(explicit: Option<&str>, plugins: &[PathBuf], project_channel: Option<&str>, dir: Option<&Path>) -> Result<Toolchain, String> {
-    if let Some(cargo) = forge_cargo() {
+    if let Some(cargo) = std::env::var_os("FORGE_CARGO") {
+        let cargo = explicit_cargo(cargo)?;
         let rustc = std::env::var_os("FORGE_RUSTC")
             .map(PathBuf::from)
             .unwrap_or_else(|| cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX)));
