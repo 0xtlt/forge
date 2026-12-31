@@ -106,6 +106,7 @@ pub(crate) fn run(m: &mut Module) -> usize {
         f.entry_deref_args.retain_mut(|(p, _)| remap_index(p, &remap));
         f.entry_read_args.retain_mut(|(p, _)| remap_index(p, &remap));
         f.noalias_args.retain_mut(|p| remap_index(p, &remap));
+        f.ro_slices.retain_mut(|(p, l, _)| remap_index(p, &remap) && remap_index(l, &remap));
         let mut rm = live.iter();
         f.sig.params.retain(|_| *rm.next().unwrap());
         let d = &mut m.decls.funcs[g];
@@ -157,6 +158,7 @@ func @inner(i64, i64, i64, i64, i64, i64, i64, f64) -> i64 local noinline {
   deref_args 2 8 5 16
   entry_deref_args 3 8 6 24
   entry_read_args 2 7 5 15
+  ro_slices 5 6 4 0 6 1 6 1 2
 block0(a: i64, b: i64, c: i64, d: i64, e: i64, k: i64, g: i64, x: f64):
   r = iadd k, g
   return r
@@ -183,6 +185,7 @@ block0(p: i64, q: i64, x: f64):
         assert_eq!(f.entry_deref_args, [(1, 24)]);
         assert_eq!(f.entry_read_args, [(0, 15)]);
         assert_eq!(f.noalias_args, [0]);
+        assert_eq!(f.ro_slices, [(0, 1, 4)]);
         assert_eq!(m.decls.func(id).nocapture, 1);
         let g = m.body(m.decls.func_by_name("caller").unwrap()).unwrap();
         let original = g.block_params(g.entry_block().unwrap());

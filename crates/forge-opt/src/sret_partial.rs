@@ -552,6 +552,11 @@ fn returns_fields(f: &mut Function, need: &Need, bytes: u32) {
     f.noalias_args.iter_mut().for_each(|n| *n -= 1);
     f.deref_args.retain(|&(n, _)| n != 0);
     f.deref_args.iter_mut().for_each(|(n, _)| *n -= 1);
+    f.ro_slices.retain(|&(p, l, _)| p != 0 && l != 0);
+    f.ro_slices.iter_mut().for_each(|(p, l, _)| {
+        *p -= 1;
+        *l -= 1;
+    });
     f.entry_deref_args.retain(|&(n, _)| n != 0);
     f.entry_read_args.retain(|&(n, _)| n != 0);
     f.entry_deref_args.iter_mut().for_each(|(n, _)| *n -= 1);
@@ -674,6 +679,26 @@ fn replace_call(f: &mut Function, call: Inst, need: &Need, clone: FuncId) {
         seq.push(st);
     }
     f.blocks[b.index()].insts.splice(k..k + 1, seq);
+}
+
+/// A stale index would certify another param as a readable slice.
+#[test]
+fn slice_facts_move_down_with_the_params() {
+    let source = "func @fill(i64, i64, i64, i64) local {
+  ro_slices 1 2 4
+block0(p: i64, s: i64, n: i64, k: i64):
+  return
+}";
+    let mut m = forge_ir::parse::parse_module(source).unwrap();
+    let need = Need {
+        callee: m.decls.func_by_name("fill").unwrap(),
+        fields: smallvec::smallvec![(16, Type::I64)],
+        buffers: SmallVec::new(),
+    };
+    let f = m.bodies[need.callee.index()].as_mut().unwrap();
+    returns_fields(f, &need, 24);
+    assert_eq!(f.sig.params.len(), 3);
+    assert_eq!(f.ro_slices, [(0, 1, 4)]);
 }
 
 #[test]
