@@ -3417,7 +3417,7 @@ fn target_cfg_atom_matches(atom: &str, target: &str) -> bool {
             "windows" => target.contains("-windows-"),
             "macos" => target.contains("-apple-darwin"),
             "ios" => target.contains("-apple-ios"),
-            "linux" => target.contains("-linux-"),
+            "linux" => target.contains("-linux-") && !target.contains("-android"),
             "android" => target.contains("-android"),
             "freebsd" => target.contains("-freebsd"),
             "wasi" => target.contains("-wasi"),
@@ -3516,12 +3516,12 @@ fn collect_config_docs_with_includes(
     out.push(doc);
 }
 
-fn config_docs_for_thread_scan(
+fn config_docs_for_scan(
     cwd: &Path,
     overrides: &[String],
     config_texts: &[(PathBuf, String)],
+    mentions_hint: impl Fn(&str) -> bool,
 ) -> Vec<toml_edit::Document<String>> {
-    let mentions_hint = |s: &str| s.contains("jobs-frontend") || s.contains("threads") || s.contains("include");
     let maybe_relevant = config_texts.iter().any(|(_, text)| mentions_hint(text))
         || overrides.iter().any(|o| !o.contains('=') || mentions_hint(o));
     if !maybe_relevant {
@@ -3548,6 +3548,36 @@ fn config_docs_for_thread_scan(
         }
     }
     docs
+}
+
+/// Cargo's target linker and [env] settings must take precedence over
+/// defaults supplied in the environment of the Cargo process itself.
+fn configure_android(
+    cmd: &mut Command,
+    cwd: &Path,
+    overrides: &[String],
+    config_texts: &[(PathBuf, String)],
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<String>, String> {
+    use crate::android_ndk::{ANDROID_TARGET, LINKER, inject_cargo_env};
+    let docs = config_docs_for_scan(cwd, overrides, config_texts, |_| true);
+    let linker_flag = |flag: &str| flag.starts_with("-Clinker=") || flag.starts_with("linker=") || flag.starts_with("--codegen=linker=");
+    let sets_linker = |table: &toml_edit::Item| {
+        table.get("rustflags").and_then(toml_rustflags).is_some_and(|flags| flags.iter().any(|f| linker_flag(f)))
+    };
+    let linker = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS"]
+        .into_iter().filter_map(&env).any(|s| s.to_string_lossy().split([' ', '\x1f']).any(linker_flag))
+        || docs.iter().any(|doc| {
+            doc.get("build").is_some_and(sets_linker)
+                || doc.get("target").and_then(|t| t.as_table_like()).is_some_and(|targets| {
+                    targets.iter().any(|(target, table)| {
+                        target_table_key_matches(target, ANDROID_TARGET) && (table.get("linker").is_some() || sets_linker(table))
+                    })
+                })
+        });
+    inject_cargo_env(cmd, env, |key| {
+        (key == LINKER && linker) || docs.iter().any(|doc| doc.get("env").and_then(|vars| vars.get(key)).is_some())
+    })
 }
 
 fn profile_rustflags_from_docs(docs: &[toml_edit::Document<String>], profile_name: &str) -> Option<ExplicitFrontendThreads> {
@@ -3593,7 +3623,9 @@ fn explicit_rustflags_frontend_threads_with(
     host: &str,
     env: impl Fn(&str) -> Option<String>,
 ) -> Option<ExplicitFrontendThreads> {
-    let docs = config_docs_for_thread_scan(cwd, overrides, config_texts);
+    let docs = config_docs_for_scan(cwd, overrides, config_texts, |s| {
+        s.contains("jobs-frontend") || s.contains("threads") || s.contains("include")
+    });
 
     // 1. Base rustflags (Cargo precedence: CARGO_ENCODED_RUSTFLAGS > RUSTFLAGS > target > build).
     let mut result = if let Some(val) = env("CARGO_ENCODED_RUSTFLAGS") {
@@ -9149,6 +9181,17 @@ fn run_cargo_traced(
             }
         }
     }
+    // Reuse the resolved Cargo targets, including build.target. An explicit
+    // --target overrides CARGO_BUILD_TARGET even on the LLVM fallback path.
+    let android = |targets: &[String]| targets.iter().any(|t| t == crate::android_ndk::ANDROID_TARGET);
+    if backend_targets.as_deref().map_or_else(|| android(&build_targets(parsed, &tc)), android) {
+        let texts = get_config_texts(&mut cached_config_texts, &cwd);
+        match configure_android(&mut cmd, &cwd, &parsed.config_args.overrides, texts, |k| std::env::var_os(k)) {
+            Ok(Some(note)) => emit_note(&mut replay_notes, parsed.quiet, &note),
+            Ok(None) => {}
+            Err(why) => return refuse(vec![format!("forge: error: {why}")], link_tools, tc.version),
+        }
+    }
     trace.enter(FrontSpan::ColdAndFrontend);
     let inject_json = noop_state.is_some()
         && !install_bins
@@ -13163,6 +13206,49 @@ mod tests {
         assert!(!wasm(&["-Ctarget-feature=+bulk-memory,-bulk-memory"]));
         // Another target's flags are not read as WebAssembly's.
         assert!(keeps_backend(msvc, &["-Ctarget-cpu=mvp", "-Ctarget-feature=-sign-ext"]));
+    }
+
+    #[test]
+    fn android_ndk_preserves_cargo_linker_and_build_script_tools() {
+        use crate::android_ndk::LINKER;
+        let temp = crate::private_tmp::PrivateDir::new("android-config").unwrap();
+        let parent = temp.path().join("project");
+        let cwd = parent.join("member");
+        let home = temp.path().join("cargo-home");
+        let bin = temp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let clang = if cfg!(windows) { "aarch64-linux-android29-clang.cmd" } else { "aarch64-linux-android29-clang" };
+        fs::write(bin.join(clang), []).unwrap();
+        fs::write(bin.join(format!("llvm-ar{}", std::env::consts::EXE_SUFFIX)), []).unwrap();
+        let configure = |have_ndk: bool, overrides: &[String]| {
+            let mut cmd = Command::new("cargo");
+            let texts = read_cargo_config_texts(&cwd, &home);
+            let env = |key: &str| (have_ndk && key == "ANDROID_NDK_BIN").then(|| bin.clone().into_os_string());
+            let note = configure_android(&mut cmd, &cwd, overrides, &texts, env).unwrap();
+            let keys: Vec<_> = cmd.get_envs().map(|(name, _)| name.to_owned()).collect();
+            (keys, note)
+        };
+        let config = "[target.aarch64-linux-android]\nlinker = 'mine'\n[env]\nTARGET_CC = 'cc'\nAR = { value = 'ar' }\n";
+        for dir in [cwd.join(".cargo"), parent.join(".cargo"), home.clone()] {
+            fs::create_dir_all(&dir).unwrap();
+            for name in ["config.toml", "config"] {
+                let file = dir.join(name);
+                fs::write(&file, config).unwrap();
+                for have_ndk in [true, false] {
+                    let (keys, note) = configure(have_ndk, &[]);
+                    assert!(keys.is_empty() && note.is_none(), "{file:?}: {keys:?} {note:?}");
+                }
+                fs::remove_file(file).unwrap();
+            }
+        }
+        for setting in ["target.aarch64-linux-android.linker='mine'", "target.'cfg(target_os = \"android\")'.linker='mine'"] {
+            let (keys, note) = configure(true, &[setting.into()]);
+            assert!(!keys.iter().any(|key| key == LINKER) && note.is_none());
+            assert_eq!(keys.len(), 2);
+            assert!(configure(false, &[setting.into()]).1.is_none());
+        }
+        let (keys, note) = configure(true, &["target.'cfg(target_os = \"linux\")'.linker='host'".into()]);
+        assert!(keys.iter().any(|key| key == LINKER) && note.unwrap().contains("API 29"));
     }
 
     #[test]

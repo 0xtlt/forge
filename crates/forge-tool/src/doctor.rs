@@ -154,6 +154,27 @@ fn forge_cc() -> Vec<Check> {
     [("forge cc", Lang::C), ("forge c++", Lang::Cxx)].map(check).into()
 }
 
+/// Report the tools available for Android builds, including optional ones.
+/// A host without an NDK can still compile for other targets.
+fn android_ndk() -> Check {
+    const WHAT: &str = "Android NDK";
+    let ndk = match crate::android_ndk::AndroidNdk::discover() {
+        Ok(ndk) => ndk,
+        Err(why) => {
+            let explicit = ["ANDROID_NDK_BIN", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "FORGE_ANDROID_API"]
+                .iter().any(|key| std::env::var_os(key).is_some());
+            let level = if explicit { Level::Warn } else { Level::Pass };
+            return Check::new(level, WHAT, format!("{why} (only needed for android-arm64)"));
+        }
+    };
+    let tool = |name| ndk.tool(name).map_or_else(|| "not found".to_owned(), |path| path.display().to_string());
+    let size = forge_aarch64::ANDROID_MAX_PAGE_SIZE;
+    Check::new(Level::Pass, WHAT, format!(
+        "API {} clang {}\n           ar {}   strip {}\n           for {} KiB pages use `-C link-arg=-Wl,-z,max-page-size={size}`",
+        ndk.api, ndk.clang.display(), tool("llvm-ar"), tool("llvm-strip"), size / 1024,
+    ))
+}
+
 fn first_line(version: &str) -> &str {
     version.lines().next().unwrap_or("?")
 }
@@ -651,6 +672,7 @@ pub fn run_with_toolchain(explicit: Option<&str>, args: &[String]) -> i32 {
     }
     checks.extend(ccache());
     checks.extend(forge_cc());
+    checks.push(android_ndk());
     let cwd = std::env::current_dir().unwrap_or_default();
     let resolved = Store::resolve_root(&cwd);
     let target = front::project_target_dir(&cwd);

@@ -156,7 +156,7 @@ pub const FORGE_TARGETS: &[&str] = &[
     "aarch64-apple-darwin", "x86_64-apple-darwin",
     "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl",
-    "aarch64-linux-android",
+    crate::android_ndk::ANDROID_TARGET,
     "aarch64-apple-ios", "aarch64-apple-ios-sim", "aarch64-apple-ios-macabi",
     "aarch64-apple-tvos", "aarch64-apple-tvos-sim",
     "aarch64-apple-watchos", "aarch64-apple-watchos-sim",
@@ -2845,7 +2845,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", HOST_LINKER_ENV, "FORGE_DEV_DYLIB", "FORGE_ALLOCATOR", "FORGE_ALLOC_ARCHIVE", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
     crate::test_cache::ENABLE_ENV, crate::test_cache::EXCLUDE_ENV, crate::test_cache::MAX_BYTES_ENV,
-    "FORGE_TURBO", "FORGE_AUTO_SEED",
+    "FORGE_TURBO", "FORGE_AUTO_SEED", crate::android_ndk::API_ENV,
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
     "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
     "FORGE_CC", "FORGE_CC_CLANG", "FORGE_CC_LINK_PLAN", "FORGE_CC_EMBED_IR", "FORGE_CC_ALLOW", "FORGE_CC_TIMEOUT",
@@ -15551,6 +15551,43 @@ mod tests {
         assert!(is_experimental_windows("x86_64-pc-windows-msvc"));
         assert!(!is_experimental_windows("aarch64-apple-darwin"));
         assert!(!forge(&base.replace("dep-info,metadata,link", "dep-info,metadata")), "check builds generate no code");
+    }
+
+    #[test]
+    fn android_ndk_cmd_linker_and_page_align_flags_stay_on_forge() {
+        // Cross-compiling for Android from Windows uses the NDK's `.cmd`
+        // clang wrapper as the linker and `-Wl,-z,max-page-size=16384` for
+        // Android 15+ 16 KiB-page devices. Neither may push the unit to LLVM,
+        // and the flag must reach the linker unchanged.
+        let f = Fixture::new("android-ndk");
+        let cross = Ctx { cross: true, ..f.ctx.clone() };
+        let strict = Ctx { cross: true, no_llvm_fallback: true, ..f.ctx.clone() };
+        let ndk = r"C:\android-sdk\ndk\27.0.12077973\toolchains\llvm\prebuilt\windows-x86_64\bin";
+        let cmd = format!(
+            "{} --target aarch64-linux-android -Clinker={ndk}/aarch64-linux-android29-clang.cmd \
+             -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--gc-sections \
+             -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--as-needed",
+            f.cmdline()
+        );
+        let inv = parse_invocation(&cmd).expect("a compilation");
+        // An explicit linker and extra link args also work under --no-llvm-fallback.
+        assert!(inv.uses_forge(&cross), "the NDK .cmd linker must not trigger an LLVM fallback");
+        assert!(inv.has_explicit_linker());
+        assert_eq!(inv.refused(&strict), None, "no refusal under --no-llvm-fallback");
+        // The 16 KiB page-alignment flag survives linker-args parsing intact.
+        let args: Vec<&str> = linker_args(inv.hashed.iter().copied()).collect();
+        assert!(args.contains(&"-Wl,-z,max-page-size=16384"), "{args:?}");
+        assert!(args.contains(&"-Wl,--gc-sections"), "{args:?}");
+        assert!(args.contains(&"-Wl,--icf=safe"), "{args:?}");
+        assert!(args.contains(&"-Wl,--as-needed"), "{args:?}");
+        // A JNI cdylib link is covered too, with or without the .cmd wrapper.
+        let cdylib = cmd.replace("--crate-type lib", "--crate-type cdylib");
+        assert!(parse_invocation(&cdylib).unwrap().uses_forge(&cross));
+        // The selected linker carries the API level into the key.
+        assert!(!tracks_env(crate::android_ndk::API_ENV));
+        assert_ne!(f.key_of(&cdylib), f.key_of(&cdylib.replace("android29", "android35")));
+        let bare = cdylib.replace("-clang.cmd", "-clang");
+        assert!(parse_invocation(&bare).unwrap().uses_forge(&cross));
     }
 
     #[test]
