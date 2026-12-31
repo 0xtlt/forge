@@ -90,7 +90,7 @@ pub(crate) fn run(m: &mut Module, level: OptLevel) -> Vec<FuncId> {
         if print {
             eprintln!("dead_buffer: {} builds a buffer nobody reads", f.name);
         }
-        m.bodies[i] = Some(f);
+        m.bodies[i] = Some(Box::new(f));
         touched.push(FuncId::new(i));
     }
     // The calls to replace, by caller.
@@ -162,7 +162,7 @@ fn eligible(f: &Function, level: OptLevel) -> bool {
 fn clear_local(m: &Module, allocates: &Allocates, level: OptLevel) -> Vec<(usize, Function)> {
     let around = Around { decls: &m.decls, bodies: &m.bodies, allocates, level };
     let work: Vec<(usize, &Function)> =
-        (m.bodies.iter().enumerate()).filter_map(|(i, b)| Some((i, b.as_ref()?))).filter(|(_, f)| eligible(f, level) && may_have(f, &m.decls)).collect();
+        (m.bodies.iter().enumerate()).filter_map(|(i, b)| Some((i, b.as_deref()?))).filter(|(_, f)| eligible(f, level) && may_have(f, &m.decls)).collect();
     let one = |&(i, f): &(usize, &Function)| Some((i, without_dead_buffers(f, FuncId::new(i), &around)?));
     let threads = forge_ir::threads::limit().min(work.len() / 16 + 1);
     if threads <= 1 {
@@ -505,7 +505,7 @@ fn has_mark(f: &Function) -> bool {
 /// among the fields or in other memory.)
 fn make_clone(m: &Module, need: &Need, allocates: &Allocates, level: OptLevel) -> Option<Function> {
     let around = Around { decls: &m.decls, bodies: &m.bodies, allocates, level };
-    let mut f = m.bodies[need.callee.index()].clone()?;
+    let mut f = m.bodies[need.callee.index()].as_deref()?.clone();
     let bytes = returned_bytes(m, need.callee, allocates, level)?;
     if has_mark(&f) {
         return None;
@@ -636,7 +636,7 @@ fn declare(m: &mut Module, of: FuncId, mut f: Function) -> FuncId {
         dbg.funcs.push(entry);
     }
     m.bodies.resize_with(m.decls.funcs.len(), || None);
-    m.bodies[id.index()] = Some(f);
+    m.bodies[id.index()] = Some(Box::new(f));
     id
 }
 

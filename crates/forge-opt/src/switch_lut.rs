@@ -363,7 +363,7 @@ struct DataRefInfo {
 }
 
 impl DataRefInfo {
-    fn build(decls: &ModuleDecls, other_bodies: &[Option<Function>], cur_func: &Function) -> Self {
+    fn build(decls: &ModuleDecls, other_bodies: &[Option<Box<Function>>], cur_func: &Function) -> Self {
         let nd = decls.datas.len();
         let mut ref_counts = vec![0u32; nd];
         let mut aliased = BitSet::new(nd);
@@ -883,7 +883,7 @@ fn try_lower_switch_like(
     default: BlockCall,
     intermediates: &[Block],
     decls: &mut ModuleDecls,
-    other_bodies: &[Option<Function>],
+    other_bodies: &[Option<Box<Function>>],
     data_refs: &mut Option<DataRefInfo>,
 ) -> bool {
     let ty = f.value_type(arg);
@@ -1849,7 +1849,7 @@ fn layout_set(f: &Function) -> BitSet {
 fn run_on_func(
     f: &mut Function,
     decls: &mut ModuleDecls,
-    other_bodies: &[Option<Function>],
+    other_bodies: &[Option<Box<Function>>],
     data_refs: &mut Option<DataRefInfo>,
 ) -> bool {
     if f.layout.len() < 4 {
@@ -1991,7 +1991,7 @@ pub fn run(m: &mut Module) -> bool {
     let threads = forge_ir::threads::limit().min(nf / 64 + 1);
     let candidates: Vec<usize> = if threads <= 1 {
         (0..nf)
-            .filter(|&idx| m.bodies[idx].as_ref().is_some_and(may_lower_func))
+            .filter(|&idx| m.bodies[idx].as_deref().is_some_and(may_lower_func))
             .collect()
     } else {
         let chunk = nf.div_ceil(threads);
@@ -2009,7 +2009,7 @@ pub fn run(m: &mut Module) -> bool {
                 let end = (start + chunk).min(nf);
                 let mut hit = Vec::new();
                 for (off, body) in bodies[start..end].iter().enumerate() {
-                    if body.as_ref().is_some_and(may_lower_func) {
+                    if body.as_deref().is_some_and(may_lower_func) {
                         hit.push(start + off);
                     }
                 }

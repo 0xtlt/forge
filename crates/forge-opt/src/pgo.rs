@@ -393,16 +393,17 @@ fn insert_counter_inc(
     let byte_off = i64::from(counter_index) * 8;
     let mut seq: SmallVec<[Inst; 7]> = SmallVec::new();
 
-    let base_inst = f.make_inst(InstData::SymbolAddr { sym: Symbol::Data(counters_data), offset: 0 }, &[ptr_ty]);
-    let base = f.first_result(base_inst);
-    seq.push(base_inst);
-
-    let addr = if byte_off == 0 {
-        base
+    let addr = if let Ok(off) = i32::try_from(byte_off) {
+        let addr_inst = f.make_inst(InstData::SymbolAddr { sym: Symbol::Data(counters_data), offset: off }, &[ptr_ty]);
+        seq.push(addr_inst);
+        f.first_result(addr_inst)
     } else {
+        let base_inst = f.make_inst(InstData::SymbolAddr { sym: Symbol::Data(counters_data), offset: 0 }, &[ptr_ty]);
+        let base = f.first_result(base_inst);
         let off_inst = f.make_inst(InstData::Iconst { ty: ptr_ty, imm: byte_off }, &[ptr_ty]);
         let off = f.first_result(off_inst);
         let add_inst = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [base, off] }, &[ptr_ty]);
+        seq.push(base_inst);
         seq.push(off_inst);
         seq.push(add_inst);
         f.first_result(add_inst)
@@ -496,6 +497,34 @@ fn instrument_function_with_cfg(
                 unwind.block
             );
         }
+    }
+
+    let mut add_insts = 0usize;
+    let mut add_vals = 0usize;
+    let mut add_blocks = 0usize;
+    for edge in &mst.edges {
+        let Some(local_idx) = edge.counter_idx else { continue };
+        let counter_idx = counter_base + local_idx;
+        let inline_off = i32::try_from(i64::from(counter_idx) * 8).is_ok();
+        let addr_insts = if inline_off { 1 } else { 3 };
+        add_insts += addr_insts + if atomic { 2 } else { 4 };
+        add_vals += addr_insts + if atomic { 2 } else { 3 };
+        if edge.src != mst.v_root && edge.dst != mst.v_root {
+            let b = mst.rpo[edge.src];
+            let s = mst.rpo[edge.dst];
+            let b_is_invoke = f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Invoke { .. }));
+            if orig_preds[edge.dst] != 1 && (orig_succs[edge.src] != 1 || b_is_invoke) {
+                add_blocks += 1;
+                add_insts += 1;
+                add_vals += f.blocks[s.index()].params.len();
+            }
+        }
+    }
+    f.insts.reserve_exact(add_insts);
+    f.results.reserve_exact(add_insts);
+    f.values.reserve_exact(add_vals);
+    if add_blocks > 0 {
+        f.blocks.reserve_exact(add_blocks);
     }
 
     for edge in &mst.edges {
@@ -1393,7 +1422,7 @@ pub fn apply_profile(module: &mut Module, profile: &PgoProfile) -> PgoApplyStats
         .bodies
         .iter_mut()
         .enumerate()
-        .filter_map(|(i, body)| body.as_mut().map(|f| (f, decls.funcs[i].name.as_str())))
+        .filter_map(|(i, body)| body.as_deref_mut().map(|f| (f, decls.funcs[i].name.as_str())))
         .collect();
     if work.is_empty() {
         return PgoApplyStats::default();

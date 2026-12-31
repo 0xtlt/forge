@@ -16,7 +16,7 @@ use rustc_hash::FxHashMap;
 
 /// What [`hold`] took out of a module.
 pub struct Held {
-    bodies: Vec<(FuncId, Linkage, Function)>,
+    bodies: Vec<(FuncId, Linkage, Box<Function>)>,
     /// The local symbols the bodies name, hidden meanwhile.
     funcs: Vec<FuncId>,
     datas: Vec<String>,

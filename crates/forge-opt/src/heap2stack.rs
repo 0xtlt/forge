@@ -2349,7 +2349,7 @@ fn reentrant(m: &Module) -> Vec<bool> {
 /// optimized for a block of its own, which it still is.
 pub(crate) fn run_bounded_module(m: &mut Module, level: OptLevel, attrs: Option<AttrView<'_>>) {
     let wants = |f: &Function| crate::capped(level, f) >= OptLevel::O2 && f.opt_size == OptSize::None && has_bounded(f, &m.decls);
-    let cands: Vec<usize> = m.bodies.iter().enumerate().filter(|(_, b)| b.as_ref().is_some_and(wants)).map(|(g, _)| g).collect();
+    let cands: Vec<usize> = m.bodies.iter().enumerate().filter(|(_, b)| b.as_deref().is_some_and(wants)).map(|(g, _)| g).collect();
     if cands.is_empty() {
         return;
     }

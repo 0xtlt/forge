@@ -1687,7 +1687,7 @@ fn call_context(m: &Module, level: OptLevel, succ: &[Vec<FuncId>], sizes: &[usiz
             .filter(|&f| {
                 !unreferenced.contains(f)
                     && !succ[f].is_empty()
-                    && m.bodies[f].as_ref().is_some_and(crate::util::may_have_loops)
+                    && m.bodies[f].as_deref().is_some_and(crate::util::may_have_loops)
             })
             .collect();
         let lc_threads = forge_ir::threads::limit().min(loop_cands.len() / 16 + 1);
@@ -1879,7 +1879,7 @@ pub(crate) fn optimize_module_staged_owned(
                 .bodies
                 .iter_mut()
                 .enumerate()
-                .filter_map(|(id, b)| b.as_mut().map(|f| Mutex::new(Some((id, f)))))
+                .filter_map(|(id, b)| b.as_deref_mut().map(|f| Mutex::new(Some((id, f)))))
                 .collect();
             let ns = slots.len();
             type ScanResult = (usize, Vec<FuncId>, Vec<FuncId>, Vec<usize>);
@@ -1959,7 +1959,7 @@ pub(crate) fn optimize_module_staged_owned(
         dead_f
     };
     let decls = &m.decls;
-    let sizes: Vec<usize> = (0..nf).map(|f| m.bodies[f].as_ref().map_or(0, code_insts)).collect();
+    let sizes: Vec<usize> = (0..nf).map(|f| m.bodies[f].as_deref().map_or(0, code_insts)).collect();
     let CallContext { family, family_size, rec_called, loop_called } = call_context(m, level, &succ, &sizes, &unreferenced);
     let mut entry_member = BitSet::new(nf);
     for f in 0..nf {
@@ -2078,7 +2078,7 @@ pub(crate) fn optimize_module_staged_owned(
     // borrow and publishes a shared borrow to its callers once it is done.
     // Neither table needs space for a Function per declaration (including
     // imports), and there is no move back before the late passes.
-    let inputs: Vec<_> = m.bodies.iter_mut().map(|b| Mutex::new(b.as_mut())).collect();
+    let inputs: Vec<_> = m.bodies.iter_mut().map(|b| Mutex::new(b.as_deref_mut())).collect();
     let done: Vec<OnceLock<Box<Done<'_>>>> = (0..nf).map(|_| OnceLock::new()).collect();
 
     let module_level = level;
@@ -2110,7 +2110,7 @@ pub(crate) fn optimize_module_staged_owned(
                 } else if info.ordered_bodies.contains(g.index()) && cone.contains(g.index()) {
                     done[g.index()].get().filter(|d| hot_body_ok(g, d.body, d.cost, early_hot.limit, decls)).map(|d| d.body)
                 } else {
-                    early_snapshot.get(g.index()).and_then(Option::as_ref)
+                    early_snapshot.get(g.index()).and_then(Option::as_deref)
                 };
                 b.filter(|b| known(b))
             })
@@ -2516,7 +2516,7 @@ pub(crate) fn optimize_module_staged_owned(
             let Some(f) = b else { continue };
             let mut text = String::new();
             forge_ir::print::write_function(&mut text, f, Some(decls), Some(FuncId::new(i))).unwrap();
-            *f = forge_ir::parse::parse_function(&text, decls).unwrap_or_else(|e| panic!("{}: IR round trip: {e}", f.name));
+            **f = forge_ir::parse::parse_function(&text, decls).unwrap_or_else(|e| panic!("{}: IR round trip: {e}", f.name));
         }
     }
     if let Some(hook) = after_inline {
@@ -2726,7 +2726,7 @@ pub(crate) fn optimize_module_staged_owned(
         && m.decls.whole_program
         && m.decls.target_arch() == Some(TargetArch::X86_64)
         && std::env::var_os("FORGE_PGO_LATE_HOT").is_none()
-        && m.bodies.iter().flatten().any(crate::pgo::has_hot_pgo);
+        && m.bodies.iter().flatten().any(|f| crate::pgo::has_hot_pgo(f));
     let (late_hot, very) = if pgo_gen {
         (HotRound { limit: 0, depth: 0, caller_max: 0 }, true)
     } else if automatic_hot {
@@ -2753,7 +2753,7 @@ pub(crate) fn optimize_module_staged_owned(
     // Each key covers the summaries of the functions its body reaches
     // (`facts` below), not the module's.
     let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || ("bodies-v2", level as u8 | size << 4));
-    let mut bodies: Vec<(FuncId, &mut Function)> = m.bodies.iter_mut().enumerate().filter_map(|(i, b)| b.as_mut().map(|b| (FuncId::new(i), b))).collect();
+    let mut bodies: Vec<(FuncId, &mut Function)> = m.bodies.iter_mut().enumerate().filter_map(|(i, b)| b.as_deref_mut().map(|b| (FuncId::new(i), b))).collect();
     let total: usize = bodies.iter().map(|(_, b)| b.insts.len()).sum();
     let threads = pipeline_threads(bodies.len(), total);
     // Every summary is final now.
@@ -2929,6 +2929,9 @@ fn tiny_callees(m: &Module) -> Vec<Option<Box<(Function, bool)>>> {
         .iter()
         .enumerate()
         .map(|(i, b)| {
+            if sites[i] == 0 {
+                return None;
+            }
             let b = b.as_ref()?;
             let d = &m.decls.funcs[i];
             let entry = b.entry_block()?;
@@ -2964,7 +2967,7 @@ fn tiny_callees(m: &Module) -> Vec<Option<Box<(Function, bool)>>> {
                         || (vanishes && cost <= TINY_MAX && (cost - call) * sites[i] as usize <= cost + TINY_FUNCTION)));
             // Most declarations have no tiny body. Keep just a pointer per
             // declaration in the snapshot read by the late workers.
-            fits.then(|| Box::new((b.clone(), feature_leaf)))
+            fits.then(|| Box::new(((**b).clone(), feature_leaf)))
         })
         .collect()
 }
@@ -3035,16 +3038,16 @@ fn hot_body_ok(g: FuncId, body: &Function, cost: usize, limit: usize, decls: &Mo
 
 /// The bodies of `m`, as they are now, that a hot round with `limit` may
 /// take (none without a profile).
-fn hot_snapshot(m: &Module, limit: usize) -> Vec<Option<Function>> {
-    if limit == 0 || !m.bodies.iter().flatten().any(crate::pgo::has_hot_pgo) {
+fn hot_snapshot(m: &Module, limit: usize) -> Vec<Option<Box<Function>>> {
+    if limit == 0 || !m.bodies.iter().flatten().any(|f| crate::pgo::has_hot_pgo(f)) {
         return Vec::new();
     }
     m.bodies
         .iter()
         .enumerate()
         .map(|(i, b)| {
-            let b = b.as_ref().filter(|b| crate::pgo::has_hot_pgo(b))?;
-            hot_body_ok(FuncId::new(i), b, callee_cost(b, &m.decls, 0, &[]), limit, &m.decls).then(|| b.clone())
+            let b = b.as_deref().filter(|b| crate::pgo::has_hot_pgo(b))?;
+            hot_body_ok(FuncId::new(i), b, callee_cost(b, &m.decls, 0, &[]), limit, &m.decls).then(|| Box::new(b.clone()))
         })
         .collect()
 }
@@ -3054,7 +3057,7 @@ fn hot_snapshot(m: &Module, limit: usize) -> Vec<Option<Function>> {
 /// times per caller invocation. This targets repeatedly paid helper call
 /// and frame setup overhead without making multiple copies or growing a
 /// caller that is hot only because it is invoked often from elsewhere.
-fn single_hot_snapshot(m: &Module, limit: usize, cutoff: u64) -> (Vec<Option<Function>>, Vec<Option<FuncId>>) {
+fn single_hot_snapshot(m: &Module, limit: usize, cutoff: u64) -> (Vec<Option<Box<Function>>>, Vec<Option<FuncId>>) {
     let nf = m.decls.funcs.len();
     let mut sites = vec![0u32; nf];
     let mut owners = vec![None; nf];
@@ -3092,8 +3095,8 @@ fn single_hot_snapshot(m: &Module, limit: usize, cutoff: u64) -> (Vec<Option<Fun
         if sites[i] != 1 || owners[i].is_none() || m.decls.funcs[i].linkage != Linkage::Local {
             return None;
         }
-        let b = b.as_ref()?;
-        hot_body_ok(FuncId::new(i), b, callee_cost(b, &m.decls, 0, &[]), limit, &m.decls).then(|| b.clone())
+        let b = b.as_deref()?;
+        hot_body_ok(FuncId::new(i), b, callee_cost(b, &m.decls, 0, &[]), limit, &m.decls).then(|| Box::new(b.clone()))
     }).collect();
     if snapshot.iter().any(Option::is_some) { (snapshot, owners) } else { (Vec::new(), Vec::new()) }
 }
@@ -3104,7 +3107,7 @@ fn single_hot_snapshot(m: &Module, limit: usize, cutoff: u64) -> (Vec<Option<Fun
 /// extra copies. Explicit opt-in hot rounds have no ownership constraint.
 fn inline_hot_snapshot(
     f: &mut Function, fid: FuncId, decls: &ModuleDecls, round: HotRound, cutoff: u64,
-    snapshot: &[Option<Function>], owners: &[Option<FuncId>],
+    snapshot: &[Option<Box<Function>>], owners: &[Option<FuncId>],
 ) -> bool {
     let mut seen = FxHashSet::default();
     let mut repeated = FxHashSet::default();
@@ -3117,7 +3120,7 @@ fn inline_hot_snapshot(
     }
     inline_calls_of(f, fid, decls, round.depth, true, false, Some(round.caller_max), Some(cutoff), &|g, _| {
         if g != fid && (owners.is_empty() || (owners.get(g.index()) == Some(&Some(fid)) && !repeated.contains(&g))) {
-            snapshot.get(g.index()).and_then(Option::as_ref)
+            snapshot.get(g.index()).and_then(Option::as_deref)
         } else { None }
     })
 }
@@ -3341,7 +3344,7 @@ fn inline_late_calls<'a>(
         };
 
         if o1 != LateScope::Never || o2 != LateScope::Never || o3 != LateScope::Never {
-            bodies.insert(g, Some(LateBody { body: b.clone(), cost, o1, o2, o3, o3_few }));
+            bodies.insert(g, Some(LateBody { body: (**b).clone(), cost, o1, o2, o3, o3_few }));
         } else {
             bodies.insert(g, None);
         }
@@ -3371,7 +3374,7 @@ fn inline_late_calls<'a>(
             if live_f.as_ref().is_some_and(|live| !live.contains(i)) {
                 return None;
             }
-            let (fid, f) = (FuncId::new(i), b.as_mut()?);
+            let (fid, f) = (FuncId::new(i), b.as_deref_mut()?);
             let gs = *by_caller.get(&fid)?;
             let lv = crate::capped(level, f);
             let caller_size = crate::effective_size_level(level, module_size, lv, f);
@@ -3588,13 +3591,13 @@ fn grow_on_stack<'a>(
         .collect();
     // The bodies as they are now, whatever becomes of them below.
     let bodies: FxHashMap<FuncId, Function> =
-        takes.keys().map(|&g| (g, m.bodies[g.index()].as_ref().unwrap().clone())).collect();
+        takes.keys().map(|&g| (g, m.bodies[g.index()].as_deref().unwrap().clone())).collect();
     let work: Vec<(FuncId, &mut Function)> = m
         .bodies
         .iter_mut()
         .enumerate()
         .filter(|(i, _)| wanted[*i])
-        .map(|(i, b)| (FuncId::new(i), b.as_mut().unwrap()))
+        .map(|(i, b)| (FuncId::new(i), b.as_deref_mut().unwrap()))
         .collect();
     let changed = Mutex::new(Vec::new());
     let one = |(fid, f): (FuncId, &mut Function)| {
@@ -4325,7 +4328,7 @@ pub fn inline_always(m: &mut Module) -> bool {
         let mut f = m.bodies[i].take().unwrap();
         let bodies = &m.bodies;
         if inline_calls_of(&mut f, FuncId::new(i), &m.decls, 0, false, false, None, None, &|g, _| {
-            if target[g.index()] { bodies[g.index()].as_ref() } else { None }
+            if target[g.index()] { bodies[g.index()].as_deref() } else { None }
         }) {
             // Unoptimized code keeps every variable in a place of its own,
             // as without inlining (rustc gives `-O0` no lifetime markers).
@@ -4404,7 +4407,7 @@ fn remove_inlined_bodies(m: &mut Module, inlined: &[bool], callers: &[usize]) {
             }
         }
     }
-    let dead: Vec<Function> = (0..m.bodies.len()).filter(|&i| inlined[i] && !live.contains(i)).filter_map(|i| m.bodies[i].take()).collect();
+    let dead: Vec<Box<Function>> = (0..m.bodies.len()).filter(|&i| inlined[i] && !live.contains(i)).filter_map(|i| m.bodies[i].take()).collect();
     free_later(dead);
 }
 
@@ -8579,7 +8582,7 @@ fn returns_immediately(b: &Function) -> bool {
 fn elide_empty_calls(m: &mut Module) -> BitSet {
     let empty: Vec<bool> = (0..m.bodies.len())
         .map(|i| {
-            m.bodies[i].as_ref().is_some_and(returns_immediately)
+            m.bodies[i].as_deref().is_some_and(returns_immediately)
                 // A weak definition can be replaced at link time.
                 && m.decls.funcs.get(i).is_none_or(|d| !d.linkage.is_interposable())
         })
@@ -8621,7 +8624,8 @@ fn elide_empty_calls(m: &mut Module) -> BitSet {
 /// Drops `bodies`; many of them on another thread (freeing the thousands
 /// of functions a whole program does not use takes milliseconds, and the
 /// thread that removes them is the one everything else waits for).
-fn free_later(bodies: Vec<Function>) {
+#[allow(clippy::vec_box)] // Moved directly out of `Module::bodies` without unboxing.
+fn free_later(bodies: Vec<Box<Function>>) {
     if bodies.len() < 256 {
         return;
     }
@@ -11926,7 +11930,7 @@ block7:
         assert!(charged >= actual, "charged {charged} ({unrolled:?}), unroll added {actual}");
         forge_ir::verify::verify_function(&work, Some(&m.decls)).unwrap();
         let mut optimized = m.clone();
-        optimized.bodies[fid.index()] = Some(work);
+        optimized.bodies[fid.index()] = Some(Box::new(work));
         verify_module(&optimized).unwrap();
         for seed in [0, 1, 7, 19] {
             check_run(&m, &optimized, "outer_first", &[seed]);

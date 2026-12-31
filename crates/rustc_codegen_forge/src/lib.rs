@@ -423,6 +423,21 @@ impl CodegenBackend for ForgeCodegenBackend {
                 let program = format!("{:x}", tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64());
                 lto::prefetch(paths, hint.hex(), program);
             }
+        if tcx.sess.opts.incremental.is_none()
+            && !tcx.dep_graph.is_fully_enabled()
+            && !tcx.sess.opts.unstable_opts.no_codegen
+            && tcx.sess.opts.output_types.should_codegen()
+        {
+            let total_size: usize = tcx
+                .collect_and_partition_mono_items(())
+                .codegen_units
+                .iter()
+                .map(|cgu| cgu.size_estimate())
+                .sum();
+            memory::start(total_size);
+        } else {
+            memory::start(0);
+        }
         driver::lower_ahead(tcx);
         Box::new(rustc_codegen_ssa::base::codegen_crate(driver::ForgeDriver, tcx))
     }

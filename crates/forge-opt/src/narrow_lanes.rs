@@ -432,7 +432,7 @@ mod tests {
         };
         let lanes = widest(&g);
         let mut after = before.clone();
-        after.bodies[0] = Some(g);
+        after.bodies[0] = Some(Box::new(g));
         verify_module(&after).unwrap_or_else(|e| panic!("{e}\n{after}"));
         let (mut old, mut new) = (Interpreter::new(&before), Interpreter::new(&after));
         for p in 0..=255u8 {

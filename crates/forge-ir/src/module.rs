@@ -1551,7 +1551,9 @@ impl ModuleDecls {
 pub struct Module {
     pub decls: ModuleDecls,
     /// Indexed by `FuncId`; `None` for imports and not-yet-defined functions.
-    pub bodies: Vec<Option<Function>>,
+    /// Boxed so `None` slots cost 8 bytes (null-pointer optimization) instead of
+    /// `size_of::<Function>()` (~592 bytes) on sparse whole-program modules.
+    pub bodies: Vec<Option<Box<Function>>>,
 }
 
 impl Module {
@@ -1575,16 +1577,20 @@ impl Module {
         if self.bodies.len() <= id.index() {
             self.bodies.resize_with(id.index() + 1, || None);
         }
-        self.bodies[id.index()] = Some(body);
+        self.bodies[id.index()] = Some(Box::new(body));
     }
 
     pub fn body(&self, id: FuncId) -> Option<&Function> {
-        self.bodies.get(id.index()).and_then(|b| b.as_ref())
+        self.bodies.get(id.index()).and_then(|b| b.as_deref())
+    }
+
+    pub fn body_mut(&mut self, id: FuncId) -> Option<&mut Function> {
+        self.bodies.get_mut(id.index()).and_then(|b| b.as_deref_mut())
     }
 
     /// Iterates defined functions.
     pub fn defined_funcs(&self) -> impl Iterator<Item = (FuncId, &Function)> {
-        self.bodies.iter().enumerate().filter_map(|(i, b)| b.as_ref().map(|b| (FuncId::new(i), b)))
+        self.bodies.iter().enumerate().filter_map(|(i, b)| b.as_deref().map(|b| (FuncId::new(i), b)))
     }
 }
 
@@ -2517,6 +2523,148 @@ pub fn remove_datas(m: &mut Module, dead: &BitSet) -> usize {
     n - next
 }
 
+/// Compacts `m.decls.funcs` and `m.bodies`, dropping declarations with no body
+/// where `keep_hint[i]` is false and nothing in `m` references `FuncId(i)`.
+///
+/// Any `FuncId` that has a body, is marked in `keep_hint`, has `used` or a
+/// `comdat` group, is `m.decls.personality`, is a `func_aliases` target, or is
+/// referenced by any kept body or data relocation is always kept so no
+/// dangling `FuncId` can be produced. Remaining `FuncId`s are remapped in
+/// monotone order across bodies, data relocations, aliases, personality,
+/// `home`, and debug info.
+pub fn compact_dead_func_decls(m: &mut Module, keep_hint: &[bool], rebuild_indices: bool) -> usize {
+    let n = m.decls.funcs.len();
+    if n == 0 {
+        return 0;
+    }
+    debug_assert_eq!(keep_hint.len(), n);
+    let mut keep = vec![false; n];
+    for i in 0..n {
+        if keep_hint[i]
+            || m.bodies.get(i).is_some_and(Option::is_some)
+            || m.decls.funcs[i].used
+            || m.decls.funcs[i].comdat.is_some()
+        {
+            keep[i] = true;
+        }
+    }
+    if let Some(p) = m.decls.personality
+        && p.index() < n
+    {
+        keep[p.index()] = true;
+    }
+    for a in &m.decls.func_aliases {
+        if a.target.index() < n {
+            keep[a.target.index()] = true;
+        }
+    }
+    for d in &m.decls.datas {
+        for r in &d.relocs {
+            if let Symbol::Func(f) = r.target
+                && f.index() < n
+            {
+                keep[f.index()] = true;
+            }
+        }
+    }
+    for body in m.bodies.iter().flatten() {
+        for inst in &body.insts {
+            match *inst {
+                crate::InstData::Call { callee, .. } if callee.index() < n => {
+                    keep[callee.index()] = true;
+                }
+                crate::InstData::SymbolAddr { sym: Symbol::Func(f), .. } if f.index() < n => {
+                    keep[f.index()] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut fmap: Vec<FuncId> = Vec::with_capacity(n);
+    let mut next = 0usize;
+    for &k in &keep {
+        fmap.push(FuncId::new(next));
+        if k {
+            next += 1;
+        }
+    }
+    if next == n {
+        return 0;
+    }
+    let old_funcs = std::mem::take(&mut m.decls.funcs);
+    m.decls.funcs.reserve_exact(next);
+    m.decls.func_names.clear();
+    if rebuild_indices {
+        m.decls.func_names.reserve(next);
+    }
+    for (i, d) in old_funcs.into_iter().enumerate() {
+        if keep[i] {
+            if rebuild_indices {
+                m.decls.push_func_unique(d);
+            } else {
+                m.decls.funcs.push(d);
+            }
+        }
+    }
+    let old_bodies = std::mem::take(&mut m.bodies);
+    m.bodies.reserve_exact(next);
+    for (i, b) in old_bodies.into_iter().enumerate() {
+        if keep[i] {
+            m.bodies.push(b);
+        }
+    }
+    if !m.decls.home.is_empty() {
+        let old_home = std::mem::take(&mut m.decls.home);
+        m.decls.home.reserve_exact(next);
+        for (i, h) in old_home.into_iter().enumerate() {
+            if keep.get(i).copied().unwrap_or(false) {
+                m.decls.home.push(h);
+            }
+        }
+    }
+    if let Some(p) = &mut m.decls.personality {
+        *p = fmap[p.index()];
+    }
+    for a in &mut m.decls.func_aliases {
+        a.target = fmap[a.target.index()];
+    }
+    for d in &mut m.decls.datas {
+        for r in &mut d.relocs {
+            if let Symbol::Func(f) = &mut r.target {
+                *f = fmap[f.index()];
+            }
+        }
+    }
+    for body in m.bodies.iter_mut().flatten() {
+        for inst in &mut body.insts {
+            match inst {
+                crate::InstData::Call { callee, .. } => *callee = fmap[callee.index()],
+                crate::InstData::SymbolAddr { sym: Symbol::Func(f), .. } => *f = fmap[f.index()],
+                _ => {}
+            }
+        }
+    }
+    if let Some(debug) = m.decls.debug.as_deref_mut() {
+        debug.funcs.retain_mut(|df| {
+            if keep.get(df.func.index()).copied().unwrap_or(false) {
+                df.func = fmap[df.func.index()];
+                true
+            } else {
+                false
+            }
+        });
+        debug.vars.retain_mut(|dv| {
+            if keep.get(dv.func.index()).copied().unwrap_or(false) {
+                dv.func = fmap[dv.func.index()];
+                true
+            } else {
+                false
+            }
+        });
+    }
+    n - next
+}
+
 /// True for the anonymous constants of the frontend (`__forge_alloc.N`,
 /// possibly renamed `.mK` by [`merge_modules`]): promoted constants, string
 /// literals, vtables. Their address identifies nothing, so two with the same
@@ -2773,5 +2921,66 @@ mod name_index_tests {
             let expected = if i % 2 == 0 { format!("renamed_{i}") } else { format!("sym_{i}") };
             assert_eq!(decls.func_by_name(&expected), Some(id));
         }
+    }
+
+    #[test]
+    fn compact_dead_func_decls_preserves_refs_and_remaps_monotonically() {
+        let mut m = Module::new();
+        let dead0 = m.declare_func("dead0", Signature::default(), Linkage::Import);
+        let live_callee = m.declare_func("live_callee", Signature::default(), Linkage::Import);
+        let dead1 = m.declare_func("dead1", Signature::default(), Linkage::Import);
+        let reloc_target = m.declare_func("reloc_target", Signature::default(), Linkage::Import);
+        let pers = m.declare_func("pers", Signature::default(), Linkage::Import);
+        let dead2 = m.declare_func("dead2", Signature::default(), Linkage::Import);
+        let caller = m.declare_func("caller", Signature::default(), Linkage::Export);
+
+        // Caller calls `live_callee` and has a body.
+        let mut f = Function::new("caller", Signature::default());
+        let b0 = f.append_block();
+        let args = f.make_list(&[]);
+        let call = f.make_inst(crate::InstData::Call { callee: live_callee, args }, &[]);
+        f.append_inst(b0, call);
+        let ret = f.make_inst(crate::InstData::Return { args }, &[]);
+        f.append_inst(b0, ret);
+        m.define_func(caller, f);
+
+        // Data relocation references `reloc_target`.
+        let d = m.declare_data("tbl", Linkage::Local, DataKind::ReadOnly);
+        m.decls.define_data(d, 8, vec![0; 8], vec![DataReloc { offset: 0, target: Symbol::Func(reloc_target), addend: 0, rel32: false }]);
+        m.decls.personality = Some(pers);
+        m.decls.debug = Some(Box::new(DebugInfo {
+            funcs: vec![
+                DebugFunc { func: dead0, name: "dead0".into(), linkage_name: "dead0".into(), file: 0, line: 1 },
+                DebugFunc { func: caller, name: "caller".into(), linkage_name: "caller".into(), file: 0, line: 2 },
+            ],
+            vars: vec![
+                DebugVar { func: dead1, name: "v0".into(), type_name: "i64".into(), type_size: 8, type_kind: DebugTypeKind::Signed, file: 0, line: 1, arg: false, slot: Some(0), offset: 0 },
+                DebugVar { func: caller, name: "v1".into(), type_name: "i64".into(), type_size: 8, type_kind: DebugTypeKind::Signed, file: 0, line: 2, arg: false, slot: Some(0), offset: 0 },
+            ],
+            ..DebugInfo::default()
+        }));
+
+        // Hint says drop everything; defensive closure must keep `live_callee`,
+        // `reloc_target`, `pers`, and `caller` (dropping `dead0`, `dead1`, `dead2`).
+        let _ = (dead0, dead1, dead2);
+        let hint = vec![false; m.decls.funcs.len()];
+        let removed = compact_dead_func_decls(&mut m, &hint, true);
+        assert_eq!(removed, 3);
+        let names: Vec<&str> = m.decls.funcs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["live_callee", "reloc_target", "pers", "caller"]);
+
+        let new_live = m.decls.func_by_name("live_callee").unwrap();
+        let new_reloc = m.decls.func_by_name("reloc_target").unwrap();
+        let new_pers = m.decls.func_by_name("pers").unwrap();
+        let new_caller = m.decls.func_by_name("caller").unwrap();
+        assert_eq!(m.decls.personality, Some(new_pers));
+        assert_eq!(m.decls.datas[d.index()].relocs[0].target, Symbol::Func(new_reloc));
+        let body = m.body(new_caller).unwrap();
+        assert!(body.insts.iter().any(|i| matches!(i, crate::InstData::Call { callee, .. } if *callee == new_live)));
+        let dbg = m.decls.debug.as_ref().unwrap();
+        assert_eq!(dbg.funcs.len(), 1);
+        assert_eq!(dbg.funcs[0].func, new_caller);
+        assert_eq!(dbg.vars.len(), 1);
+        assert_eq!(dbg.vars[0].func, new_caller);
     }
 }

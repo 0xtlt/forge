@@ -1785,6 +1785,9 @@ struct Scan {
     target: Option<String>,
     syms: Vec<Sym>,
     funcs: Vec<FuncItem>,
+    /// Per `FuncId` symbol table index (binary scans only), used to compact
+    /// globally dead function declarations out of each loaded module.
+    func_sym: Vec<u32>,
     /// The data objects defined here: the symbol, what its relocations name.
     datas: Vec<(u32, Vec<u32>)>,
 }
@@ -2048,6 +2051,7 @@ fn scan_bytes_inner(
             target,
             syms: Vec::new(),
             funcs: Vec::new(),
+            func_sym: Vec::new(),
             datas: Vec::new(),
         });
     }
@@ -2135,6 +2139,7 @@ fn scan_bytes_inner(
         target,
         syms,
         funcs,
+        func_sym,
         datas,
     })
 }
@@ -2172,6 +2177,7 @@ fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, Strin
         target,
         syms: Vec::new(),
         funcs: Vec::new(),
+        func_sym: Vec::new(),
         datas: Vec::new(),
     };
     if eager {
@@ -2382,17 +2388,22 @@ impl Scans {
     /// `FORGE_LTO_NO_PRUNE=1` (a debugging aid) parses every body;
     /// `FORGE_LTO_PRUNE=1` takes this path whatever the size of the
     /// modules (see [`EAGER_MAX`]).
+    #[cfg(test)]
     fn load(self, own: &[&str], snapshot: Option<pruned::Location>) -> Result<Vec<Loaded>, String> {
-        let live = if crate::env_flag("FORGE_LTO_NO_PRUNE") || crate::env_flag("FORGE_LTO_NO_INTERNALIZE") { None } else { Some(self.live(&mut own.iter().copied())) };
-        self.parse(live, snapshot.map(|s| (s, pruned::root_key(own))))
+        self.load_with(own, snapshot, false)
     }
 
-    fn parse(self, live: Option<Vec<bool>>, snapshot: Option<(pruned::Location, [u8; 32])>) -> Result<Vec<Loaded>, String> {
+    fn load_with(self, own: &[&str], snapshot: Option<pruned::Location>, keep_dylib_exports: bool) -> Result<Vec<Loaded>, String> {
+        let live = if crate::env_flag("FORGE_LTO_NO_PRUNE") || crate::env_flag("FORGE_LTO_NO_INTERNALIZE") { None } else { Some(self.live(&mut own.iter().copied())) };
+        self.parse(live, snapshot.map(|s| (s, pruned::root_key(own))), keep_dylib_exports)
+    }
+
+    fn parse(self, live: Option<Vec<bool>>, snapshot: Option<(pruned::Location, [u8; 32])>, keep_dylib_exports: bool) -> Result<Vec<Loaded>, String> {
         let (live, nodes) = (&live, &self.nodes);
         let stream = snapshot.and_then(|(loc, roots)| loc.begin(roots, self.files.len()));
         let modules = par_map(self.files, |fi, f| {
             let dead = |item: &FuncItem| live.as_ref().is_some_and(|l| !l[nodes[fi][item.sym as usize] as usize]);
-            let Scan { payload, private, asm_syms, level, opt_size, funcs, .. } = f;
+            let Scan { payload, private, asm_syms, level, opt_size, funcs, func_sym, .. } = f;
             let res: Result<Loaded, String> = (|| match payload {
                 ScanPayload::Text { text, ir } => {
                     let mut pruned = String::new();
@@ -2418,30 +2429,57 @@ impl Scans {
                     Ok(Loaded { module, private, asm_syms, level, opt_size })
                 }
                 ScanPayload::Binary { wire, bytes, body_start, bodies_offset, index } => {
-                    let (idx, raw_bodies) = match index {
-                        Some(idx) => (*idx, bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?),
-                        None if wire => forge_ir::sidecar::decode_wire_index_in(&bytes, body_start).map_err(|e| format!("a Forge LTO module: {e}"))?,
-                        None => forge_ir::sidecar::decode_binary_index(&bytes[body_start..]).map_err(|e| format!("a Forge LTO module: {e}"))?,
-                    };
-                    let keep: Vec<bool> = if live.is_some() && funcs.len() == idx.funcs.len() {
-                        funcs.iter().map(|item| !dead(item)).collect()
-                    } else {
-                        vec![true; idx.funcs.len()]
-                    };
-                    if let Some(stream) = &stream {
-                        let block = if wire {
-                            stream.packer().block_wire(&private, &asm_syms, level, opt_size, &idx.decls, &idx.funcs, raw_bodies, &keep)
-                        } else {
-                            stream.packer().block_binary(&private, &asm_syms, level, opt_size, &idx.decls, &idx.funcs, raw_bodies, &keep)
+                    let mut module = {
+                        let (idx, raw_bodies) = match index {
+                            Some(idx) => (*idx, bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?),
+                            None if wire => forge_ir::sidecar::decode_wire_index_in(&bytes, body_start).map_err(|e| format!("a Forge LTO module: {e}"))?,
+                            None => forge_ir::sidecar::decode_binary_index(&bytes[body_start..]).map_err(|e| format!("a Forge LTO module: {e}"))?,
                         };
+                        let keep: Vec<bool> = if live.is_some() && funcs.len() == idx.funcs.len() {
+                            funcs.iter().map(|item| !dead(item)).collect()
+                        } else {
+                            vec![true; idx.funcs.len()]
+                        };
+                        if !wire
+                            && let Some(stream) = &stream
+                        {
+                            let block = stream.packer().block_binary(&private, &asm_syms, level, opt_size, &idx.decls, &idx.funcs, raw_bodies, &keep);
+                            stream.push(fi, block);
+                        }
+                        if wire {
+                            forge_ir::sidecar::decode_wire_indexed_module(idx, raw_bodies, Some(&keep), false)
+                        } else {
+                            forge_ir::sidecar::decode_indexed_module(idx, raw_bodies, Some(&keep))
+                        }
+                        .map_err(|e| format!("a Forge LTO module: {e}"))?
+                    };
+                    drop(bytes);
+                    drop(funcs);
+                    if let Some(live) = live
+                        && func_sym.len() == module.decls.funcs.len()
+                    {
+                        let node_map = &nodes[fi];
+                        let keep_decl: Vec<bool> = func_sym
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &sid)| {
+                                live[node_map[sid as usize] as usize]
+                                    || (keep_dylib_exports
+                                        && matches!(
+                                            module.decls.funcs[i].linkage,
+                                            ir::Linkage::Hidden | ir::Linkage::Export
+                                        ))
+                            })
+                            .collect();
+                        ir::compact_dead_func_decls(&mut module, &keep_decl, false);
+                    }
+                    drop(func_sym);
+                    if wire
+                        && let Some(stream) = &stream
+                    {
+                        let block = stream.packer().block_wire_module(&private, &asm_syms, level, opt_size, &module);
                         stream.push(fi, block);
                     }
-                    let module = if wire {
-                        forge_ir::sidecar::decode_wire_indexed_module(idx, raw_bodies, Some(&keep), false)
-                    } else {
-                        forge_ir::sidecar::decode_indexed_module(idx, raw_bodies, Some(&keep))
-                    }
-                    .map_err(|e| format!("a Forge LTO module: {e}"))?;
                     Ok(Loaded { module, private, asm_syms, level, opt_size })
                 }
             })();
@@ -2495,7 +2533,7 @@ fn fetch(paths: &[PathBuf], keyed: bool, eager_max: u64) -> Result<(Option<Strin
         .into_iter().map(|r| r.unwrap_or_else(|| Err("scanning a Forge LTO module panicked".into())))
         .collect::<Result<_, _>>()?;
     let scans = make_scans(files);
-    let deps = if eager { Deps::Parsed(scans.parse(None, None)?) } else { Deps::Scanned(scans) };
+    let deps = if eager { Deps::Parsed(scans.parse(None, None, false)?) } else { Deps::Scanned(scans) };
     Ok((keyed.then(|| keys.hex()), deps))
 }
 
@@ -2595,14 +2633,26 @@ pub(crate) fn prefetch(paths: &[PathBuf], hint: String, program: String) {
 /// The modules at `paths` (scanned ahead when they are the same files),
 /// with the bodies a program can reach whose own module declares the
 /// names `own`.
+#[cfg(test)]
 pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str>) -> Result<(Vec<Loaded>, Option<String>), String> {
+    take_or_read_with(paths, own, false)
+}
+
+pub(crate) fn take_or_read_with(
+    paths: &[PathBuf],
+    own: &mut dyn Iterator<Item = &str>,
+    keep_dylib_exports: bool,
+) -> Result<(Vec<Loaded>, Option<String>), String> {
     let pending = PREFETCH.lock().unwrap().take();
     let prepared = pending.filter(|(p, _)| p == paths).map(|(_, f)| f.wait());
     let own: Vec<_> = own.collect();
     let (key, deps) = match prepared {
         Some(Fetched { deps_key, inputs: Inputs::Fresh(result) }) => (deps_key, result?),
         Some(Fetched { deps_key, inputs: Inputs::Pruned(snapshot) }) => {
-            if snapshot.roots == pruned::root_key(&own) && let Some(loaded) = snapshot.parse(paths) {
+            if !keep_dylib_exports
+                && snapshot.roots == pruned::root_key(&own)
+                && let Some(loaded) = snapshot.parse(paths)
+            {
                 if forge_ir::time::enabled() { forge_ir::time::print(format_args!("reused pruned dependency modules")); }
                 return Ok((loaded, deps_key));
             }
@@ -2621,8 +2671,8 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
         Deps::Parsed(loaded) => loaded,
         Deps::Scanned(scans) => {
             let large = scans.files.iter().map(|f| f.raw_len() as u64).sum::<u64>() > EAGER_MAX;
-            let snapshot = key.as_deref().filter(|_| large).and_then(pruned::Location::for_deps);
-            scans.load(&own, snapshot)?
+            let snapshot = (!keep_dylib_exports).then(|| key.as_deref().filter(|_| large).and_then(pruned::Location::for_deps)).flatten();
+            scans.load_with(&own, snapshot, keep_dylib_exports)?
         }
     };
     Ok((loaded, key))

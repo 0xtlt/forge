@@ -2206,7 +2206,7 @@ pub fn optimize_module_hooked_for_target_pgo(module: &mut Module, level: OptLeve
             // Fold exact duplicates (summing PGO counts) before hot/cold
             // splitting so identical monomorphizations merge into one body
             // with combined profile counts instead of splitting asymmetrically.
-            let has_pgo = module.bodies.iter().any(|b| b.as_ref().is_some_and(pgo::has_hot_pgo));
+            let has_pgo = module.bodies.iter().any(|b| b.as_deref().is_some_and(pgo::has_hot_pgo));
             if has_pgo && std::env::var_os("FORGE_NO_ICF").is_none() {
                 let t0 = timing.then(Instant::now);
                 merge_funcs::merge_direct_duplicates(module);

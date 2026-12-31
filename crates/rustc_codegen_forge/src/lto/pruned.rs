@@ -46,7 +46,7 @@ pub(super) struct Location {
 impl Location {
     pub(super) fn new(root: &Path, deps: &str, program: &str, compiler: &std::ffi::OsStr) -> Self {
         let mut hash = blake3::Hasher::new();
-        hash.update(b"forge pruned dependencies 1");
+        hash.update(b"forge pruned dependencies 2");
         hash.update(blake3::hash(compiler.as_encoded_bytes()).as_bytes());
         hash.update(deps.as_bytes());
         hash.update(program.as_bytes());
@@ -403,27 +403,26 @@ impl Packer {
         self.charge(bytes)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn block_wire(
+    pub(super) fn block_wire_module(
         &self,
         private: &[String],
         asm_syms: &[String],
         level: u8,
         opt_size: forge_ir::OptSize,
-        decls: &forge_ir::ModuleDecls,
-        funcs: &[forge_ir::sidecar::BinFuncEntry],
-        raw_bodies: &[u8],
-        keep: &[bool],
+        module: &forge_ir::Module,
     ) -> Option<Vec<u8>> {
         if self.0.load(Ordering::Relaxed) == 0 {
             return None;
         }
         let level_tag = super::format_opt_level(level, opt_size);
-        let header = format!("{} {} {} {}\n", super::wire_magic(decls), private.len(), asm_syms.len(), level_tag);
+        let header = format!("{} {} {} {}\n", super::wire_magic(&module.decls), private.len(), asm_syms.len(), level_tag);
         let names = private.iter().chain(asm_syms);
         let prefix_len = names.clone().try_fold(header.len(), |len, name| len.checked_add(name.len())?.checked_add(1))?;
         let max_payload = (MAX_PACKED - ENVELOPE - 8 - 4).checked_sub(prefix_len)?;
-        let payload = forge_ir::sidecar::encode_pruned_wire(decls, funcs, raw_bodies, keep, max_payload).ok()?;
+        let payload = forge_ir::sidecar::encode_wire_module(module).ok()?;
+        if payload.len() > max_payload {
+            return None;
+        }
         let mut bytes = header.into_bytes();
         for n in names {
             bytes.extend_from_slice(n.as_bytes());

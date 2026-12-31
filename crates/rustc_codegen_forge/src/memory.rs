@@ -19,11 +19,16 @@ use std::time::Duration;
 /// The size of a crate worth the trouble, in MIR statements and terminators
 /// as rustc estimates them for its codegen units. Below, the waiting IR is a
 /// small part of what the frontend needs.
-const LARGE_CRATE: usize = 400_000;
+const LARGE_CRATE: usize = 80_000;
 
 /// This process compiles a large crate, see [`start`].
 static STAGED: AtomicBool = AtomicBool::new(false);
 static FRONTEND_DONE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Whether this crate is using staged packing/unpacking around frontend drop.
+pub(crate) fn is_staged() -> bool {
+    STAGED.load(Ordering::Relaxed)
+}
 
 /// Before the units of a crate are lowered: whether to pack them.
 /// (`FORGE_NO_PACK=1`: never.)

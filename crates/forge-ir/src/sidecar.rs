@@ -556,11 +556,11 @@ pub fn decode_indexed_module(mut index: BinIndex, bodies: &[u8], keep: Option<&[
     }
     check_body_slots(index.decls.funcs.len())?;
     index.decls.rebuild_indices();
-    let mut module_bodies: Vec<Option<Function>> = vec![None; index.decls.funcs.len()];
+    let mut module_bodies: Vec<Option<Box<Function>>> = vec![None; index.decls.funcs.len()];
     for (i, entry) in index.funcs.iter().enumerate() {
         if keep.is_none_or(|keep| keep[i]) {
             let slot = module_bodies.get_mut(entry.id.index()).ok_or_else(invalid)?;
-            *slot = Some(decode_binary_func(bodies, entry, &index.decls)?);
+            *slot = Some(Box::new(decode_binary_func(bodies, entry, &index.decls)?));
         }
     }
     Ok(Module { decls: index.decls, bodies: module_bodies })
@@ -950,7 +950,7 @@ pub fn decode_wire_indexed_module(
     if rebuild_indices {
         index.decls.rebuild_indices();
     }
-    let mut module_bodies: Vec<Option<Function>> = vec![None; num_funcs];
+    let mut module_bodies: Vec<Option<Box<Function>>> = vec![None; num_funcs];
     let live: Vec<usize> = match keep {
         Some(keep) => (0..index.funcs.len()).filter(|&i| keep[i]).collect(),
         None => (0..index.funcs.len()).collect(),
@@ -959,7 +959,7 @@ pub fn decode_wire_indexed_module(
         const CHUNK_FUNCS: usize = 32;
         let chunks: Vec<&[usize]> = live.chunks(CHUNK_FUNCS).collect();
         let num_chunks = chunks.len();
-        type DecodedChunk = Vec<(FuncId, Function)>;
+        type DecodedChunk = Vec<(FuncId, Box<Function>)>;
         let slots: Vec<std::sync::Mutex<Option<io::Result<DecodedChunk>>>> =
             (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
@@ -978,7 +978,7 @@ pub fn decode_wire_indexed_module(
                 for &i in chunk {
                     let entry = &entries[i];
                     match decode_wire_func(bodies, entry, decls, &mut scratch) {
-                        Ok(body) => decoded.push((entry.id, body)),
+                        Ok(body) => decoded.push((entry.id, Box::new(body))),
                         Err(e) => {
                             err = Some(e);
                             break;
@@ -1002,7 +1002,7 @@ pub fn decode_wire_indexed_module(
         for i in live {
             let entry = &index.funcs[i];
             let slot = module_bodies.get_mut(entry.id.index()).ok_or_else(invalid)?;
-            *slot = Some(decode_wire_func(bodies, entry, &index.decls, &mut scratch)?);
+            *slot = Some(Box::new(decode_wire_func(bodies, entry, &index.decls, &mut scratch)?));
         }
     }
     Ok(Module { decls: index.decls, bodies: module_bodies })

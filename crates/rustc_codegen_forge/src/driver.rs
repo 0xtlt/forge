@@ -65,6 +65,13 @@ pub(crate) struct ForgeModule {
     /// The bodies of `module` while they wait for the other CGUs of a large
     /// crate (see [`crate::memory`]).
     packed: Option<forge_ir::packed::PackedBodies>,
+    /// Deferred constant-merge mode (`Some(with_statics)`) when bodies were
+    /// packed incrementally during MIR->IR lowering and must be const-merged
+    /// immediately after unpacking once rustc drops its frontend tables.
+    pending_const_merge: Option<bool>,
+    /// Deferred collapsed-CGU modules lowered ahead while `tcx` was live;
+    /// unpacked and linked in `emit_module` after `memory::wait_for_frontend()`.
+    pending_link: Option<Vec<(String, ForgeModule)>>,
     opts: crate::backend::CompileOptions,
     dump_ir: bool,
     /// Functions defined here that only this crate's CGUs can reference
@@ -113,6 +120,8 @@ impl ForgeModule {
         ForgeModule {
             module,
             packed: None,
+            pending_const_merge: None,
+            pending_link: None,
             opts,
             dump_ir: crate::env_flag("FORGE_DUMP_MODULE"),
             crate_private: Vec::new(),
@@ -135,13 +144,30 @@ impl ForgeModule {
 }
 
 /// Puts back the bodies of the modules that were packed, in memory rustc no
-/// longer needs.
-fn unpack<'a>(modules: impl Iterator<Item = &'a mut ForgeModule>) {
-    let packed: Vec<_> = modules.filter_map(|m| Some((&mut m.module, m.packed.take()?))).collect();
+/// longer needs. When `finish_const_merge` is true, also runs any deferred
+/// per-module constant merge that was skipped while bodies were packed.
+fn unpack_with<'a>(modules: impl Iterator<Item = &'a mut ForgeModule>, finish_const_merge: bool) {
+    let mut mods: Vec<&'a mut ForgeModule> = modules.collect();
+    let packed: Vec<_> = mods.iter_mut().filter_map(|m| Some((&mut m.module, m.packed.take()?))).collect();
     if !packed.is_empty() {
         crate::memory::wait_for_frontend();
         forge_ir::packed::unpack_modules(packed);
     }
+    for m in mods {
+        if let Some(with_statics) = m.pending_const_merge.take()
+            && finish_const_merge
+        {
+            if with_statics {
+                crate::backend::ir::merge_identical_consts_with_statics(&mut m.module);
+            } else {
+                crate::backend::ir::merge_identical_consts(&mut m.module);
+            }
+        }
+    }
+}
+
+fn unpack<'a>(modules: impl Iterator<Item = &'a mut ForgeModule>) {
+    unpack_with(modules, false);
 }
 
 /// The CGUs lowered by [`lower_ahead`], until rustc asks for them.
@@ -307,6 +333,7 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
             // Largest first: the pool's threads take them in this order.
             slices.sort_by_key(|s| std::cmp::Reverse(s.2));
             let count = slices.len();
+            let staged = crate::memory::is_staged() || crate::memory::start(total_size);
             let lowered: Vec<(String, IntoDynSyncSend<ForgeModule>)> = par_map(slices, |(name, is_primary, _, items)| {
                 let m = codegen_mono_items(tcx, name, is_primary, false, items);
                 (name.as_str().to_owned(), IntoDynSyncSend(m))
@@ -315,10 +342,16 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
                 forge_ir::time::print(format_args!("lowered {count} CGUs ahead in {:?}", t0.elapsed()));
             }
             let modules: Vec<(String, ForgeModule)> = lowered.into_iter().map(|(n, m)| (n, m.0)).collect();
-            let (_, mut merged) = link_cgus(tcx.dcx(), tcx.output_filenames(()), modules);
-            if crate::memory::start(total_size) {
-                merged.packed = Some(merged.module.pack_bodies());
-            }
+            let merged = if staged {
+                // Keep slices packed and defer linking until `emit_module`
+                // runs after `memory::wait_for_frontend()` so `tcx` and the
+                // merged unpacked IR never coexist in memory.
+                let mut shell = ForgeModule::new(crate::backend::ir::Module::new(), compile_options(tcx));
+                shell.pending_link = Some(modules);
+                shell
+            } else {
+                link_cgus(tcx.dcx(), tcx.output_filenames(()), modules).1
+            };
             let mut map = FxHashMap::with_capacity_and_hasher(1, Default::default());
             map.insert(merged_name, merged);
             *LOWERED.lock().unwrap() = Some(map);
@@ -334,10 +367,10 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
     let mut order: Vec<_> = cgus.iter().collect();
     order.sort_by_key(|cgu| std::cmp::Reverse(cgu.size_estimate()));
     let names: Vec<Symbol> = order.iter().map(|cgu| cgu.name()).collect();
-    let pack = crate::memory::start(cgus.iter().map(|cgu| cgu.size_estimate()).sum());
+    let pack = crate::memory::is_staged() || crate::memory::start(cgus.iter().map(|cgu| cgu.size_estimate()).sum());
     let lowered: Vec<(Symbol, IntoDynSyncSend<ForgeModule>)> = par_map(names, |name| {
         let mut m = codegen_cgu(tcx, name);
-        if pack {
+        if pack && m.packed.is_none() {
             m.packed = Some(m.module.pack_bodies());
         }
         (name, IntoDynSyncSend(m))
@@ -1049,10 +1082,23 @@ fn codegen_mono_items<'tcx>(
         }
     }
 
+    let mut packer = (crate::memory::is_staged()
+        && mcx.dump_ir.is_none()
+        && !crate::env_flag("FORGE_DUMP_MODULE")
+        && !tcx.sess.opts.output_types.contains_key(&OutputType::LlvmAssembly))
+        .then(forge_ir::packed::BodyPacker::new);
+
     for (idx, (item, data)) in mono_items.into_iter().enumerate() {
         match item {
             MonoItem::Fn(instance) => match body_attrs[idx] {
-                Some(optimize) => crate::base::codegen_fn(&mut mcx, instance, optimize),
+                Some(optimize) => {
+                    crate::base::codegen_fn(&mut mcx, instance, optimize);
+                    if let Some(p) = packer.as_mut()
+                        && let Some(&id) = mcx.instances.get(&instance)
+                    {
+                        p.pack_slot(&mut mcx.module, id);
+                    }
+                }
                 None => crate::asm::codegen_naked_fn(&mut mcx, instance, data.linkage, data.visibility),
             },
             MonoItem::Static(def_id) => {
@@ -1100,19 +1146,28 @@ fn codegen_mono_items<'tcx>(
             decls.datas[d.index()].linkage = Linkage::Hidden;
         }
     }
-    if !crate::env_flag("FORGE_NO_CONST_MERGE") {
-        if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No {
-            crate::backend::ir::merge_identical_consts_with_statics(&mut mcx.module);
-        } else {
-            crate::backend::ir::merge_identical_consts(&mut mcx.module);
+    let pending_const_merge = if packer.is_some() {
+        (!crate::env_flag("FORGE_NO_CONST_MERGE"))
+            .then_some(tcx.sess.opts.optimize != rustc_session::config::OptLevel::No)
+    } else {
+        if !crate::env_flag("FORGE_NO_CONST_MERGE") {
+            if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No {
+                crate::backend::ir::merge_identical_consts_with_statics(&mut mcx.module);
+            } else {
+                crate::backend::ir::merge_identical_consts(&mut mcx.module);
+            }
         }
-    }
+        None
+    };
 
     if let Some(dbg) = mcx.module.decls.debug.as_mut() {
         dbg.funcs.sort_by_key(|f| f.func);
         dbg.vars.sort_by_key(|v| v.func);
     }
+    let packed = packer.and_then(|p| p.finish(&mut mcx.module));
     let mut m = ForgeModule::new(mcx.module, opts);
+    m.packed = packed;
+    m.pending_const_merge = pending_const_merge;
     m.has_global_asm = has_global_asm;
     m.asm = std::mem::take(&mut mcx.asm);
     m.asm_syms = std::mem::take(&mut mcx.asm_syms);
@@ -1766,12 +1821,12 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 .chain(module.asm_syms.iter().map(String::as_str))
                 .chain(exports.iter().flat_map(|e| e.names()).map(String::as_str))
                 .collect();
-            let mut read = crate::lto::take_or_read(&paths, &mut own.iter().copied());
+            let mut read = crate::lto::take_or_read_with(&paths, &mut own.iter().copied(), *is_dylib);
             if read.is_err() && paths.iter().any(|p| crate::lto::c_ir::is_c(p)) {
                 // A library's C is also in its rlib: a module of it that
                 // cannot be read stops nothing.
                 paths.retain(|p| !crate::lto::c_ir::is_c(p) || crate::lto::c_ir::readable(p));
-                read = crate::lto::take_or_read(&paths, &mut own.iter().copied());
+                read = crate::lto::take_or_read_with(&paths, &mut own.iter().copied(), *is_dylib);
             }
             let (loaded, actual_key) = match read {
                 Ok(loaded) => loaded,
@@ -2316,8 +2371,15 @@ fn cross_assembler(triple: &str) -> Option<(OsString, bool)> {
 fn link_cgus(
     dcx: rustc_errors::DiagCtxtHandle<'_>,
     outputs: &rustc_session::config::OutputFilenames,
-    mut modules: Vec<(String, ForgeModule)>,
+    modules: Vec<(String, ForgeModule)>,
 ) -> (String, ForgeModule) {
+    try_link_cgus(outputs, modules).unwrap_or_else(|e| dcx.fatal(e))
+}
+
+fn try_link_cgus(
+    outputs: &rustc_session::config::OutputFilenames,
+    mut modules: Vec<(String, ForgeModule)>,
+) -> Result<(String, ForgeModule), String> {
     let t0 = Instant::now();
     unpack(modules.iter_mut().map(|(_, m)| m));
     let mut parts = Vec::new();
@@ -2338,7 +2400,7 @@ fn link_cgus(
         // After the IR merge, imports of the same name are indistinguishable.
         // Keep each global assembly namespace separate, even at -O (#1316).
         if m.has_global_asm {
-            let object = assemble_text(outputs, &format!("{name}.global"), &mut m).unwrap_or_else(|e| dcx.fatal(e));
+            let object = assemble_text(outputs, &format!("{name}.global"), &mut m)?;
             asm_objects.extend(object);
             m.asm.clear();
         }
@@ -2376,7 +2438,7 @@ fn link_cgus(
     asm_syms.dedup();
     let asm: Vec<(String, String)> = parts.iter_mut().flat_map(|p| std::mem::take(&mut p.2)).collect();
     let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
-    let mut module = crate::backend::ir::try_merge_modules(parts).unwrap_or_else(|err| dcx.fatal(err));
+    let mut module = crate::backend::ir::try_merge_modules(parts)?;
     crate::memory::release_free_pages();
     // Each CGU brought its own copy of the constants it mentions.
     let mut opts = opts.expect("no modules");
@@ -2420,7 +2482,7 @@ fn link_cgus(
     fm.debuginfo = debuginfo;
     fm.target_cpu = target_cpu;
     fm.target_feature = target_feature;
-    (names.swap_remove(0), fm)
+    Ok((names.swap_remove(0), fm))
 }
 
 #[test]
@@ -4582,7 +4644,10 @@ fn emit_module(
     name: String,
 ) -> Result<CompiledModule, String> {
     let mut module = module;
-    unpack(std::iter::once(&mut module));
+    if let Some(parts) = module.pending_link.take() {
+        module = try_link_cgus(output_filenames, parts)?.1;
+    }
+    unpack_with(std::iter::once(&mut module), true);
     // Unmerged CGUs can still have declaration-only imports. Restore the
     // dense table expected by the cache, optimizer and object writer.
     let m = &mut module.module;
