@@ -569,6 +569,7 @@ dependencies = [
  "blake3",
  "bytes",
  "forge",
+ "forge-aarch64",
  "forge-allocator-core",
  "forge-iface",
  "forge-llvm-ir",

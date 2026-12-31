@@ -1498,6 +1498,34 @@ pub(crate) fn lto_assembly_objects(outputs: &rustc_session::config::OutputFilena
     }).collect())
 }
 
+/// The rlib's unreferenced marker is a separate member so linking the
+/// crate's native code never pulls the record into the program.
+#[cfg(feature = "backend")]
+pub(crate) fn module_record_object(
+    sess: &Session,
+    outputs: &rustc_session::config::OutputFilenames,
+    symbol: &str,
+) -> Result<CompiledModule, String> {
+    let triple = rustc_codegen_ssa::back::versioned_llvm_target(sess);
+    let bytes = forge::lookup_isa(&triple).and_then(|isa| forge::stub_object(&*isa, symbol))
+        .map_err(|e| format!("cannot record the library's LTO modules: {e}"))?;
+    let name = "forge-lto-module".to_owned();
+    let object = outputs.temp_path_for_cgu(OutputType::Object, &name);
+    std::fs::write(&object, bytes).map_err(|e| format!("cannot write {}: {e}", object.display()))?;
+    Ok(CompiledModule {
+        name,
+        kind: ModuleKind::Regular,
+        object: Some(object),
+        global_asm_object: None,
+        dwarf_object: None,
+        bytecode: None,
+        assembly: None,
+        llvm_ir: None,
+        #[cfg(not(forge_rustc_1_100))]
+        links_from_incr_cache: Vec::new(),
+    })
+}
+
 type DeferredDeps = (Vec<(String, PathBuf)>, crate::backend::CompileOptions);
 
 /// What [`deferred_objects`] needs, found while the `TyCtxt` is there.
@@ -4669,7 +4697,7 @@ fn emit_module(
         // A unit the store will not keep never puts its sidecar in the
         // store's blobs: keep both outputs in one local record instead.
         if crate::lto::library::local_records() {
-            entry.publish_local(path, bytes);
+            entry.publish_local(path, bytes, written_digest.get());
         } else if let Some(digest) = written_digest.get() {
             entry.publish_with_digest(&digest, bytes);
         } else {

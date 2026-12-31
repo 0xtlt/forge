@@ -404,6 +404,7 @@ impl CodegenBackend for ForgeCodegenBackend {
         unit_report::expanded(tcx);
         driver::note_deferred_deps(tcx);
         if let lto::Role::Write(path) = driver::lto_role(tcx) {
+            lto::record::begin(tcx);
             lto::c_ir::write(tcx, path);
         }
         if let lto::Role::Link { paths, .. } = driver::lto_role(tcx)
@@ -451,6 +452,14 @@ impl CodegenBackend for ForgeCodegenBackend {
         match driver::deferred_objects(outputs) {
             Ok(more) => modules.modules.extend(more),
             Err(e) => lto::missing_native_code(sess, e),
+        }
+        lto::record::release();
+        #[cfg(feature = "backend")]
+        if let Some(symbol) = lto::record::symbol() {
+            match driver::module_record_object(sess, outputs, &symbol) {
+                Ok(record) => modules.modules.push(record),
+                Err(e) => sess.dcx().fatal(e),
+            }
         }
         match driver::lto_assembly_objects(outputs) {
             Ok(more) => modules.modules.extend(more),

@@ -15,6 +15,7 @@ path = "src/main.rs"
 forge-iface.workspace = true
 serde = { version = "1", features = ["derive"] }
 forge.workspace = true
+forge-aarch64.workspace = true
 forge-llvm-ir.workspace = true
 forge-lto.workspace = true
 forge-opt.workspace = true

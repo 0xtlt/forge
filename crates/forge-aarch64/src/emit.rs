@@ -11812,6 +11812,13 @@ block2(res: i64):
         assert_eq!(linux_12k.iter().filter(|&&w| w == sub_4k).count(), 3);
         assert_eq!(linux_12k.iter().filter(|&&w| w == STR_XZR_SP).count(), 3);
 
+        // Android keeps Linux's 4 KiB probes: 16 KiB-page devices (Android
+        // 15+) stay safe because probing more often than the guard page is
+        // conservative; Darwin's 16 KiB interval must not leak in.
+        let android_12k = compile_words(12288, "aarch64-linux-android");
+        assert_eq!(android_12k.iter().filter(|&&w| w == sub_4k).count(), 3);
+        assert_eq!(android_12k.iter().filter(|&&w| w == STR_XZR_SP).count(), 3);
+
         // Armv8.0 iOS device targets keep 4 KiB probes (A7/A8 have 4 KiB pages).
         let ios_12k = compile_words(12288, "aarch64-apple-ios");
         assert_eq!(ios_12k.iter().filter(|&&w| w == sub_4k).count(), 3);
