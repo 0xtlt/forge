@@ -9377,11 +9377,21 @@ const IMPURE_MACRO_UNPROVEN: &str = "loads impure proc-macro (the dylib guard pr
 const DYLIB_GUARD_KEY: &str = "forge:dylib-guard=1";
 
 /// Can the dylib guard decide whether this unit, which can see an impure
-/// proc-macro, is stored whole? Only for what the Forge plugin compiles,
-/// not for clippy or wasm. Otherwise the unit bypasses the store as before,
-/// and still reuses backend outputs.
-fn dylib_guard_applies(inv: &Invocation, uses_forge: bool, clippy: bool) -> bool {
-    uses_forge && !clippy && !is_wasm32(inv.effective_target())
+/// proc-macro, is stored whole? Covers units Forge compiles (except clippy
+/// and wasm), and metadata-only `check`/`clippy` units when the Forge plugin
+/// can be loaded as a transparent LLVM guard (`__FORGE_LLVM_GUARD=1`) without
+/// overriding a non-LLVM `-Zcodegen-backend`. An explicit
+/// `-Zcodegen-backend=llvm` (for instance from `[profile.dev.package."*"]`)
+/// stays covered because the guard delegates directly to LLVM. Otherwise the
+/// unit bypasses the store as before, and still reuses backend outputs.
+fn dylib_guard_applies(inv: &Invocation, uses_forge: bool, clippy: bool, can_load_guard_plugin: bool) -> bool {
+    if uses_forge {
+        !clippy && !is_wasm32(inv.effective_target())
+    } else {
+        inv.is_check()
+            && can_load_guard_plugin
+            && inv.explicit_codegen_backend().is_none_or(|b| b == "llvm")
+    }
 }
 
 /// The first of the `expanded` dylibs that is not known to be a pure
@@ -9967,7 +9977,7 @@ impl<'a> Unit<'a> {
         } else {
             extra
         };
-        let bootstrap = self.uses_forge && self.ctx.rustc_bootstrap;
+        let bootstrap = (self.uses_forge || self.guarded) && self.ctx.rustc_bootstrap;
         let job = self.inv.job_profile();
         let first_stderr: Vec<u8>;
         let mut forward = Forward {
@@ -12814,6 +12824,7 @@ fn run_unit(
     // What the plugin is told is part of the unit's key.
     // SAFETY: the wrapper has one thread.
     // (Not the standard library of `-Zbuild-std`: not tested.)
+    unsafe { std::env::remove_var("__FORGE_LLVM_GUARD") };
     if inv.deferred_library(uses_forge) && !sysroot {
         hashed_extra.push("forge:deferred-native-code".to_string());
         unsafe { std::env::set_var("__FORGE_LAZY_LIB", "1") };
@@ -12961,12 +12972,19 @@ fn run_unit(
     // under keys of their own. Otherwise the unit bypasses the store, and
     // still reuses backend outputs.
     let exposed = !warm_incr_fast && inv.loads_impure_macro().is_impure();
-    let guarded = exposed && dylib_guard_applies(inv, uses_forge, clippy);
+    let can_load_guard_plugin = ctx.backend.is_some() && ctx.can_use_unstable_flags(true);
+    let guarded = exposed && dylib_guard_applies(inv, uses_forge, clippy, can_load_guard_plugin);
+    let guard_plugin = guarded && !uses_forge;
     if exposed && !guarded {
         why_not = why_not.or(Some("loads impure proc-macro"));
     }
     if guarded {
         hashed_extra.push(DYLIB_GUARD_KEY.to_owned());
+    }
+    if guard_plugin {
+        extra.push(format!("-Zcodegen-backend={}", ctx.backend.as_deref().unwrap()));
+        // SAFETY: the wrapper has one thread.
+        unsafe { std::env::set_var("__FORGE_LLVM_GUARD", "1") };
     }
     if target_dir.is_none() {
         why_not = why_not.or(Some("no target directory"));
@@ -13071,7 +13089,7 @@ fn run_unit(
     let key_parts = ctx.explain.then(|| KeyParts { cwd: &cwd, env: &env, extra: &hashed_extra, key_known: AtomicBool::new(false) });
     // The plugin's report on this rustc: the dylib guard, and reused
     // backend outputs.
-    let report = if uses_forge { UnitReport::new(&store) } else { None };
+    let report = if uses_forge || guard_plugin { UnitReport::new(&store) } else { None };
     match &report {
         Some(report) => report.export(),
         None => UnitReport::unexport(),
@@ -23186,25 +23204,56 @@ mod tests {
     }
 
     /// The guard decides for libraries, programs and test harnesses the
-    /// plugin compiles; clippy, wasm and LLVM units keep bypassing the store.
+    /// plugin compiles, and for metadata-only `check`/`clippy` units when the
+    /// guard plugin can be loaded; wasm codegen, explicit backends and plain
+    /// `--llvm` units keep bypassing the store.
     #[test]
     fn dylib_guard_covers_what_forge_compiles() {
-        fn parse<'a>(extra: &[&'a str]) -> Invocation<'a> {
+        fn parse_emit<'a>(emit: &'a str, extra: &[&'a str]) -> Invocation<'a> {
             let out = if cfg!(windows) { "C:/t/deps" } else { "/t/deps" };
-            let mut cmd = vec!["--crate-name", "quiet", "--edition=2021", "--emit=dep-info,metadata,link", "--out-dir", out];
+            let mut cmd = vec!["--crate-name", "quiet", "--edition=2021", emit, "--out-dir", out];
             cmd.extend_from_slice(extra);
             cmd.push("src/lib.rs");
             Invocation::parse(cmd).unwrap()
         }
-        let lib = parse(&["--crate-type", "lib"]);
-        assert!(dylib_guard_applies(&lib, true, false));
-        assert!(dylib_guard_applies(&parse(&["--crate-type", "rlib", "--target", "x86_64-unknown-linux-gnu"]), true, false));
-        for extra in [&["--crate-type", "bin"][..], &["--test"], &["--crate-type", "lib", "--crate-type", "cdylib"]] {
-            assert!(dylib_guard_applies(&parse(extra), true, false), "{extra:?}");
+        fn parse<'a>(extra: &[&'a str]) -> Invocation<'a> {
+            parse_emit("--emit=dep-info,metadata,link", extra)
         }
-        assert!(!dylib_guard_applies(&lib, false, false), "LLVM");
-        assert!(!dylib_guard_applies(&lib, true, true), "clippy");
-        assert!(!dylib_guard_applies(&parse(&["--crate-type", "lib", "--target", "wasm32-unknown-unknown"]), true, false), "wasm");
+        fn parse_check<'a>(extra: &[&'a str]) -> Invocation<'a> {
+            parse_emit("--emit=dep-info,metadata", extra)
+        }
+        let lib = parse(&["--crate-type", "lib"]);
+        assert!(dylib_guard_applies(&lib, true, false, true));
+        assert!(dylib_guard_applies(&parse(&["--crate-type", "rlib", "--target", "x86_64-unknown-linux-gnu"]), true, false, true));
+        for extra in [&["--crate-type", "bin"][..], &["--test"], &["--crate-type", "lib", "--crate-type", "cdylib"]] {
+            assert!(dylib_guard_applies(&parse(extra), true, false, true), "{extra:?}");
+        }
+        assert!(!dylib_guard_applies(&lib, false, false, true), "LLVM link");
+        assert!(!dylib_guard_applies(&lib, false, false, false), "LLVM link without plugin");
+        assert!(!dylib_guard_applies(&lib, true, true, true), "clippy with uses_forge");
+        assert!(!dylib_guard_applies(&parse(&["--crate-type", "lib", "--target", "wasm32-unknown-unknown"]), true, false, true), "wasm codegen");
+
+        // Metadata-only check/clippy units use the transparent LLVM guard when
+        // the Forge plugin is available and no explicit `-Zcodegen-backend` is set.
+        for extra in [
+            &["--crate-type", "lib"][..],
+            &["--crate-type", "bin"],
+            &["--test"],
+            &["--crate-type", "lib", "--target", "wasm32-unknown-unknown"],
+        ] {
+            let check = parse_check(extra);
+            assert!(dylib_guard_applies(&check, false, false, true), "check {extra:?}");
+            assert!(dylib_guard_applies(&check, false, true, true), "clippy {extra:?}");
+            assert!(!dylib_guard_applies(&check, false, false, false), "check --llvm {extra:?}");
+            assert!(!dylib_guard_applies(&check, false, true, false), "clippy --llvm {extra:?}");
+        }
+        let explicit = parse_check(&["--crate-type", "lib", "-Zcodegen-backend=cranelift"]);
+        assert!(!dylib_guard_applies(&explicit, false, false, true), "explicit non-llvm backend");
+        assert!(!dylib_guard_applies(&explicit, false, true, true), "explicit non-llvm backend clippy");
+        let explicit_llvm = parse_check(&["--crate-type", "lib", "-Zcodegen-backend=llvm"]);
+        assert!(dylib_guard_applies(&explicit_llvm, false, false, true), "explicit llvm backend");
+        assert!(dylib_guard_applies(&explicit_llvm, false, true, true), "explicit llvm backend clippy");
+        assert!(!dylib_guard_applies(&explicit_llvm, false, false, false), "explicit llvm backend --llvm");
     }
 
     /// `--explain-misses` names the provider of an impure macro, the

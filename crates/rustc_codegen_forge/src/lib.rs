@@ -113,6 +113,12 @@ pub struct ForgeCodegenBackend {
     /// `-Zcodegen-backend` is part of the crate hash (SVH), so a retry
     /// without it would give them a crate they were not compiled against.
     llvm: Option<Box<dyn CodegenBackend>>,
+    /// `__FORGE_LLVM_GUARD`: transparent pass-through to `LlvmCodegenBackend`
+    /// with the dylib guard armed. Used for metadata-only `check`/`clippy`
+    /// units that can see an impure proc-macro so `forge` can cache them when
+    /// no impure macro actually expanded, without changing LLVM's target
+    /// configuration or semantics.
+    llvm_guard: bool,
 }
 
 impl ForgeCodegenBackend {
@@ -121,6 +127,7 @@ impl ForgeCodegenBackend {
             #[cfg(not(forge_rustc_1_100))]
             thin_lto: std::sync::atomic::AtomicBool::new(driver::crate_wide_opt(false)),
             llvm: None,
+            llvm_guard: false,
         }
     }
 }
@@ -212,11 +219,21 @@ fn init_common(sess: &InitSession) {
 
 impl CodegenBackend for ForgeCodegenBackend {
     fn name(&self) -> &'static str {
+        if self.llvm_guard
+            && let Some(llvm) = &self.llvm
+        {
+            return llvm.name();
+        }
         "forge"
     }
 
     #[cfg(forge_rustc_1_100)]
     fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
+        if self.llvm_guard
+            && let Some(llvm) = self.llvm.as_mut()
+        {
+            return llvm.init(sess);
+        }
         // LLVM's target machine features; the rest is what Forge says, so
         // that the MIR rustc writes in the metadata is the same.
         let global_backend_features = match self.llvm.as_mut() {
@@ -236,6 +253,12 @@ impl CodegenBackend for ForgeCodegenBackend {
 
     #[cfg(not(forge_rustc_1_100))]
     fn init(&self, sess: &Session) {
+        if self.llvm_guard
+            && let Some(llvm) = &self.llvm
+        {
+            llvm.init(sess);
+            return;
+        }
         match &self.llvm {
             Some(llvm) => llvm.init(sess),
             None => init_common(sess),
@@ -245,15 +268,30 @@ impl CodegenBackend for ForgeCodegenBackend {
 
     #[cfg(not(forge_rustc_1_100))]
     fn fallback_intrinsics(&self) -> Vec<Symbol> {
+        if self.llvm_guard
+            && let Some(llvm) = &self.llvm
+        {
+            return llvm.fallback_intrinsics();
+        }
         vec![sym::type_id_eq]
     }
 
     #[cfg(not(forge_rustc_1_100))]
     fn thin_lto_supported(&self) -> bool {
+        if self.llvm_guard
+            && let Some(llvm) = &self.llvm
+        {
+            return llvm.thin_lto_supported();
+        }
         self.thin_lto.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn target_config(&self, sess: &InitSession) -> TargetConfig {
+        if self.llvm_guard
+            && let Some(llvm) = &self.llvm
+        {
+            return llvm.target_config(sess);
+        }
         // rustc's checks of `-Ctarget-feature` (a name without `+` or `-`,
         // unknown, unstable and forbidden names, features that go
         // together) come with the function its backends compute the
@@ -347,31 +385,50 @@ impl CodegenBackend for ForgeCodegenBackend {
     }
 
     fn print_version(&self) {
+        if self.llvm_guard
+            && let Some(llvm) = &self.llvm
+        {
+            return llvm.print_version();
+        }
         println!("Forge backend version: {}", env!("CARGO_PKG_VERSION"));
     }
 
     /// rustc's own loader, with every dylib query noted for `forge`'s
-    /// wrapper (see `unit_report`). With LLVM generating the code
-    /// (`__FORGE_LLVM_CODEGEN`) the guard stays unarmed: such a unit is not
-    /// stored whole on the strength of it.
+    /// wrapper (see `unit_report`). Armed for Forge compiles and for
+    /// `__FORGE_LLVM_GUARD` check/clippy compiles; with inline LLVM retry
+    /// (`__FORGE_LLVM_CODEGEN`) the guard stays unarmed because such a unit
+    /// is not stored whole on the strength of it.
     fn metadata_loader(&self) -> Box<rustc_metadata::creader::MetadataLoaderDyn> {
         let inner = Box::new(rustc_codegen_ssa::back::metadata::DefaultMetadataLoader);
-        Box::new(unit_report::GuardedLoader::new(inner, self.llvm.is_none()))
+        Box::new(unit_report::GuardedLoader::new(inner, self.llvm.is_none() || self.llvm_guard))
     }
 
-    fn has_mnemonic(&self, _sess: &Session, mnemonic: &str) -> bool {
+    fn has_mnemonic(&self, sess: &Session, mnemonic: &str) -> bool {
+        if self.llvm_guard
+            && let Some(llvm) = &self.llvm
+        {
+            return llvm.has_mnemonic(sess, mnemonic);
+        }
         mnemonic == "ret"
     }
 
     fn provide(&self, providers: &mut rustc_middle::util::Providers) {
         if let Some(llvm) = &self.llvm {
-            return llvm.provide(providers);
+            llvm.provide(providers);
+            if self.llvm_guard {
+                let _ = DEFAULT_ANALYSIS.set(providers.queries.analysis);
+                providers.queries.analysis = guarded_analysis;
+            }
+            return;
         }
         let _ = DEFAULT_PARTITION.set(providers.queries.collect_and_partition_mono_items);
         providers.queries.collect_and_partition_mono_items = partition_mono_items;
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
+        if self.llvm_guard {
+            unit_report::expanded_after_metadata();
+        }
         if let Some(llvm) = &self.llvm {
             return llvm.target_cpu(sess);
         }
@@ -980,7 +1037,10 @@ fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
     let mut backend = ForgeCodegenBackend::new();
-    if std::env::var_os("__FORGE_LLVM_CODEGEN").is_some_and(|v| v == "1") {
+    if std::env::var_os("__FORGE_LLVM_GUARD").is_some_and(|v| v == "1") {
+        backend.llvm = Some(rustc_codegen_llvm::LlvmCodegenBackend::new());
+        backend.llvm_guard = true;
+    } else if std::env::var_os("__FORGE_LLVM_CODEGEN").is_some_and(|v| v == "1") {
         backend.llvm = Some(rustc_codegen_llvm::LlvmCodegenBackend::new());
     }
     Box::new(backend)
@@ -1766,6 +1826,19 @@ pub(crate) fn asm_symbol_name(name: &str, darwin: bool) -> String {
     } else {
         name.to_string()
     }
+}
+
+type AnalysisFn = for<'tcx> fn(TyCtxt<'tcx>, ()) -> ();
+
+/// rustc's `analysis` query, wrapped in `__FORGE_LLVM_GUARD` mode to snapshot
+/// loaded crate sources before metadata encoding so
+/// [`unit_report::expanded_after_metadata`] can resolve expanded proc-macro
+/// dylibs once metadata encoding finishes.
+static DEFAULT_ANALYSIS: std::sync::OnceLock<AnalysisFn> = std::sync::OnceLock::new();
+
+fn guarded_analysis(tcx: TyCtxt<'_>, (): ()) {
+    DEFAULT_ANALYSIS.get().expect("rustc's analysis")(tcx, ());
+    unit_report::record_crate_sources(tcx);
 }
 
 type PartitionFn = for<'tcx> fn(TyCtxt<'tcx>, ()) -> rustc_middle::mono::MonoItemPartitions<'tcx>;

@@ -30,7 +30,7 @@
 //! * Reused backend outputs (`reuse library <store|local> <module>`), so a
 //!   build can say how many crates skipped the optimizer and the code
 //!   generator without counting them as units taken from the store.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -76,6 +76,24 @@ static DYLIB_QUERIED: AtomicBool = AtomicBool::new(false);
 static ARMED: AtomicBool = AtomicBool::new(false);
 /// Set once `clean` was written, so it is written at most once.
 static FINISHED: AtomicBool = AtomicBool::new(false);
+/// Set once `expanded` was written, so it is written at most once.
+static EXPANDED: AtomicBool = AtomicBool::new(false);
+
+enum CrateSource {
+    NonProcMacro,
+    ProcMacro(String),
+    Unknown,
+}
+
+struct RecordedSources {
+    dual_proc_macros: bool,
+    crates: BTreeMap<u32, CrateSource>,
+}
+
+/// External crate sources captured during `analysis` (purely read-only) so
+/// metadata-only builds (`cargo check`, `cargo clippy`) can resolve expanded
+/// proc-macro dylibs in `target_cpu` after metadata encoding finishes.
+static CRATE_SOURCES: OnceLock<RecordedSources> = OnceLock::new();
 
 /// Appends `line` to an existing report file. Lines are short, and one
 /// `write` per line keeps them whole.
@@ -129,22 +147,61 @@ fn finish(report: &Report) {
 pub(crate) fn expanded(tcx: TyCtxt<'_>) {
     if let Some(report) = report()
         && ARMED.load(Ordering::SeqCst)
+        && !EXPANDED.swap(true, Ordering::SeqCst)
         && let Some(dylibs) = expanded_dylibs(tcx)
     {
-        let paths: String = dylibs.iter().flat_map(|path| ["\t", path]).collect();
-        let _ = append(report, &format!("expanded {}{paths}\n", report.token));
+        write_expanded(report, &dylibs);
     }
 }
 
-/// rustc gives every macro call of the crate an expansion id before it runs
-/// the macro, whether the call was written there or is itself the output of
-/// a macro, and keeps it when the output is thrown away. The data of the id
-/// names the macro's definition, and so its crate.
-fn expanded_dylibs(tcx: TyCtxt<'_>) -> Option<BTreeSet<String>> {
-    // With these a proc-macro has a second dylib, which is the one that runs.
-    if tcx.sess.opts.unstable_opts.dual_proc_macros {
-        return None;
+/// Snapshots the external crate sources during `analysis`, without mutating
+/// hygiene tables (which must remain untouched until metadata encoding finishes
+/// under parallel `-Zthreads=N`). Paired with [`expanded_after_metadata`].
+pub(crate) fn record_crate_sources(tcx: TyCtxt<'_>) {
+    if report().is_none() || !ARMED.load(Ordering::SeqCst) {
+        return;
     }
+    let _ = CRATE_SOURCES.get_or_init(|| {
+        let dual_proc_macros = tcx.sess.opts.unstable_opts.dual_proc_macros;
+        let mut crates = BTreeMap::new();
+        if !dual_proc_macros {
+            for &krate in tcx.crates(()) {
+                let source = tcx.used_crate_source(krate);
+                let kind = match (&source.dylib, &source.rlib, &source.rmeta) {
+                    (_, Some(_), _) | (None, None, Some(_)) => CrateSource::NonProcMacro,
+                    (Some(dylib), None, _) => match dylib.to_str().filter(|path| !path.contains(['\n', '\r', '\t'])) {
+                        Some(path) => CrateSource::ProcMacro(path.to_owned()),
+                        None => CrateSource::Unknown,
+                    },
+                    (None, None, None) => CrateSource::Unknown,
+                };
+                crates.insert(krate.as_u32(), kind);
+            }
+        }
+        RecordedSources { dual_proc_macros, crates }
+    });
+}
+
+/// Emits `expanded <token>...` once metadata encoding has finished, for
+/// metadata-only compilations (`--emit=dep-info,metadata`) that skip
+/// `codegen_crate` but still reach `CodegenBackend::target_cpu`.
+pub(crate) fn expanded_after_metadata() {
+    if let Some(report) = report()
+        && ARMED.load(Ordering::SeqCst)
+        && let Some(recorded) = CRATE_SOURCES.get()
+        && !EXPANDED.swap(true, Ordering::SeqCst)
+        && let Some(dylibs) = expanded_dylibs_from_sources(recorded)
+    {
+        write_expanded(report, &dylibs);
+    }
+}
+
+fn write_expanded(report: &Report, dylibs: &BTreeSet<String>) {
+    let paths: String = dylibs.iter().flat_map(|path| ["\t", path.as_str()]).collect();
+    let _ = append(report, &format!("expanded {}{paths}\n", report.token));
+}
+
+fn collect_expanded_crates() -> Option<BTreeSet<u32>> {
     // Ids are given out in order, from the root's 0. A new one is past them
     // all, and too late to show anywhere: the metadata is already encoded.
     let end = LocalExpnId::fresh_empty().as_u32();
@@ -156,6 +213,37 @@ fn expanded_dylibs(tcx: TyCtxt<'_>) -> Option<BTreeSet<String>> {
         }
         crates.extend(id.expn_data().macro_def_id.map(|macro_| macro_.krate.as_u32()));
     }
+    Some(crates)
+}
+
+fn expanded_dylibs_from_sources(recorded: &RecordedSources) -> Option<BTreeSet<String>> {
+    if recorded.dual_proc_macros {
+        return None;
+    }
+    let crates = collect_expanded_crates()?;
+    let mut dylibs = BTreeSet::new();
+    for krate in crates.into_iter().filter(|&krate| CrateNum::from_u32(krate) != LOCAL_CRATE) {
+        match recorded.crates.get(&krate)? {
+            CrateSource::NonProcMacro => {}
+            CrateSource::ProcMacro(path) => {
+                dylibs.insert(path.clone());
+            }
+            CrateSource::Unknown => return None,
+        }
+    }
+    Some(dylibs)
+}
+
+/// rustc gives every macro call of the crate an expansion id before it runs
+/// the macro, whether the call was written there or is itself the output of
+/// a macro, and keeps it when the output is thrown away. The data of the id
+/// names the macro's definition, and so its crate.
+fn expanded_dylibs(tcx: TyCtxt<'_>) -> Option<BTreeSet<String>> {
+    // With these a proc-macro has a second dylib, which is the one that runs.
+    if tcx.sess.opts.unstable_opts.dual_proc_macros {
+        return None;
+    }
+    let crates = collect_expanded_crates()?;
     let mut dylibs = BTreeSet::new();
     for krate in crates.into_iter().map(CrateNum::from_u32).filter(|&krate| krate != LOCAL_CRATE) {
         // A proc-macro crate is a dylib and nothing else: what has an rlib,
