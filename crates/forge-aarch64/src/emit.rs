@@ -3477,36 +3477,56 @@ fn remove_fallthrough_jumps(ec: &mut EmitCtx) -> u32 {
     remove_code(ec, &cuts, &state) / 4
 }
 
-/// Two out-of-line paths can share a bare return and a cleanup loop.
-/// Put the loop first so both paths end in an unconditional jump to the
+/// Out-of-line paths can share a bare return and a cleanup loop.
+/// Put the loop first so all paths end in an unconditional jump to the
 /// return, which fold_leaf_returns turns into a RET. Otherwise the first
 /// path falls into the loop and takes a branch just to return.
 fn place_leaf_cleanup(f: &Function, lc: &LowerCtx, forward: &[u32], edits: &[Edit], live: &mut [usize]) {
     let [.., r, a, b] = *live else { return };
-    if a == 0 || lc.pgo_entry_count.is_some() || !lc.pgo_ids.is_empty()
+    if lc.pgo_entry_count.is_some() || !lc.pgo_ids.is_empty()
         || !lc.jt_targets.is_empty() || f.opt_size.level() != 0 || !f.sig.returns.is_empty()
     {
         return;
     }
-    let ret = &lc.mblocks[r];
-    if ret.end != ret.start + 1 || !matches!(lc.insts[ret.start as usize], MInst::Ret { .. })
-        || edits.iter().any(|e| e.gap == ret.start)
-    {
-        return;
-    }
+    let bare_return = |i: usize| {
+        let mb = &lc.mblocks[i];
+        mb.end == mb.start + 1 && matches!(lc.insts[mb.start as usize], MInst::Ret { .. })
+            && !edits.iter().any(|e| e.gap == mb.start)
+    };
     let tail = lc.mblocks[b].id;
-    let cleanup = |i: usize| {
+    let branches_to = |i: usize, other: u32| {
         let mb = &lc.mblocks[i];
         let Some(&block) = lc.order.get(mb.id as usize) else { return false };
-        if !f.blocks[block.index()].aside || f.blocks[block.index()].cold || mb.start == mb.end {
+        if i == 0 || !f.blocks[block.index()].aside || f.blocks[block.index()].cold || mb.start == mb.end {
             return false;
         }
         let MInst::CondBr { taken, not_taken, .. } = lc.insts[mb.end as usize - 1] else { return false };
         let pair = (forward[taken as usize], forward[not_taken as usize]);
-        pair == (tail, ret.id) || pair == (ret.id, tail)
+        pair == (tail, other) || pair == (other, tail)
     };
-    if cleanup(a) && cleanup(b) {
+    let exit = lc.mblocks[r].id;
+    if bare_return(r) && branches_to(a, exit) && branches_to(b, exit) {
         live.swap(live.len() - 2, live.len() - 1);
+        return;
+    }
+    // With two partial steps, only one has a separate guard. Keep that
+    // guard falling through to the scalar loop. Both steps can then
+    // branch back to the loop or return directly on an exact finish.
+    let [.., ret, x, y, z, loop_block] = *live else { return };
+    if !bare_return(ret) || !branches_to(loop_block, lc.mblocks[ret].id) { return; }
+    let exit = lc.mblocks[ret].id;
+    for (guard, first, second) in [(x, y, z), (y, x, z), (z, x, y)] {
+        if !branches_to(first, exit) || !branches_to(second, exit) { continue; }
+        let (direct, guarded) = if branches_to(guard, lc.mblocks[first].id) {
+            (second, first)
+        } else if branches_to(guard, lc.mblocks[second].id) {
+            (first, second)
+        } else {
+            continue;
+        };
+        let start = live.len() - 4;
+        live[start..].copy_from_slice(&[guard, loop_block, direct, guarded]);
+        break;
     }
 }
 
@@ -10122,6 +10142,33 @@ mod post_alloc_tests {
         f.blocks[2].aside = true;
         lc.insts[3] = branch(2, 1);
         assert_eq!(order(&f, &lc, &ids, &[]), keep);
+    }
+
+    #[test]
+    fn both_partial_steps_must_share_the_leaf_cleanup() {
+        let mut f = Function::new("cleanup", forge_ir::Signature::new(&[], &[]));
+        for _ in 0..6 { f.create_block(); }
+        for block in &mut f.blocks[2..] { block.aside = true; }
+        let ret = MInst::Ret { info: 0 };
+        let branch = |taken, not_taken| MInst::CondBr { kind: CondBrKind::Cond(Cond::Ne), taken, not_taken };
+        let mut lc = build_blocks(&[&[branch(2, 4)], &[ret], &[branch(3, 5)], &[branch(5, 1)], &[branch(1, 5)], &[branch(5, 1)]]);
+        let order = |f: &Function, lc: &LowerCtx, mut live: [usize; 6]| {
+            place_leaf_cleanup(f, lc, &[0, 1, 2, 3, 4, 5], &[], &mut live);
+            live
+        };
+        let keep = [0, 1, 2, 3, 4, 5];
+        for input in [keep, [0, 1, 4, 2, 3, 5], [0, 1, 3, 4, 2, 5]] {
+            assert_eq!(order(&f, &lc, input), [0, 1, 2, 5, 4, 3]);
+        }
+        for i in 2..=5 {
+            f.blocks[i].aside = false;
+            assert_eq!(order(&f, &lc, keep), keep);
+            f.blocks[i].aside = true;
+            let saved = lc.insts[i];
+            lc.insts[i] = branch(2, 1);
+            assert_eq!(order(&f, &lc, keep), keep);
+            lc.insts[i] = saved;
+        }
     }
 
     /// Main blocks 0.. with these instructions, emitted in that order.
