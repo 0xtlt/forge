@@ -2658,7 +2658,10 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
 // project with the same program, or a project built again in a new target
 // directory, takes the object from there: rustc still runs for the
 // executable (its key in the store holds the project's path), but the
-// optimizer and the code generator do not.
+// optimizer and the code generator do not. The functions of a program are
+// kept apart from its objects (`whole_program_body_cache_path`): after an
+// edit of the program or of a dependency, those that did not change are
+// reused.
 
 /// The cache directory, when this build has one. A knob of the plugin this
 /// list does not know (a debugging aid, a pass switch) turns the cache off:
@@ -2711,6 +2714,10 @@ fn is_known_forge_env(name: &str) -> bool {
         "FORGE_CGU_CACHE", "FORGE_TURBO",
         // Forge allocator selection and kill switches (hashed explicitly into keys).
         "FORGE_ALLOCATOR", "FORGE_NO_ALLOC_REDIRECT", "FORGE_NO_ALLOC_FAST_PATH",
+        // Paths that Forge's own build scripts give its crates
+        // (`cargo::rustc-env`). Only `env!` reads them: what they change is
+        // in the crate's module, which the key covers.
+        "FORGE_SOURCE_ROOT", "FORGE_ALLOC_HEADER",
     ];
     KNOWN.contains(&name)
 }
@@ -2951,6 +2958,8 @@ fn store_link_mode_env_does_not_disable_lto_cache() {
     assert!(is_known_forge_env("FORGE_SWIFT"));
     assert!(is_known_forge_env("FORGE_SWIFT_MODE"));
     assert!(is_known_forge_env("FORGE_SWIFT_BIN"));
+    assert!(is_known_forge_env("FORGE_SOURCE_ROOT"));
+    assert!(is_known_forge_env("FORGE_ALLOC_HEADER"));
     assert!(!is_known_forge_env("FORGE_OPT"));
     assert!(!is_known_forge_env("FORGE_UNKNOWN_DEBUG_SWITCH"));
 }
