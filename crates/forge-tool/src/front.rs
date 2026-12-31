@@ -9587,11 +9587,15 @@ fn run_cargo_traced(
         // goes on with the libraries compiled whole, and the next builds
         // of this directory start that way.
         let persist_eager = log.lines().any(|l| l.starts_with("eager\t"));
-        let wants_eager = !eager && (persist_eager || log.lines().any(|l| l.starts_with("repair\t")));
+        let repair = log.lines().any(|l| l.starts_with("repair\t"));
+        let wants_eager = !eager && (persist_eager || repair);
         if (new.is_empty() && !wants_eager) || status.as_ref().is_ok_and(|s| s.success()) {
             break;
         }
         if wants_eager {
+            if repair {
+                eprintln!("forge: warning: FORGE_LTO: a deferred library module is unavailable. Rebuilding the libraries with native code");
+            }
             eager = true;
             cmd.env("FORGE_LAZY_LIBS", "0");
             if persist_eager && let Some(p) = &eager_note {

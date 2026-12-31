@@ -295,7 +295,8 @@ module=$(find "$D" -name 'libbase-*.forge-lto' -not -path '*/.forge-ids/*' | hea
 cp "$module" "$T/old-module"
 sed_inplace 's/AtomicU32::new(40)/AtomicU32::new(50)/' "$W/base/src/lib.rs"
 log=$(FORGE_LTO_ONLY=nothing $FORGE build --release --target $TRIPLE -p app 2>&1); check "compile a new generation of the library" 0 $?
-cp "$T/old-module" "$module"
+# Replace the file even when it is a read-only hardlink to the store.
+mv -f "$T/old-module" "$module" || exit 1
 printf '\n// relink with an obsolete module\n' >> "$W/app/src/main.rs"
 log=$(FORGE_LTO_ONLY=nothing $FORGE build --release --target $TRIPLE -p app 2>&1); st=$?
 check "recover mismatched rlib and module" 0 $st
@@ -310,6 +311,7 @@ rm "$module"
 printf '\n// relink after interrupted output\n' >> "$W/app/src/main.rs"
 log=$(FORGE_LTO_ONLY=nothing $FORGE build --release --target $TRIPLE -p app 2>&1); st=$?
 check "a new link recovers a missing stub module" 0 $st
+contains "the native rebuild reports the lost module" "warning: FORGE_LTO: a deferred library module is unavailable" "$log"
 [ $st = 0 ] || echo "$log" | tail -15
 check "... the recovered executable runs" "$WANT" "$($D/app)"
 rm -r "$W/target"
@@ -383,6 +385,12 @@ printf '\n[profile.release]\nlto = "thin"\n[profile.release.package.base]\nopt-l
 log=$($FORGE build --release --target $TRIPLE -p app 2>&1); check "profile lto = thin defers plain rlibs" 0 $?
 check "... honors package opt override as eager while deferring others" "mid" "$(stubs $D)"
 check "... and runs" "$WANT" "$($D/app)"
+module=$(find "$D" -name 'libmid-*.forge-lto' -not -path '*/.forge-ids/*' | head -1)
+rm "$module"
+printf '\n// relink with a missing module under explicit LTO\n' >> "$W/app/src/main.rs"
+log=$($FORGE build --release --target $TRIPLE -p app 2>&1); st=$?
+check "explicit LTO does not retry a missing stub module" 101 $st
+contains "the strict link names the library" 'FORGE_LTO: the deferred module of crate `mid` is missing' "$log"
 sed_inplace '/\[profile\.release\]/,$d' $W/Cargo.toml
 rm -rf "$W/target" "$FORGE_HOME/store/v2/eager"
 

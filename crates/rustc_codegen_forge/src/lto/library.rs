@@ -199,6 +199,7 @@ impl Entry {
             return None;
         }
         write_sidecar(sidecar, &ir)?;
+        super::record::written(sidecar, &ir, *digest);
         Some(object.to_vec())
     }
 
@@ -206,8 +207,9 @@ impl Entry {
     /// must all match what follows, to the byte.
     fn restore_local(&self, sidecar: &Path) -> Option<Vec<u8>> {
         let payload = self.local.read()?;
-        let (ir, object) = split_local(&payload)?;
+        let (ir, object, digest) = split_local(&payload)?;
         write_sidecar(sidecar, ir)?;
+        super::record::written(sidecar, ir, digest);
         Some(object.to_vec())
     }
 
@@ -241,7 +243,7 @@ impl Entry {
     /// Keeps the object and the sidecar now at `sidecar` in the local
     /// record. Too large, or a sidecar that cannot be read whole: nothing
     /// is written, and the next build compiles.
-    pub(crate) fn publish_local(&self, sidecar: &Path, object: &[u8]) {
+    pub(crate) fn publish_local(&self, sidecar: &Path, object: &[u8], digest: Option<[u8; 32]>) {
         let Ok(file) = File::open(sidecar) else { return };
         let Ok(metadata) = file.metadata() else { return };
         let Ok(size) = usize::try_from(metadata.len()) else { return };
@@ -256,7 +258,7 @@ impl Entry {
         prefix.extend_from_slice(LOCAL_MAGIC);
         prefix.extend_from_slice(&(ir.len() as u64).to_le_bytes());
         prefix.extend_from_slice(&(object.len() as u64).to_le_bytes());
-        prefix.extend_from_slice(blake3::hash(&ir).as_bytes());
+        prefix.extend_from_slice(&digest.unwrap_or_else(|| *blake3::hash(&ir).as_bytes()));
         prefix.extend_from_slice(&ir);
         self.local.write(&prefix, object);
     }
@@ -264,7 +266,7 @@ impl Entry {
 
 /// The sidecar and the object of a local record's payload, when its
 /// header is this format's and describes exactly what follows.
-fn split_local(payload: &[u8]) -> Option<(&[u8], &[u8])> {
+fn split_local(payload: &[u8]) -> Option<(&[u8], &[u8], [u8; 32])> {
     let (header, rest) = payload.split_at_checked(LOCAL_HEADER)?;
     let (magic, header) = header.split_first_chunk::<16>()?;
     if magic != LOCAL_MAGIC {
@@ -278,7 +280,8 @@ fn split_local(payload: &[u8]) -> Option<(&[u8], &[u8])> {
         return None;
     }
     let (ir, object) = rest.split_at(ir_len);
-    (blake3::hash(ir).as_bytes() == digest).then_some((ir, object))
+    let hash = blake3::hash(ir);
+    (hash.as_bytes() == digest).then_some((ir, object, *hash.as_bytes()))
 }
 
 /// Writes the sidecar under a temporary name, then renames it into place.
@@ -377,7 +380,7 @@ mod tests {
         let sidecar = dir.join("libdep.forge-lto");
         assert!(entry.restore(&sidecar).is_none());
         fs::write(&sidecar, b"lowered IR").unwrap();
-        entry.publish_local(&sidecar, b"optimized object");
+        entry.publish_local(&sidecar, b"optimized object", None);
         // No store record and no blob: only the local record can serve it.
         assert!(!entry.record.path.exists());
         fs::remove_file(&sidecar).unwrap();
