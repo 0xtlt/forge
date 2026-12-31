@@ -1475,6 +1475,9 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     let mut key = Key::new();
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
+    // A PIE test binary and a cdylib can link the same deferred rlib.
+    // Both are PIC, but local-exec TLS relocations only work in the former.
+    key.field(&[base.tls.shared as u8, base.tls.local_definitions as u8, base.tls.model as u8]);
     key.field(&[base.verify as u8, base.function_sections as u8, base.section_groups as u8, inline_policy as u8, base.static_reloc as u8, base.no_unique_section_names as u8, base.fold_identical as u8, base.share_bodies as u8, base.relocatable_jump_tables as u8]);
     key_pgo_into(&base.pgo, &mut key);
     // The configuration includes the plugin identity and backend flags.
@@ -3193,6 +3196,41 @@ fn the_archive_index_identifies_a_stub_even_without_its_module() {
     }
     assert_eq!(deferred_symbol(&dir.join("absent.rlib"), None), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "backend")]
+#[test]
+fn cached_native_code_respects_tls_options_at_link_time() {
+    use crate::backend::{CompileOptions, TlsModel, TlsOptions};
+    use object::{Object as _, ObjectSection as _, RelocationFlags, elf};
+
+    let dir = std::env::temp_dir().join(format!("forge-native-tls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let module = dir.join("libtls.forge-lto");
+    let output = dir.join("tls.o");
+    let m = ir::parse::parse_module(
+        "data @key export tls align 4 zero 4\nfunc @address() -> i64 export {\nblock0:\n  p = tls_addr @key\n  return p\n}\n",
+    ).unwrap();
+    write_as(&module, &m, &[], &[], 2, ir::OptSize::None, Some("x86_64-unknown-linux-gnu")).unwrap();
+    let build = |tls| {
+        let opts = CompileOptions { tls, ..CompileOptions::default() };
+        native_object(&module, &opts, &output, true, Some("test".as_ref())).unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        file.sections().flat_map(|s| s.relocations()).filter_map(|(_, r)| match r.flags() {
+            RelocationFlags::Elf { r_type } if matches!(r_type, elf::R_X86_64_TPOFF32 | elf::R_X86_64_GOTTPOFF | elf::R_X86_64_TLSGD) => Some(r_type),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let exe = TlsOptions::executable();
+    let shared = TlsOptions::default();
+    // Change one field at a time, keeping the sidecar and driver id fixed.
+    assert_eq!(build(exe), [elf::R_X86_64_TPOFF32]);
+    assert_eq!(build(TlsOptions { shared: false, ..shared }), [elf::R_X86_64_GOTTPOFF]);
+    assert_eq!(build(shared), [elf::R_X86_64_TLSGD]);
+    assert_eq!(build(TlsOptions { model: TlsModel::InitialExec, ..shared }), [elf::R_X86_64_GOTTPOFF]);
+    assert_eq!(build(exe), [elf::R_X86_64_TPOFF32]);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(feature = "backend")]
