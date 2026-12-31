@@ -322,11 +322,16 @@ jobs:
           export FORGE_HOME
           export FORGE_STORE="$FORGE_HOME/store"
           trap 'rm -rf "$FORGE_HOME" smoke' EXIT
-          smoke/bin/forge setup \
-            --backend "smoke/backend/$plugin_file" \
-            --backend "smoke/backend/1.100.1/$plugin_file" \
-            --backend "smoke/backend/1.99.1/$plugin_file" \
-            --backend "smoke/backend/$FORGE_TOOLCHAIN/$plugin_file"
+          # Stage the unpacked archive under FORGE_HOME so container jobs (where
+          # the mounted workspace belongs to the host runner UID) keep the normal
+          # plugin ownership check enabled.
+          staged="$FORGE_HOME/unpacked"
+          cp -R smoke "$staged"
+          "$staged/bin/forge" setup \
+            --backend "$staged/backend/$plugin_file" \
+            --backend "$staged/backend/1.100.1/$plugin_file" \
+            --backend "$staged/backend/1.99.1/$plugin_file" \
+            --backend "$staged/backend/$FORGE_TOOLCHAIN/$plugin_file"
           (cd "$FORGE_HOME" && PATH="$FORGE_HOME/bin:$PATH" "$FORGE_HOME/bin/forge" doctor)
           smoke_rs="$FORGE_HOME/smoke.rs"
           cat > "$smoke_rs" <<'RS'
@@ -340,10 +345,10 @@ jobs:
           }
           RS
           for pair in \
-            "1.101.0:smoke/backend/$plugin_file" \
-            "1.100.1:smoke/backend/1.100.1/$plugin_file" \
-            "1.99.1:smoke/backend/1.99.1/$plugin_file" \
-            "$FORGE_TOOLCHAIN:smoke/backend/$FORGE_TOOLCHAIN/$plugin_file"
+            "1.101.0:$staged/backend/$plugin_file" \
+            "1.100.1:$staged/backend/1.100.1/$plugin_file" \
+            "1.99.1:$staged/backend/1.99.1/$plugin_file" \
+            "$FORGE_TOOLCHAIN:$staged/backend/$FORGE_TOOLCHAIN/$plugin_file"
           do
             tc=${pair%%:*}
             plugin=${pair#*:}
