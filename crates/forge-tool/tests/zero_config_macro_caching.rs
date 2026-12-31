@@ -108,10 +108,10 @@ impl Sandbox {
         fs::read_to_string(self.dir.join("counter.txt")).map_or(0, |s| s.lines().count() as u64)
     }
 
-    /// `forge build --release` into the fresh target directory `target`,
-    /// with the macro expanding to `value`: its stderr, after checking that
-    /// it succeeded. `FORGE_VERBOSE` lists every unit (`forge:   hit app`).
-    fn build(&self, target: &str, value: u64, extra: &[&str]) -> String {
+    /// `forge <args...>` into the fresh target directory `target`, with the
+    /// macro expanding to `value`: its stderr, after checking that it
+    /// succeeded. `FORGE_VERBOSE` lists every unit (`forge:   hit app`).
+    fn run_with_env(&self, target: &str, value: u64, args: &[&str], env: &[(&str, &str)]) -> String {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
         for (name, _) in std::env::vars_os() {
             let name = name.to_string_lossy().into_owned();
@@ -121,7 +121,7 @@ impl Sandbox {
             }
         }
         cmd.env_remove("CI");
-        cmd.args(["build", "--release", "--offline"]).args(extra).current_dir(self.ws());
+        cmd.args(args).current_dir(self.ws());
         cmd.env("FORGE_BACKEND", &self.plugin)
             .env("FORGE_CARGO", env!("CARGO"))
             .env("FORGE_RUSTC", toolchain_rustc())
@@ -135,10 +135,32 @@ impl Sandbox {
             .env("CARGO_INCREMENTAL", "0")
             .env("TEST_COUNTER_FILE", self.dir.join("counter.txt"))
             .env("TEST_MACRO_VALUE", value.to_string());
+        cmd.envs(env.iter().copied());
         let out = cmd.output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(out.status.success(), "{stderr}");
         stderr
+    }
+
+    /// `forge build --release` into the fresh target directory `target`.
+    fn build(&self, target: &str, value: u64, extra: &[&str]) -> String {
+        let mut args = vec!["build", "--release", "--offline"];
+        args.extend_from_slice(extra);
+        self.run_with_env(target, value, &args, &[])
+    }
+
+    /// `forge check` into the fresh target directory `target`.
+    fn check(&self, target: &str, value: u64, extra: &[&str], env: &[(&str, &str)]) -> String {
+        let mut args = vec!["check", "--offline"];
+        args.extend_from_slice(extra);
+        self.run_with_env(target, value, &args, env)
+    }
+
+    /// `forge clippy` into the fresh target directory `target`.
+    fn clippy(&self, target: &str, value: u64, extra: &[&str], env: &[(&str, &str)]) -> String {
+        let mut args = vec!["clippy", "--offline"];
+        args.extend_from_slice(extra);
+        self.run_with_env(target, value, &args, env)
     }
 
     /// What the program built into `target` prints.
@@ -426,4 +448,113 @@ pub fn call(input: TokenStream) -> TokenStream {
         let miss = unit_lines(&impure, "miss", "user");
         assert_eq!(miss.iter().filter(|l| l.ends_with(EXPANDED)).count(), 2, "the library and its test harness: {impure}");
     }
+}
+
+fn has_clippy_driver() -> bool {
+    toolchain_rustc().with_file_name("clippy-driver").is_file()
+}
+
+/// On nightly the guard covers metadata-only checks, including parallel
+/// frontends. A crate that expands an impure macro still misses every time.
+#[test]
+fn check_and_clippy_store_crates_that_expand_no_impure_macro_under_the_guard() {
+    let Some(plugin) = backend() else {
+        eprintln!("skipped: FORGE_BACKEND is not set");
+        return;
+    };
+    let version = Command::new(toolchain_rustc()).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    let version = String::from_utf8_lossy(&version.stdout);
+    if !version.contains("nightly") && !version.contains("-dev") {
+        eprintln!("skipped on {version}");
+        return;
+    }
+    let s = Sandbox::new("check-clippy-guard", plugin);
+    // Trigger a default Clippy warning to check its replay on a cache hit.
+    fs::write(
+        s.ws().join("quiet2/src/lib.rs"),
+        "#[inline(never)]\npub fn quiet2() -> u64 {\n    let x = wrapper_lib::runtime() + 2;\n    x\n}\n",
+    )
+    .unwrap();
+    let targets = ["--workspace", "--lib", "--bins", "--tests"];
+
+    // Only app runs the impure macro. In a fresh target directory each
+    // other crate should hit the store, including its test when requested.
+    fn assert_guarded(cold: &str, warm: &str, units: usize) {
+        for krate in ["quiet", "quiet2", "wrapper_lib", "show"] {
+            let miss = unit_lines(cold, "miss", krate);
+            assert!(miss.len() == units && miss.iter().all(|l| l.ends_with(" stored")), "cold {krate}: {cold}");
+            assert_eq!(unit_lines(warm, "hit", krate).len(), units, "warm {krate}: {warm}");
+            assert!(unit_lines(warm, "miss", krate).is_empty(), "{warm}");
+        }
+        for log in [cold, warm] {
+            let miss = unit_lines(log, "miss", "app");
+            assert!(miss.len() == units && miss.iter().all(|l| l.ends_with(EXPANDED)), "{log}");
+            assert!(unit_lines(log, "hit", "app").is_empty(), "{log}");
+        }
+    }
+
+    let first = s.check("c1", 7, &targets, &[]);
+    assert_eq!(s.runs(), 2, "app library and tests: {first}");
+    let second = s.check("c2", 7, &targets, &[]);
+    assert_guarded(&first, &second, 2);
+    assert_eq!(s.runs(), 4);
+
+    // Check expansion ids only after parallel metadata encoding finishes.
+    let parallel = |target| s.check(target, 7, &["--workspace", "--lib", "--bins"], &[("FORGE_THREADS", "4")]);
+    assert_guarded(&parallel("c3"), &parallel("c4"), 1);
+
+    // Expanding the macro excludes quiet until we revert the change.
+    fs::write(s.ws().join("quiet/src/lib.rs"), "writer_mac::emit!();\npub fn quiet() -> u64 { VALUE + 1 }\n").unwrap();
+    let expanded = s.check("c5", 7, &targets, &[]);
+    let miss = unit_lines(&expanded, "miss", "quiet");
+    assert!(miss.len() == 2 && miss.iter().all(|l| l.ends_with(EXPANDED)), "{expanded}");
+    fs::write(s.ws().join("quiet/src/lib.rs"), QUIET).unwrap();
+    let reverted = s.check("c6", 7, &targets, &[]);
+    assert_eq!(unit_lines(&reverted, "hit", "quiet").len(), 2, "{reverted}");
+
+    // A profile can select LLVM explicitly. The guard delegates to LLVM.
+    let explicit_llvm_cold = s.check("c6b", 7, &["-p", "quiet"], &[("RUSTFLAGS", "-Zcodegen-backend=llvm")]);
+    let miss = unit_lines(&explicit_llvm_cold, "miss", "quiet");
+    assert!(miss.len() == 1 && miss[0].ends_with(" stored"), "explicit llvm cold: {explicit_llvm_cold}");
+    let explicit_llvm_warm = s.check("c6c", 7, &["-p", "quiet"], &[("RUSTFLAGS", "-Zcodegen-backend=llvm")]);
+    assert_eq!(unit_lines(&explicit_llvm_warm, "hit", "quiet").len(), 1, "explicit llvm warm: {explicit_llvm_warm}");
+
+    // `--llvm` opts out of the plugin guard, preserving LLVM-only behavior.
+    let check_llvm = s.check("c7", 7, &["--llvm", "-p", "quiet"], &[]);
+    let miss = unit_lines(&check_llvm, "miss", "quiet");
+    assert!(miss.len() == 1 && miss[0].ends_with("loads impure proc-macro"), "{check_llvm}");
+
+    let disabled = s.check("c7b", 7, &["-p", "quiet"], &[("RUSTC_BOOTSTRAP", "-1")]);
+    let miss = unit_lines(&disabled, "miss", "quiet");
+    assert!(miss.len() == 1 && miss[0].ends_with("loads impure proc-macro"), "{disabled}");
+
+    // The target path rules out storing this check before rustc runs.
+    // Avoid loading the plugin solely to report on an uncacheable unit.
+    fs::write(s.ws().join("quiet/src/lib.rs"), r#"const _: () = assert!(option_env!("__FORGE_LLVM_CODEGEN").is_none());"#).unwrap();
+    let uncacheable = s.check("c#8", 7, &["-p", "quiet"], &[]);
+    let miss = unit_lines(&uncacheable, "miss", "quiet");
+    assert!(miss.len() == 1 && miss[0].ends_with("special characters in the target path"), "{uncacheable}");
+    fs::write(s.ws().join("quiet/src/lib.rs"), QUIET).unwrap();
+
+    // Clippy also preserves diagnostics on a cache hit.
+    if !has_clippy_driver() {
+        eprintln!("skipped clippy assertions: clippy-driver not installed in toolchain");
+        return;
+    }
+    let clippy_cold = s.clippy("k1", 7, &targets, &[]);
+    let clippy_warm = s.clippy("k2", 7, &targets, &[]);
+    assert_guarded(&clippy_cold, &clippy_warm, 2);
+    assert!(clippy_cold.contains("clippy::let_and_return"), "cold clippy: {clippy_cold}");
+    assert!(clippy_warm.contains("clippy::let_and_return"), "warm clippy: {clippy_warm}");
+
+    // Only the consumer of app should miss when the expansion changes.
+    let changed = s.clippy("k3", 9, &targets, &[]);
+    assert_eq!(unit_lines(&changed, "miss", "show").len(), 2, "{changed}");
+    assert_eq!(unit_lines(&changed, "hit", "quiet").len(), 2, "{changed}");
+
+    // `--llvm` opts out for clippy as well.
+    let clippy_llvm = s.clippy("k4", 7, &["--llvm", "-p", "quiet"], &[]);
+    let miss = unit_lines(&clippy_llvm, "miss", "quiet");
+    assert!(miss.len() == 1 && miss[0].ends_with("loads impure proc-macro"), "{clippy_llvm}");
 }

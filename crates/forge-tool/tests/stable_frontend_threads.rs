@@ -204,6 +204,49 @@ fn a_stable_llvm_build_never_gets_rustc_bootstrap_or_threads() {
 }
 
 #[test]
+fn stable_check_keeps_feature_gates_with_an_impure_macro_in_reach() {
+    let Some(stable) = stable() else { return };
+    let sb = Sandbox::new("check-guard", stable);
+    let ws = sb.dir.join("ws");
+    fs::create_dir_all(ws.join("writer/src")).unwrap();
+    fs::write(
+        ws.join("writer/Cargo.toml"),
+        "[package]\nname = \"writer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("writer/src/lib.rs"),
+        r#"extern crate proc_macro;
+#[proc_macro]
+pub fn write(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    std::fs::write("side-effect", b"ran").unwrap();
+    input
+}
+"#,
+    )
+    .unwrap();
+    let manifest = ws.join("small/Cargo.toml");
+    let mut cargo = fs::read_to_string(&manifest).unwrap();
+    cargo.push_str("writer = { path = \"../writer\" }\n");
+    fs::write(manifest, cargo).unwrap();
+    let run = |command: &str| sb.forge(&[command, "-p", "small"], &[("FORGE_VERBOSE", "1"), ("CARGO_INCREMENTAL", "0")]);
+    let out = run("check");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && stderr.lines().any(|l| l.contains("miss small ") && l.ends_with("loads impure proc-macro")), "{stderr}");
+    fs::write(ws.join("small/src/lib.rs"), "#![feature(test)]\npub use writer::write;\n").unwrap();
+    let out = run("check");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("E0554"), "{stderr}");
+    let calls = sb.calls("small");
+    assert!(calls.len() == 1 && calls[0].starts_with("llvm bootstrap=unset "), "{calls:?}");
+    if sb.cargo.with_file_name("clippy-driver").is_file() {
+        let out = run("clippy");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains("E0554"), "{stderr}");
+    }
+}
+
+#[test]
 fn rustc_bootstrap_minus_one_turns_the_parallel_frontend_off_on_stable() {
     let Some(stable) = stable() else { return };
     let sb = Sandbox::new("bootstrap-off", stable);

@@ -6118,8 +6118,8 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     if let Some(sdk) = sdkroot {
         cmd.env("SDKROOT", sdk);
     }
-    // The plugin's LLVM switch is for a retry only (`run_rustc` sets it):
-    // with it, LLVM's code would be stored under the keys of Forge's.
+    // Only run_rustc may select an LLVM mode for this invocation. An
+    // inherited switch could store LLVM's code under the keys of Forge's.
     cmd.env_remove(LLVM_CODEGEN_ENV);
     // `forge timings`: the plugin tags its lines with this wrapper's id.
     if crate::timings::enabled() {
@@ -7174,8 +7174,8 @@ struct Forward<'a> {
     hidden: Option<&'a Path>,
     /// Set by `run_rustc`: what it held back.
     held: Option<Held>,
-    /// A retry's: LLVM generates the code ([`LLVM_CODEGEN_ENV`]).
-    llvm_codegen: bool,
+    /// The plugin's LLVM mode for this rustc only (see [`LLVM_CODEGEN_ENV`]).
+    llvm_mode: Option<&'static str>,
 }
 
 /// What [`run_rustc`] held back of the stderr it returns: from `from` on,
@@ -7259,8 +7259,8 @@ fn run_rustc<T>(
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire_for(job);
     let (mut cmd, _args_file) = command(compiler, args, extra, sdkroot, bootstrap);
-    if forward.llvm_codegen {
-        cmd.env(LLVM_CODEGEN_ENV, "1");
+    if let Some(mode) = forward.llvm_mode {
+        cmd.env(LLVM_CODEGEN_ENV, mode);
     }
     let mut child = lease.spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
@@ -8186,8 +8186,8 @@ fn note_failure(ctx: &Ctx, inv: &Invocation, marker: Option<&Path>, exit: Exit, 
     }
 }
 
-/// The plugin's switch: with it, LLVM generates the code of the crate the
-/// plugin was loaded for (see `rustc_codegen_forge`'s `ForgeCodegenBackend`).
+/// The plugin uses LLVM with Forge's configuration for a codegen retry
+/// (`1`), or LLVM's own configuration for a metadata-only check (`guard`).
 pub(crate) const LLVM_CODEGEN_ENV: &str = "__FORGE_LLVM_CODEGEN";
 
 /// The session log's kind for a unit the backend failed on and LLVM then
@@ -8355,7 +8355,7 @@ fn retry_with_llvm(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held: &Hel
         }
         None => None,
     };
-    let mut forward = Forward { llvm_codegen: true, hidden: own.as_ref().map(|(dir, ..)| dir.path()), ..Forward::default() };
+    let mut forward = Forward { llvm_mode: Some("1"), hidden: own.as_ref().map(|(dir, ..)| dir.path()), ..Forward::default() };
     for line in told {
         *forward.seen.entry(line).or_default() += 1;
     }
@@ -9188,7 +9188,7 @@ struct Unit<'a> {
     /// What went into `k1`, with `--explain-misses` only: the unit then
     /// stores its key record (see `explain.rs`). `None` costs nothing.
     key_parts: Option<KeyParts<'a>>,
-    /// What the plugin reports on the compile (Forge units only).
+    /// What the plugin reports for Forge compiles and guarded LLVM checks.
     report: Option<&'a UnitReport>,
     /// The unit can see an impure proc-macro, and is only stored when the
     /// dylib guard proves its compile ran none.
@@ -9391,12 +9391,18 @@ const IMPURE_MACRO_UNPROVEN: &str = "loads impure proc-macro (the dylib guard pr
 /// ever stored after a guarded compile, under keys no other unit has.
 const DYLIB_GUARD_KEY: &str = "forge:dylib-guard=1";
 
-/// Can the dylib guard decide whether this unit, which can see an impure
-/// proc-macro, is stored whole? Only for what the Forge plugin compiles,
-/// not for clippy or wasm. Otherwise the unit bypasses the store as before,
-/// and still reuses backend outputs.
-fn dylib_guard_applies(inv: &Invocation, uses_forge: bool, clippy: bool) -> bool {
-    uses_forge && !clippy && !is_wasm32(inv.effective_target())
+/// Only nightly can load the plugin for a metadata-only check. Stable
+/// checks never get RUSTC_BOOTSTRAP, even when Forge compiles host code.
+/// The guard delegates to LLVM so an explicit LLVM selection is safe.
+fn dylib_guard_applies(ctx: &Ctx, inv: &Invocation, uses_forge: bool, clippy: bool) -> bool {
+    if uses_forge {
+        !clippy && !is_wasm32(inv.effective_target())
+    } else {
+        inv.is_check()
+            && ctx.rustc_nightly
+            && ctx.backend.is_some()
+            && inv.explicit_codegen_backend().is_none_or(|b| b == "llvm")
+    }
 }
 
 /// The first of the `expanded` dylibs that is not known to be a pure
@@ -9988,6 +9994,7 @@ impl<'a> Unit<'a> {
         let mut forward = Forward {
             hold_failure: self.inline_retry || restored.is_some() || linker_fallback.is_some() || dev_dylib_fallback.is_some(),
             hold_metadata: restored.is_some() && self.survives_restored_crash(),
+            llvm_mode: (self.guarded && !self.uses_forge).then_some("guard"),
             ..Forward::default()
         };
         // A check restores no session (see `can_warm`), so running rustc again
@@ -12975,13 +12982,17 @@ fn run_unit(
     // dylib guard proves when no impure macro ran; such units are stored
     // under keys of their own. Otherwise the unit bypasses the store, and
     // still reuses backend outputs.
-    let exposed = !warm_incr_fast && inv.loads_impure_macro().is_impure();
-    let guarded = exposed && dylib_guard_applies(inv, uses_forge, clippy);
+    let exposed = why_not.is_none() && inv.loads_impure_macro().is_impure();
+    let guarded = exposed && dylib_guard_applies(ctx, inv, uses_forge, clippy);
     if exposed && !guarded {
-        why_not = why_not.or(Some("loads impure proc-macro"));
+        why_not = Some("loads impure proc-macro");
     }
     if guarded {
         hashed_extra.push(DYLIB_GUARD_KEY.to_owned());
+        if !uses_forge {
+            // A check otherwise keys only on LLVM, even if the plugin changes.
+            hashed_extra.push(format!("forge:llvm-guard={}", ctx.backend_id));
+        }
     }
     if target_dir.is_none() {
         why_not = why_not.or(Some("no target directory"));
@@ -13084,9 +13095,13 @@ fn run_unit(
     // Only with `--explain-misses`: without it, no unit hashes its key again
     // or writes a key record.
     let key_parts = ctx.explain.then(|| KeyParts { cwd: &cwd, env: &env, extra: &hashed_extra, key_known: AtomicBool::new(false) });
-    // The plugin's report on this rustc: the dylib guard, and reused
-    // backend outputs.
-    let report = if uses_forge { UnitReport::new(&store) } else { None };
+    // Key construction can still rule out storing this unit, for example
+    // when an input is missing. Only load the guard if it can help.
+    let guarded = guarded && why_not.is_none();
+    if guarded && !uses_forge {
+        extra.push(format!("-Zcodegen-backend={}", ctx.backend.as_deref().unwrap()));
+    }
+    let report = if uses_forge || guarded { UnitReport::new(&store) } else { None };
     match &report {
         Some(report) => report.export(),
         None => UnitReport::unexport(),
@@ -23218,26 +23233,51 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The guard decides for libraries, programs and test harnesses the
-    /// plugin compiles; clippy, wasm and LLVM units keep bypassing the store.
     #[test]
-    fn dylib_guard_covers_what_forge_compiles() {
-        fn parse<'a>(extra: &[&'a str]) -> Invocation<'a> {
+    fn dylib_guard_covers_forge_compiles_and_nightly_checks() {
+        fn parse<'a>(emit: &'a str, extra: &[&'a str]) -> Invocation<'a> {
             let out = if cfg!(windows) { "C:/t/deps" } else { "/t/deps" };
-            let mut cmd = vec!["--crate-name", "quiet", "--edition=2021", "--emit=dep-info,metadata,link", "--out-dir", out];
+            let mut cmd = vec!["--crate-name", "quiet", "--edition=2021", emit, "--out-dir", out];
             cmd.extend_from_slice(extra);
             cmd.push("src/lib.rs");
             Invocation::parse(cmd).unwrap()
         }
-        let lib = parse(&["--crate-type", "lib"]);
-        assert!(dylib_guard_applies(&lib, true, false));
-        assert!(dylib_guard_applies(&parse(&["--crate-type", "rlib", "--target", "x86_64-unknown-linux-gnu"]), true, false));
-        for extra in [&["--crate-type", "bin"][..], &["--test"], &["--crate-type", "lib", "--crate-type", "cdylib"]] {
-            assert!(dylib_guard_applies(&parse(extra), true, false), "{extra:?}");
+        let f = Fixture::new("dylib-guard-coverage");
+        let nightly = Ctx { rustc_nightly: true, ..f.ctx.clone() };
+        let stable = Ctx { rustc_bootstrap: true, ..f.ctx.clone() };
+        let llvm = Ctx { backend: None, ..nightly.clone() };
+        let link = "--emit=dep-info,metadata,link";
+        let metadata = "--emit=dep-info,metadata";
+        let lib = parse(link, &["--crate-type", "lib"]);
+        assert!(dylib_guard_applies(&stable, &lib, true, false));
+        assert!(!dylib_guard_applies(&nightly, &lib, false, false), "LLVM link");
+        assert!(!dylib_guard_applies(&nightly, &lib, true, true), "clippy link");
+        let wasm = parse(link, &["--crate-type", "lib", "--target", "wasm32-unknown-unknown"]);
+        assert!(!dylib_guard_applies(&nightly, &wasm, true, false), "wasm codegen");
+        for extra in [
+            &["--crate-type", "rlib", "--target", "x86_64-unknown-linux-gnu"][..],
+            &["--crate-type", "bin"],
+            &["--test"],
+            &["--crate-type", "lib", "--crate-type", "cdylib"],
+        ] {
+            assert!(dylib_guard_applies(&nightly, &parse(link, extra), true, false), "{extra:?}");
         }
-        assert!(!dylib_guard_applies(&lib, false, false), "LLVM");
-        assert!(!dylib_guard_applies(&lib, true, true), "clippy");
-        assert!(!dylib_guard_applies(&parse(&["--crate-type", "lib", "--target", "wasm32-unknown-unknown"]), true, false), "wasm");
+        for clippy in [false, true] {
+            for extra in [
+                &["--crate-type", "lib"][..],
+                &["--crate-type", "bin"],
+                &["--test"],
+                &["--crate-type", "lib", "--target", "wasm32-unknown-unknown"],
+                &["--crate-type", "lib", "-Zcodegen-backend=llvm"],
+            ] {
+                let check = parse(metadata, extra);
+                assert!(dylib_guard_applies(&nightly, &check, false, clippy), "{extra:?}");
+                assert!(!dylib_guard_applies(&stable, &check, false, clippy), "stable {extra:?}");
+                assert!(!dylib_guard_applies(&llvm, &check, false, clippy), "--llvm {extra:?}");
+            }
+            let explicit = parse(metadata, &["--crate-type", "lib", "-Zcodegen-backend=cranelift"]);
+            assert!(!dylib_guard_applies(&nightly, &explicit, false, clippy));
+        }
     }
 
     /// `--explain-misses` names the provider of an impure macro, the
