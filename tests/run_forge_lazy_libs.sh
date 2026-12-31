@@ -424,5 +424,42 @@ st=$?; check "pruned LTO links assembly calls from the executable and another li
 [ "$st" = 0 ] || echo "$log" | tail -15
 check "both cross-crate assembly calls execute" 42 "$($D/app)"
 
+# A test executable can use local-exec TLS. A cdylib linking the same
+# deferred rlib in the same target directory must regenerate its object.
+if [ "$TRIPLE" = x86_64-unknown-linux-gnu ]; then
+    cat >> "$W/base/src/lib.rs" <<'EOF'
+thread_local! {
+    static COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(41) };
+}
+#[inline(never)]
+pub fn bump_tls() -> u32 {
+    COUNT.with(|count| {
+        count.set(count.get() + 1);
+        count.get()
+    })
+}
+EOF
+    cat >> "$W/both/src/lib.rs" <<'EOF'
+#[no_mangle]
+pub extern "C" fn both_tls() -> u32 { base::bump_tls() }
+#[test]
+fn tls_works() { assert_eq!(both_tls(), 42); }
+EOF
+    cd "$W/both" || exit 1
+    export CARGO_TARGET_DIR="$T/tls-target"
+    log=$("$FORGE" test --release --lib --no-store 2>&1)
+    st=$?; check "test --release --lib links the TLS dependency" 0 $st
+    [ $st = 0 ] || echo "$log" | tail -15
+    check "the test binary uses a deferred rlib" "base" "$(stubs "$CARGO_TARGET_DIR/release")"
+    log=$("$FORGE" test --release --no-store 2>&1)
+    st=$?; check "test --release then links the cdylib" 0 $st
+    if [ "$st" = 0 ]; then
+        lib=$(find "$CARGO_TARGET_DIR/release" -name libboth.so -print -quit)
+        check "TLS works in the shared object" "42 43" "$("$PYTHON" -c 'import ctypes, sys; f = ctypes.CDLL(sys.argv[1]).both_tls; print(f(), f())' "$lib" 2>&1)"
+    else
+        echo "$log" | tail -15
+    fi
+fi
+
 echo
 if [ $fails = 0 ]; then echo "all lazy-library tests passed"; else echo "$fails FAILED"; exit 1; fi
