@@ -10,12 +10,21 @@ on:
     types: [opened, synchronize, reopened]
   push:
     branches: [main]
+  schedule:
+    - cron: "0 4 * * *"
   merge_group:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A push to main must never cancel a scheduled or manual run on the same ref.
+  group: >-
+    ci-${{ github.workflow }}-${{
+      github.event_name == 'pull_request' && github.event.pull_request.number ||
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref ||
+      format('run-{0}', github.run_id) }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' ||
+        github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -54,7 +63,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          # An edited classifier cannot choose its own coverage. No output means full CI.
+          # An edited classifier cannot choose its own coverage. No output selects all jobs.
           git diff --quiet "$BASE" HEAD -- scripts/ci/classify_changes.py || exit 0
           python3 -I scripts/ci/classify_changes.py >> "$GITHUB_OUTPUT"
 
@@ -78,8 +87,13 @@ jobs:
       os: ${{ matrix.os }}
       target: ${{ matrix.target }}
       scope: ${{ needs.changes.outputs.scope }}
-      # Selecting all jobs still uses the smaller matrix on ordinary PRs.
-      full: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+      # Ordinary PRs and main pushes use the standard matrix even when all jobs run.
+      full: >-
+        ${{ github.event_name == 'schedule' ||
+            github.event_name == 'merge_group' ||
+            github.event_name == 'workflow_dispatch' ||
+            github.event_name == 'pull_request' &&
+              contains(github.event.pull_request.labels.*.name, 'full-ci') }}
 
   # Preserve the three required contexts, including on docs-only PRs.
   test:

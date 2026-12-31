@@ -301,8 +301,8 @@ jobs:
         with:
           target: ${{ inputs.target }}
 
-  # On a PR the stable worker takes over Clippy's slot even if Clippy
-  # failed. Three test workers plus E2E and stable fit on five Macs.
+  # In the standard matrix, the stable worker takes over Clippy's slot even
+  # if Clippy failed. Three test workers plus E2E and stable fit on five Macs.
   test-stable:
     name: test-stable (${{ matrix.version }})
     needs: [build-release, clippy]
