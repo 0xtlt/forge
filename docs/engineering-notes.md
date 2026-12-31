@@ -778,10 +778,15 @@ directory is being built, or when `CARGO_TARGET_DIR` or a Cargo config puts
 the target directory elsewhere.
 
 `FORGE_BUILD_STD=1 forge build` (or `run`) also compiles the standard library
-with Forge (`cargo -Zbuild-std`; needs the `rust-src` component), with the
-profile of the build. The store keeps it like any dependency: it is built
-once per toolchain, target and set of flags (about 8 s), and the binary goes
-to `target/<triple>/<profile>`. This option can increase code size,
+with Forge using `cargo -Zbuild-std` and the build's profile. This requires
+the Forge backend and a nightly toolchain with the `rust-src` component.
+When Forge supplies the crate list, build `wasm32` and native targets
+separately. If the front-end cannot honor the request, it stops with
+`forge: error: FORGE_BUILD_STD: ...` before compilation.
+
+The store keeps it like any dependency. It is built once per toolchain,
+target and set of flags (about 8 s), and the binary goes to
+`target/<triple>/<profile>`. This option can increase code size,
 especially in the backtrace symbolizer, even when building the standard
 library with `panic = "abort"`. Forge uses `-O2` for the sysroot crates.
 
