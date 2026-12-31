@@ -74,6 +74,8 @@ pub(super) const FILES: [&str; 5] = [
 ];
 /// Where the link job says what it linked, in the directory of the build.
 const IMAGE: &str = "image";
+/// Where a verified staticlib build records its published archive product.
+const ARCHIVE: &str = "archive";
 /// Where Blood keeps what an edit starts from. Only a build that applies an
 /// edit writes here. Blood fails if it cannot read these files, and leaves
 /// them as they are. An unchanged build does not even look at all of them.
@@ -115,6 +117,10 @@ const SCRIPT_ENV: [&str; 19] = [
 /// Application objects of a link, as (symbol, digest, producer).
 pub(super) type Members = Vec<(String, String, String)>;
 
+/// All application definitions of each input object, keyed by its digest.
+/// A prefixed staticlib combines these objects into a single prelink.o.
+pub(super) type ShardSymbols = BTreeMap<String, Vec<String>>;
+
 /// Files by name, as (metadata, digest). The metadata only saves reading a
 /// file again: Blood's databases share one by hard links, and the time of its
 /// last change is that of the last link.
@@ -139,11 +145,19 @@ struct Product {
     mode: u32,
     digest: String,
     objects: Members,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    archive_symbols: ShardSymbols,
 }
 
 impl Product {
-    fn verified(self, seen: Option<&Path>) -> Option<Members> {
-        verified_file(&self.path, &self.digest, seen, Some(self.mode))?;
+    fn verified(self, seen: Option<&Path>, require_exec: bool) -> Option<Members> {
+        verified_file_with(
+            &self.path,
+            &self.digest,
+            seen,
+            Some(self.mode),
+            require_exec,
+        )?;
         (!self.objects.is_empty()).then_some(self.objects)
     }
 }
@@ -223,7 +237,11 @@ impl State {
         let mut h = Hasher::derive_key("forge store v2 blood state");
         h.field(settings);
         h.field(mode.name());
-        h.field([u8::from(embed), u8::from(job.automatic)]);
+        h.field([
+            u8::from(embed),
+            u8::from(job.automatic),
+            u8::from(job.emit == super::EmitKind::StaticLib),
+        ]);
         // LLD writes this value to .comment. An empty override and an
         // absent override can produce different bytes.
         if let Some(version) = std::env::var_os("LLD_VERSION") {
@@ -415,14 +433,17 @@ impl State {
     /// Blood is done. Keep its receipt with the product it is about.
     pub(super) fn settle(&self, scratch: &Path) -> io::Result<()> {
         let (live, build) = (self.receipts(), self.build());
-        if self.command.is_some()
-            && let Ok(image) = fs::read(scratch.join(IMAGE))
-        {
-            remove(&build)?;
-            match serde_json::from_slice(&image).ok().and_then(published) {
-                Some(product) => write(&build.join("product"), &serde_json::to_vec(&product)?)?,
-                // Someone else's build may already have replaced it.
-                None => remove(&live)?,
+        if self.command.is_some() {
+            if let Ok(image) = fs::read(scratch.join(IMAGE)) {
+                remove(&build)?;
+                match serde_json::from_slice(&image).ok().and_then(published) {
+                    Some(product) => write(&build.join("product"), &serde_json::to_vec(&product)?)?,
+                    // Someone else's build may already have replaced it.
+                    None => remove(&live)?,
+                }
+            } else if let Ok(archive) = fs::read(scratch.join(ARCHIVE)) {
+                remove(&build)?;
+                write(&build.join("product"), &archive)?;
             }
         }
         if live.is_dir() {
@@ -441,7 +462,33 @@ impl State {
     /// The objects of the product that Blood left in place, if it is still
     /// the one this command linked.
     pub(super) fn retained(&self) -> Option<Members> {
-        self.product()?.verified(Some(&self.build().join("seen")))
+        self.product()?
+            .verified(Some(&self.build().join("seen")), true)
+    }
+
+    /// The objects of a staticlib archive that Blood left in place, if the
+    /// file at `out` still matches the recorded digest and mode.
+    pub(super) fn retained_archive(&self, out: &Path) -> Option<Members> {
+        let product = self.archive(out)?;
+        product.verified(Some(&self.build().join("seen")), false)
+    }
+
+    fn archive(&self, out: &Path) -> Option<Product> {
+        let product = self.product()?;
+        (product.path == std::path::absolute(out).ok()?
+            && product.objects.iter().all(|(_, digest, by)| {
+                valid_blob_id(digest)
+                    && product.archive_symbols.contains_key(digest)
+                    && attested(&self.dir, digest).as_ref() == Some(by)
+            }))
+        .then_some(product)
+    }
+
+    /// Blood has replaced the output. Only the previous input attestations
+    /// can carry over, and the new archive must account for each one used.
+    pub(super) fn archive_inputs(&self, out: &Path) -> Option<(Members, ShardSymbols)> {
+        let product = self.archive(out)?;
+        Some((product.objects, product.archive_symbols))
     }
 
     /// Is the database another than the last build left? Damage shows here,
@@ -667,14 +714,14 @@ struct Executable {
 }
 
 impl Executable {
-    fn open(path: &Path) -> Option<Self> {
+    fn open(path: &Path, require_exec: bool) -> Option<Self> {
         let file = File::options()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
             .open(path)
             .ok()?;
         let md = file.metadata().ok()?;
-        if !md.is_file() || md.mode() & 0o100 == 0 {
+        if !md.is_file() || (require_exec && md.mode() & 0o100 == 0) {
             return None;
         }
         Some(Self {
@@ -694,19 +741,30 @@ impl Executable {
     }
 }
 
-/// Open the verified file for its caller. `seen` remembers the
-/// metadata of a file that was read, like the shared memo of the compilers'
-/// digests, which is small and not for the products of every edit.
+/// Open the verified executable file for its caller.
 fn verified_file(
     path: &Path,
     digest: &str,
     seen: Option<&Path>,
     mode: Option<u32>,
 ) -> Option<Executable> {
+    verified_file_with(path, digest, seen, mode, true)
+}
+
+/// Open the verified file for its caller. `seen` remembers the
+/// metadata of a file that was read, like the shared memo of the compilers'
+/// digests, which is small and not for the products of every edit.
+fn verified_file_with(
+    path: &Path,
+    digest: &str,
+    seen: Option<&Path>,
+    mode: Option<u32>,
+    require_exec: bool,
+) -> Option<Executable> {
     let started = SystemTime::now();
     // Loss of execute permission leaves the digest intact. Reject it before
     // marking a run as started, while Blood can still rebuild the program.
-    let mut image = Executable::open(path)?;
+    let mut image = Executable::open(path, require_exec)?;
     if mode.is_some_and(|expected| image.mode != expected) {
         return None;
     }
@@ -833,6 +891,25 @@ pub(super) fn relink(state: &Path) -> io::Result<()> {
     remove(&receipts(state))
 }
 
+/// Records a verified staticlib archive for [`State::settle`].
+pub(super) fn record_archive(
+    scratch: &Path,
+    out: &Path,
+    digest: &str,
+    mode: u32,
+    objects: &Members,
+    archive_symbols: ShardSymbols,
+) -> io::Result<()> {
+    let product = Product {
+        path: std::path::absolute(out)?,
+        mode,
+        digest: digest.to_owned(),
+        objects: objects.clone(),
+        archive_symbols,
+    };
+    fs::write(scratch.join(ARCHIVE), serde_json::to_vec(&product)?)
+}
+
 /// Blood renames `staged` to its output, whose name is not always among the
 /// arguments. It stages in `<output directory>/.b2-link-*/`.
 pub(super) fn linked(scratch: &Path, staged: &Path, objects: &Members) -> io::Result<()> {
@@ -843,7 +920,7 @@ pub(super) fn linked(scratch: &Path, staged: &Path, objects: &Members) -> io::Re
 }
 
 fn staged_image(staged: &Path, objects: &Members) -> Option<Image> {
-    let mut image = Executable::open(staged)?;
+    let mut image = Executable::open(staged, true)?;
     #[cfg(not(target_os = "macos"))]
     let digest = contents(&mut image.file)?;
     #[cfg(target_os = "macos")]
@@ -901,6 +978,7 @@ fn published(image: Image) -> Option<Product> {
         mode: image.mode,
         digest,
         objects: image.objects,
+        archive_symbols: ShardSymbols::new(),
     })
 }
 

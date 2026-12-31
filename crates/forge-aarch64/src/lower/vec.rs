@@ -290,7 +290,7 @@ impl<'a> Lower<'a> {
             }
             InstData::VSelect { args } => self.lower_vselect(inst, args, res),
             InstData::Shuffle { args, idx } => self.lower_shuffle(inst, args[0], args[1], idx, res),
-            InstData::VReduce { op, shape, arg } => self.lower_vreduce(op, shape, arg, res)?,
+            InstData::VReduce { op, shape, arg } => self.lower_vreduce(inst, op, shape, arg, res)?,
             InstData::VBitmask { shape, arg } => self.lower_vbitmask(shape, arg, res),
             _ => unreachable!(),
         }
@@ -2671,20 +2671,48 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------- reductions
 
-    fn lower_vreduce(&mut self, op: BinaryOp, shape: VecShape, arg: Value, res: Value) -> R<()> {
+    /// Return the integer reduction in its SIMD register, before any GPR transfer.
+    pub(super) fn int_reduce_reg(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, arg: Value) -> Option<Reg> {
+        use BinaryOp::*;
+        // Sum all 16 unsigned bytes directly when the pair sums have no
+        // other users. The widened sum and the i16 reduction agree exactly.
+        let (arg, size, red) = if op == Iadd && shape == VecShape::I16x8
+            && let Some(d) = self.fusable(arg, inst)
+            && let InstData::VBinary { op: Iadd, shape: VecShape::I16x8, args: [x, y] } = *self.f.inst(d)
+            && let Some((fused, bytes, false)) = self.pairwise_ext(d, x, y, shape)
+        {
+            self.fuse(d);
+            self.fuse_pairwise(&fused, bytes);
+            (bytes, 0, VecRedOp::Uaddlv)
+        } else {
+            let red = match (op, shape) {
+                (Iadd, VecShape::I64x2) => VecRedOp::Addp,
+                (Iadd, _) => VecRedOp::Addv,
+                (_, VecShape::I64x2) => return None,
+                (Smin, _) => VecRedOp::Sminv,
+                (Smax, _) => VecRedOp::Smaxv,
+                (Umin, _) => VecRedOp::Uminv,
+                (Umax, _) => VecRedOp::Umaxv,
+                _ => return None,
+            };
+            (arg, esize(shape), red)
+        };
+        let rn = self.reg(arg);
+        let rd = self.new_vreg(RegClass::Float);
+        self.emit(MInst::VecReduce { op: red, size, rd, rn });
+        Some(rd)
+    }
+
+    fn lower_vreduce(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, arg: Value, res: Value) -> R<()> {
         use BinaryOp::*;
         let rd = self.vreg(res);
-        let size = esize(shape);
+        if let Some(rn) = self.int_reduce_reg(inst, op, shape, arg) {
+            let sz = if shape == VecShape::I64x2 { FSize::D } else { FSize::S };
+            self.emit(MInst::MovFromFpu { sz, rd, rn });
+            return Ok(());
+        }
         let rn = if matches!(op, Fmin | Fmax) { self.quiet_vec(arg, shape) } else { self.reg(arg) };
-        let to_gpr = |me: &mut Self, rop: VecRedOp| {
-            let t = me.new_vreg(RegClass::Float);
-            me.emit(MInst::VecReduce { op: rop, size, rd: t, rn });
-            let sz = if size == 3 { FSize::D } else { FSize::S };
-            me.emit(MInst::MovFromFpu { sz, rd, rn: t });
-        };
         match (op, shape) {
-            (Iadd, VecShape::I64x2) => to_gpr(self, VecRedOp::Addp),
-            (Iadd, _) => to_gpr(self, VecRedOp::Addv),
             (Smin | Smax | Umin | Umax, VecShape::I64x2) => {
                 let (lo, hi) = (self.new_int(), self.new_int());
                 self.emit(MInst::MovFromFpu { sz: FSize::D, rd: lo, rn });
@@ -2698,10 +2726,6 @@ impl<'a> Lower<'a> {
                 };
                 self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::X, cond, rd, rn: lo, rm: hi });
             }
-            (Smin, _) => to_gpr(self, VecRedOp::Sminv),
-            (Smax, _) => to_gpr(self, VecRedOp::Smaxv),
-            (Umin, _) => to_gpr(self, VecRedOp::Uminv),
-            (Umax, _) => to_gpr(self, VecRedOp::Umaxv),
             (Fadd | FaddFast, VecShape::F64x2) => self.emit(MInst::VecReduce { op: VecRedOp::Faddp, size: 3, rd, rn }),
             (Fmin, VecShape::F64x2) => self.emit(MInst::VecReduce { op: VecRedOp::Fminnmp, size: 3, rd, rn }),
             (Fmax, VecShape::F64x2) => self.emit(MInst::VecReduce { op: VecRedOp::Fmaxnmp, size: 3, rd, rn }),

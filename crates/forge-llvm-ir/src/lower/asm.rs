@@ -7,6 +7,10 @@
 //! * an empty template with one output tied to its input (a "value
 //!   barrier"): a round trip through a volatile stack slot, which hides the
 //!   value from the optimizer;
+//! * an empty template with one register input and a `memory` clobber
+//!   (`"", "r,~{memory}"`, such as Blood's `std.mem.volatile_zero` DSE barrier):
+//!   a volatile store of the input to a stack slot followed by a sequentially
+//!   consistent fence, keeping the input live and ordering preceding writes;
 //! * layout directives and `nop` without operands: nothing;
 //! * `mov fp, fp`, which Swift and Objective-C put after a call to tell the
 //!   Objective-C runtime that the caller takes the object it returns: nothing.
@@ -48,6 +52,8 @@ enum Shape {
     Nothing { barrier: bool, immediates: usize },
     /// `=r,0` or AArch64 `=w,0`: returns its argument.
     Identity { barrier: bool, simd: bool },
+    /// `"", "r,~{memory}"`: observes one register input across a memory barrier.
+    Observe,
     /// An AArch64 rbit of this width, without side effects.
     ReverseBits(u32),
     /// A pure PMULL2 consumes the high halves of two vector registers.
@@ -266,6 +272,7 @@ fn classify(asm: &InlineAsm<'_>) -> Option<Shape> {
         [reg @ ("=r" | "=w"), "0"] if asm.template.trim().is_empty() => {
             Some(Shape::Identity { barrier, simd: reg == "=w" })
         }
+        ["r"] if barrier && asm.template.trim().is_empty() => Some(Shape::Observe),
         ["=r", "r" | "0"] if !barrier && !asm.has_side_effects && !asm.align_stack && !asm.inteldialect => {
             if says(asm.template, "rbit ${0:w}, ${1:w}") {
                 Some(Shape::ReverseBits(32))
@@ -355,6 +362,19 @@ pub(crate) fn lower<'a>(
             let flags = MemFlags(MemFlags::ALIGNED.0 | MemFlags::VOLATILE.0);
             fx.b.store(flags, v, p, 0);
             Ok(Some(LV::S(fx.b.load(sc.ty(), flags, p, 0))))
+        }
+        Some(Shape::Observe) if ret_ty.is_void() && args.len() == 1 => {
+            let Some(sc @ (Sc::Int(8 | 16 | 32 | 64) | Sc::Ptr)) = sc_of(&args[0].ty)? else {
+                return refuse();
+            };
+            let v = fx.val(&args[0].ty, &args[0].val)?;
+            let size = sc.store_bytes();
+            let slot = fx.b.func.create_stack_slot(size, size);
+            let p = fx.b.stack_addr(slot, 0);
+            let flags = MemFlags(MemFlags::ALIGNED.0 | MemFlags::VOLATILE.0);
+            fx.b.store(flags, v, p, 0);
+            fx.b.fence(AtomicOrdering::SeqCst);
+            Ok(None)
         }
         Some(Shape::ReverseBits(bits))
             if fx.cx.target.arch == Arch::AArch64 && args.len() == 1 && *ret_ty == Type::Int(bits) && args[0].ty == *ret_ty =>
@@ -499,6 +519,8 @@ mod tests {
                 simd: false
             })
         );
+        assert_eq!(classify(&asm("", "r,~{memory}")), Some(Shape::Observe));
+        assert_eq!(classify(&asm("", "r,~{memory},~{dirflag},~{fpsr},~{flags}")), Some(Shape::Observe));
         assert_eq!(classify(&asm(".p2align 5\\0A\\09nop", "")), Some(Shape::Nothing { barrier: false, immediates: 0 }));
         assert_eq!(classify(&asm(".p2align 4,,15", "~{cc}")), Some(Shape::Nothing { barrier: false, immediates: 0 }));
         let marker = "mov\\09fp, fp\\09\\09// marker for objc_retainAutoreleaseReturnValue";
@@ -587,7 +609,8 @@ mod tests {
         for (t, c) in [
             ("pause", "~{memory}"),
             ("nop", "n"),
-            ("", "r,~{memory}"),
+            ("", "r"),
+            ("", "r,r,~{memory}"),
             ("", "=r,r"),
             ("", "={ax},0"),
             ("", "~{rbx}"),
@@ -598,5 +621,44 @@ mod tests {
         ] {
             assert_eq!(classify(&asm(t, c)), None, "{t:?} {c:?}");
         }
+    }
+
+    #[test]
+    fn observe_barrier_lowers_with_volatile_store_and_fence() {
+        use forge_ir::InstData;
+
+        let ir = r#"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+define void @wipe(ptr %p) {
+  call void asm sideeffect "", "r,~{memory}"(ptr nocapture %p) nounwind
+  ret void
+}
+"#;
+        let module = crate::parse_module(ir).unwrap();
+        let lowered = crate::lower::lower_module(&module, &crate::LowerOptions::default()).unwrap();
+        let body = lowered.module.defined_funcs().next().unwrap().1;
+        let mut saw_volatile_store = false;
+        let mut saw_fence = false;
+        for (_, inst) in body.layout_insts() {
+            match body.inst(inst) {
+                InstData::Store { flags, .. } if flags.0 & MemFlags::VOLATILE.0 != 0 => {
+                    saw_volatile_store = true;
+                }
+                InstData::Fence {
+                    order: AtomicOrdering::SeqCst,
+                    ..
+                } => saw_fence = true,
+                _ => {}
+            }
+        }
+        assert!(saw_volatile_store && saw_fence);
+
+        // Non-scalar/float inputs and non-void returns remain refused.
+        let bad_float = ir
+            .replace("ptr %p", "double %p")
+            .replace("ptr nocapture %p", "double %p");
+        let parsed = crate::parse_module(&bad_float).unwrap();
+        assert!(crate::lower::lower_module(&parsed, &crate::LowerOptions::default()).is_err());
     }
 }

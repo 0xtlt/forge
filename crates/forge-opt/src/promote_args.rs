@@ -175,6 +175,9 @@ pub(crate) fn run(m: &mut Module) {
         f.deref_args.retain(|p| p.0 != 0);
         f.ro_args.retain(|p| p.0 != 0);
         f.noalias_args.retain(|&p| p != 0);
+        f.entry_deref_args.retain(|p| p.0 != 0);
+        f.entry_read_args.retain(|p| p.0 != 0);
+        f.ro_slices.retain(|&(p, l, _)| p != 0 && l != 0);
         let d = &mut m.decls.funcs[callee.index()];
         d.sig = f.sig.clone();
         d.nocapture &= !1;
@@ -229,6 +232,20 @@ block0(x: i64, y: i64, z: i64):
   return r
 }
 "#;
+
+    /// Param 0 is the first word of the copy afterwards, not its address.
+    #[test]
+    fn a_promoted_pointer_keeps_no_memory_facts() {
+        let facts = "  noalias_args 0\n  ro_args 0 16\n  entry_deref_args 0 16\n  entry_read_args 0 16\n  ro_slices 0 1 8\n";
+        let mut m = parse_module(&SOURCE.replace("  noalias_args 0\n", facts)).unwrap();
+        verify_module(&m).unwrap();
+        run(&mut m);
+        verify_module(&m).unwrap();
+        let f = m.bodies[0].as_ref().unwrap();
+        assert_eq!(f.sig.params.len(), 3);
+        assert!(f.ro_args.is_empty() && f.deref_args.is_empty() && f.noalias_args.is_empty(), "{f}");
+        assert!(f.entry_deref_args.is_empty() && f.entry_read_args.is_empty() && f.ro_slices.is_empty(), "{f}");
+    }
 
     #[test]
     fn repeated_copies_require_a_full_overwrite_at_every_site() {

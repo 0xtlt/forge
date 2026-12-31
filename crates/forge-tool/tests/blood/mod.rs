@@ -9,7 +9,7 @@ pub fn compiler() -> Option<PathBuf> {
     if read_only(&path).is_none() {
         assert!(
             explicit.is_none(),
-            "expected Blood v0.0.26, v0.0.25 or v0.0.19 at {}",
+            "expected Blood v0.0.28, v0.0.26, v0.0.25 or v0.0.19 at {}",
             path.display()
         );
         return None;
@@ -54,7 +54,10 @@ pub fn read_only(path: &std::path::Path) -> Option<&'static str> {
         return None;
     }
     let text = [v.stdout, v.stderr].concat();
-    if text.starts_with(b"blood 0.0.26 ") || text.starts_with(b"blood 0.0.25 ") {
+    if text.starts_with(b"blood 0.0.28 ")
+        || text.starts_with(b"blood 0.0.26 ")
+        || text.starts_with(b"blood 0.0.25 ")
+    {
         Some("--read-only-store")
     } else if text.starts_with(b"blood 0.0.19 ") {
         Some("--frozen")

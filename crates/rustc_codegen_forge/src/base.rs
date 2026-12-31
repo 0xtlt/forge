@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use forge_ir::builder::{FunctionBuilder, SsaState};
+use forge_ir::verify::MAX_SLOT_ALIGN;
 use forge_ir::{
     AbiParam, Block, DataId, FuncId, InlineHint, IntCC, LifetimeKind, Linkage, MemFlags, MemOpKind, Signature,
     StackSlot, Symbol as IrSym, Type, UnaryOp, Value,
@@ -852,12 +853,13 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         // The x86-64 backend aligns surviving slots inside a fixed frame on
         // Win64 (for SEH), and realigns the frame on System V. AArch64
         // realigns the frame on every target (Windows ARM64 SEH restores sp
-        // from x29) up to the IR's 2^29 alignment limit.
+        // from x29). Wasm32 saves the incoming shadow stack pointer and
+        // aligns the frame once, up to the same IR limit as AArch64.
         let native_slot = match self.tcx.sess.target.arch {
             rustc_target::spec::Arch::X86_64 => {
-                align <= 4096 || (!self.tcx.sess.target.is_like_windows && align <= (1 << 29))
+                align <= 4096 || (!self.tcx.sess.target.is_like_windows && align <= MAX_SLOT_ALIGN)
             }
-            rustc_target::spec::Arch::AArch64 => align <= (1 << 29),
+            rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::Wasm32 => align <= MAX_SLOT_ALIGN,
             _ => false,
         };
         if align <= 16 || native_slot {

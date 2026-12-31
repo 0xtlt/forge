@@ -446,6 +446,12 @@ impl DomTree {
         self.rpo_index[b.index()] != u32::MAX
     }
 
+    /// A CFG is reducible if every retreating edge in DFS reverse
+    /// post-order returns to a block that dominates its source.
+    pub fn is_reducible(&self) -> bool {
+        self.retreating.iter().all(|&(to, from)| self.dominates(self.rpo[to as usize], self.rpo[from as usize]))
+    }
+
     #[inline]
     pub fn idom(&self, b: Block) -> Option<Block> {
         let d = self.idom[b.index()];
@@ -765,8 +771,11 @@ mod tests {
                     assert_eq!(dt.dominates(cut, b), !seen[b.index()]);
                 }
             }
-            // Scanning all incoming edges must give the same headers, in
-            // the same order, as scanning only the recorded candidates.
+            // Scanning every edge must agree with the recorded candidates
+            // both on reducibility and on the ordered set of loop headers.
+            assert_eq!(dt.is_reducible(), rpo.iter().all(|&b| {
+                cfg.succs(b).iter().all(|&s| dt.rpo_index[s.index()] > dt.rpo_index[b.index()] || dt.dominates(s, b))
+            }));
             let headers = rpo.iter().copied().filter(|&b| {
                 cfg.preds(b).iter().any(|&p| dt.is_reachable(p) && dt.dominates(b, p))
             });

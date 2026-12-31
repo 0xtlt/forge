@@ -642,18 +642,25 @@ fn register_operands(template: &[u8], text: &[u8], mut i: usize) -> bool {
     true
 }
 
+#[derive(Debug)]
+enum KeyError {
+    OpaqueInput,
+    OpaqueAsm,
+    UnverifiedInputs,
+}
+
 // Distinguish tokens from literal contents before interpreting any paths.
 // Record physical line starts inside raw strings that resemble directives.
-fn source_markers(text: &[u8]) -> Option<HashSet<usize>> {
+fn source_markers(text: &[u8]) -> Result<HashSet<usize>, KeyError> {
     let mut literal_lines = HashSet::new();
     if memchr::memmem::find(text, b"asm").is_none() && memchr::memmem::find(text, b"R\"").is_none()
     {
-        return Some(literal_lines);
+        return Ok(literal_lines);
     }
     let mut i = 0;
     while i < text.len() {
         if !skip_ws_and_comments(text, &mut i, None) {
-            return None;
+            return Err(KeyError::OpaqueInput);
         }
         let Some(&b) = text.get(i) else { break };
         if b.is_ascii_digit() {
@@ -670,8 +677,8 @@ fn source_markers(text: &[u8]) -> Option<HashSet<usize>> {
             continue;
         }
         if matches!(b, b'"' | b'\'') {
-            if !skip_quoted_status(text, &mut i, b)? {
-                return None;
+            if skip_quoted_status(text, &mut i, b) != Some(true) {
+                return Err(KeyError::OpaqueInput);
             }
             continue;
         }
@@ -682,9 +689,9 @@ fn source_markers(text: &[u8]) -> Option<HashSet<usize>> {
         };
         if matches!(ident, b"R" | b"u8R" | b"uR" | b"UR" | b"LR") && text.get(i) == Some(&b'"') {
             if start > 0 && matches!(text[start - 1], b'"' | b'\'' | b'$' | b'\\' | 128..=255) {
-                return None;
+                return Err(KeyError::OpaqueInput);
             }
-            let end = raw_string_end(text, i)?;
+            let end = raw_string_end(text, i).ok_or(KeyError::OpaqueInput)?;
             literal_lines
                 .extend(memchr::memmem::find_iter(&text[i..end], b"\n#").map(|p| i + p + 1));
             i = end;
@@ -706,13 +713,13 @@ fn source_markers(text: &[u8]) -> Option<HashSet<usize>> {
                         | b"goto"
                 )
             ) {
-                return None;
+                return Err(KeyError::OpaqueAsm);
             }
         }
         if text.get(i) != Some(&b'(') {
-            return None;
+            return Err(KeyError::OpaqueAsm);
         }
-        let template = asm_template(text, i + 1)?;
+        let template = asm_template(text, i + 1).ok_or(KeyError::OpaqueAsm)?;
         // Dialect selection and GAS macros can still build a directive.
         if assembler_input(&template)
             || template
@@ -720,10 +727,10 @@ fn source_markers(text: &[u8]) -> Option<HashSet<usize>> {
                 .any(|b| matches!(b, b'{' | b'}' | b'\\'))
             || assembler_macro(&template)
         {
-            return None;
+            return Err(KeyError::OpaqueAsm);
         }
     }
-    Some(literal_lines)
+    Ok(literal_lines)
 }
 
 fn assembler_macro(text: &[u8]) -> bool {
@@ -739,12 +746,9 @@ fn assembler_macro(text: &[u8]) -> bool {
     })
 }
 
+#[cfg(test)]
 fn opaque_source(text: &[u8]) -> bool {
-    opaque_input(text) || source_markers(text).is_none()
-}
-
-fn opaque_input(text: &[u8]) -> bool {
-    opaque_compiler_input(text, false)
+    opaque_compiler_input(text, false) || source_markers(text).is_err()
 }
 
 fn opaque_compiler_input(text: &[u8], forge: bool) -> bool {
@@ -913,22 +917,28 @@ fn key(
     remaps: &[String],
     cwd: &Path,
 ) -> Option<Key> {
-    key_inner(c, text, &KeyEnv { identity, driver, prefixes, remaps, cwd, forge: false }, false)
+    key_inner(c, text, &KeyEnv { identity, driver, prefixes, remaps, cwd, forge: false }, false).ok()
 }
 
-fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> Option<Key> {
-    let KeyEnv { identity, driver, prefixes, remaps, cwd, forge } = *env;
-    if opaque_compiler_input(text, forge) {
-        return None;
-    }
-    let literal_lines = if c.plain_asm || infer_language(c, driver) == Some("assembler-with-cpp") {
+fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> Result<Key, KeyError> {
+    let literal_lines = if c.plain_asm || infer_language(c, env.driver) == Some("assembler-with-cpp") {
         if assembler_macro(text) {
-            return None;
+            return Err(KeyError::OpaqueInput);
         }
         HashSet::new()
     } else {
         source_markers(text)?
     };
+    if opaque_compiler_input(text, env.forge) {
+        return Err(KeyError::OpaqueInput);
+    }
+    key_with_markers(c, text, env, check_clock, &literal_lines).ok_or(KeyError::UnverifiedInputs)
+}
+
+fn key_with_markers(
+    c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool, literal_lines: &HashSet<usize>,
+) -> Option<Key> {
+    let KeyEnv { identity, driver, prefixes, remaps, cwd, .. } = *env;
     let mut keys = [
         Hasher::derive_key("forge store v2 native object"),
         Hasher::derive_key("forge store v2 native object"),
@@ -1416,10 +1426,13 @@ fn run_compiler(compiler: &Path, driver: &OsStr, args: &[OsString]) -> u8 {
 }
 
 /// What the store says of a preprocessed source.
-enum Found {
+enum Found<'a> {
     /// The object is in its place. What the compiler said.
     Hit(Vec<u8>),
     Miss(Key),
+    /// An opaque assembly template prevents reuse. Keep the IR only to
+    /// explain why the source goes to the original compiler.
+    DiagnoseAsm(&'a forge_cc::Job),
 }
 
 const UNKNOWN_COMPILER: &str = "unknown compiler";
@@ -1531,7 +1544,7 @@ fn cached_in(compiler: &Path, driver: &OsStr, args: &[OsString], forge: Option<&
     }
     let search_dirs = SearchDirSnapshot::capture(&c, &cwd);
     let remap_flags = prefix_map_flags(&remaps);
-    let look_up = || -> Result<Found, &'static str> {
+    let look_up = || -> Result<Found<'_>, &'static str> {
         let text = if c.plain_asm {
             fs::read(cwd.join(&c.source)).map_err(|_| "unreadable assembly")?
         } else {
@@ -1552,12 +1565,11 @@ fn cached_in(compiler: &Path, driver: &OsStr, args: &[OsString], forge: Option<&
             out.stdout
         };
         let env = KeyEnv { identity: &info.identity, driver: driver_str, prefixes: &prefixes, remaps: &remaps, cwd: &cwd, forge: forge.is_some() };
-        let Some(mut key) = key_inner(&c, &text, &env, !c.plain_asm) else {
-            return Err(if opaque_source(&text) {
-                "opaque input"
-            } else {
-                "unverified inputs"
-            });
+        let mut key = match (key_inner(&c, &text, &env, !c.plain_asm), forge) {
+            (Ok(key), _) => key,
+            (Err(KeyError::OpaqueAsm), Some(job)) if forge_cc::reporting_fallbacks() => return Ok(Found::DiagnoseAsm(job)),
+            (Err(KeyError::OpaqueInput | KeyError::OpaqueAsm), _) => return Err("opaque input"),
+            (Err(KeyError::UnverifiedInputs), _) => return Err("unverified inputs"),
         };
         drop(text);
         if let Some(job) = forge {
@@ -1607,6 +1619,7 @@ fn cached_in(compiler: &Path, driver: &OsStr, args: &[OsString], forge: Option<&
                             info.system_dirs(compiler, &c, driver_str);
                         }
                     }
+                    Ok(Found::DiagnoseAsm(_)) => {}
                     _ => ahead.cancel(),
                 }
                 found
@@ -1621,6 +1634,11 @@ fn cached_in(compiler: &Path, driver: &OsStr, args: &[OsString], forge: Option<&
             return Ok(0);
         }
         Found::Miss(key) => key,
+        Found::DiagnoseAsm(job) => {
+            drop(ahead);
+            job.diagnose_asm(&c, &remap_flags, ir);
+            return Err("opaque input");
+        }
     };
 
     if let Some(job) = forge {
@@ -5846,7 +5864,8 @@ mod tests {
             assert_ne!(one, two, "{builtin}");
             assert_eq!(one, forge("one", &(text("one") + builtin)).unwrap());
         }
-        assert!(forge("one", "asm(\".incbin \\\"x\\\"\");").is_none());
+        assert!(matches!(forge("one", r#"asm(".incbin \"x\"");"#), Err(KeyError::OpaqueAsm)));
+        assert!(matches!(forge("one", "#pragma GCC pch_preprocess \"x\""), Err(KeyError::OpaqueInput)));
     }
 
     #[test]
@@ -5932,9 +5951,9 @@ mod tests {
         // A header naming __TIME__ is rejected in both debug and non-debug modes
         // when check_clock is enabled.
         let (c_dbg_clk, text_clk) = make("-g -O0", &clock_h);
-        assert!(key_inner(&c_dbg_clk, text_clk.as_bytes(), &env, true).is_none());
+        assert!(matches!(key_inner(&c_dbg_clk, text_clk.as_bytes(), &env, true), Err(KeyError::UnverifiedInputs)));
         let (c_rel_clk, text_clk2) = make("-O2", &clock_h);
-        assert!(key_inner(&c_rel_clk, text_clk2.as_bytes(), &env, true).is_none());
+        assert!(matches!(key_inner(&c_rel_clk, text_clk2.as_bytes(), &env, true), Err(KeyError::UnverifiedInputs)));
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -6531,7 +6550,7 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
 
         // If the on-disk file changed between reading `text` and `key_inner`,
         // `key_inner` must reject it rather than recording a mismatched FileRecord.
-        assert!(key_inner(&c, b".data\n.byte 2\n", &env, false).is_none());
+        assert!(matches!(key_inner(&c, b".data\n.byte 2\n", &env, false), Err(KeyError::UnverifiedInputs)));
 
         // Defense-in-depth: `inputs_unchanged` also rejects a mismatched `rec.sha`.
         let mut k = key_inner(&c, b".data\n.byte 1\n", &env, false).unwrap();

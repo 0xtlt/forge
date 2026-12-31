@@ -26,8 +26,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use crate::hash::Hasher;
 use crate::store::{self, DirIdentity, FileIdentity};
 
-// Only validated on macOS so far. Elsewhere Cargo runs each time.
-#[cfg(target_os = "macos")]
+// Validated on macOS and Linux. Elsewhere Cargo runs each time.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod test_plan;
 
 /// Environment variable selecting direct no-op seal behavior:
@@ -58,7 +58,9 @@ const SHADOW_LOG_FILE: &str = "noop-shadow.log";
 const NOOP_DIR_NAME: &str = ".forge-noop";
 const NOOP_INDEX_DIR: &str = "noop-index";
 
-/// Tight shell-noise denylist excluded from the bulk environment digest.
+/// Tight shell-noise denylist excluded from the bulk environment digest, with
+/// what only says how Forge was started: turning the Cargo shim on, or a build
+/// further below it, keeps the seals and the test plans.
 /// Any denylisted variable named in a unit's `dep-*` env-deps or a build
 /// script's `rerun-if-env-changed` is explicitly recorded and checked on the
 /// fast path (except `FORGE_FAST_NOOP` and `FORGE_TRACE`, which are stripped
@@ -77,6 +79,8 @@ const ENV_DENYLIST: &[&str] = &[
     "SECURITYSESSIONID",
     FORGE_FAST_NOOP_ENV,
     "FORGE_TRACE",
+    crate::cargo_shim::ENABLE_ENV,
+    crate::cargo_shim::DEPTH_ENV,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,9 +180,9 @@ pub(crate) struct EligibleInvocation {
 /// no-op seal fast path and JSON injection. Runs BEFORE alias expansion,
 /// toolchain lookup, plugin checks, or TOML parsing.
 pub(crate) fn check_eligible(args: &[String], timings_log: Option<&Path>) -> Option<EligibleInvocation> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let test_plan = test_plan::eligible(args);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let test_plan = false;
     let mode = if test_plan { Mode::Enforce } else { Mode::from_env() };
     if !mode.is_active() || timings_log.is_some() {
@@ -876,7 +880,7 @@ pub(crate) fn try_fast_path(inv: EligibleInvocation) -> FastPathProbe {
         }))
     };
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if inv.test_plan {
         if test_plan::replay(&inv).is_some() {
             return FastPathProbe::HitExitZero;
@@ -1302,7 +1306,7 @@ pub(crate) struct CapturedArtifact {
     pub manifest_path: PathBuf,
     pub target_kinds: Vec<String>,
     pub target_name: String,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub source: PathBuf,
     pub profile_test: bool,
     pub filenames: Vec<PathBuf>,
@@ -1415,7 +1419,7 @@ impl CargoJsonCapture {
                     manifest_path: PathBuf::from(manifest_path),
                     target_kinds,
                     target_name,
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     source: val.pointer("/target/src_path").and_then(|v| v.as_str()).map(PathBuf::from).unwrap_or_default(),
                     profile_test,
                     filenames,
@@ -4294,6 +4298,33 @@ mod tests {
     }
 
     #[test]
+    fn env_digest_is_the_same_with_and_without_the_cargo_shim() {
+        let digest = |shim: &[(&str, &str)]| {
+            let vars = [("PATH", "/usr/bin"), ("RUSTFLAGS", "-Dwarnings")].iter().chain(shim);
+            compute_env_digest(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))))
+        };
+        let (enable, depth) = (crate::cargo_shim::ENABLE_ENV, crate::cargo_shim::DEPTH_ENV);
+        let without = digest(&[]);
+        for value in ["", "0", "1"] {
+            assert_eq!(digest(&[(enable, value)]), without, "{enable}={value}");
+        }
+        for level in ["0", "1", "2", "20"] {
+            assert_eq!(digest(&[(depth, level)]), without, "{depth}={level}");
+            assert_eq!(digest(&[(enable, "1"), (depth, level)]), without, "{enable}=1 {depth}={level}");
+        }
+        // Not by their prefixes: any other variable still counts.
+        assert_ne!(digest(&[("FORGE_EXPERIMENTAL_CARGO_SHIM_2", "1")]), without);
+        assert_ne!(digest(&[("__FORGE_CARGO_SHIM", "1")]), without);
+
+        // Both reach Cargo. A build script that reruns for one still does.
+        let mut seal = SealBuilder::new(SystemTime::now());
+        for name in [enable, depth, "PATH", FORGE_FAST_NOOP_ENV] {
+            seal.note_env_dep(name);
+        }
+        assert_eq!(seal.extra_env_names.iter().map(String::as_str).collect::<Vec<_>>(), [enable, depth]);
+    }
+
+    #[test]
     fn mode_from_vars_honors_turbo_and_explicit_overrides() {
         let os = |s: &'static str| Some(OsStr::new(s));
         // Default off when both unset or false.
@@ -4771,7 +4802,7 @@ f = { path = "crates/f" }
             manifest_path: dir.join("Cargo.toml"),
             target_kinds: vec!["dylib".into()],
             target_name: "foo".into(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             source: dir.join("src/lib.rs"),
             profile_test: false,
             filenames: vec![uplifted_dylib.clone()],

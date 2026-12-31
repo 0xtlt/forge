@@ -70,6 +70,19 @@ fn help_prints_the_usage_to_stdout_and_exits_zero() {
 }
 
 #[test]
+fn test_cache_help_covers_controls_and_untracked_inputs() {
+    let home = Home::new("test-cache");
+    for args in [&["--help"][..], &["test", "--llvm", "--help"], &["test", "--fast", "--help"]] {
+        let out = run(&home, args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        let help = text(&out.stdout);
+        for word in ["FORGE_EXPERIMENTAL_TEST_CACHE=1", "FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE", "--no-store", "clock", "outside the package", "system libraries"] {
+            assert!(help.contains(word), "{args:?} missing {word}: {help}");
+        }
+    }
+}
+
+#[test]
 fn language_help_is_local_and_lists_the_drivers_and_libraries() {
     let home = Home::new("languages");
     let call = |args: &[&str]| {

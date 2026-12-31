@@ -1,8 +1,9 @@
 # `forge blood`
 
-Build and run host executables with the official [Blood v0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
+Build and run host executables and static archives with the official [Blood v0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
 distribution, its standard library and Forge's optimizer and code generator.
-Forge also supports [v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+Forge also supports [v0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26),
+[v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
 and [v0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19).
 Keep each release's `std-store` beside its own `blood` executable. Install
 Clang for the host. The reference hosts are macOS arm64, Linux arm64 and
@@ -10,13 +11,14 @@ Linux x86-64.
 
 Forge compiles supported application objects by default. Blood still owns
 the package graph and runtime. See the [bgrep 0.1.9 results with Blood 0.0.26](benchmarks.md#blood),
-the [CLI reference](cli.md#forge-blood) and [standalone Blood targets in Forge Hub](hub.md#blood-packages).
+the [CLI reference](cli.md#forge-blood) and [Blood packages and mixed-language modules in Forge Hub](hub.md#blood-packages).
 
 ```sh
 forge help blood                              # Forge options
 forge blood --help                            # Blood's help
 forge blood check                             # Blood's diagnostics
 forge blood --forge-explain build --release -o app
+forge blood build --release --emit staticlib --rt-prefix dsp_rt --emit-header dsp.h -o libdsp.a
 forge blood run --dev -- "one argument"
 forge blood run --release hello.blood -- arg
 ```
@@ -31,8 +33,8 @@ forge blood --forge-explain run --release -- 10
 
 | Option | Effect |
 |---|---|
-| No mode selected | Use Forge for supported host executables. Pass other commands and outputs to Blood with the original arguments. |
-| `--forge-mode=forge` | Require Forge code generation and a verified application link for `build` and `run`. |
+| No mode selected | Use Forge for supported host executables and `--emit staticlib` archives. Pass other commands and outputs to Blood with the original arguments. |
+| `--forge-mode=forge` | Require Forge code generation and a verified application link or static archive for `build` and `run`. |
 | `--forge-mode=cache` | Cache Clang's application objects. Unsupported command shapes run directly under Blood. |
 | `--forge-mode=off` | Invoke the official compiler directly, including its own caches and backend selection. |
 | `--forge-frontend=PATH` | Select `blood`. Defaults to `FORGE_BLOOD_BIN` or `blood` on `PATH`. |
@@ -47,12 +49,13 @@ Blood owns package discovery, dependencies, type checking, language semantics, s
 
 For each LLVM IR unit defining Blood application functions, Forge lowers the full module with `forge-llvm-ir`, optimizes at the requested level and emits a native object. Optimized objects carry a `Blood` IR payload by default. On Linux x86-64, Forge can also compile and cache optimized support IR for the host, including the shared runtime. Clang handles other support jobs, native sources and custom compiler overrides for support units. A module that just declares the application entry cannot satisfy strict mode.
 
-Forge selects the LLVM IR and Clang job path, disabling direct dev code generation, in-process libLLVM, the host-wide object cache, the build daemon on older releases and native LTO for intercepted builds. The helper has a Clang basename so Blood can select LLD and safe identical code folding on Linux. For paths that fit a kernel interpreter line, a regular driver delegates to Forge and forwards the Clang configuration probes from Blood 0.0.25 and 0.0.26. For other paths, or if the file system there does not allow execution, Forge uses an alias and leaves receipt eligibility to Blood. For eligible release builds on Linux x86-64, Forge can reuse a Clang link plan and invoke LLD directly when the versioned tools match and no compiler override is in effect. Within one build, Forge can replay a repeated verbose linker lookup after checking Clang's actual answer, search paths and tool identities. It keeps both output streams intact. Other builds keep the Clang link path. Forge's store keys cover the IR bytes, effective compiler flags, compiler identities, Forge settings, mode and payload policy. An edit that leaves a unit's IR unchanged can still hit.
+Forge selects the LLVM IR and Clang job path, disabling direct dev code generation, in-process libLLVM, the host-wide object cache, the build daemon on older releases and native LTO for intercepted builds. The helper has a Clang basename so Blood can select LLD and safe identical code folding on Linux. For paths that fit a kernel interpreter line, a regular driver delegates to Forge and forwards the Clang configuration probes from Blood 0.0.25, 0.0.26 and 0.0.28. For other paths, or if the file system there does not allow execution, Forge uses an alias and leaves receipt eligibility to Blood. For eligible release builds on Linux x86-64, Forge can reuse a Clang link plan and invoke LLD directly when the versioned tools match and no compiler override is in effect. Within one build, Forge can replay a repeated verbose linker lookup after checking Clang's actual answer, search paths and tool identities. It keeps both output streams intact. Other builds keep the Clang link path. Forge's store keys cover the IR bytes, effective compiler flags, compiler identities, Forge settings, mode and payload policy. An edit that leaves a unit's IR unchanged can still hit.
 
-For v0.0.26, Forge accepts the fixed `-ffile-compilation-dir=.` and
+For v0.0.26 and v0.0.28, Forge accepts the fixed `-ffile-compilation-dir=.` and
 `-fdebug-compilation-dir=.` options and includes both in the object key.
 It preserves the spin-loop instructions emitted for structured concurrency
-(`ISB SY` on AArch64 and `PAUSE` on x86-64).
+(`ISB SY` on AArch64 and `PAUSE` on x86-64) and the `std.mem.volatile_zero`
+compiler memory barrier.
 
 On the default stripped Linux x86-64 release link, Forge can inline hidden `fastcc` integer functions across verified application objects at `-O3`. It recompiles callers with direct calls inside loops using the embedded IR. Small links can import scalar leaves. In a nested loop, a call with at least twelve integer arguments and a constant can also justify importing a larger body. Forge limits code growth, checks each caller's signature and CPU features, and verifies the rebuilt ELF definitions and references. Each imported function keeps its unique owner. Data and runtime calls still resolve to their original symbols. The linker keeps the owners and selects the shared source locations.
 
@@ -64,14 +67,28 @@ Before linking, Forge checks the actual object bytes in Blood's link response ag
 
 For `run`, Blood starts a launcher in private staging. The kernel invokes Forge directly, through a short private alias under `/tmp` if the store's path has spaces or is long. The store must allow execution. A `run` that keeps nothing (see below) needs it in both the staging directory selected by `TMPDIR` and `/tmp`, and changing `TMPDIR` alone cannot fix a restricted `/tmp`. This preserves names such as `app.config` on Linux and loader settings such as `DYLD_LIBRARY_PATH` on macOS. Blood still filters `BLOOD_PROFILE_*`. Forge checks the digest of the linked executable, runs it under the file name Blood chose, which its help and errors show, and removes its build overrides. Nested commands inherit the caller's settings. The launcher and its configuration contain no saved environment values. Forge removes staging on normal exit and handled interruptions. A hard kill or machine crash can leave temporary files behind.
 
+## Static libraries (`--emit staticlib`)
+
+`forge blood build --emit staticlib` (and Blood's `--staticlib` alias) compiles host static archives with Forge's optimizer and code generator. Pass `-o OUT` and optionally `--rt-prefix <NAME>` and `--emit-header <PATH>`:
+
+```sh
+forge blood --forge-explain build --release --emit staticlib --rt-prefix dsp_rt --emit-header dsp.h -o libdsp.a
+```
+
+- **Command rules**: `--emit staticlib`, `--rt-prefix` and `--emit-header` are build-only options. `--rt-prefix` and `--emit-header` require `--emit staticlib`, and `--emit staticlib` requires `-o OUT`. `--pgo` is not supported with `--emit staticlib`. In default or `cache` mode, invalid or unsupported combinations pass through to Blood; `--forge-mode=forge` rejects them with an error.
+- **PIC and shared-safe TLS**: Staticlib application shards (and eligible support shards on Linux x86-64) compile with position-independent, shared-safe TLS (`R_X86_64_TLSGD`, lazy binding) so the resulting archive can link into both executables and shared libraries (`cdylib` / `c-shared`). Staticlib shards omit embedded IR and disable direct LLD and cross-unit LTO imports.
+- **Trap handling with `_setjmp`**. Blood can wrap an `@export` in a trap handler that calls `_setjmp`. Forge sends the entire shard containing this returns-twice call to Clang, even under `--forge-mode=forge`. In dev builds Blood can inline the user's function body into that wrapper, so Clang also compiles the inlined code. Other unsupported IR still fails strict mode.
+- **Verified staticlib receipts**. After a partial rebuild, Forge checks the archive against the objects compiled this time and the still-present objects from the previous build. For loose members it compares the object digests. With `--rt-prefix`, Blood combines the objects into `prelink.o`, so Forge checks the complete set of application symbol definitions against the recorded input shards. The receipt counts both new and reused objects. An unchanged build must also match the recorded archive digest and file mode.
+- **Mixing Blood with Rust and other languages**: See [Blood packages in Forge Hub](hub.md#blood-packages) to connect Blood libraries and executables with Rust, C, C++, Zig, Go, Swift, Objective-C and Objective-C++ through typed `fh1` contracts and automatic per-module `--rt-prefix` isolation.
+
 ## Incremental builds
 
 Blood tracks the sources, packages, native inputs, flags and environment of a build. Forge lets it reuse earlier results, but only those of the same compilers. `blood/` in the Forge store has a private Blood database for each combination of the Forge executable and settings, mode, Blood, native Clang (with its shared libraries, SDK and selecting environment) and current directory. The stock compiler never sees that database, and Forge never uses the project's own.
 
 - **No change**: Blood finds its product up to date and starts no compiler. Forge then requires the output's digest to be the one it recorded for the same command line. `--forge-explain` reports `retained` objects.
 - **Edit**: Blood compiles the units it finds changed. Every application object in the link still needs a record of its compilation, by digest.
-- **`run`**: Blood keeps the launcher, and Forge the last 16 programs, by digest. On Linux, Blood 0.0.25 and 0.0.26 pin workspace programs by file descriptor. Forge executes the verified file through `/proc/self/fd` too. The file keeps the per-process name that Blood chose. Older versions and scripts use a program path. If Forge cannot keep the build once the program has run, such as on a full disk, it warns on stderr and the program's exit status stands. Before that, or for `build`, it is an error.
-- **`run` of a script**: Blood 0.0.25 and 0.0.26 include the emitter, standard library and toolchain in the script key. Forge selects a private cache for each group of settings and validates cached launchers in the supported layouts. This separates settings that change an image (`BLOOD_CPU`, `BLOOD_KEEP_SYMS` and others), `PATH` and `LIBRARY_PATH`. It stores a digest of these. Any other `BLOOD_*` variable, which can be a secret, leaves no trace. The compiler controls reuse within each cache. Blood 0.0.19 can reuse a script after the linker at the same path changes.
+- **`run`**: Blood keeps the launcher, and Forge the last 16 programs, by digest. On Linux, Blood 0.0.25, 0.0.26 and 0.0.28 pin workspace programs by file descriptor. Forge executes the verified file through `/proc/self/fd` too. The file keeps the per-process name that Blood chose. Older versions and scripts use a program path. If Forge cannot keep the build once the program has run, such as on a full disk, it warns on stderr and the program's exit status stands. Before that, or for `build`, it is an error.
+- **`run` of a script**: Blood 0.0.25, 0.0.26 and 0.0.28 include the emitter, standard library and toolchain in the script key. Forge selects a private cache for each group of settings and validates cached launchers in the supported layouts. This separates settings that change an image (`BLOOD_CPU`, `BLOOD_KEEP_SYMS` and others), `PATH` and `LIBRARY_PATH`. It stores a digest of these. Any other `BLOOD_*` variable, which can be a secret, leaves no trace. The compiler controls reuse within each cache. Blood 0.0.19 can reuse a script after the linker at the same path changes.
 - **Damage**: Forge names the result it cannot verify, then builds again without the product, and if necessary without the database. It never accepts the result or another compiler's in its place.
 - **Damaged database**: Blood repairs its caches, but not the files that an edit starts from. It fails if it cannot read them. If a build fails and these files do not have the contents that the last build left, Forge puts this one database aside and builds once more. The new database stays if that helps. If not, the sources can be at fault, and the old one comes back. Blood's first error stays on the terminal, so an error in the sources can show twice. With `--json`, stdout only has the report of the last attempt, and an earlier one goes to stderr. A program that `run` started never starts again. If a retained executable loses its owner's execute permission, Forge rejects it before starting the program and can relink it.
 - **Container images**: a later `RUN`, or a container of the image, goes on with the state of an earlier layer. overlayfs does not rename a directory of a lower layer, so Forge moves its files one by one, which copies them to the current layer. A database that Forge puts aside takes its whole size there, and again in each later layer or container that puts it aside.
@@ -111,17 +128,17 @@ For the standard packs imported by hard link, a change to the file stamps forces
 
 Forge checks the database state, product contents and full file mode, recorded link receipt and object attestations. In a terminal Blood prints its own report and can use its own receipt after the same checks pass. It checks the identities of Blood, Clang and the adjacent standard store. A `std-store.current` pointer beside the invoked or resolved binary or in its `../share/blood/` disables the shortcut. Forge follows Blood's Linux linker search, including versioned `ld.lld`, unversioned `ld.lld` and the fallback `ld`. It checks the selected path, resolved path, file identity and content digest, including a linker beside Clang when present. The key covers the native link environment, including `LLD_VERSION`, `LD_LIBRARY_PATH`, `LD_RUN_PATH`, `SOURCE_DATE_EPOCH` and `TZ`. A request for `LLD_REPRODUCE` bypasses the private database and the shortcut so LLD can write the requested archive. Forge leaves ambiguous inputs to Blood. If a previously saved shortcut fails these checks, Forge withholds the old native receipt so Blood links again. Blood can still reuse unchanged objects.
 
-If the database and output are both missing, the same standalone checks can identify a previous set of objects in the Forge store. For the default stripped Linux x86-64 link with LLD, Forge records the order and digests of the link inputs and the expected product digest and mode. It reads the verified objects from the store and any required archive from the installed standard library. The object list includes the data-only ELF anchor used by Blood 0.0.25 and 0.0.26. Forge accepts the exact default library lists of the supported releases. Forge runs Clang again with the checked link options and rechecks the inputs. It publishes only a byte-identical result with the original mode, without replacing an existing file. The index contains no executable. A missing object, a different link recipe or a failed check sends the command through Blood. This path reports `relinked from verified objects` and keeps its own proof separate from Blood's native receipts.
+If the database and output are both missing, the same standalone checks can identify a previous set of objects in the Forge store. For the default stripped Linux x86-64 link with LLD, Forge records the order and digests of the link inputs and the expected product digest and mode. It reads the verified objects from the store and any required archive from the installed standard library. The object list includes the data-only ELF anchor used by Blood 0.0.25, 0.0.26 and 0.0.28. Forge accepts the exact default library lists of the supported releases. Forge runs Clang again with the checked link options and rechecks the inputs. It publishes only a byte-identical result with the original mode, without replacing an existing file. The index contains no executable. A missing object, a different link recipe or a failed check sends the command through Blood. This path reports `relinked from verified objects` and keeps its own proof separate from Blood's native receipts.
 
 The first build in a new directory can take matching application and support objects from the Forge store. Their keys are separate. Support objects never count towards the application link check. Forge turns off Blood's host-wide object cache.
 
 Forge uses a temporary database, and relinks each time, if `BLOOD_CC` names a script or something other than Clang, if a variable such as `CCC_OVERRIDE_OPTIONS`, `CC_PRINT_OPTIONS` or `COMPILER_PATH` changes what Clang does, if `blood/` is a symbolic link or others can access it, or for a `run` whose store path cannot be in a launcher (whitespace or an interpreter line above 254 bytes on Linux 5.1 and later, 126 bytes elsewhere). These Clang environment overrides also disable the Clang object store in cache mode.
 
-Blood v0.0.26 can pin its standard store by digest in `backing.seal`. Older
+Blood v0.0.26 and v0.0.28 can pin their standard store by digest in `backing.seal`. Older
 releases use a backing pack. Forge checks the files in the active database
 layout before reusing a build.
 
-In Blood 0.0.25 and 0.0.26, `--read-only-store` requires an accepted head. Run `blood check` after an edit and use `--slot NAME` consistently to select a named store. `--frozen` controls dependency resolution. In Blood 0.0.19, `--frozen` checks the accepted head. Forge leaves these options to Blood and skips its own retained database. A `build` with one of them keeps its compiler driver in the staging directory selected by `TMPDIR`. Select a file system that allows execution. On one mounted with `noexec` the build still works through the alias, but Blood 0.0.25 and 0.0.26 cannot check the Clang configuration through it, so it can repeat work that a receipt would save. Forge itself must be installed outside such a file system, and a `run` always needs execution there (see [Compiler boundary](#compiler-boundary)). When a workspace run can publish a launcher, Forge keeps that launcher in private staging.
+In Blood 0.0.25, 0.0.26 and 0.0.28, `--read-only-store` requires an accepted head. Run `blood check` after an edit and use `--slot NAME` consistently to select a named store. `--frozen` controls dependency resolution. In Blood 0.0.19, `--frozen` checks the accepted head. Forge leaves these options to Blood and skips its own retained database. A `build` with one of them keeps its compiler driver in the staging directory selected by `TMPDIR`. Select a file system that allows execution. On one mounted with `noexec` the build still works through the alias, but Blood 0.0.25, 0.0.26 and 0.0.28 cannot check the Clang configuration through it, so it can repeat work that a receipt would save. Forge itself must be installed outside such a file system, and a `run` always needs execution there (see [Compiler boundary](#compiler-boundary)). When a workspace run can publish a launcher, Forge keeps that launcher in private staging.
 
 A native PGO build also skips database reuse because Blood cannot inspect a Forge profile.
 
@@ -165,15 +182,15 @@ The first build instruments Forge application modules with atomic edge counters.
 
 ## Scope
 
-- The adapter follows the job layout and symbol conventions of [Blood 0.0.26](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d), [Blood 0.0.25](https://github.com/anomalyco/blood/tree/427981f4d5a53da52eaa1f70b75170bd23c2de46) and [Blood 0.0.19](https://github.com/anomalyco/blood/tree/2d107f137191b2c89b36998034017627a48fbf34). Other versions can change these conventions.
-- Forge passes `check`, `new`, `guide`, `map`, `show`, `pkg`, `toolchain`, `lint`, `cache`, `help`, `version`, `fmt` and `lsp` to Blood. With no mode selected, `load`, `update`, `daemon` (older releases), `test`, `bench`, `profile`, `--symbols`, explicit databases, cross targets, library and IR outputs, instrumentation and native LTO also go directly to Blood.
+- The adapter follows the job layout and symbol conventions of [Blood 0.0.28](https://github.com/anomalyco/blood/tree/c3b7430d145ebedb7248e0b92a86780d14c8c211), [Blood 0.0.26](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d), [Blood 0.0.25](https://github.com/anomalyco/blood/tree/427981f4d5a53da52eaa1f70b75170bd23c2de46) and [Blood 0.0.19](https://github.com/anomalyco/blood/tree/2d107f137191b2c89b36998034017627a48fbf34). Other versions can change these conventions.
+- Forge passes `check`, `new`, `guide`, `map`, `show`, `pkg`, `toolchain`, `lint`, `cache`, `help`, `version`, `fmt` and `lsp` to Blood. With no mode selected, `load`, `update`, `daemon` (older releases), `test`, `bench`, `profile`, `--symbols`, explicit databases, cross targets, other non-executable outputs (`cdylib`, `ir`), instrumentation and native LTO also go directly to Blood.
 - Strict mode refuses `BLOOD_COMPTIME_NATIVE=1` and `BLOOD_COMPTIME_DIFF=1`. Cache mode passes unsupported requests directly to Blood.
 - On x86-64, Forge compiles each function for the processor Blood names (`BLOOD_CPU`, `x86-64-v3` by default). A name such as `haswell` stands for its x86-64 level. `native` and options such as `-mavx2` add the features Blood lists. Strict mode refuses intrinsics beyond these and options the IR does not reflect, such as `-mno-red-zone`.
 - Runtime-sized volatile fills, including slice `std.mem.volatile_zero`, use guarded volatile stores. With AVX2, long fills use a short byte prefix to align the destination. Each full 128-byte group uses four disjoint 32-byte stores. The tail uses whole 32-byte vectors, then 8-byte words and individual bytes. Slices shorter than a word use the byte loop directly. Large volatile copies and moves remain unsupported.
 - Large aggregate loads, stores, field updates and extractions can use private copies above 256 scalar leaves. The limit is 1 MiB per value, a 2 MiB temporary frame budget per function including alignment, and alignment up to 64 bytes. Indirect calls retain the source ABI. Large first-class arguments, returns, phis, selects and volatile aggregate accesses can still be refused. This does not establish support for self-hosting Blood.
 - On arm64 macOS, Forge refuses a function or a call with an `i1`, `i8` or `i16` member of an aggregate on the stack, or an array of one member with `alignstack`, if `clang -O0` and optimized Clang disagree about its place ([details](cli.md#llvm-ir-input-experimental)). A dev build links objects of both compilers. No module of Blood 0.0.19 that was examined has such an argument.
-- Forge objects lack Clang's source-level debug information. Unsupported IR is an error in strict mode. By default, a refused application module goes to the native compiler with its original flags. Forge verifies the object at link time and names its producer on fresh and retained links. The default and strict modes use different databases. A failed link or a program exit never triggers a switch of compiler.
-- [Hub](hub.md#blood-packages) supports standalone package executables. Blood remains responsible for its own package graph.
+- Forge objects lack Clang's source-level debug information. Unsupported IR is an error in strict mode (except for the targeted `_setjmp` trap-firewall fallback in `--emit staticlib` mode). By default, a refused application module goes to the native compiler with its original flags. Forge verifies the object at link time and names its producer on fresh and retained links. The default and strict modes use different databases. A failed link or a program exit never triggers a switch of compiler.
+- [Hub](hub.md#blood-packages) supports both standalone Blood executables and mixed-language Blood libraries and executables through typed `fh1` contracts. Blood remains responsible for each Blood package's own dependencies.
 
 ## Reproduce the checks
 
@@ -191,20 +208,20 @@ This recipe uses a temporary toolchain and the unmodified upstream examples. Run
     Linux-x86_64) host=linux-x86_64 ;;
     *) echo "Use a reference host" >&2; exit 2 ;;
   esac
-  url=https://github.com/anomalyco/blood/releases/download/v0.0.26
-  asset=blood-0.0.26-$host.tar.gz
+  url=https://github.com/anomalyco/blood/releases/download/v0.0.28
+  asset=blood-0.0.28-$host.tar.gz
   (
     cd "$tmp"
     curl -fsSLO "$url/SHA256SUMS.txt"
-    printf '%s  SHA256SUMS.txt\n' 52d9e93dadad7a858957e3ec37fc831cbd6251f8b777c04eb5026dcd41285f61 | shasum -a 256 -c -
+    printf '%s  SHA256SUMS.txt\n' 4aeba791cf32f29ca111e3b9774d04d0cbb91a7f79244fd4e271384c8a890150 | shasum -a 256 -c -
     curl -fsSLO "$url/$asset"
     grep -F "  $asset" SHA256SUMS.txt | shasum -a 256 -c -
     tar -xzf "$asset"
   )
-  git clone -q --depth 1 --branch v0.0.26 https://github.com/anomalyco/blood.git "$tmp/upstream"
-  test "$(git -C "$tmp/upstream" rev-parse HEAD)" = 5e39bf1df33b6f948a10ad29dc8060682bf0233d
+  git clone -q --depth 1 --branch v0.0.28 https://github.com/anomalyco/blood.git "$tmp/upstream"
+  test "$(git -C "$tmp/upstream" rev-parse HEAD)" = c3b7430d145ebedb7248e0b92a86780d14c8c211
   export FORGE_BLOOD_BIN="$tmp/blood"
-  cargo test --locked -j2 --target-dir target -p forge-tool --test forge_blood --test forge_blood_reuse --test blood_cache -- --test-threads=1
+  cargo test --locked -j2 --target-dir target -p forge-tool --test forge_blood --test forge_blood_reuse --test blood_cache --test forge_hub -- --test-threads=1
   scripts/ci/blood.sh "$PWD/target/debug/forge" "$tmp/blood" "$tmp/upstream/skills/blood/examples"
 )
 ```

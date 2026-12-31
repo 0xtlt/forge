@@ -2,9 +2,10 @@
 
 Forge Hub builds standalone projects that connect Rust, [C and C++](cli.md#forge-cc-and-forge-c),
 [Zig](zig.md), [Go](#go-packages-and-cgo), [Swift](swift.md),
-[Objective-C and Objective-C++](objc.md) through typed interfaces.
-Objective-C++ uses the Objective-C surface with the C++ driver.
-[Blood packages](#blood-packages) build as standalone executables.
+[Objective-C and Objective-C++](objc.md) and [Blood](#blood-packages) through typed interfaces.
+[JavaScript, TypeScript and PHP clients](#javascript-typescript-and-php-clients)
+can call these modules on macOS and GNU/Linux. Objective-C++ uses the
+Objective-C surface with the C++ driver.
 
 Run `forge hub build --plan` to inspect a graph or `forge hub --help`
 to list the [project commands](cli.md#forge-hub). A `forge.toml` with a
@@ -75,10 +76,10 @@ Run `forge hub run --explain-misses` to print 21. Change the factor to 4 and
 run it again. The C object and guard stay cached and the new image prints 28.
 This graph needs a C compiler and Zig 0.16 or 0.17. CI uses Zig 0.17.1. With the default allocator, only graphs with Rust
 modules require rustc. Select compilers with `CC`, `CXX`, `FORGE_ZIG_BIN`,
-`FORGE_SWIFT_BIN` or `RUSTC`.
+`FORGE_SWIFT_BIN`, `FORGE_BLOOD_BIN` or `RUSTC`.
 
 - `forge build --plan` resolves the selected graph and prints its contract hashes.
-- `forge check --all-targets` compiles the modules and checks their exports without publishing an image. Go entries also exercise the external link in a temporary directory.
+- `forge check --all-targets` compiles the modules and checks their exports without publishing an image. Go and script entries also exercise the final link in a temporary directory.
 - `forge build --release --target signal` publishes an archive, C headers, canonical interfaces and `link.json`. Use the recorded roots and libraries when linking an archive.
 - `forge run -- ARG` and `forge test -- ARG` execute the selected binary and propagate its exit status. Use `test --all-targets` to run each binary as its own process.
 - `forge clean` removes local products under `target/forge/<triple>/<profile>/<target>`. The shared Store survives. Add `--no-store` to a subsequent build to bypass it.
@@ -131,6 +132,9 @@ to link against a changed provider.
 | C++ | Include `forge/dsp.hpp`, call `dsp::flip` | Define ordinary free functions. Use `dsp::Pair`, `std::span<const T>`, `std::string_view`, `std::optional` and `std::expected`. |
 | Swift | Call `dspFlip(_:)` with a `DspPair` | Define `func flip(_ x: DspPair) -> DspPair`. Use `UnsafeBufferPointer`, optionals and typed `throws(DspFault)`. |
 | Objective-C and Objective-C++ | Import `ForgeDsp.h`, call `FHDspFlip` | Define free functions. A fallible function returns `BOOL` with a success output and an optional `NSError **`. Use `FHDspErrorDomain` and the declared error code. |
+| JavaScript and TypeScript | Import `./forge/dsp.mjs` and call `dsp.flip({left: 1, right: 2})` with a namespace import. | Client only |
+| PHP | Call `\Forge\dsp\flip(new \Forge\dsp\Pair(1, 2))` using PHP FFI. | Client only |
+| Blood | Call `hub.dsp.flip`, `hub.dsp.first` and `hub.dsp.read` with `needs { hub.dsp.Service }`. | Set `root` to `path/package.blood`. Define `pub fn flip`, `first` and `read`. Use `hub.exports.Pair`, `hub.exports.Fault`, `[u32]`, `str`, `[u8]`, `Option` and `Result`. |
 
 Set `lang` to `cpp` for `.cpp`, `.cc` or `.cxx`, `swift` for `.swift`,
 `objc` for `.m` and `objcpp` for `.mm`. List the files under `sources`.
@@ -152,7 +156,8 @@ A variant has an explicit 32-bit tag followed by a naturally aligned union.
 When all cases are empty it contains only the tag. Tags are unique decimal
 values. Only the active payload may be read. For the example above, a Rust
 client constructs `dsp::Item::number(7)`, Swift uses `DspItem.number(7)`,
-Zig uses `dsp.Item.number(7)` and C++ uses `dsp::Item_number(7)`.
+Zig uses `dsp.Item.number(7)`, Blood uses `hub.dsp.Item.number(7)` (with
+`is_none()` / `as_number()`) and C++ uses `dsp::Item_number(7)`.
 C and Objective-C use `dsp_Item_number` for the tag and `payload.number`
 for the value. Unknown tags terminate before typed access.
 
@@ -163,34 +168,333 @@ Range checks cannot establish whether a pointer still refers to live memory.
 Invalid data and unexpected panics terminate the process. C code must never
 jump out through a foreign stack frame.
 
-## Blood packages
+## JavaScript, TypeScript and PHP clients
 
-Use [`forge blood`](blood.md) with v0.0.26, v0.0.25 or v0.0.19 for a standalone
-executable with its own package graph. Set `root` to the package manifest relative to `forge.toml`.
+On macOS and GNU/Linux, a `bin` target can start in JavaScript (`js`),
+TypeScript (`ts`) or PHP (`php`). The entry calls its direct dependencies
+through generated bindings. Those providers can use any native Hub language
+available on the host. The target already publishes the native library
+with its bindings, so there is no separate addon target.
+
+For example, save this manifest as `forge.toml`.
 
 ```toml
 [hub]
 schema = 1
 package = "demo"
 major = 1
-default = "counter"
+default = "web"
+
+[modules.dsp]
+lang = "c"
+sources = ["dsp.c"]
+exports = ["fn gain(x:u32)->u32"]
+
+[modules.client]
+lang = "js"
+root = "index.mjs"
+deps = ["dsp"]
+
+[targets.web]
+kind = "bin"
+entry = "client"
+```
+
+In `dsp.c`, implement the contract.
+
+```c
+static uint32_t gain(uint32_t x) { return x * 3; }
+```
+
+In `index.mjs`, import the generated module by its relative path.
+
+```js
+import { gain } from './forge/dsp.mjs';
+console.log(gain(Number(process.argv[2])));
+```
+
+Run `forge run -- 7` to print 21. For TypeScript, change the client to
+`lang = "ts"` and `root = "index.ts"`. Keep the `.mjs` import.
+
+```ts
+import { gain } from './forge/dsp.mjs';
+const result: number = gain(Number(process.argv[2]));
+console.log(result);
+```
+
+For PHP, use `lang = "php"` and `root = "index.php"`. The runner loads
+the generated autoloader before the entry.
+
+```php
+<?php
+declare(strict_types=1);
+echo \Forge\dsp\gain((int)$argv[1]), "\n";
+```
+
+### Artifacts and commands
+
+Hub stages the single entry file as `<target>.<extension>` under
+`target/forge/<triple>/<profile>/<target>/bin/`. The directory also
+contains `link.json` and the following files. Keep them together when
+moving the program. Only the entry is copied from the application source
+tree. Other relative imports resolve from the published directory.
+
+| Client | Entry extensions | Native image and generated files |
+| --- | --- | --- |
+| JavaScript | `.mjs`, `.js` (ES modules), `.cjs` (CommonJS) | `<target>.node`, `package.json`, `forge/<dep>.mjs`, `forge/<dep>.d.ts`, `forge/<dep>.d.mts` |
+| TypeScript | `.ts`, `.mts` | Same as JavaScript. The `.d.mts` declarations resolve explicit `.mjs` imports under `NodeNext`. |
+| PHP | `.php` | `lib<target>.so` on Linux or `lib<target>.dylib` on macOS, `forge/autoload.php` and `forge/<dep>.php` |
+
+The JS facade uses `createRequire(import.meta.url)` to load a Node-API v8
+addon. A `.cjs` entry can use `import('./forge/dsp.mjs').then(({gain}) => console.log(gain(7)))`.
+The addon needs a C compiler and the native providers' toolchains. It uses
+embedded declarations and needs no Node headers, package installation or
+`node_modules`. Only the two Node-API registration symbols are public.
+PHP uses `FFI::cdef` with the public `fh1` signatures and a path relative
+to the generated module. The library exports the entry's direct contracts
+and their validators. PHP needs no development headers or version-specific
+extension.
+
+- `forge build --plan` validates the selected graph without a runtime or compiler.
+  In Phase 1 these three languages are clients only. Use `lang`, `root` and
+  optional `deps`. A script cannot export a contract, be a dependency, or
+  appear in a library's `public` list. The plan also checks binding names,
+  including case-insensitive collisions in PHP.
+- `forge build` links and verifies the native image without starting the
+  runtime. Native objects and the generated C companion use the Hub cache.
+  `--explain-misses` shows cache decisions. `--no-store` bypasses the shared
+  Store. Changing the entry updates the published program and the link key.
+- `forge check` links in a temporary directory, verifies the exports and
+  checks syntax with the selected runtime when available. It neither evaluates
+  the entry nor publishes a product. TypeScript gets a syntax check only.
+- `forge run -- ARG` and `forge test -- ARG` forward arguments and preserve
+  the exit status. `forge clean` removes the generated directory with the
+  other local products.
+
+For JS and TS, set `FORGE_JS_BIN` to an executable path or name. It takes
+precedence over `FORGE_NODE_BIN`. Otherwise Hub tries `node` and then `bun`.
+Use `FORGE_JS_BIN=bun forge run -- 7` to select Bun. JavaScript runs on
+Node.js 18+ or Bun. TypeScript uses Bun's native support or Node.js 22.6+
+with erasable syntax. Hub adds `--experimental-strip-types` only on Node
+22.6 through 22.17 and 23.0 through 23.5. If the default Node is too old
+for TypeScript, Hub tries Bun. Runtime overrides select a single executable,
+without shell parsing.
+
+PHP uses `FORGE_PHP_BIN` or `php`. Use 64-bit PHP 8.1+ with the FFI
+extension. Hub sets `-d ffi.enable=true` and `auto_prepend_file` for the
+child process. To invoke the example outside Hub, run
+`php -d ffi.enable=true -d auto_prepend_file=forge/autoload.php web.php 7`
+from its `bin` directory. Use `declare(strict_types=1)` at PHP call sites
+to prevent implicit scalar coercions.
+
+### Script contract types
+
+| Hub | JavaScript and TypeScript | PHP |
+| --- | --- | --- |
+| `bool`, 8 to 32-bit integers, `f32`, `f64` | `boolean` or `number` | `bool`, `int` or `float` |
+| `i64`, `isize` | `bigint` | `int` |
+| `u64`, `usize` | `bigint` | `int` or an unsigned decimal string. Values above `PHP_INT_MAX` return as strings. |
+| `unit` | `undefined` | `void` |
+| `StrView`, `BytesView` | `string`, `Uint8Array` | UTF-8 string, binary string |
+| `Slice<T>` | Matching typed array, e.g. `Int16Array` or `BigUint64Array`. Use `Uint8Array` of 0 or 1 for booleans, `Uint32Array` for enums, and arrays of objects for records and variants. | A list of values of type `T` |
+| `record Pair` | `{left: 1, right: 2}` | `new \Forge\dsp\Pair(1, 2)` with readonly fields |
+| `enum Fault` | Numeric constants such as `Fault.empty` | Backed enum cases such as `\Forge\dsp\Fault::empty` |
+| `variant Item` | `{tag: Item.number, payload: 7}` or `{tag: Item.none}` | `\Forge\dsp\Item::number(7)` or `\Forge\dsp\Item::none()` |
+| `Option<T>` return | `T` or `null` | `T` or `null` |
+| `Result<T, Fault>` return | Returns `T` or throws `FaultError` with a numeric `code` | Returns `T` or throws `\Forge\dsp\FaultError` with an `error` enum case |
+
+Input checks cover scalar ranges, finite floating-point values, enum and
+variant tags, and UTF-8. Views are copied for the synchronous call and
+empty views cross as `(NULL, 0)`. JavaScript rejects lone surrogates
+and requires ordinary, attached array buffers. Only a successful, present
+output is read, including for `Result<Option<T>, E>`. A type imported
+from another provider, such as `base.Point`, appears as `base_Point`
+in the TypeScript declarations and as `\Forge\base\Point` in PHP.
+
+Direct interfaces with `OwnedBytes`, `OwnedString`, `OwnedVec`, `Own`,
+`Borrow` or resources fail at `--plan` in Phase 1. Native modules behind
+those interfaces can still use ownership privately. The usual `--allocator`
+policies and [Hub LTO rules](#linking-and-optimization) apply to the native
+graph. The runtime bridge stays native. Go providers share one embedded
+runtime, so load only one such image per process. On Linux, an image
+containing Go stays loaded until process exit.
+
+## Blood packages
+
+Use [`forge blood`](blood.md) with Blood v0.0.28 (Forge also supports v0.0.26,
+v0.0.25 and v0.0.19) to build Blood packages either as standalone executables or
+as first-class mixed-language Forge Hub modules (libraries and executables) on
+macOS arm64 (`minimum_os >= 15.0` if set) and Linux x86-64/arm64.
+
+### Mix a Blood library with a Rust executable
+
+Set `lang = "blood"` and `root = "path/package.blood"` (no `sources`, `header`,
+or `frameworks`). Blood library modules declare `exports` or `iface` and can be
+consumed by Rust, C, C++, Zig, Go, Swift, Objective-C, Objective-C++, or other
+Blood modules across `bin`, `staticlib`, `cdylib` (`sharedlib`), and `c-shared`
+targets.
+
+```toml
+[hub]
+schema = 1
+package = "demo"
+major = 1
+default = "player"
+
+[profile.dev]
+lto = "off"
+
+[profile.release]
+lto = "auto"
+
+[modules.dsp]
+lang = "blood"
+root = "dsp/package.blood"
+# Optional: custom runtime prefix (default: deterministic fh1_b_<mod>_<hash>)
+# rt_prefix = "dsp_rt"
+# Optional: Blood namespace exporting the contract functions (default: package name)
+# namespace = "dsp"
+exports = [
+  "record Pair { left: u32, right: u32 }",
+  "enum Fault { empty = 1 }",
+  "fn flip(x: Pair) -> Pair",
+  "fn sum(samples: Slice<u32>) -> Result<u32, Fault>",
+]
 
 [modules.app]
-lang = "blood"
-root = "src/package.blood"
+lang = "rust"
+root = "app/main.rs"
+deps = ["dsp"]
 
-[targets.counter]
+[targets.player]
 kind = "bin"
 entry = "app"
 ```
 
-`forge build --plan` shows the Blood entry. `forge run --release -j2 -- 10`
-builds in the package directory, verifies the application objects in strict
-mode and runs the published executable. `--explain-misses` includes the
-object receipts. `--no-store` uses a temporary store. The link record
-includes the package path and final image digest. The Blood driver owns the
-runtime and link, so Hub bindings, module dependencies, framework settings,
-`minimum_os`, Forge allocators and required Hub LTO are unavailable.
+In `dsp/package.blood`, declare an ordinary Blood package:
+
+```blood
+Package {
+    name: "dsp"
+}
+```
+
+In `dsp/lib.blood`, implement the exported functions using the generated
+`hub.exports` package for the module's own exported nominal types (and
+`hub.<dep>` packages with `needs { hub.<dep>.Service }` when calling Hub
+dependencies that declare functions):
+
+```blood
+namespace dsp
+
+pub fn flip(x: hub.exports.Pair) -> hub.exports.Pair {
+    hub.exports.Pair { left: x.right, right: x.left }
+}
+
+pub fn sum(samples: [u32]) -> Result<u32, hub.exports.Fault> {
+    if samples.len() == 0 {
+        return .Err(hub.exports.Fault.empty())
+    }
+    let total = 0u32
+    for v in samples {
+        total += v
+    }
+    .Ok(total)
+}
+```
+
+In `app/main.rs`, call `crate::dsp` like any other Hub dependency:
+
+```rust
+use crate::dsp::{self, Pair};
+
+fn main() {
+    let p = dsp::flip(Pair { left: 2, right: 5 });
+    let s = dsp::sum(&[p.left, p.right]).unwrap();
+    println!("{s}");
+}
+```
+
+### Mixed Blood executables vs standalone fast-path
+
+- **Standalone Blood `bin` fast-path**: A Blood `bin` entry with `deps = []`
+  and no `exports`, `iface`, `rt_prefix`, `namespace`, or `minimum_os` stays on
+  the standalone `forge blood` executable path (`Blood native link` in
+  `forge build --plan`). Blood owns the runtime and link, so `std.os.args()`
+  works normally while Hub bindings, framework settings, `minimum_os`, Forge
+  allocators and required Hub LTO are unavailable.
+- **Mixed Blood `bin` (`entry` with `deps`)**: A Blood `bin` entry with one or
+  more Hub `deps` compiles as a mixed Hub module (`native link` in `--plan`; put
+  Blood exports in a separate library module rather than on a `bin` entry).
+  Write `pub fn main()` or `pub fn main() -> u8` (with
+  `needs { std.sys.Stdio, hub.<dep>.Service, ... }` and no `fails { ... }`) in
+  the target namespace. Hub stages a private Blood workspace, rewrites the entry
+  function for Blood's `@export` bridge, and links it through a native C entry
+  launcher. `std.os.args()` is only populated in standalone Blood `bin`
+  (`deps = []`).
+
+### Blood Hub rules, runtime isolation and LTO
+
+- **Manifest keys**: `rt_prefix` and `namespace` are optional Blood-only module
+  keys (rejected on other languages and on standalone Blood `bin`). `rt_prefix`
+  must match `[A-Za-z][A-Za-z0-9_]*`, be at most 32 characters, have no
+  trailing `_`, and not be `"blood"`. `namespace` defaults to `package.blood`'s
+  `name` (or the prefix of `entry` for a mixed Blood `bin`).
+- **Package inputs**. Hub stages transitive `.Path` dependencies and local
+  workspace members referenced by name. It rewrites paths only in the staged
+  copies. The generated workspace uses the original root's `package.lock` and
+  `grants`. For a standalone package, declare grants in `package.blood` and
+  put `package.lock` beside it. For a workspace member, keep the lock at the
+  workspace root and declare grants in `workspace.blood` or the root
+  `package.blood`. The bridge requests the capabilities declared by the
+  package and its direct production dependencies. Hub reports symbolic links
+  and unresolved local dependencies during `--plan`.
+- **Native inputs**. Keep `c_sources` and `include_dirs` inside the package.
+  Their paths are relative to `package.blood`, even with a separate `src`
+  directory. Hub skips build and cache directories and nested packages.
+  Blood v0.0.28 cannot embed `lib_dirs`, `libs`, `frameworks` or `ld_flags`
+  in a static archive. Hub rejects these options for the host at plan time.
+- **Generated bindings**: Hub stages a private workspace per Blood module with
+  generated `hub.exports` and `hub.<dep>` packages. Enums emit as
+  `@repr(transparent)` `u32` wrapper structs with case constructors and
+  `from_u32(v)`; variants emit as `@repr(C)` tag-plus-payload structs with case
+  constructors and `is_<case>`/`as_<case>` accessors.
+- **Effects of exported functions**. The generated `hub_bridge` provides
+  `hub.<dep>.Service` for direct Hub dependencies with functions and
+  `std.Unsafe` when the adapter must write through an output pointer. Library
+  exports cannot rely on `std.sys.Host` or its effects such as `std.sys.Stdio`.
+  Keep those operations in the caller or expose them through a Hub dependency.
+  The launcher for a mixed Blood `main` provides `std.sys.Host` separately.
+- **Multiple Blood modules**: Several Blood modules can link into the same
+  `bin`, `staticlib`, `cdylib`, or `c-shared` target without runtime symbol
+  collisions. When `rt_prefix` is omitted, Hub derives a deterministic unique
+  `--rt-prefix` scoped to `(hub.package, hub.major, module)` and checks prefix
+  uniqueness across the target plan. On Linux, Hub automatically links
+  `-lpthread -ldl -lm` when mixed Blood modules are present.
+- **Trap-to-abort guarantee**: Each mixed Blood module is wrapped by a generated
+  C relay (and C entry launcher for mixed Blood `bin`) that validates ABI values
+  and checks `<rt_prefix>_last_trap_code() != 0`, calling `abort()` on any Blood
+  runtime trap so traps never unwind or leak across the FFI boundary. Hub also
+  verifies that every expected `fh1_blood_*` symbol and
+  `<rt_prefix>_last_trap_code` is defined in each `.blood.a` archive.
+- **Phase 1 contract types**: Mixed Blood modules support all scalar types
+  (`bool`, integers, `usize`/`isize`, `f32`, `f64`, `unit`), read-only views
+  (`Slice<T>`, `BytesView`, `StrView`), records, enums, variants, `Option<T>`
+  and `Result<T, E>`. Ownership and resource transfer contracts (`OwnedBytes`,
+  `OwnedString`, `OwnedVec`, `Own`, `Borrow`) are not yet supported for Blood
+  and are rejected at `plan` time. Hub reserves `Service` for generated Blood
+  services. Blood reserves the type names `String` and `Substring` and the
+  constructor names `copy` and `clone`.
+- **LTO and caching**: Blood modules compile through
+  [`forge blood --emit staticlib`](blood.md#static-libraries---emit-staticlib),
+  so Blood's own shards are compiled and cached with Forge's backend. At the
+  Hub link step, `lto = "auto"` keeps each `.blood.a` archive native
+  (`ir: false`) while still fusing other eligible modules in the image.
+  Hub rejects `lto = "required"` for mixed Blood release links even during
+  `--plan`. For packages with dependencies or native inputs, Hub passes the
+  staged files to Blood on each build so it can recheck those inputs.
+  `--explain-misses` includes Blood build receipts, and `--no-store` uses a
+  temporary store.
 
 ## Go packages and cgo
 
@@ -552,8 +856,9 @@ caller or a retained C-linkage function in the entry module.
 
 ## Scope
 
-Standalone modules target the host on macOS, GNU/Linux and Windows x64
-(MinGW), with baseline CPU. Windows looks for
+Native modules target the host on macOS, GNU/Linux and Windows x64
+(MinGW), with baseline CPU. Script entries require macOS or GNU/Linux.
+Windows looks for
 GCC, Clang or cc and uses ar or llvm-ar to create archives. Set CC and AR
 to override these choices. Rust modules require both Forge and rustc for
 `x86_64-pc-windows-gnu` because the GNU linker cannot use the MSVC runtime

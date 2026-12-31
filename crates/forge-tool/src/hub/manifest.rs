@@ -33,19 +33,27 @@ pub struct Module {
     pub go_mod: Option<PathBuf>,
     pub package: Option<String>,
     pub root: Option<PathBuf>,
-    #[serde(default)]
-    pub zig_allocator: bool,
+    pub rt_prefix: Option<String>,
+    pub namespace: Option<String>,
+    pub zig_allocator: Option<bool>,
     pub header: Option<PathBuf>,
     pub standard: Option<String>,
     pub arc: Option<bool>,
-    #[serde(default)]
-    pub frameworks: Vec<String>,
-    #[serde(default)]
-    pub sources: Vec<PathBuf>,
+    pub frameworks: Option<Vec<String>>,
+    pub sources: Option<Vec<PathBuf>>,
     pub iface: Option<PathBuf>,
     pub exports: Option<Vec<String>>,
     #[serde(default)]
     pub deps: Vec<String>,
+}
+impl Module {
+    pub fn sources(&self) -> &[PathBuf] {
+        self.sources.as_deref().unwrap_or_default()
+    }
+
+    pub fn frameworks(&self) -> &[String] {
+        self.frameworks.as_deref().unwrap_or_default()
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +66,9 @@ pub struct Product {
 pub struct Plan<'a> {
     pub name: &'a str,
     pub product: &'a Product,
+    pub lto: &'a str,
+    pub client: Option<script::Client<'a>>,
+    pub blood: BTreeMap<String, blood::Packages>,
     pub order: Vec<String>,
     pub interfaces: BTreeMap<String, Interface>,
     pub target: Target,
@@ -101,7 +112,7 @@ impl Project {
         order.push(n.into());
         Ok(())
     }
-    pub fn plan<'a>(&'a self, base: &Path, name: &'a str) -> Result<Plan<'a>> {
+    pub fn plan<'a>(&'a self, base: &Path, name: &'a str, opt: &Options) -> Result<Plan<'a>> {
         let h = &self.hub;
         if h.schema != 1 || !module_name(&h.package) || !module_name(name) {
             return Err("expected schema = 1 and lowercase package and target names".into());
@@ -124,6 +135,11 @@ impl Project {
             target.minimum_os = os.clone();
         }
         let product = self.targets.get(name).ok_or_else(|| format!("unknown target {name}"))?;
+        let lto = if !opt.release || opt.no_lto || product.kind == "staticlib" {
+            "off"
+        } else {
+            self.profile.get("release").map_or("auto", |p| p.lto.as_str())
+        };
         let roots = match (product.kind.as_str(), &product.entry, product.public.is_empty()) {
             ("bin", Some(n), true) => std::slice::from_ref(n),
             ("staticlib" | "cdylib" | "sharedlib" | "c-shared", None, false) => &product.public,
@@ -140,30 +156,41 @@ impl Project {
             self.visit(n, &mut vec![], &mut seen, &mut order)?
         }
         let mut interfaces = BTreeMap::new();
+        let mut client = None;
         for n in &order {
             let m = &self.modules[n];
+            if matches!(m.lang.as_str(), "js" | "ts" | "php") {
+                if product.entry.as_ref() != Some(n) {
+                    return Err(format!("{n}: JS/TS/PHP modules are clients only in Phase 1, use a bin entry").into());
+                }
+                client = Some(script::Client::resolve(base, n, m, &interfaces)?);
+                continue;
+            }
             if m.deps
                 .iter()
                 .any(|d| matches!(d.as_str(), "implementation" | "exports" | "lib" | "root"))
             {
                 return Err(format!("modules.{n}.deps collides with a generated binding name").into());
             }
-            if m.zig_allocator && (m.lang != "zig" || m.deps.iter().any(|d| d == "forge_alloc")) {
+            if m.zig_allocator == Some(true) && (m.lang != "zig" || m.deps.iter().any(|d| d == "forge_alloc")) {
                 return Err(format!("{n}: zig_allocator needs a Zig module without a forge_alloc dependency").into());
             }
             if m.lang != "go" && (m.go_mod.is_some() || m.package.is_some()) {
                 return Err(format!("{n}: go_mod and package require lang = 'go'").into());
             }
+            if m.lang != "blood" && (m.rt_prefix.is_some() || m.namespace.is_some()) {
+                return Err(format!("{n}: rt_prefix and namespace require lang = 'blood'").into());
+            }
             let objc = matches!(m.lang.as_str(), "objc" | "objcpp");
             let cpp = matches!(m.lang.as_str(), "cpp" | "objcpp");
-            if (objc || m.lang == "swift" || !m.frameworks.is_empty()) && !cfg!(target_os = "macos") {
+            if (objc || m.lang == "swift" || !m.frameworks().is_empty()) && !cfg!(target_os = "macos") {
                 return Err(format!("{n}: Swift, Objective-C and frameworks require macOS").into());
             }
             if m.arc.is_some() && (!objc || m.arc == Some(false))
                 || m.standard
                     .as_ref()
                     .is_some_and(|s| !cpp || !matches!(s.as_str(), "c++23" | "gnu++23"))
-                || m.frameworks.iter().any(|f| !identifier(f))
+                || m.frameworks().iter().any(|f| !identifier(f))
             {
                 return Err(format!("{n}: invalid framework, ARC or C++23 settings").into());
             }
@@ -175,7 +202,7 @@ impl Project {
                 _ => &[],
             };
             if !extensions.is_empty()
-                && m.sources
+                && m.sources()
                     .iter()
                     .any(|p| !extensions.contains(&p.extension().and_then(|e| e.to_str()).unwrap_or_default()))
             {
@@ -183,22 +210,92 @@ impl Project {
             }
             match m.lang.as_str() {
                 "blood" => {
-                    // Blood's driver takes a package all the way through
-                    // its own runtime link. No Hub ABI adapters are implied.
-                    if product.entry.as_ref() != Some(n)
-                        || !m.deps.is_empty()
-                        || m.exports.is_some()
-                        || m.iface.is_some()
-                        || !m.sources.is_empty()
-                        || m.header.is_some()
-                        || !m.frameworks.is_empty()
-                        || h.minimum_os.is_some()
-                        || !m
-                            .root
-                            .as_ref()
-                            .is_some_and(|p| p.ends_with("package.blood"))
-                    {
-                        return Err(format!("{n}: Blood requires a standalone bin entry with root = 'path/package.blood' and no Hub bindings or minimum_os").into());
+                    let has_pkg = m
+                        .root
+                        .as_ref()
+                        .is_some_and(|p| p.ends_with("package.blood"));
+                    if !has_pkg || !m.sources().is_empty() || m.header.is_some() || !m.frameworks().is_empty() {
+                        return Err(format!(
+                            "{n}: Blood requires root = 'path/package.blood' and no sources, header or frameworks"
+                        )
+                        .into());
+                    }
+                    let is_entry = product.entry.as_ref() == Some(n);
+                    if is_entry && (m.iface.is_some() || m.exports.is_some()) {
+                        return Err(format!(
+                            "{n}: put Blood exports in a library module separate from a standalone bin entry"
+                        )
+                        .into());
+                    }
+                    let standalone = product.kind == "bin"
+                        && is_entry
+                        && m.deps.is_empty()
+                        && m.exports.is_none()
+                        && m.iface.is_none()
+                        && m.rt_prefix.is_none()
+                        && m.namespace.is_none();
+                    if standalone {
+                        if opt.allocator.is_forge()
+                            || lto == "required"
+                            || !opt.require_inline.is_empty()
+                        {
+                            return Err("Blood owns the runtime and link. Hub allocators and required LTO are unavailable".into());
+                        }
+                        if h.minimum_os.is_some() {
+                            return Err(format!(
+                                "{n}: standalone Blood bin does not support minimum_os"
+                            )
+                            .into());
+                        }
+                    } else {
+                        if product.kind == "bin"
+                            && is_entry
+                            && m.deps.is_empty()
+                            && m.exports.is_none()
+                            && m.iface.is_none()
+                        {
+                            return Err(format!(
+                                "{n}: standalone Blood bin does not support rt_prefix or namespace"
+                            )
+                            .into());
+                        }
+                        if !blood::supported_staticlib_host() {
+                            return Err(format!(
+                                "{n}: mixed Blood Hub modules require macOS arm64 or Linux x86_64/arm64"
+                            )
+                            .into());
+                        }
+                        if lto == "required" {
+                            return Err(
+                                "required Hub LTO is unavailable across Blood staticlib modules"
+                                    .into(),
+                            );
+                        }
+                        if let Some(prefix) = &m.rt_prefix
+                            && !blood::valid_rt_prefix(prefix)
+                        {
+                            return Err(format!(
+                                "{n}: invalid Blood rt_prefix {prefix:?}: expected [A-Za-z][A-Za-z0-9_]* (<= 32 chars, no trailing '_', not 'blood')"
+                            )
+                            .into());
+                        }
+                        if let Some(ns) = &m.namespace
+                            && !blood::valid_namespace(ns)
+                        {
+                            return Err(format!("{n}: invalid Blood namespace {ns:?}").into());
+                        }
+                        if let Some(os) = &h.minimum_os
+                            && os
+                                .split('.')
+                                .next()
+                                .and_then(|v| v.parse::<u16>().ok())
+                                .is_none_or(|major| major < 15)
+                        {
+                            return Err(format!(
+                                "{n}: Blood requires macOS 15.0 or newer (minimum_os >= 15.0)"
+                            )
+                            .into());
+                        }
                     }
                 }
                 "go" => {
@@ -211,7 +308,7 @@ impl Project {
                     });
                     if !valid_package
                         || !m.go_mod.as_ref().is_some_and(|p| p.ends_with("go.mod"))
-                        || !m.sources.is_empty()
+                        || !m.sources().is_empty()
                         || m.header.is_some()
                         || m.root.is_some()
                     {
@@ -226,10 +323,12 @@ impl Project {
                         .into());
                     }
                 }
-                "swift" if m.root.is_none() && !m.sources.is_empty() && m.header.is_none() => {}
+                "swift" if m.root.is_none() && !m.sources().is_empty() && m.header.is_none() => {}
                 "c" | "cpp" | "objc" | "objcpp"
-                    if m.root.is_none() && !m.sources.is_empty() && (m.sources.len() == 1 || m.header.is_some()) => {}
-                "zig" | "rust" if m.root.is_some() && m.sources.is_empty() && m.header.is_none() => {}
+                    if m.root.is_none()
+                        && !m.sources().is_empty()
+                        && (m.sources().len() == 1 || m.header.is_some()) => {}
+                "zig" | "rust" if m.root.is_some() && m.sources().is_empty() && m.header.is_none() => {}
                 "c" | "zig" | "rust" | "swift" | "cpp" | "objc" | "objcpp" => {
                     return Err(format!(
                         "{n}: use root for standalone Rust/Zig, sources for Swift/Clang and header for multiple Clang sources"
@@ -238,12 +337,12 @@ impl Project {
                 }
                 other => {
                     return Err(format!(
-                        "{n}: unsupported language {other}, use blood, c, cpp, objc, objcpp, swift, rust, go or zig"
+                        "{n}: unsupported language {other}, use blood, c, cpp, objc, objcpp, swift, rust, go, zig, js, ts or php"
                     )
                     .into());
                 }
             }
-            for p in m.sources.iter().chain(&m.root).chain(&m.header).chain(&m.go_mod) {
+            for p in m.sources().iter().chain(&m.root).chain(&m.header).chain(&m.go_mod) {
                 if !base.join(p).is_file() {
                     return Err(format!("{n}: missing source {}", p.display()).into());
                 }
@@ -268,6 +367,47 @@ impl Project {
             );
         }
         validate_c_symbols(interfaces.values())?;
+        // Validate Blood-facing contracts and unique Blood runtime prefixes.
+        let mut blood_prefixes = BTreeSet::new();
+        let mut blood = BTreeMap::new();
+        for n in &order {
+            let m = &self.modules[n];
+            if m.lang != "blood" {
+                continue;
+            }
+            let mut checked = BTreeSet::new();
+            let mut worklist: Vec<&str> = m.deps.iter().map(String::as_str).collect();
+            if let Some(i) = interfaces.get(n) {
+                i.blood_validate()?;
+                worklist.extend(i.blood_type_imports());
+            }
+            while let Some(dep) = worklist.pop() {
+                if !checked.insert(dep) {
+                    continue;
+                }
+                let iface = &interfaces[dep];
+                iface.blood_validate()?;
+                worklist.extend(iface.blood_type_imports());
+            }
+            let standalone = product.kind == "bin"
+                && product.entry.as_ref() == Some(n)
+                && m.deps.is_empty()
+                && m.exports.is_none()
+                && m.iface.is_none()
+                && m.rt_prefix.is_none()
+                && m.namespace.is_none();
+            if !standalone {
+                let prefix = blood::rt_prefix(self, n);
+                if !blood_prefixes.insert(prefix.clone()) {
+                    return Err(format!(
+                        "{n}: duplicate Blood rt_prefix {prefix:?}; assign distinct rt_prefix values"
+                    )
+                    .into());
+                }
+                let package = base.join(m.root.as_ref().unwrap());
+                blood.insert(n.clone(), blood::Packages::read(&package)?);
+            }
+        }
         // Swift and Objective-C flatten the module and binding names.
         // Check the resulting spelling per compilation, including headers.
         for n in &order {
@@ -303,6 +443,9 @@ impl Project {
         Ok(Plan {
             name,
             product,
+            client,
+            lto,
+            blood,
             order,
             interfaces,
             target,

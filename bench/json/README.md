@@ -27,7 +27,7 @@ nice -n 10 python3 -B bench/json/run.py --out "$results" \
     --blocks 5 --rounds 9 --build-rounds 5 --cases std-compact all-compact serde-owned
 ```
 
-`build-blood.sh` checks the Linux release archive for Blood v0.0.26 by
+`build-blood.sh` checks the Linux release archive for Blood v0.0.28 by
 SHA-256 and removes its temporary project and database. `BLOOD_ARCHIVE` may
 point to a previously downloaded copy. Omit the build and `--blood` for a
 Rust-only run. `--locks PATH` reuses a saved `locks/` directory. The scripts

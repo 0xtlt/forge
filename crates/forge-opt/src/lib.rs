@@ -79,6 +79,7 @@ mod exit_len;
 pub mod fnattr;
 pub mod fold;
 mod flag_pairs;
+mod float_params;
 mod growbuf;
 mod one_entry;
 mod packed_flags;

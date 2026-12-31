@@ -114,7 +114,9 @@ impl Direct {
     /// Blood asks Clang for a plan using /dev/null, then supplies the
     /// actual inputs on each link. Leave all other probes alone.
     fn plan(&self, clang: &Path, args: &[String]) -> Option<i32> {
-        if !args.iter().any(|a| a == "-###") || args.iter().any(|a| a == "-E") {
+        let config_probe = matches!(args, [v, h] if v == "-v" && h == "-###")
+            || matches!(args, [v, t, h] if v == "-v" && t.starts_with("--target=") && h == "-###");
+        if !args.iter().any(|a| a == "-###") || args.iter().any(|a| a == "-E") || config_probe {
             return None;
         }
         // Never give Blood a plan that could bypass the stand-in. If the

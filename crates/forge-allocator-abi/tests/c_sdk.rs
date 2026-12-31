@@ -1,6 +1,8 @@
 //! Link standalone C and Zig clients against the allocator SDK.
 #![cfg(any(unix, all(windows, target_env = "gnu")))]
 
+use std::ffi::OsStr;
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -17,13 +19,65 @@ fn run(command: &mut Command) -> String {
     text(&output.stdout)
 }
 
+fn copy_dir(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let dest = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &dest);
+        } else {
+            fs::copy(entry.path(), dest).unwrap();
+        }
+    }
+}
+
+fn sdk_command(program: impl AsRef<OsStr>, target: &Path) -> Command {
+    // Cargo resolves every workspace member, even for a single offline build.
+    // Give each client just the allocator crates and an empty Cargo home.
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = target.join("workspace");
+    if workspace.exists() {
+        fs::remove_dir_all(&workspace).unwrap();
+    }
+    let cargo_home = workspace.join("cargo-home");
+    fs::create_dir_all(&cargo_home).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nresolver = '2'\nmembers = ['forge-allocator-*']\n",
+    )
+    .unwrap();
+
+    for name in [
+        "forge-allocator-abi",
+        "forge-allocator-core",
+        "forge-allocator-os",
+    ] {
+        let src = package.parent().unwrap().join(name);
+        let dst = workspace.join(name);
+        copy_dir(&src.join("src"), &dst.join("src"));
+        fs::copy(src.join("Cargo.toml"), dst.join("Cargo.toml")).unwrap();
+    }
+    let abi = workspace.join("forge-allocator-abi");
+    // Cargo validates the explicit benchmark target even with --lib.
+    copy_dir(&package.join("benches"), &abi.join("benches"));
+    fs::copy(package.join("zig-sdk.sh"), abi.join("zig-sdk.sh")).unwrap();
+
+    let mut command = Command::new(program);
+    command
+        .current_dir(abi)
+        .env("CARGO_HOME", cargo_home)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", target);
+    command
+}
+
 #[test]
 fn a_c_program_uses_the_static_library() {
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
     let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("c-sdk");
     let cargo = std::env::var_os("CARGO").unwrap_or("cargo".into());
-    run(Command::new(cargo)
-        .current_dir(package)
+    run(sdk_command(cargo, &work)
         .args([
             "rustc",
             "--lib",
@@ -36,13 +90,11 @@ fn a_c_program_uses_the_static_library() {
                 "staticlib"
             },
         ])
-        .args(["--release", "--locked", "--offline"])
+        .args(["--release", "--offline"])
         // The archive has no unwinder, and only what the entry points need.
         .args(["--config", "profile.release.panic='abort'"])
         .args(["--config", "profile.release.lto='fat'"])
-        .args(["--config", "profile.release.codegen-units=1"])
-        .arg("--target-dir")
-        .arg(&work));
+        .args(["--config", "profile.release.codegen-units=1"]));
     let archive = work.join("release/libforge_allocator_abi.a");
 
     let default_cc = if cfg!(windows) { "gcc" } else { "cc" };
@@ -57,12 +109,15 @@ fn a_c_program_uses_the_static_library() {
         .arg(&archive)
         .arg("-o")
         .arg(&program));
-    assert_eq!(run(&mut Command::new(&program)).replace("\r\n", "\n"), "ok\n");
+    assert_eq!(
+        run(&mut Command::new(&program)).replace("\r\n", "\n"),
+        "ok\n"
+    );
     // Keep the Unix fast-profile code size check. MinGW and hardened
     // builds retain cold bounds checks that call the aborting panic handler.
     #[cfg(all(unix, not(feature = "hardened")))]
     {
-        let bytes = std::fs::read(&program).unwrap();
+        let bytes = fs::read(&program).unwrap();
         assert!(!bytes.windows(9).any(|name| name == b"panicking"));
     }
 
@@ -96,16 +151,11 @@ fn zig_links_the_standalone_archive_with_libc() {
     } else {
         "standard"
     };
-    run(Command::new("sh")
-        .current_dir(package)
-        .env("CARGO_TARGET_DIR", &target)
-        .env("CARGO_NET_OFFLINE", "true")
-        .arg("zig-sdk.sh")
-        .arg(profile));
+    run(sdk_command("sh", &target).args(["zig-sdk.sh", profile]));
     let dir = target.join("release");
     for file in ["include/forge_alloc.zig", "tests/sdk.zig"] {
         let source = package.join(file);
-        std::fs::copy(&source, dir.join(source.file_name().unwrap())).unwrap();
+        fs::copy(&source, dir.join(source.file_name().unwrap())).unwrap();
     }
     run(Command::new(zig).current_dir(&dir).args([
         "build-exe",

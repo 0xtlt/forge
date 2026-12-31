@@ -60,6 +60,7 @@ pub(super) fn restore(plan: &Plan, dest: &Path) -> Option<()> {
 
 /// The archives in the debug map of a relocatable executable: paths below
 /// the target directory, each followed by a member's name in parentheses.
+#[cfg(target_os = "macos")]
 fn archive_names(binary: &[u8]) -> BTreeSet<&Path> {
     const END: &str = ".rlib";
     memchr::memmem::find_iter(binary, ".rlib(")
@@ -74,8 +75,9 @@ fn archive_names(binary: &[u8]) -> BTreeSet<&Path> {
 /// Give a target directory that Cargo never filled the archives in the debug
 /// map of `binary`. The plan's check has just covered the originals. A unit
 /// that already has its archive, or a fingerprint, is Cargo's: leave it.
+#[cfg(target_os = "macos")]
 pub(super) fn archives(plan: &Plan, target: &Path, binary: &Path) -> Option<()> {
-    if !cfg!(target_os = "macos") || target == plan.target {
+    if target == plan.target {
         return Some(());
     }
     let bytes = read_capped(binary, 64 << 20).ok()?;

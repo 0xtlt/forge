@@ -38,6 +38,11 @@ pub(super) fn forward(output: &std::process::Output) -> io::Result<()> {
     emit(&output.stdout, &output.stderr)
 }
 
+pub(super) fn forward_to_stderr(output: &std::process::Output) -> io::Result<()> {
+    emit(&[], &output.stdout)?;
+    emit(&[], &output.stderr)
+}
+
 pub(super) fn status(cmd: &mut Command) -> io::Result<std::process::ExitStatus> {
     if !LOG.with_borrow(Option::is_some) {
         return crate::child::status(cmd);

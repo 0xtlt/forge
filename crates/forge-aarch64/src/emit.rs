@@ -609,6 +609,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     );
     let shrink = if !fast {
         place_edge_blocks(lc, &ec.forward, &ec.ra_out.edits, &ec.selects, &mut ec.live_blocks, fallthrough_repair());
+        if !frame.needs_frame && !fn_cold {
+            place_leaf_cleanup(f, lc, &ec.forward, &ec.ra_out.edits, &mut ec.live_blocks);
+        }
         sink_spill_stores_for_pairing(lc, &frame, &mut ec.ra_out.edits);
         hoist_spill_reloads(lc, &mut ec.ra_out.edits);
         sink_zero_offset_load_for_writeback(lc, &ec.ra_out.edits);
@@ -3472,6 +3475,39 @@ fn remove_fallthrough_jumps(ec: &mut EmitCtx) -> u32 {
         state[at as usize / 4] = 1;
     }
     remove_code(ec, &cuts, &state) / 4
+}
+
+/// Two out-of-line paths can share a bare return and a cleanup loop.
+/// Put the loop first so both paths end in an unconditional jump to the
+/// return, which fold_leaf_returns turns into a RET. Otherwise the first
+/// path falls into the loop and takes a branch just to return.
+fn place_leaf_cleanup(f: &Function, lc: &LowerCtx, forward: &[u32], edits: &[Edit], live: &mut [usize]) {
+    let [.., r, a, b] = *live else { return };
+    if a == 0 || lc.pgo_entry_count.is_some() || !lc.pgo_ids.is_empty()
+        || !lc.jt_targets.is_empty() || f.opt_size.level() != 0 || !f.sig.returns.is_empty()
+    {
+        return;
+    }
+    let ret = &lc.mblocks[r];
+    if ret.end != ret.start + 1 || !matches!(lc.insts[ret.start as usize], MInst::Ret { .. })
+        || edits.iter().any(|e| e.gap == ret.start)
+    {
+        return;
+    }
+    let tail = lc.mblocks[b].id;
+    let cleanup = |i: usize| {
+        let mb = &lc.mblocks[i];
+        let Some(&block) = lc.order.get(mb.id as usize) else { return false };
+        if !f.blocks[block.index()].aside || f.blocks[block.index()].cold || mb.start == mb.end {
+            return false;
+        }
+        let MInst::CondBr { taken, not_taken, .. } = lc.insts[mb.end as usize - 1] else { return false };
+        let pair = (forward[taken as usize], forward[not_taken as usize]);
+        pair == (tail, ret.id) || pair == (ret.id, tail)
+    };
+    if cleanup(a) && cleanup(b) {
+        live.swap(live.len() - 2, live.len() - 1);
+    }
 }
 
 /// A direct jump to a bare RET can itself return in a frameless function.
@@ -10069,6 +10105,37 @@ mod post_alloc_tests {
         assert_eq!(place(&lc, &[0, 1, 2, 3, 3], false), [0, 1, 2, 3]);
     }
 
+    #[test]
+    fn only_shared_leaf_cleanup_moves_before_its_other_entry() {
+        let mut f = Function::new("cleanup", forge_ir::Signature::new(&[], &[]));
+        for _ in 0..4 { f.create_block(); }
+        f.blocks[2].aside = true;
+        f.blocks[3].aside = true;
+        let ret = MInst::Ret { info: 0 };
+        let branch = |taken, not_taken| MInst::CondBr { kind: CondBrKind::Cond(Cond::Ne), taken, not_taken };
+        let mut lc = build_blocks(&[&[branch(1, 2)], &[ret], &[branch(3, 1)], &[branch(1, 3)]]);
+        let order = |f: &Function, lc: &LowerCtx, forward: &[u32], edits: &[Edit]| {
+            let mut live = [0, 1, 2, 3];
+            place_leaf_cleanup(f, lc, forward, edits, &mut live);
+            live
+        };
+        let ids = [0, 1, 2, 3];
+        let keep = [0, 1, 2, 3];
+        assert_eq!(order(&f, &lc, &ids, &[]), [0, 1, 3, 2]);
+        assert_eq!(order(&f, &lc, &[0, 1, 2, 0], &[]), keep);
+        assert_eq!(order(&f, &lc, &ids, &[edit(1, Loc::Stack(0), Loc::Reg(x(9)))]), keep);
+        for count in [0, 1] {
+            lc.pgo_entry_count = Some(count);
+            assert_eq!(order(&f, &lc, &ids, &[]), keep);
+        }
+        lc.pgo_entry_count = None;
+        f.blocks[2].aside = false;
+        assert_eq!(order(&f, &lc, &ids, &[]), keep);
+        f.blocks[2].aside = true;
+        lc.insts[3] = branch(2, 1);
+        assert_eq!(order(&f, &lc, &ids, &[]), keep);
+    }
+
     /// Main blocks 0.. with these instructions, emitted in that order.
     fn build_blocks(blocks: &[&[MInst]]) -> LowerCtx {
         let mut lc = LowerCtx::default();
@@ -11803,6 +11870,13 @@ block2(res: i64):
         let linux_12k = compile_words(12288, "aarch64-unknown-linux-gnu");
         assert_eq!(linux_12k.iter().filter(|&&w| w == sub_4k).count(), 3);
         assert_eq!(linux_12k.iter().filter(|&&w| w == STR_XZR_SP).count(), 3);
+
+        // Android keeps Linux's 4 KiB probes: 16 KiB-page devices (Android
+        // 15+) stay safe because probing more often than the guard page is
+        // conservative; Darwin's 16 KiB interval must not leak in.
+        let android_12k = compile_words(12288, "aarch64-linux-android");
+        assert_eq!(android_12k.iter().filter(|&&w| w == sub_4k).count(), 3);
+        assert_eq!(android_12k.iter().filter(|&&w| w == STR_XZR_SP).count(), 3);
 
         // Armv8.0 iOS device targets keep 4 KiB probes (A7/A8 have 4 KiB pages).
         let ios_12k = compile_words(12288, "aarch64-apple-ios");
