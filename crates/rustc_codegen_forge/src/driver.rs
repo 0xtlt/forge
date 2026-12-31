@@ -1821,12 +1821,12 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 .chain(module.asm_syms.iter().map(String::as_str))
                 .chain(exports.iter().flat_map(|e| e.names()).map(String::as_str))
                 .collect();
-            let mut read = crate::lto::take_or_read(&paths, &mut own.iter().copied());
+            let mut read = crate::lto::take_or_read_with(&paths, &mut own.iter().copied(), *is_dylib);
             if read.is_err() && paths.iter().any(|p| crate::lto::c_ir::is_c(p)) {
                 // A library's C is also in its rlib: a module of it that
                 // cannot be read stops nothing.
                 paths.retain(|p| !crate::lto::c_ir::is_c(p) || crate::lto::c_ir::readable(p));
-                read = crate::lto::take_or_read(&paths, &mut own.iter().copied());
+                read = crate::lto::take_or_read_with(&paths, &mut own.iter().copied(), *is_dylib);
             }
             let (loaded, actual_key) = match read {
                 Ok(loaded) => loaded,
