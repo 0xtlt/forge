@@ -2,7 +2,12 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    # Label events would replace pending runs in this PR's concurrency group.
+    # Skipping their jobs could also report passing required checks for the same SHA.
+    # CI reads full-ci on the next PR run. To apply it without another push,
+    # add the label, then close and reopen the PR. This works for forks too.
+    # Branches in this repository can also use workflow_dispatch for a full run.
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
   merge_group:
@@ -31,37 +36,33 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      docs_only: ${{ steps.filter.outputs.docs_only }}
-      full: ${{ steps.filter.outputs.full }}
+      scope: ${{ steps.filter.outcome == 'success' && steps.filter.outputs.scope || 'full' }}
     steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        with:
+          # Compare the API's live file list with the merge commit under test.
+          fetch-depth: 2
+          persist-credentials: false
       - name: Classify both sides of renames, defaulting to full coverage
         id: filter
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          COUNT: ${{ github.event.pull_request.changed_files }}
-          FULL: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          echo "full=$FULL" >> "$GITHUB_OUTPUT"
-          docs=false
-          if [[ $FULL == false && $COUNT =~ ^[1-9][0-9]*$ && $COUNT -le 3000 ]] &&
-             gh api --paginate --slurp "repos/$GH_REPO/pulls/$PR/files?per_page=100" > files.json &&
-             jq -e --argjson count "$COUNT" '
-               add | length == $count and all(.[];
-                 [.filename, (.previous_filename // empty)] | all(
-                   test("^([^/]+[.]md|(LICENSE|NOTICE)(-[a-zA-Z0-9-]+)?|docs/.+[.](md|svg|png)|assets/brand/.+[.](svg|png)|[.]github/(ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE)/.+[.]md)\\z")
-                 )
-               )' files.json; then
-            docs=true
-          fi
-          echo "docs_only=$docs" >> "$GITHUB_OUTPUT"
+          # An edited classifier cannot choose its own coverage. No output means full CI.
+          git diff --quiet "$BASE" HEAD -- scripts/ci/classify_changes.py || exit 0
+          python3 -I scripts/ci/classify_changes.py >> "$GITHUB_OUTPUT"
 
   # Each platform consumes its own archives as soon as they are ready.
   unix:
     name: ${{ matrix.target }}
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.scope != 'docs_only'
     strategy:
       fail-fast: false
       matrix:
@@ -76,7 +77,9 @@ jobs:
     with:
       os: ${{ matrix.os }}
       target: ${{ matrix.target }}
-      full: ${{ needs.changes.outputs.full == 'true' }}
+      scope: ${{ needs.changes.outputs.scope }}
+      # Selecting all jobs still uses the smaller matrix on ordinary PRs.
+      full: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
 
   # Preserve the three required contexts, including on docs-only PRs.
   test:
@@ -92,7 +95,7 @@ jobs:
       - name: Verify the platform workflows
         env:
           CHANGES: ${{ needs.changes.result }}
-          DOCS: ${{ needs.changes.outputs.docs_only }}
+          DOCS: ${{ needs.changes.outputs.scope == 'docs_only' }}
           RESULT: ${{ needs.unix.result }}
         run: |
           test "$CHANGES" = success
@@ -101,13 +104,18 @@ jobs:
   windows-jobs:
     name: ${{ matrix.suite }} (x86_64-pc-windows-msvc)
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.scope != 'docs_only'
     runs-on: windows-2025
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        suite: [test-crates, test-tool, test-e2e, clippy]
+        # Select before allocating Windows runners. Unknown scopes run everything.
+        suite: >-
+          ${{ fromJSON(
+            needs.changes.outputs.scope == 'forge-tool' && '["test-tool","test-e2e","clippy"]' ||
+            needs.changes.outputs.scope == 'crates_only' && '["test-crates","clippy"]' ||
+            '["test-crates","test-tool","test-e2e","clippy"]') }}
     defaults:
       run:
         shell: bash
@@ -184,7 +192,7 @@ jobs:
       - name: Verify Windows tests
         env:
           CHANGES: ${{ needs.changes.result }}
-          DOCS: ${{ needs.changes.outputs.docs_only }}
+          DOCS: ${{ needs.changes.outputs.scope == 'docs_only' }}
           RESULT: ${{ needs.windows-jobs.result }}
         run: |
           test "$CHANGES" = success
