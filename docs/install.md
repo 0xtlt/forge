@@ -4,7 +4,7 @@ Forge ships prebuilt binaries and codegen plugins for **macOS (Apple Silicon)** 
 
 ## macOS and Linux
 
-On Linux, run `getconf GNU_LIBC_VERSION` to check your glibc version. Release builds check the CLI and all four bundled plugins for newer glibc requirements and smoke-test the unpacked archive on glibc 2.28. Older releases such as v0.2.3 can require a newer glibc.
+On Linux, run `getconf GNU_LIBC_VERSION` to check your glibc version. Release builds check the CLI and all four bundled plugins for newer glibc requirements and smoke-test the unpacked archive on glibc 2.28. Releases up to and including v0.3.0 require a newer glibc.
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
