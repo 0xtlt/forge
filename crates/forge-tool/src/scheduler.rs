@@ -793,6 +793,9 @@ mod mem {
         pub headroom_bytes: u64,
         /// Only detected capacity can raise the heavy limit above two.
         heavy_budget_bytes: u64,
+        /// True when `FORGE_MAX_MEMORY` was explicitly requested (keep the
+        /// 3/4-budget unseen-crate guard active regardless of host free RAM).
+        explicit_cap: bool,
     }
 
     /// Why memory holds a job back.
@@ -825,6 +828,7 @@ mod mem {
                 budget_bytes,
                 headroom_bytes,
                 heavy_budget_bytes: budget_bytes.min(auto_budget),
+                explicit_cap: explicit_cap.is_some(),
             }
         }
 
@@ -833,6 +837,7 @@ mod mem {
                 budget_bytes: cap.max(1),
                 headroom_bytes: 0,
                 heavy_budget_bytes: 0,
+                explicit_cap: true,
             }
         }
 
@@ -842,6 +847,7 @@ mod mem {
                 budget_bytes,
                 headroom_bytes,
                 heavy_budget_bytes: budget_bytes,
+                explicit_cap: false,
             }
         }
 
@@ -904,17 +910,16 @@ mod mem {
             if live_available < self.headroom_bytes && committed > live_available.saturating_sub(self.critical_bytes()) {
                 return Some(Refusal::Low(live_available));
             }
-            // Beside an active heavy job, hold unseen small crates back past
-            // 3/4 of the budget only when host available RAM is genuinely
-            // tight; with abundant free RAM, let cold builds fill up to the
-            // hard budget cap without over-serializing.
+            // Hold unseen small crates back once active jobs already reserve
+            // 3/4 of the budget: always when `FORGE_MAX_MEMORY` was explicitly
+            // requested (so cold crates cannot pile onto active jobs and push
+            // the build tree past the user's cap even on a high-RAM host), or
+            // beside a heavy job when host available RAM is tight.
             let tight_headroom = live_available < self.headroom_bytes.saturating_mul(2).max(self.budget_bytes / 2);
-            if committed > self.budget_bytes
-                || (tight_headroom
-                    && active_heavy > 0
-                    && committed - est_rss >= self.budget_bytes.saturating_mul(3) / 4
-                    && est_rss <= DEFAULT_ESTIMATED_RSS)
-            {
+            let reserve_unseen_headroom = est_rss <= DEFAULT_ESTIMATED_RSS
+                && committed - est_rss >= self.budget_bytes.saturating_mul(3) / 4
+                && (self.explicit_cap || (tight_headroom && active_heavy > 0));
+            if committed > self.budget_bytes || reserve_unseen_headroom {
                 return Some(Refusal::Budget(self.budget_bytes));
             }
             if self.is_heavy(est_rss) {
@@ -2725,16 +2730,31 @@ Cached:          8000000 kB
             Some(Budget(4 << 30))
         );
 
-        // Beside a heavy job, small unseen crates wait past 3/4 of the budget
-        // only when live available RAM is tight; with abundant free RAM they
-        // run up to the hard budget cap.
+        // Under an explicit cap (`FORGE_MAX_MEMORY`), unseen small crates wait
+        // once active jobs reach 3/4 of the budget regardless of host free RAM
+        // (even when no single active job is individually heavy).
         let unseen = mem::DEFAULT_ESTIMATED_RSS;
         let tight_avail = policy.headroom_bytes;
         assert!(tight_avail < policy.headroom_bytes * 2);
         assert_eq!(refusal(&[(3 << 30) - 1], unseen, tight_avail), None);
         assert_eq!(refusal(&[3 << 30], unseen, tight_avail), Some(Budget(4 << 30)));
-        assert_eq!(refusal(&[3 << 30], unseen, free), None);
+        assert_eq!(refusal(&[(3 << 30) - 1], unseen, free), None);
+        assert_eq!(refusal(&[3 << 30], unseen, free), Some(Budget(4 << 30)));
+        assert_eq!(refusal(&[1 << 30, 1 << 30, 1 << 30], unseen, free), Some(Budget(4 << 30)));
+        assert_eq!(refusal(&[3 << 30], unseen + 1, free), None);
         assert_eq!(refusal(&[(4 << 30) - unseen + 1], unseen, free), Some(Budget(4 << 30)));
+
+        // Without an explicit cap, unseen crates beside a heavy job wait past
+        // 3/4 of the budget only when live available RAM is tight; with
+        // abundant free RAM they run up to the hard budget cap.
+        let auto_policy = mem::MemoryPolicy::fixed(4 << 30, policy.headroom_bytes);
+        let auto_refusal = |running: &[u64], est, available| {
+            let active = running.iter().map(|&rss| (rss, auto_policy.is_heavy(rss)));
+            auto_policy.refusal(active, est, available)
+        };
+        assert_eq!(auto_refusal(&[3 << 30], unseen, tight_avail), Some(Budget(4 << 30)));
+        assert_eq!(auto_refusal(&[3 << 30], unseen, free), None);
+        assert_eq!(auto_refusal(&[(4 << 30) - unseen + 1], unseen, free), Some(Budget(4 << 30)));
 
         // Low memory takes precedence over both other reasons. A real budget
         // overflow likewise takes precedence over the heavy limit.
