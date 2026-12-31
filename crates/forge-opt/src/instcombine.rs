@@ -807,10 +807,10 @@ fn combine_inner(
     if has_v128_cand && crate::vecload::run(f) {
         pre_changed = true;
     }
-    if has_bytes_bor
-        && crate::vecload::join_bytes_with_policy(f, crate::load_combine::joins_any_parts(f, decls))
-    {
-        pre_changed = true;
+    if has_bytes_bor {
+        let byte_loads = crate::load_combine::joins_any_parts(f, decls);
+        let tables = (!decls.datas.is_empty()).then_some(&data);
+        pre_changed |= crate::vecload::join_bytes_with_policy(f, byte_loads, tables);
     }
     if has_float_bitcast {
         pre_changed |= crate::float_params::retype(f);
@@ -2725,6 +2725,15 @@ pub(crate) fn strlen_argument(f: &Function, decls: &ModuleDecls, inst: Inst) -> 
 /// A short string at a fixed offset into immutable storage. The nul must
 /// also be part of the final byte sequence, not a linker placeholder.
 pub(crate) fn literal_strlen(f: &Function, decls: &ModuleDecls, ptr: Value) -> Option<usize> {
+    literal_strlen_with_reader(f, decls, ptr, &crate::devirt::DataReader::new(decls))
+}
+
+fn literal_strlen_with_reader(
+    f: &Function,
+    decls: &ModuleDecls,
+    ptr: Value,
+    reader: &crate::devirt::DataReader,
+) -> Option<usize> {
     let (crate::alias::Base::Sym(Symbol::Data(d)), off) = crate::alias::decompose(f, ptr, 0) else {
         return None;
     };
@@ -2734,7 +2743,7 @@ pub(crate) fn literal_strlen(f: &Function, decls: &ModuleDecls, ptr: Value) -> O
     }
     let bytes = data.bytes.get(usize::try_from(off).ok()?..)?;
     let len = bytes.iter().take(4096).position(|&b| b == 0)?;
-    crate::devirt::DataReader::new(decls).read_plain_bytes(f.ptr_32, d, off, len + 1)?;
+    reader.read_plain_bytes(f.ptr_32, d, off, len + 1)?;
     Some(len)
 }
 
@@ -2826,7 +2835,7 @@ fn simplify_call(c: &mut Cx, inst: Inst, callee: FuncId, args: ValueList) -> Act
         _ => {}
     }
     if let Some(ptr) = strlen_argument(c.f, c.decls, inst)
-        && let Some(n) = literal_strlen(c.f, c.decls, ptr)
+        && let Some(n) = literal_strlen_with_reader(c.f, c.decls, ptr, c.data)
     {
         return c
             .konst(c.f.ptr_ty(), n as u128)
