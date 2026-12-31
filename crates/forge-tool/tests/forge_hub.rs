@@ -1354,3 +1354,16 @@ mod parallel;
 
 #[path = "forge_hub/blood.rs"]
 mod blood;
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+#[path = "forge_hub/script.rs"]
+mod script;
+
+#[cfg(windows)]
+#[test]
+fn script_clients_require_a_supported_host() {
+    let p = Project::pair("rust", "c");
+    let manifest = fs::read_to_string(p.0.join("forge.toml")).unwrap();
+    p.put("forge.toml", &manifest.replace("lang='rust'", "lang='js'"));
+    p.fail(&["build", "--plan"], "JS/TS/PHP clients require macOS or GNU/Linux");
+}

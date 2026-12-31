@@ -121,7 +121,7 @@ jobs:
         with:
           name: tests-${{ inputs.target }}
       - uses: actions/setup-node@v4
-        if: startsWith(matrix.shard, 'mac-')
+        if: startsWith(matrix.shard, 'mac-') || matrix.shard == 'hub'
         with:
           node-version: 22
       - uses: actions/setup-go@v6

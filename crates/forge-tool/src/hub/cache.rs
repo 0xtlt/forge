@@ -629,7 +629,15 @@ impl Cache {
             let (paths, vars) = wrapper::parse_depinfo(&text);
             m.env = vars;
             for path in paths {
-                let p = PathBuf::from(path.as_ref());
+                // GCC and Clang quote make metacharacters in -MD output.
+                // rustc writes these characters literally.
+                let p = if matches!(driver, Driver::C | Driver::Cxx)
+                    && (path.contains("$$") || path.contains("\\#"))
+                {
+                    PathBuf::from(path.replace("$$", "$").replace("\\#", "#"))
+                } else {
+                    PathBuf::from(path.as_ref())
+                };
                 if let Entry::Vacant(input) = inputs.entry(p) {
                     let (sha, settled) = discovered(input.key())?;
                     reusable &= settled;

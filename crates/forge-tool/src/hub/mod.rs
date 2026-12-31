@@ -14,6 +14,7 @@ pub(crate) mod jobs;
 mod leaf;
 pub(crate) mod link;
 mod manifest;
+mod script;
 #[cfg(unix)]
 pub(crate) mod rust_lto;
 use manifest::{Module, Plan, Project};
@@ -54,6 +55,7 @@ const HELP: &str = "usage: forge hub build|check|run|test|clean [options] [-- pr
 Forge Hub builds standalone projects described by forge.toml in the current
 directory. With a local [hub] table the same commands work without `hub`.
 Blood packages build as standalone executables or mixed Hub modules.
+JS, TS and PHP bin entries load generated native bindings on macOS and GNU/Linux.
 
   --forge-manifest PATH    select another Hub manifest
   --target NAME            select one target (alias: --bin)
@@ -245,7 +247,11 @@ fn run(cmd: &str, flags: &[String], args: &[String]) -> Result<i32> {
         .into_iter()
         .map(|n| project.plan(base, n, &opt))
         .collect::<Result<Vec<_>>>()?;
-    if !opt.allocator.is_forge() && plans.iter().any(|p| p.order.iter().any(|n| project.modules[n].zig_allocator)) {
+    if !opt.allocator.is_forge()
+        && plans
+            .iter()
+            .any(|p| p.order.iter().any(|n| project.modules[n].zig_allocator == Some(true)))
+    {
         return Err("zig_allocator requires --allocator=forge or --allocator=forge-hardened".into());
     }
     let mut status = 0;
@@ -265,7 +271,13 @@ fn run(cmd: &str, flags: &[String], args: &[String]) -> Result<i32> {
                     plan.interfaces.get(n).map_or("entry", |i| &i.abi_hash)
                 );
             }
-            let linker = if blood::is_standalone(&project, &plan) {
+            let linker = if let Some(client) = &plan.client {
+                if client.php() {
+                    "PHP FFI shared library"
+                } else {
+                    "Node-API v8 addon"
+                }
+            } else if blood::is_standalone(&project, &plan) {
                 "Blood native"
             } else if plan.product.kind == "c-shared"
                 || plan
@@ -300,7 +312,12 @@ fn run(cmd: &str, flags: &[String], args: &[String]) -> Result<i32> {
             if plan.product.kind != "bin" {
                 return Err("run and test require a bin target".into());
             }
-            let child = crate::child::status(Command::new(exe).args(args))?;
+            let mut command = if let Some(client) = &plan.client {
+                client.command(&exe)?
+            } else {
+                Command::new(exe)
+            };
+            let child = crate::child::status(command.args(args))?;
             #[cfg(unix)]
             let code = {
                 use std::os::unix::process::ExitStatusExt;
