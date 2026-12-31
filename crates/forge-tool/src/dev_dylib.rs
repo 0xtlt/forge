@@ -634,6 +634,13 @@ pub(crate) struct ThirdPartyMember {
     pub native_dirs: Vec<(String, String)>,
 }
 
+/// Cargo can give a direct dependency its own output directory and pass
+/// only `--extern` for it. If the link unit never imports it, rustc has to
+/// find it as a transitive dependency of `forge_devdeps` via `-L dependency`.
+fn member_dirs(members: &[ThirdPartyMember]) -> BTreeSet<&str> {
+    members.iter().filter_map(|m| m.rlib_path.parent()?.to_str()).collect()
+}
+
 /// Result of walking `.forge-graph` edges from a link unit's `--extern`s.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ClosureResult {
@@ -1390,15 +1397,8 @@ fn build_dev_dylib(
     }
 
     // Add dependency search dirs (from link unit + every member's parent dir).
-    let mut dep_dirs_seen: BTreeSet<String> = BTreeSet::new();
-    for d in &inv.dep_dirs {
-        dep_dirs_seen.insert((*d).to_string());
-    }
-    for m in members {
-        if let Some(parent) = m.rlib_path.parent().and_then(Path::to_str) {
-            dep_dirs_seen.insert(parent.to_string());
-        }
-    }
+    let mut dep_dirs_seen = member_dirs(members);
+    dep_dirs_seen.extend(inv.dep_dirs.iter().copied());
     for d in dep_dirs_seen {
         cmd.arg("-L").arg(format!("dependency={d}"));
     }
@@ -1637,9 +1637,16 @@ pub(crate) fn prepare_link(
     let Some(dylib_str) = deps_dylib_path.to_str() else {
         return PrepareOutcome::Inactive;
     };
-    let mut injected_flags = Vec::with_capacity(2 + rpaths.len());
+    // Give the consumer the same dependency search paths as the dylib
+    // without adding names to its extern prelude or forcing unused imports.
+    let mut missing_dirs = member_dirs(&members);
+    for dir in &inv.dep_dirs {
+        missing_dirs.remove(dir);
+    }
+    let mut injected_flags = Vec::with_capacity(2 + missing_dirs.len() + rpaths.len());
     injected_flags.push("-Zunstable-options".to_string());
     injected_flags.push(format!("--extern=force:forge_devdeps={dylib_str}"));
+    injected_flags.extend(missing_dirs.into_iter().map(|dir| format!("-Ldependency={dir}")));
     for rp in rpaths {
         injected_flags.push(format!("-Clink-arg=-Wl,-rpath,{rp}"));
     }

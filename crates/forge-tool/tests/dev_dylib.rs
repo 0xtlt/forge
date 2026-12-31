@@ -240,6 +240,53 @@ fn write_crate(dir: &Path, cargo_toml: &str, lib_rs: &str) {
     fs::write(dir.join("src/lib.rs"), lib_rs).unwrap();
 }
 
+// A dev-dependency used only in an integration test is still an extern of
+// the library test binary. Only forge_devdeps loads it there.
+#[test]
+fn unused_dev_dependency_resolves_with_and_without_a_proc_macro() {
+    let backend = find_matching_backend();
+    if backend.is_none() && !rustc_is_nightly() {
+        return;
+    }
+    for with_macro in [false, true] {
+        let root = Guard(temp_dir("unused"));
+        let cargo_home = root.0.join("cargo-home");
+        let reg = cargo_home.join("registry/src/test-registry");
+        let ws = root.0.join("ws");
+        let dep = reg.join("helper");
+        let (deps, reexport) = if with_macro {
+            write_crate(
+                &reg.join("helper_mac"),
+                "[package]\nname = \"helper_mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+                "use proc_macro::TokenStream;\n#[proc_macro]\npub fn echo(t: TokenStream) -> TokenStream { t }\n",
+            );
+            ("[dependencies]\nhelper_mac = { path = \"../helper_mac\" }\n", "pub use helper_mac::echo;\n")
+        } else {
+            ("", "")
+        };
+        write_crate(
+            &dep,
+            &format!("[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{deps}"),
+            &format!("{reexport}pub fn answer() -> u32 {{ 42 }}\n"),
+        );
+        write_crate(
+            &ws,
+            &format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n\
+                 [dev-dependencies]\nrenamed = {{ package = \"helper\", path = {dep:?} }}\n"
+            ),
+            "",
+        );
+        fs::create_dir(ws.join("tests")).unwrap();
+        fs::write(ws.join("tests/uses_helper.rs"), "#[test]\nfn works() { assert_eq!(renamed::answer(), 42); }\n").unwrap();
+
+        let out = run_forge(&ws, &root.0.join("home"), &cargo_home, backend.as_deref(), Some("1"), &["test", "--offline"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(find_dev_dylibs(&ws.join("target/debug/deps")).len(), 1, "{stderr}");
+        assert!(!stderr.contains("retried statically"), "with_macro={with_macro}: {stderr}");
+    }
+}
+
 #[test]
 fn dev_dylib_end_to_end_semantics_cache_reuse_and_default_off() {
     let backend = find_matching_backend();
