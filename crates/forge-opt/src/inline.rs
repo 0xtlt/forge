@@ -2929,6 +2929,9 @@ fn tiny_callees(m: &Module) -> Vec<Option<Box<(Function, bool)>>> {
         .iter()
         .enumerate()
         .map(|(i, b)| {
+            if sites[i] == 0 {
+                return None;
+            }
             let b = b.as_ref()?;
             let d = &m.decls.funcs[i];
             let entry = b.entry_block()?;
