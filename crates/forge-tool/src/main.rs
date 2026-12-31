@@ -106,6 +106,7 @@ mod native_objects;
 mod noop_seal;
 mod power;
 mod private_tmp;
+mod relink;
 mod s3;
 mod scheduler;
 mod self_update;

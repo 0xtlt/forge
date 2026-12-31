@@ -68,6 +68,7 @@ mod lto;
 mod memory;
 mod num;
 mod place;
+mod relink;
 mod shims;
 mod simd;
 #[cfg(all(test, unix))]
@@ -402,6 +403,9 @@ impl CodegenBackend for ForgeCodegenBackend {
             timings::backend_started(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
         }
         unit_report::expanded(tcx);
+        if let Some(path) = std::env::var_os("__FORGE_RELINK_PROOF") {
+            relink::record(tcx, path.as_ref());
+        }
         driver::note_deferred_deps(tcx);
         if let lto::Role::Write(path) = driver::lto_role(tcx) {
             lto::record::begin(tcx);

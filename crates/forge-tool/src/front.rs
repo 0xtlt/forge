@@ -6167,13 +6167,13 @@ fn compilation_config<'a>(
             "forge store v2 cargo config",
             &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"],
             &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER", "__FORGE_NO_LLVM_FALLBACK", "__FORGE_DEV_DYLIB", "__FORGE_CC",
-              crate::wrapper::PGO_USE_ID_ENV, crate::wrapper::PGO_HOST_ENV],
+              crate::wrapper::PGO_USE_ID_ENV, crate::wrapper::PGO_HOST_ENV, crate::relink::ACTIVE],
             true,
         ),
         ConfigScope::Host => (
             "forge store v2 cargo host config",
             &["__FORGE_UNWIND", "__FORGE_CROSS"],
-            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER", "__FORGE_CC"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER", "__FORGE_CC", crate::relink::ACTIVE],
             false,
         ),
         ConfigScope::Check => ("forge store v2 cargo check config", &[], &["__FORGE_RELOCATE"], false),
@@ -9517,6 +9517,7 @@ fn run_cargo_traced(
     if eager_note.as_ref().is_some_and(|p| p.exists()) && std::env::var_os("FORGE_LAZY_LIBS").is_none() {
         cmd.env("FORGE_LAZY_LIBS", "0");
     }
+    crate::relink::configure(&mut cmd, parsed, kind, dev_dylib);
     set_config_ids(&mut cmd);
     let followed = if elsewhere { None } else { resolve_ws_root() };
     let input_profiles = cached_build_dir.as_ref().and_then(|resolved| {
