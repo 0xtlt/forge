@@ -105,8 +105,9 @@ class ChangeTests(unittest.TestCase):
 
     def test_forced_runs_and_unusable_counts_do_not_query_the_api(self):
         with patch("subprocess.check_output") as query:
-            for event in ("push", "merge_group", "workflow_dispatch", "other"):
-                self.assertEqual(changes.detect(event, {}), "full")
+            for event in ("push", "schedule", "merge_group", "workflow_dispatch", "other"):
+                with self.subTest(event=event):
+                    self.assertEqual(changes.detect(event, {}), "full")
             for count in (None, 0, -1, "1", True, 3001):
                 self.assertEqual(changes.detect("pull_request", {"pull_request": dict(changed_files=count)}), "full")
             for label in ("full-ci", "Full-CI"):
@@ -143,37 +144,74 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         root = HERE.parents[1] / ".github/workflows"
         self.workflow = yaml.safe_load((root / "ci.yml").read_text())
+        self.triggers = self.workflow[True]  # PyYAML parses the key "on" as a boolean.
         self.jobs = self.workflow["jobs"]
         self.platform = yaml.safe_load((root / "_ci-platform.yml").read_text())["jobs"]
 
+    def evaluate(self, expression, event, *, ref="refs/heads/main", number=None, run_id=1, labels=()):
+        # These rules use || to select the first truthy alternative and && to guard its value.
+        self.assertTrue(expression.startswith("${{") and expression.endswith("}}"), expression)
+        labels = {label.casefold() for label in labels}
+        values = {
+            **{f"github.event_name == '{name}'": event == name for name in self.triggers},
+            "github.ref == 'refs/heads/main'": ref == "refs/heads/main",
+            "github.ref": ref,
+            "github.event.pull_request.number": number,
+            "format('run-{0}', github.run_id)": f"run-{run_id}",
+            "contains(github.event.pull_request.labels.*.name, 'full-ci')": "full-ci" in labels,
+        }
+        for alternative in expression[3:-2].split("||"):
+            terms = [values[term.strip()] for term in alternative.split("&&")]
+            if all(terms):
+                return terms[-1]
+        return False
+
+    def concurrency(self, event, **context):
+        policy = self.workflow["concurrency"]
+        prefix = "ci-${{ github.workflow }}-"
+        self.assertTrue(policy["group"].startswith(prefix))
+        group = self.evaluate(policy["group"][len(prefix):], event, **context)
+        cancel = self.evaluate(policy["cancel-in-progress"], event, **context)
+        return group, cancel
+
     def test_label_changes_never_enter_pr_concurrency(self):
-        triggers = self.workflow[True]  # PyYAML parses the key "on" as a boolean.
-        self.assertEqual(triggers["pull_request"], {"types": ["opened", "synchronize", "reopened"]})
-        self.assertIn("workflow_dispatch", triggers)
-        self.assertIn("merge_group", triggers)
-        self.assertEqual(triggers["push"]["branches"], ["main"])
-        self.assertIn("github.event.pull_request.number", self.workflow["concurrency"]["group"])
-        self.assertIn("github.event_name == 'pull_request'", self.workflow["concurrency"]["cancel-in-progress"])
+        self.assertEqual(self.triggers["pull_request"], {"types": ["opened", "synchronize", "reopened"]})
+        for number, labels in [(42, []), (43, ["full-ci"])]:
+            with self.subTest(number=number, labels=labels):
+                ref = f"refs/pull/{number}/merge"
+                result = self.concurrency("pull_request", ref=ref, number=number, labels=labels)
+                self.assertEqual(result, (number, True))
+
+    def test_main_pushes_only_cancel_superseded_main_pushes(self):
+        self.assertEqual(self.triggers["push"], {"branches": ["main"]})
+        for run_id in (101, 102):
+            self.assertEqual(self.concurrency("push", run_id=run_id), ("refs/heads/main", True))
+        for event in ("schedule", "workflow_dispatch", "merge_group", "other"):
+            with self.subTest(event=event):
+                for run_id in (103, 104):
+                    self.assertEqual(self.concurrency(event, run_id=run_id), (f"run-{run_id}", False))
+        self.assertEqual(self.concurrency("push", ref="refs/heads/topic"), ("run-1", False))
+
+    def test_daily_schedule(self):
+        self.assertEqual(self.triggers["schedule"], [{"cron": "0 4 * * *"}])
 
     def test_all_jobs_do_not_imply_the_full_matrix(self):
-        # Even the "full" scope (all jobs) uses the smaller matrix on ordinary PRs.
         full = self.jobs["unix"]["with"]["full"]
         self.assertNotIn("scope", full)
-        terms = full.removeprefix("${{").removesuffix("}}").split("||")
         for event, labels, expected in [
             ("pull_request", [], False),
             ("pull_request", ["bug"], False),
+            ("pull_request", ["no-full-ci"], False),
             ("pull_request", ["bug", "full-ci"], True),
-            ("push", [], True),
+            ("pull_request", ["Full-CI"], True),
+            ("push", [], False),
+            ("schedule", [], True),
             ("merge_group", [], True),
             ("workflow_dispatch", [], True),
         ]:
             with self.subTest(event=event, labels=labels):
-                values = {
-                    "github.event_name != 'pull_request'": event != "pull_request",
-                    "contains(github.event.pull_request.labels.*.name, 'full-ci')": "full-ci" in labels,
-                }
-                self.assertEqual(any(values[term.strip()] for term in terms), expected)
+                self.assertIn(event, self.triggers)
+                self.assertIs(self.evaluate(full, event, labels=labels), expected)
 
     def test_required_contexts_and_independent_matrices(self):
         test = self.jobs["test"]
