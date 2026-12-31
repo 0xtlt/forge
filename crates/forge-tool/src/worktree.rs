@@ -783,12 +783,17 @@ fn publish(staging: &Path, dest: &Path, force: bool) -> io::Result<()> {
 
 /// The workspace `cwd` is in, or the top of the worktree.
 fn workspace_root(cwd: &Path, top: &Path) -> PathBuf {
-    let out = Command::new(front::proxy("cargo"))
-        .args(["locate-project", "--workspace", "--message-format", "plain"])
-        .current_dir(cwd)
-        .stderr(Stdio::null())
-        .output();
-    out.ok()
+    let located = |cargo: PathBuf| {
+        Command::new(cargo)
+            .args(["locate-project", "--workspace", "--message-format", "plain"])
+            .current_dir(cwd)
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+    };
+    front::real_cargo(front::proxy("cargo"))
+        .ok()
+        .and_then(located)
         .filter(|out| out.status.success())
         .and_then(|out| String::from_utf8(out.stdout).ok())
         .and_then(|manifest| Path::new(manifest.trim_end()).parent()?.canonicalize().ok())

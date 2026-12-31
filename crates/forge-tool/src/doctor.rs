@@ -634,7 +634,10 @@ pub fn run_with_toolchain(explicit: Option<&str>, args: &[String]) -> i32 {
     if let Ok(tc) = &tc
         && std::env::var_os("FORGE_CARGO").is_none_or(|v| v.is_empty())
     {
-        checks.extend(cargo(tc.cargo(), &front::proxy("cargo"), &front::proxy("rustup")));
+        checks.extend(match front::real_cargo(front::proxy("cargo")) {
+            Ok(pass_through) => cargo(tc.cargo(), &pass_through, &front::proxy("rustup")),
+            Err(why) => Some(Check::new(Level::Warn, "cargo", why)),
+        });
     }
     checks.push(plugin(&tc, found.as_deref(), marker.as_ref(), &others));
     checks.extend(windows(HOST_TARGET, wrapper::supported_target(HOST_TARGET)));

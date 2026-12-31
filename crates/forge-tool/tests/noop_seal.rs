@@ -245,6 +245,29 @@ fn normalize_timing(stderr: &str) -> String {
     out
 }
 
+/// How Forge was started changes nothing of the build: a seal made without the
+/// Cargo shim holds with it, and at any depth below it.
+#[test]
+fn a_seal_outlives_a_change_of_the_cargo_shim() {
+    const SHIM: &str = "FORGE_EXPERIMENTAL_CARGO_SHIM";
+    const DEPTH: &str = "__FORGE_CARGO_SHIM_DEPTH";
+    let sb = Sandbox::new("cargo-shim");
+    let settings: [&[(&str, &str)]; 5] = [&[], &[(SHIM, "0")], &[(SHIM, "1")], &[(SHIM, "1"), (DEPTH, "1")], &[(SHIM, "1"), (DEPTH, "19")]];
+    for (args, made_with) in [(["build", "--color=never"], settings[0]), (["check", "--color=never"], settings[3])] {
+        let hit = |env: &[(&str, &str)]| {
+            let out = sb.forge(&args, &[env, &[("FORGE_FAST_NOOP", "1"), ("FORGE_TRACE", "front,noop")]].concat());
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            is_noop_hit(&out)
+        };
+        sb.warm_to_active_seal(&args, made_with);
+        for shim in settings {
+            assert!(hit(shim), "{args:?} sealed with {made_with:?}, then {shim:?}");
+        }
+        // Any other variable is another build.
+        assert!(!hit(&[("CUSTOM_VAR", "1")]), "{args:?}");
+    }
+}
+
 #[test]
 fn golden_stderr_parity_with_json_injection() {
     let sb = Sandbox::new("golden-stderr");
