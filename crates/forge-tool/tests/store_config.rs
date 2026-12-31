@@ -332,11 +332,20 @@ fn untrusted_forge_home_config_is_refused_with_warning() {
 #[cfg(unix)]
 #[test]
 fn cross_filesystem_warning_in_doctor_and_store_status() {
+    // Point CARGO_TARGET_DIR at a nonexistent path under /dev so st_dev resolves
+    // to /dev's mount without writing anything there. On Linux, /dev/shm is a
+    // tmpfs where a reflink from the store can be tried, and fails.
+    for fake_target in ["/dev/forge-nonexistent-target", "/dev/shm/forge-nonexistent-target"] {
+        cross_filesystem_warning_for(fake_target);
+    }
+}
+
+#[cfg(unix)]
+fn cross_filesystem_warning_for(fake_target: &str) {
     use std::os::unix::fs::MetadataExt;
 
     let tmp = TempDir::new("xdev");
-    let dev = Path::new("/dev");
-    let (Ok(m_tmp), Ok(m_dev)) = (fs::metadata(tmp.path()), fs::metadata(dev)) else {
+    let (Ok(m_tmp), Ok(m_dev)) = (fs::metadata(tmp.path()), fs::metadata(Path::new(fake_target).parent().unwrap())) else {
         return;
     };
     if m_tmp.dev() == m_dev.dev() {
@@ -346,9 +355,6 @@ fn cross_filesystem_warning_in_doctor_and_store_status() {
     let home = tmp.path().join("forge-home");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
-    // Point CARGO_TARGET_DIR at a nonexistent path under /dev so st_dev resolves
-    // to /dev's mount without writing anything there.
-    let fake_target = "/dev/forge-nonexistent-target";
 
     let status = run_forge(&home, &repo, &["store", "status"], &[("CARGO_TARGET_DIR", fake_target)]);
     assert!(status.status.success(), "{}", combined(&status));

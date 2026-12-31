@@ -1379,8 +1379,10 @@ impl CopyState {
         let same_fs = src_dev == dst_dev;
 
         // 1. Copy-on-write reflink first when supported on this filesystem pair.
+        //    On Linux that takes a try even across devices: each btrfs subvolume
+        //    is one, and those of one filesystem reflink.
         if self.mode == LinkMode::Auto
-            && same_fs
+            && (same_fs || cfg!(target_os = "linux"))
             && self.reflink_supported.get(&(src_dev, dst_dev)) != Some(&false)
         {
             if !hardlink_eligible && self.reflink_supported.get(&(src_dev, dst_dev)) == Some(&true) {
@@ -1399,7 +1401,7 @@ impl CopyState {
                     return Ok(Method::Clone);
                 }
                 Err(e) => {
-                    if is_reflink_unsupported(&e) {
+                    if is_reflink_unsupported(&e) || (!same_fs && e.raw_os_error() == Some(libc::EXDEV)) {
                         self.reflink_supported.insert((src_dev, dst_dev), false);
                     }
                 }
@@ -1928,6 +1930,44 @@ mod tests {
         assert_eq!(m, Method::Clone);
         assert_eq!(fs::symlink_metadata(&cow_src).unwrap().permissions().mode() & 0o777, 0o644);
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seeding_tries_a_reflink_between_filesystems_once() {
+        let Some(other) = store::test_dir_elsewhere("seed-two-filesystems") else { return };
+        let root = store::test_dir("seed-two-filesystems");
+        let files = ["deps/liba.rlib", "deps/libb.rlib", "deps/libc.rlib"].map(|rel| {
+            let from = root.join(rel);
+            fs::create_dir_all(from.parent().unwrap()).unwrap();
+            fs::write(&from, rel).unwrap();
+            (from, rel)
+        });
+        let seed = |state: &mut CopyState, to: &Path, clone: &mut dyn FnMut(&Path, &Path) -> io::Result<()>| {
+            for (from, rel) in &files {
+                let to = to.join(rel);
+                state.copy_file_with(from, &to, &fs::symlink_metadata(from).unwrap(), true, &mut *clone).unwrap();
+                assert_eq!(fs::read(&to).unwrap(), rel.as_bytes());
+            }
+        };
+        // Hard links do not cross filesystems either: all are copied.
+        let (mut state, mut tries) = (CopyState::new(LinkMode::Auto), 0);
+        seed(&mut state, &other.join("copied"), &mut |from, to| {
+            tries += 1;
+            try_reflink(from, to)
+        });
+        assert_eq!(tries, 1);
+        assert!(state.total.copied > 0 && state.total.copied == state.total.bytes);
+        // The subvolumes of one btrfs have different devices too, and clone.
+        let (mut state, mut tries) = (CopyState::new(LinkMode::Auto), 0);
+        seed(&mut state, &other.join("cloned"), &mut |from, to| {
+            tries += 1;
+            fs::copy(from, to).map(|_| ())
+        });
+        assert_eq!(tries, files.len());
+        assert!(state.total.bytes > 0 && state.total.copied == 0);
+        fs::remove_dir_all(other).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
