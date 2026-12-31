@@ -339,7 +339,7 @@ block2:
         let (id, f) = m.defined_funcs().next().unwrap();
         let g = readdress(f)?;
         let mut after = m.clone();
-        after.bodies[id.index()] = Some(g);
+        after.bodies[id.index()] = Some(Box::new(g));
         forge_ir::verify::verify_module(&after).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
         // Nothing else to do, and nothing done twice.
         let g = after.bodies[id.index()].as_ref().unwrap();

@@ -680,7 +680,7 @@ block3:
         for (source, before_add) in [(split, false), (early, true)] {
             let mut m = forge_ir::parse::parse_module(&source).unwrap();
             let id = m.decls.func_by_name("f").unwrap();
-            m.bodies[id.index()] = rebase(m.body(id).unwrap());
+            m.bodies[id.index()] = rebase(m.body(id).unwrap()).map(Box::new);
             forge_ir::verify::verify_module(&m).unwrap();
             let f = m.body(id).unwrap();
             let (b, sym) = f.layout_insts().find(|&(_, i)| matches!(
@@ -766,7 +766,7 @@ block2:
         for (source, offsets) in [(sibling, vec![5, 7, 3, 2]), (body_first, vec![3, 7, 2])] {
             let mut m = forge_ir::parse::parse_module(source).unwrap();
             let id = m.decls.func_by_name("f").unwrap();
-            m.bodies[id.index()] = rebase(m.body(id).unwrap());
+            m.bodies[id.index()] = rebase(m.body(id).unwrap()).map(Box::new);
             assert!(m.bodies[id.index()].is_some(), "{source}");
             forge_ir::verify::verify_module(&m).unwrap();
             let f = m.body(id).unwrap();
@@ -780,7 +780,7 @@ block2:
         let m = forge_ir::parse::parse_module(SYMBOLS).unwrap();
         let mut opt = m.clone();
         let id = opt.decls.func_by_name("f").unwrap();
-        opt.bodies[id.index()] = rebase(m.body(id).unwrap());
+        opt.bodies[id.index()] = rebase(m.body(id).unwrap()).map(Box::new);
         forge_ir::verify::verify_module(&opt).unwrap();
         let f = opt.body(id).unwrap();
         let offsets: Vec<_> = f.layout_insts().filter_map(|(_, i)| access(f.inst(i)).map(|a| a.1)).collect();

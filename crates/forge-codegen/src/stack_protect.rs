@@ -180,7 +180,7 @@ mod tests {
 
     fn parse(src: &str) -> Function {
         let m = forge_ir::parse::parse_module(src).unwrap();
-        m.bodies.into_iter().flatten().next().unwrap()
+        *m.bodies.into_iter().flatten().next().unwrap()
     }
 
     fn body(mode: &str, slots: &str) -> String {

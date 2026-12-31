@@ -1208,7 +1208,7 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
         }
         let nounwind = m.decls.func(id).nounwind;
         let target_features = m.decls.func(id).target_features.clone();
-        let mut f = replacement.unwrap_or_else(|| m.bodies[k].take().unwrap());
+        let mut f = *replacement.unwrap_or_else(|| m.bodies[k].take().unwrap());
         m.bodies[k] = None;
         if show_stats {
             eprintln!("fastpath: {} split, targets {} cold {} shared {} kept {} of {} params {}", f.name, p.targets.len(), p.shape.2, p.shape.0, p.shape.1, f.num_live_insts(), p.params.len());
@@ -1306,7 +1306,7 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
         work = slots.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect();
     }
     for (k, slow, f, g, _) in work {
-        m.bodies[k] = Some(f);
+        m.bodies[k] = Some(Box::new(f));
         m.define_func(slow, g);
     }
     true

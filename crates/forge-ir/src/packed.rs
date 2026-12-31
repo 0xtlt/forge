@@ -137,7 +137,7 @@ pub fn unpack_modules(modules: Vec<(&mut Module, PackedBodies)>) {
             let bodies = unpack(chunk);
             let mut modules = modules.lock().unwrap();
             for (id, body) in bodies {
-                modules[m].bodies[id.index()] = Some(body);
+                modules[m].bodies[id.index()] = Some(Box::new(body));
             }
         }
     });

@@ -211,7 +211,7 @@ fn body_nounwind_deps(
 
 /// [`body_nounwind`] for a whole module, cycles included (greatest fixpoint).
 /// `proven` holds any already settled proofs for this set of bodies.
-pub(crate) fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, locals_only: bool, proven: &[bool]) -> Vec<bool> {
+pub(crate) fn solve_nounwind(bodies: &[Option<Box<Function>>], decls: &ModuleDecls, locals_only: bool, proven: &[bool]) -> Vec<bool> {
     let n = decls.funcs.len();
     if !decls.unwind {
         return vec![false; n];
@@ -1646,11 +1646,11 @@ fn effects(
 ///
 /// If parallel initialization leads to too many visits, restart with the
 /// serial callee-first order. Both orders converge to the same fixpoint.
-pub fn solve_module(bodies: &[Option<Function>], decls: &ModuleDecls) -> Option<Summaries> {
+pub fn solve_module(bodies: &[Option<Box<Function>>], decls: &ModuleDecls) -> Option<Summaries> {
     solve_module_with_threads(bodies, decls, forge_ir::threads::limit())
 }
 
-fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, thread_limit: usize) -> Option<Summaries> {
+fn solve_module_with_threads(bodies: &[Option<Box<Function>>], decls: &ModuleDecls, thread_limit: usize) -> Option<Summaries> {
     let n = decls.funcs.len();
     let all = (1u32 << MAX_ARGS) - 1;
     let top = |i: usize| Summary {

@@ -714,7 +714,7 @@ block4: cold
 /// argument (`side` and `drop` unwind for 1, `catch_fn` records the call).
 fn same_behavior(m: &Module, name: &str, f: &Function, args: &[i64]) -> Vec<String> {
     let mut changed = m.clone();
-    *changed.bodies[m.decls.func_by_name(name).unwrap().index()].as_mut().unwrap() = f.clone();
+    **changed.bodies[m.decls.func_by_name(name).unwrap().index()].as_mut().unwrap() = f.clone();
     let run = |m: &Module| {
         let mut interp = Interpreter::new(m);
         for host in ["side", "drop"] {
@@ -968,7 +968,7 @@ fn outline_alike(m: &Module, name: &str, args: &[i64]) -> (Outlined, Vec<String>
     let f = func(m, name);
     let o = outline(f, &m.decls).unwrap().unwrap();
     let mut changed = m.clone();
-    *changed.bodies[m.decls.func_by_name(name).unwrap().index()].as_mut().unwrap() = reassemble(&o, &m.decls);
+    **changed.bodies[m.decls.func_by_name(name).unwrap().index()].as_mut().unwrap() = reassemble(&o, &m.decls);
     let before = behavior(m, name, args);
     assert_eq!(behavior(&changed, name, args), before);
     // A landing that is not a call's pad expects nothing in registers.
@@ -1005,7 +1005,7 @@ block2: cold
     let mut o = outline(func(&m, "f"), &m.decls).unwrap().unwrap();
     o.states[0].cleanup = None;
     let mut changed = m.clone();
-    *changed.bodies[m.decls.func_by_name("f").unwrap().index()].as_mut().unwrap() = reassemble(&o, &m.decls);
+    **changed.bodies[m.decls.func_by_name("f").unwrap().index()].as_mut().unwrap() = reassemble(&o, &m.decls);
     assert_eq!(behavior(&m, "f", &[1]), ["1: side 1, drop 1 -> Err(Unwind(7))"]);
     assert_eq!(behavior(&changed, "f", &[1]), ["1: side 1 -> Err(Unwind(7))"]);
 }

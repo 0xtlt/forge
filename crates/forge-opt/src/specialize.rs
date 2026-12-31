@@ -181,7 +181,7 @@ pub(crate) fn run<'a>(m: &mut Module, level: OptLevel, waiting: &BitSet, attrs: 
     let mut order: Vec<usize> = (0..nf).filter(|&g| !sites[g].is_empty()).collect();
     order.extend((0..nf).filter(|&g| sites[g].is_empty() && m.bodies[g].is_some()));
     order.sort_by_key(|&g| std::cmp::Reverse(family[g]));
-    let module_cost: usize = m.bodies.iter().flatten().map(crate::inline::inline_cost).sum();
+    let module_cost: usize = m.bodies.iter().flatten().map(|b| crate::inline::inline_cost(b)).sum();
     let mut budget = (module_cost / MODULE_SHARE).max(MODULE_MIN);
     let mut places: FxHashMap<FuncId, Places> = FxHashMap::default();
     for g in order {
@@ -715,7 +715,7 @@ fn site_count<'a>(m: &Module, places: &FxHashMap<FuncId, Places>, sites: impl It
 fn copy_of(m: &mut Module, g: FuncId, count: Option<(u64, PgoTrust)>) -> FuncId {
     let d = m.decls.func(g).clone();
     let name = (1..).map(|k| format!("{}.spec.{k}", d.name)).find(|n| m.decls.func_by_name(n).is_none()).unwrap();
-    let mut f = m.bodies[g.index()].clone().unwrap();
+    let mut f = m.bodies[g.index()].as_deref().unwrap().clone();
     f.name.clone_from(&name);
     if let (Some((count, trust)), Some(entry)) = (count, f.pgo_entry_count) {
         // Both shares depend on the sites as well as the original block.

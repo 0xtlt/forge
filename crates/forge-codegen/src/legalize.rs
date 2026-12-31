@@ -1542,7 +1542,7 @@ block0(x: i128):
         g.sig = Signature::new(&flat_params, &flat_rets);
         let mut out = m;
         out.decls.funcs[id.index()].sig = g.sig.clone();
-        out.bodies[id.index()] = Some(g);
+        out.bodies[id.index()] = Some(Box::new(g));
         forge_ir::verify::verify_module(&out).unwrap();
         out
     }

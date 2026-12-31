@@ -322,7 +322,7 @@ pub fn run(m: &mut Module, touched: &mut BitSet) -> usize {
             })
         })
     };
-    if !m.bodies.iter().flatten().any(foreign_mask) {
+    if !m.bodies.iter().flatten().any(|f| foreign_mask(f)) {
         return 0;
     }
     let mut ret: Vec<RetBool> = vec![0; nf];

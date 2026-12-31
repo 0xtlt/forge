@@ -292,7 +292,7 @@ fn apply(m: &mut Module, planned: Vec<PlannedGroup>, cold: bool) {
         .bodies
         .iter_mut()
         .zip(changed)
-        .filter_map(|(b, yes)| yes.then(|| b.as_mut().unwrap()))
+        .filter_map(|(b, yes)| yes.then(|| b.as_deref_mut().unwrap()))
         .collect();
     let nd = dirty.len();
     let cthreads = forge_ir::threads::limit().min(nd / 8 + 1);

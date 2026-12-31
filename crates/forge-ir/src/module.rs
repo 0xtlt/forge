@@ -1551,7 +1551,9 @@ impl ModuleDecls {
 pub struct Module {
     pub decls: ModuleDecls,
     /// Indexed by `FuncId`; `None` for imports and not-yet-defined functions.
-    pub bodies: Vec<Option<Function>>,
+    /// Boxed so `None` slots cost 8 bytes (null-pointer optimization) instead of
+    /// `size_of::<Function>()` (~592 bytes) on sparse whole-program modules.
+    pub bodies: Vec<Option<Box<Function>>>,
 }
 
 impl Module {
@@ -1575,16 +1577,20 @@ impl Module {
         if self.bodies.len() <= id.index() {
             self.bodies.resize_with(id.index() + 1, || None);
         }
-        self.bodies[id.index()] = Some(body);
+        self.bodies[id.index()] = Some(Box::new(body));
     }
 
     pub fn body(&self, id: FuncId) -> Option<&Function> {
-        self.bodies.get(id.index()).and_then(|b| b.as_ref())
+        self.bodies.get(id.index()).and_then(|b| b.as_deref())
+    }
+
+    pub fn body_mut(&mut self, id: FuncId) -> Option<&mut Function> {
+        self.bodies.get_mut(id.index()).and_then(|b| b.as_deref_mut())
     }
 
     /// Iterates defined functions.
     pub fn defined_funcs(&self) -> impl Iterator<Item = (FuncId, &Function)> {
-        self.bodies.iter().enumerate().filter_map(|(i, b)| b.as_ref().map(|b| (FuncId::new(i), b)))
+        self.bodies.iter().enumerate().filter_map(|(i, b)| b.as_deref().map(|b| (FuncId::new(i), b)))
     }
 }
 
@@ -2774,4 +2780,5 @@ mod name_index_tests {
             assert_eq!(decls.func_by_name(&expected), Some(id));
         }
     }
+
 }

@@ -841,7 +841,7 @@ pub fn module_digest(module: &Module, context: impl serde::Serialize) -> Option<
         .bodies
         .iter()
         .enumerate()
-        .filter_map(|(i, b)| b.as_ref().map(|f| (i, f)))
+        .filter_map(|(i, b)| b.as_deref().map(|f| (i, f)))
         .collect();
     if defined.len() >= 64 && crate::threads::limit() > 1 {
         const CHUNK: usize = 32;

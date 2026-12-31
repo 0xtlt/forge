@@ -5923,7 +5923,7 @@ block3:
             let (before, after) = (run_outcome(&orig, id, &args, 1000), run_outcome(&m, id, &args, 1000));
             check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n}: {e}\n{m}"));
         }
-        m.bodies[id.index()].take().unwrap()
+        *m.bodies[id.index()].take().unwrap()
     }
 
     /// (splats, lane extracts, shuffles) of block `b`.

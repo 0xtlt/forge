@@ -507,8 +507,8 @@ fn a_member_s_weak_reference_stays_weak_next_to_a_strong_one() {
     let needs = MAIN.replace("@used", "@system").replace("@main", "@needs");
     let reached = |m: &ir::Module| -> Vec<Linkage> {
         let system = m.decls.func_by_name("system").unwrap();
-        let uses = |b: &&Function| b.layout_insts().any(|(_, i)| matches!(b.inst(i), InstData::SymbolAddr { sym: Symbol::Func(f), .. } if *f == system));
-        m.bodies.iter().flatten().filter(uses).map(|_| m.decls.funcs[system.index()].linkage).collect()
+        let uses = |b: &Function| b.layout_insts().any(|(_, i)| matches!(b.inst(i), InstData::SymbolAddr { sym: Symbol::Func(f), .. } if *f == system));
+        m.bodies.iter().flatten().filter(|b| uses(b)).map(|_| m.decls.funcs[system.index()].linkage).collect()
     };
     for members in [[weak.as_str(), &needs, &function("free", 2)], [&needs, &function("free", 2), &weak]] {
         let (c, count) = merge(members.iter().map(|m| parse(m)).collect()).unwrap();

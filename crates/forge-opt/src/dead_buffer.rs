@@ -403,7 +403,7 @@ fn callees(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
 /// The module around the function: its declarations and bodies.
 pub(crate) struct Around<'a> {
     pub(crate) decls: &'a ModuleDecls,
-    pub(crate) bodies: &'a [Option<Function>],
+    pub(crate) bodies: &'a [Option<Box<Function>>],
     pub(crate) allocates: &'a Allocates,
     pub(crate) level: OptLevel,
 }

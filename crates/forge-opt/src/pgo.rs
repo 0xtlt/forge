@@ -1393,7 +1393,7 @@ pub fn apply_profile(module: &mut Module, profile: &PgoProfile) -> PgoApplyStats
         .bodies
         .iter_mut()
         .enumerate()
-        .filter_map(|(i, body)| body.as_mut().map(|f| (f, decls.funcs[i].name.as_str())))
+        .filter_map(|(i, body)| body.as_deref_mut().map(|f| (f, decls.funcs[i].name.as_str())))
         .collect();
     if work.is_empty() {
         return PgoApplyStats::default();
