@@ -1428,19 +1428,79 @@ pub(super) fn proxy(tool: &str) -> PathBuf {
     if p.exists() { p } else { PathBuf::from(tool) }
 }
 
-/// The cargo that commands without compilation receive.
-fn pass_through_cargo() -> PathBuf {
+/// The cargo that commands without compilation receive, or why there is none.
+fn pass_through_cargo() -> Result<PathBuf, String> {
     std::env::var_os("FORGE_CARGO")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| proxy("cargo"))
+        .map_or_else(|| real_cargo(proxy("cargo")), explicit_cargo)
+}
+
+/// Never substitute a different Cargo for the one the user named.
+fn explicit_cargo(cargo: OsString) -> Result<PathBuf, String> {
+    checked_cargo(cargo.into())
+        .ok_or_else(|| format!("FORGE_CARGO leads back to Forge or does not work. {}", crate::cargo_shim::NAME_CARGO))
+}
+
+/// Whether `program` is this Forge, which can be the `cargo` of `PATH` (see
+/// [`crate::cargo_shim`]).
+fn is_forge(program: &Path) -> bool {
+    std::env::current_exe().is_ok_and(|exe| same_program(program, &exe))
+}
+
+/// Whether `cargo` is Cargo. With the shim on, a program that may only find
+/// one (the shim of a version manager, a script) is asked for its version:
+/// it has none when the `cargo` it finds is Forge.
+fn is_real_cargo(cargo: &Path) -> bool {
+    !is_forge(cargo)
+        && (!crate::cargo_shim::enabled()
+            || is_rustup_proxy(cargo)
+            || direct_toolchain_binary(cargo).is_some()
+            || cargo_works(cargo))
+}
+
+/// A Cargo command that can be run without going back through the shim.
+fn checked_cargo(cargo: PathBuf) -> Option<PathBuf> {
+    let shim = crate::cargo_shim::enabled();
+    // Windows looks for a name beside the running program first, and that may
+    // be the shim: there, only what `PATH` has counts.
+    match resolve_tool(cargo.as_os_str()) {
+        Some(found) if is_real_cargo(&found) => Some(if cfg!(windows) && shim { found } else { cargo }),
+        // Without the shim, leave a missing command for the OS to report.
+        None if !shim => Some(cargo),
+        _ => None,
+    }
+}
+
+/// `cargo`, or if that is Forge, what to run in its place: rustup's proxy, the
+/// next one on `PATH`, or the toolchain's. With none of them, `cargo` would
+/// only start Forge again: the error says so instead.
+pub(crate) fn real_cargo(cargo: PathBuf) -> Result<PathBuf, String> {
+    if let Some(cargo) = checked_cargo(cargo) {
+        return Ok(cargo);
+    }
+    Some(proxy("cargo"))
+        .filter(|proxy| proxy.is_file() && is_real_cargo(proxy))
+        .or_else(cargo_on_path)
+        .or_else(|| find_toolchain(None).ok().map(|tc| tc.cargo))
+        .ok_or_else(|| format!("no Cargo to run: every `cargo` found is Forge itself or does not work. {}", crate::cargo_shim::NAME_CARGO))
+}
+
+/// Reports the error of [`real_cargo`], with the code Cargo has for its own.
+pub(crate) fn no_cargo(why: &str) -> i32 {
+    eprintln!("forge: error: {why}");
+    101
+}
+
+/// The first `cargo` on `PATH` that is Cargo.
+fn cargo_on_path() -> Option<PathBuf> {
+    on_path(OsStr::new("cargo")).find(|cargo| is_real_cargo(cargo))
 }
 
 /// What the cargo other commands pass through to prints for `args`
 /// (`--version`, `+nightly -vV`...), without the last newline. None when that
 /// cargo is missing or fails; its errors go to our stderr.
 pub(crate) fn cargo_version(args: &[String]) -> Option<String> {
-    let mut cmd = Command::new(pass_through_cargo());
+    let mut cmd = Command::new(pass_through_cargo().ok()?);
     cmd.args(args).stdin(Stdio::null()).stderr(Stdio::inherit());
     let out = crate::child::output(&mut cmd).ok()?;
     let text = String::from_utf8(out.stdout).ok().filter(|text| out.status.success() && !text.trim().is_empty())?;
@@ -1846,11 +1906,17 @@ fn tool_version_with_direct(
     {
         return Some(v);
     }
+    // Forge under the name of `tool` has none to tell: it would ask the Cargo
+    // it finds, which can be itself again, and never end.
+    if resolve_tool(tool.as_os_str()).is_some_and(|found| is_forge(&found)) {
+        return None;
+    }
     let mut cmd = Command::new(tool);
     cmd.arg("-vV");
     if let Some(dir) = dir.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
+    crate::cargo_shim::never_nested(&mut cmd);
     let out = crate::child::output(&mut cmd).ok()?;
     let v = String::from_utf8(out.stdout).ok().filter(|v| out.status.success() && valid(v))?;
     if let Some(cache) = &cache {
@@ -1962,22 +2028,23 @@ fn resolve_tool(spec: &OsStr) -> Option<PathBuf> {
     if p.components().count() > 1 || p.is_absolute() {
         return p.is_file().then(|| p.to_path_buf());
     }
-    let path_var = std::env::var_os("PATH")?;
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    on_path(spec).next()
+}
+
+/// The executables named `name` on `PATH`, in its order.
+fn on_path(name: &OsStr) -> impl Iterator<Item = PathBuf> {
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
     #[cfg(unix)]
     {
-        crate::native_cache::find(&dirs, spec)
+        dirs.into_iter().filter_map(move |dir| crate::native_cache::find(&[dir], name))
     }
     #[cfg(not(unix))]
     {
-        let exe = if p.extension().is_none() && !std::env::consts::EXE_SUFFIX.is_empty() {
-            let mut s = spec.to_os_string();
-            s.push(std::env::consts::EXE_SUFFIX);
-            PathBuf::from(s)
-        } else {
-            p.to_path_buf()
-        };
-        dirs.iter().map(|d| d.join(&exe)).find(|c| c.is_file())
+        let mut exe = name.to_os_string();
+        if Path::new(name).extension().is_none() {
+            exe.push(std::env::consts::EXE_SUFFIX);
+        }
+        dirs.into_iter().map(move |dir| dir.join(&exe)).filter(|file| file.is_file())
     }
 }
 
@@ -2001,13 +2068,10 @@ fn resolve_rustup(rustup_home: &Path) -> Option<PathBuf> {
 /// `forge` itself (for example, inside a third-party Cargo subcommand launched
 /// by `forge <subcmd>`).
 fn cargo_from_env() -> Option<PathBuf> {
-    let path = std::env::var_os("CARGO")
+    std::env::var_os("CARGO")
         .filter(|v| !v.is_empty())
-        .and_then(|v| resolve_tool(&v))?;
-    if std::env::current_exe().ok().is_some_and(|exe| same_program(&path, &exe)) {
-        return None;
-    }
-    Some(path)
+        .and_then(|v| resolve_tool(&v))
+        .filter(|cargo| is_real_cargo(cargo))
 }
 
 /// Resolve a pre-installed `rustc` + `cargo` from `RUSTC` / `CARGO` / `PATH`
@@ -2022,9 +2086,9 @@ fn find_path_toolchain(source: Source, dir: Option<&Path>) -> Option<Toolchain> 
     let cargo = cargo_from_env()
         .or_else(|| {
             let sibling = rustc.with_file_name(format!("cargo{}", std::env::consts::EXE_SUFFIX));
-            sibling.is_file().then_some(sibling)
+            (sibling.is_file() && is_real_cargo(&sibling)).then_some(sibling)
         })
-        .or_else(|| resolve_tool(OsStr::new("cargo")))?;
+        .or_else(cargo_on_path)?;
     let cargo = unwrap_rustup_proxy(cargo, "cargo", dir);
     let cargo = unwrap_shim_cargo(cargo, &rustc, dir, false);
     Toolchain::new_in(cargo, rustc, source, dir)
@@ -2042,7 +2106,8 @@ pub(crate) fn toolchain_installed(rustup_home: &Path, name: &str) -> bool {
 }
 
 fn find_toolchain_for(explicit: Option<&str>, plugins: &[PathBuf], project_channel: Option<&str>, dir: Option<&Path>) -> Result<Toolchain, String> {
-    if let Some(cargo) = std::env::var_os("FORGE_CARGO").map(PathBuf::from) {
+    if let Some(cargo) = std::env::var_os("FORGE_CARGO") {
+        let cargo = explicit_cargo(cargo)?;
         let rustc = std::env::var_os("FORGE_RUSTC")
             .map(PathBuf::from)
             .unwrap_or_else(|| cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX)));
@@ -2059,11 +2124,10 @@ fn find_toolchain_for(explicit: Option<&str>, plugins: &[PathBuf], project_chann
         let rustc = unwrap_shim_rustc(rustc, dir);
         let cargo = {
             let sibling = rustc.with_file_name(format!("cargo{}", std::env::consts::EXE_SUFFIX));
-            sibling
-                .is_file()
+            (sibling.is_file() && is_real_cargo(&sibling))
                 .then_some(sibling)
                 .or_else(cargo_from_env)
-                .or_else(|| resolve_tool(OsStr::new("cargo")))
+                .or_else(cargo_on_path)
         }
         .map(|cargo| {
             let cargo = unwrap_rustup_proxy(cargo, "cargo", dir);
@@ -4639,6 +4703,8 @@ fn collect_after_build(store_root: &Path) {
     let mut cmd = Command::new(exe);
     cmd.args(["store", "gc", "--auto"])
         .env("FORGE_STORE", store_root)
+        // Of a Forge named `cargo`, this is no command of Cargo's.
+        .env_remove(crate::cargo_shim::ENABLE_ENV)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -4703,8 +4769,7 @@ fn clear_plugin_env(cmd: &mut Command) {
         cmd.env_remove(snapshot);
     }
     if let Some(cargo) = std::env::var_os("CARGO").filter(|v| !v.is_empty())
-        && let Ok(exe) = std::env::current_exe()
-        && resolve_tool(&cargo).is_some_and(|p| same_program(&p, &exe))
+        && resolve_tool(&cargo).is_some_and(|p| is_forge(&p))
     {
         cmd.env_remove("CARGO");
     }
@@ -4849,6 +4914,18 @@ fn exec_pass_through_cargo(
     finish(crate::child::status(&mut cmd))
 }
 
+/// Runs Cargo itself for `args`.
+pub(crate) fn plain_cargo(args: &[OsString]) -> i32 {
+    let cargo = match pass_through_cargo() {
+        Ok(cargo) => cargo,
+        Err(why) => return no_cargo(&why),
+    };
+    let mut cmd = Command::new(cargo);
+    cmd.args(args);
+    clear_plugin_env(&mut cmd);
+    finish(crate::child::status(&mut cmd))
+}
+
 /// [`cargo`], with `FORGE_TIMINGS_LOG` set to `timings_log` in the
 /// environment of cargo (and so of every process it starts).
 pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
@@ -4892,7 +4969,10 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
             );
             return 101;
         }
-        let cargo_bin = pass_through_cargo();
+        let cargo_bin = match pass_through_cargo() {
+            Ok(cargo) => cargo,
+            Err(why) => return no_cargo(&why),
+        };
         return exec_pass_through_cargo(args, &parsed, &cargo_bin, timings_log, true);
     }
     if kind == Kind::Plain {
@@ -4904,7 +4984,10 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         // external plugins, matching Cargo's own precedence, while aliases that
         // expand to an external plugin still launch that plugin via Forge.
         let builtin = parsed.subcommand.as_deref().is_some_and(|sub| PLAIN_BUILTINS.contains(&sub));
-        let cargo_bin = pass_through_cargo();
+        let cargo_bin = match pass_through_cargo() {
+            Ok(cargo) => cargo,
+            Err(why) => return no_cargo(&why),
+        };
         let resolve_tc_bin = |tc: Option<&str>| {
             tc.and_then(|tc| {
                 let dir = invocation_dir(&parsed);
@@ -4984,7 +5067,7 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
             return 101;
         }
         let args = if builtin { without_forge_flags(args) } else { args.to_vec() };
-        if !from_plugin() && !parsed.quiet && non_proxy_cargo(&cargo_bin) {
+        if !from_plugin() && !parsed.quiet && !crate::cargo_shim::active() && non_proxy_cargo(&cargo_bin) {
             let dir = invocation_dir(&parsed);
             if let Ok(tc) = find_toolchain_in(parsed.toolchain.as_deref(), &dir)
                 && let Some(notice) = cargo_notice(tc.cargo(), &cargo_bin)
@@ -8544,7 +8627,8 @@ fn run_cargo_traced(
         }
     };
     if !parsed.quiet
-        && let Some(notice) = cargo_notice(tc.cargo(), &pass_through_cargo())
+        && let Ok(pass_through) = pass_through_cargo()
+        && let Some(notice) = cargo_notice(tc.cargo(), &pass_through)
     {
         emit_note(&mut replay_notes, parsed.quiet, &notice);
     }
@@ -9109,7 +9193,7 @@ fn run_cargo_traced(
                         &forge_home,
                         &cwd,
                         &tc.rustc,
-                        tc.cargo(),
+                        || Ok(tc.cargo().to_path_buf()),
                         tc.sysroot(),
                         tc.host(),
                         &rustc_id,

@@ -2844,6 +2844,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 /// deps, audit, install) and never reach a compilation.
 pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", HOST_LINKER_ENV, "FORGE_DEV_DYLIB", "FORGE_ALLOCATOR", "FORGE_ALLOC_ARCHIVE", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
+    crate::cargo_shim::ENABLE_ENV, crate::cargo_shim::DEPTH_ENV,
     crate::test_cache::ENABLE_ENV, crate::test_cache::EXCLUDE_ENV, crate::test_cache::MAX_BYTES_ENV,
     "FORGE_TURBO", "FORGE_AUTO_SEED", crate::android_ndk::API_ENV,
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",

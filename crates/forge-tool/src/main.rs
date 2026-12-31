@@ -69,6 +69,7 @@ mod arm64_link;
 mod audit;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cache_disk;
+mod cargo_shim;
 mod child;
 #[cfg(windows)]
 mod child_job;
@@ -279,6 +280,7 @@ fn usage_text() -> &'static str {
          \x20 FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE=<patterns> (comma-separated substrings or * globs for binary IDs\n\
          \x20 and test filters, or individual test names with --fast),\n\
          \x20 FORGE_EXPERIMENTAL_TEST_CACHE_MAX_BYTES (default 256 MiB),\n\
+         \x20 FORGE_EXPERIMENTAL_CARGO_SHIM=1 (forge started through a link named cargo stands in for Cargo),\n\
          \x20 FORGE_TURBO=true|1 (enable preview speedups: FORGE_FAST_NOOP=1, FORGE_CGU_CACHE=1, FORGE_LINKER=auto; explicit flags override),\n\
          \x20 FORGE_FAST_NOOP=1|shadow|0 (skip spawning cargo on provably clean build/check no-ops; shadow logs disagreements),\n\
          \x20 FORGE_CGU_CACHE=1|verify|0 (per-CGU function opt/codegen cache at O1+; verify checks byte parity),\n\
@@ -918,6 +920,17 @@ fn wrapper_recognizes_workspace_wrappers_with_any_name() {
     assert!(!wrapped_invocation(&args(&["/w/my-wrapper", &rustc, "src/lib.rs"])));
 }
 
+/// Runs a command of Cargo's with Forge.
+fn cargo_command(argv: &[String]) -> i32 {
+    if test_runner::wanted(argv) {
+        test_runner::run(argv)
+    } else if test_runner::plain_wanted(argv) {
+        test_runner::run_plain(argv)
+    } else {
+        front::cargo(argv)
+    }
+}
+
 fn child_exit_code(code: i32) -> ExitCode {
     // ExitStatus exposes the Windows DWORD as i32. Stable ExitCode can only
     // represent a byte, so forward wider values after the command has returned.
@@ -1186,6 +1199,9 @@ fn main() -> ExitCode {
     if let Some(status) = argv0.as_deref().and_then(|name| native_cache::run(name, &mut args)) {
         return ExitCode::from(status);
     }
+    if let Some(code) = argv0.as_deref().and_then(cargo_shim::stand_in) {
+        return child_exit_code(code);
+    }
     let mut args = args.peekable();
     if let Some(rustdoc) = std::env::var_os("__FORGE_RUSTDOC")
         && args.peek().is_some_and(|arg| starts_rustdoc(arg))
@@ -1214,7 +1230,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         let compiler = if std::env::var_os("__FORGE_WRAPPER").is_some() { args.next() } else { None };
-        let status = Command::new(compiler.as_deref().unwrap_or(std::ffi::OsStr::new("cargo"))).args(args).status();
+        let program = match compiler.map_or_else(|| front::real_cargo("cargo".into()), |compiler| Ok(compiler.into())) {
+            Ok(program) => program,
+            Err(why) => return child_exit_code(front::no_cargo(&why)),
+        };
+        let status = Command::new(program).args(args).status();
         return child_exit_code(status.ok().and_then(|s| s.code()).unwrap_or(1));
     };
     // Cargo runs us as `forge <rustc> <args>` or
@@ -1309,9 +1329,7 @@ fn main() -> ExitCode {
             return child_exit_code(timings::cmd(&rest[1..]));
         }
         Some("watch") => return child_exit_code(watch::cmd_with_toolchain(tc_name, &rest[1..])),
-        Some(_) if test_runner::wanted(&argv) => return child_exit_code(test_runner::run(&argv)),
-        Some(_) if test_runner::plain_wanted(&argv) => return child_exit_code(test_runner::run_plain(&argv)),
-        Some(_) => return child_exit_code(front::cargo(&argv)),
+        Some(_) => return child_exit_code(cargo_command(&argv)),
     }
     let cmd = argv[0].clone();
     let a = match parse_args(argv.into_iter()) {

@@ -58,7 +58,9 @@ const SHADOW_LOG_FILE: &str = "noop-shadow.log";
 const NOOP_DIR_NAME: &str = ".forge-noop";
 const NOOP_INDEX_DIR: &str = "noop-index";
 
-/// Tight shell-noise denylist excluded from the bulk environment digest.
+/// Tight shell-noise denylist excluded from the bulk environment digest, with
+/// what only says how Forge was started: turning the Cargo shim on, or a build
+/// further below it, keeps the seals and the test plans.
 /// Any denylisted variable named in a unit's `dep-*` env-deps or a build
 /// script's `rerun-if-env-changed` is explicitly recorded and checked on the
 /// fast path (except `FORGE_FAST_NOOP` and `FORGE_TRACE`, which are stripped
@@ -77,6 +79,8 @@ const ENV_DENYLIST: &[&str] = &[
     "SECURITYSESSIONID",
     FORGE_FAST_NOOP_ENV,
     "FORGE_TRACE",
+    crate::cargo_shim::ENABLE_ENV,
+    crate::cargo_shim::DEPTH_ENV,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4291,6 +4295,33 @@ mod tests {
                 .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         );
         assert_ne!(base, with_turbo);
+    }
+
+    #[test]
+    fn env_digest_is_the_same_with_and_without_the_cargo_shim() {
+        let digest = |shim: &[(&str, &str)]| {
+            let vars = [("PATH", "/usr/bin"), ("RUSTFLAGS", "-Dwarnings")].iter().chain(shim);
+            compute_env_digest(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))))
+        };
+        let (enable, depth) = (crate::cargo_shim::ENABLE_ENV, crate::cargo_shim::DEPTH_ENV);
+        let without = digest(&[]);
+        for value in ["", "0", "1"] {
+            assert_eq!(digest(&[(enable, value)]), without, "{enable}={value}");
+        }
+        for level in ["0", "1", "2", "20"] {
+            assert_eq!(digest(&[(depth, level)]), without, "{depth}={level}");
+            assert_eq!(digest(&[(enable, "1"), (depth, level)]), without, "{enable}=1 {depth}={level}");
+        }
+        // Not by their prefixes: any other variable still counts.
+        assert_ne!(digest(&[("FORGE_EXPERIMENTAL_CARGO_SHIM_2", "1")]), without);
+        assert_ne!(digest(&[("__FORGE_CARGO_SHIM", "1")]), without);
+
+        // Both reach Cargo. A build script that reruns for one still does.
+        let mut seal = SealBuilder::new(SystemTime::now());
+        for name in [enable, depth, "PATH", FORGE_FAST_NOOP_ENV] {
+            seal.note_env_dep(name);
+        }
+        assert_eq!(seal.extra_env_names.iter().map(String::as_str).collect::<Vec<_>>(), [enable, depth]);
     }
 
     #[test]

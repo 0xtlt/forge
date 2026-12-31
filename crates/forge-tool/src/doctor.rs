@@ -655,7 +655,10 @@ pub fn run_with_toolchain(explicit: Option<&str>, args: &[String]) -> i32 {
     if let Ok(tc) = &tc
         && std::env::var_os("FORGE_CARGO").is_none_or(|v| v.is_empty())
     {
-        checks.extend(cargo(tc.cargo(), &front::proxy("cargo"), &front::proxy("rustup")));
+        checks.extend(match front::real_cargo(front::proxy("cargo")) {
+            Ok(pass_through) => cargo(tc.cargo(), &pass_through, &front::proxy("rustup")),
+            Err(why) => Some(Check::new(Level::Warn, "cargo", why)),
+        });
     }
     checks.push(plugin(&tc, found.as_deref(), marker.as_ref(), &others));
     checks.extend(windows(HOST_TARGET, wrapper::supported_target(HOST_TARGET)));
@@ -851,6 +854,58 @@ mod tests {
         fs::write(&tmp, "").unwrap();
         assert_eq!(store_check(&resolved, None).level, Level::Fail);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_store_on_another_btrfs_subvolume_need_not_move() {
+        const NAME: &str = "doctor::tests::a_store_on_another_btrfs_subvolume_need_not_move";
+        const FLAG: &str = "__FORGE_TEST_DOCTOR_SUBVOLUMES";
+        if std::env::var_os(FLAG).is_none() {
+            // `assume_reflinks` is process-wide.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env(FLAG, "1")
+                .env_remove("FORGE_STORE_LINK_MODE")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let check = |store: &Path, project: &Path| {
+            let resolved = ResolvedStore { path: store.join("store"), source: store::StoreSource::Default };
+            store_check(&resolved, Some(&project.join("target")))
+        };
+        if let Some([one, two]) = store::test_subvolumes("doctor-subvolumes") {
+            // A project that takes no file to try a clone on is no reason to
+            // move the store either.
+            use std::os::unix::fs::PermissionsExt;
+            let unwritable = two.join("project");
+            fs::create_dir(&unwritable).unwrap();
+            fs::set_permissions(&unwritable, fs::Permissions::from_mode(0o555)).unwrap();
+            for project in [&unwritable, &two] {
+                let found = check(&one, project);
+                assert_eq!(found.level, Level::Pass, "{found}");
+                assert!(!found.to_string().contains("different filesystems"), "{found}");
+            }
+            let _ = fs::remove_dir_all(one.parent().unwrap());
+        }
+        let Some(other) = store::test_dir_elsewhere("doctor-filesystems") else { return };
+        let dir = store::test_dir("doctor-filesystems");
+        let apart = check(&other, &dir);
+        assert_eq!(apart.level, Level::Warn, "{apart}");
+        let text = apart.to_string();
+        assert!(text.contains("are on different filesystems (reflinks disabled)"), "{text}");
+        assert!(text.contains("forge store config set --project <path>"), "{text}");
+        // The same two, if they were subvolumes of one btrfs.
+        store::assume_reflinks(&other, &dir, true);
+        let found = check(&other, &dir);
+        assert_eq!(found.level, Level::Pass, "{found}");
+        assert!(!found.to_string().contains("different filesystems"), "{found}");
+        fs::remove_dir_all(other).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

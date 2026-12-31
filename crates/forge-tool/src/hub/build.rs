@@ -903,7 +903,7 @@ fn hub_archive(policy: allocator::AllocatorPolicy, target: &Target, base: &Path)
         &store::forge_home(),
         base,
         Path::new(rustc.get_program()),
-        Path::new(cargo.get_program()),
+        || crate::front::real_cargo(cargo.get_program().into()),
         &sysroot,
         wrapper::HOST_TARGET,
         &id,

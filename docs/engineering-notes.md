@@ -763,12 +763,13 @@ repository. Both modes reuse only what Cargo can check from another directory.
   when it has no registry or git dependencies.
 
 By default, both modes try copy-on-write clones on APFS and Linux filesystems
-with reflinks. If cloning is unavailable, Forge can hardlink immutable `.rlib`
-archives and `.forge-lto` and `.forge-c-ir` sidecars on the same filesystem
-for non-root users. Forge sets the source file to `0444` before linking, so
-both checkouts see a read-only file. It copies other files, including writable
-files that already have multiple links, Cargo fingerprints, `.rmeta` files
-and build script binaries and outputs. For seeding, `FORGE_STORE_LINK_MODE=hardlink`
+with reflinks, also from one btrfs subvolume to another. If cloning is
+unavailable, Forge can hardlink immutable `.rlib` archives and `.forge-lto`
+and `.forge-c-ir` sidecars on the same filesystem for non-root users. Forge
+sets the source file to `0444` before linking, so both checkouts see a
+read-only file. It copies other files, including writable files that already
+have multiple links, Cargo fingerprints, `.rmeta` files and build script
+binaries and outputs. For seeding, `FORGE_STORE_LINK_MODE=hardlink`
 skips the clone attempt and keeps the same eligibility rules.
 `FORGE_STORE_LINK_MODE=copy` forces copies and preserves source permissions.
 
@@ -1544,8 +1545,13 @@ one manifest per unit. Files enter and leave it with APFS `clonefile`:
 corrupt the other and a hit costs no disk space. Linux reflinks (`FICLONE`)
 and Windows ReFS block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`, on a Dev
 Drive) do the same. On other filesystems, or across volumes, it degrades to a
-copy. On APFS, a rebuilt output that is
-byte-identical to an existing store blob can share its blocks too. Each
+copy. The subvolumes of one btrfs filesystem clone into each other although
+each has its own `st_dev`, so on Linux only `FICLONE` tells two volumes
+apart. It is tried once for each pair of devices. An attempt that never
+reached the filesystem (no file can be created there) is no answer: it is not
+remembered, and two directories on btrfs are not reported as two filesystems.
+On APFS, a rebuilt output that is byte-identical to an existing store blob can
+share its blocks too. Each
 worktree keeps its own Cargo fingerprints and incremental state.
 `forge store gc` drops units not
 used for 30 days (or, above `--max-size`, the least recently used final

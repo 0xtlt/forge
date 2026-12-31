@@ -285,9 +285,36 @@ Use the **binary ID** (for example `demo::network`) to exclude a whole integrati
 
 The key covers the executable, linked local libraries, `CARGO_BIN_EXE_*` programs, executables in the same profile directory, test arguments, working directory and effective environment. It also covers package files, including runtime fixtures, excluding the package's `target/` and `.git/` directories. Forge runs uncached if the walk exceeds 4,096 entries or 64 MiB, encounters a symlink or special file, or cannot read the inputs. The separate limit for helper executables is 128 files totaling at most 512 MiB. A change detected during execution prevents saving the result.
 
-Forge includes `PWD` in the key because tests can see the caller's directory even when they run in the package root. The key excludes the three cache settings above, `CARGO_MAKEFLAGS`, `MAKEFLAGS`, `MFLAGS`, `OLDPWD`, `SHLVL` and `_`. Disable caching for tests that depend on any of these values.
+Forge includes `PWD` in the key because tests can see the caller's directory even when they run in the package root. The key excludes the three cache settings above, `FORGE_EXPERIMENTAL_CARGO_SHIM`, `CARGO_MAKEFLAGS`, `MAKEFLAGS`, `MFLAGS`, `OLDPWD`, `SHLVL` and `_`. Disable caching for tests that depend on any of these values.
 
 **Only cache deterministic tests.** Forge cannot track the network, clock, random sources, external files outside the package, arbitrary files under `target/`, or libraries opened at runtime by name. For system libraries resolved to files, Forge records path, size and modification time. Virtual Windows API sets and macOS libraries available only in the system shared cache have no individual file identity. Use `FORGE_EXPERIMENTAL_TEST_CACHE=0` or `FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE` for tests that depend on those inputs or must perform a side effect every run.
+
+### Cargo shim
+
+With `FORGE_EXPERIMENTAL_CARGO_SHIM=1`, a link named `cargo` to `forge` stands in for Cargo. Scripts, Makefiles and editors that run `cargo build` then build with Forge, without a change. Create the link yourself, in a directory of its own ahead of Cargo's on `PATH`:
+
+```sh
+mkdir -p ~/.forge/shims
+ln -sf ../bin/forge ~/.forge/shims/cargo
+export PATH="$HOME/.forge/shims:$PATH"
+export FORGE_EXPERIMENTAL_CARGO_SHIM=1
+
+cargo build                       # forge build
+~/.cargo/bin/cargo build          # Cargo itself
+```
+
+Link to the binary's own name if you installed Forge with `--bin-name`. The installer still refuses to install Forge as `cargo`. On Windows, copy `forge.exe` to `shims\cargo.exe`, and again after each `forge self-update`.
+
+| Command | What runs |
+|---|---|
+| `cargo build`, `check`, `test`, `run`, ... | The same `forge` command. Forge's flags work too, such as `--no-store` or `test --fast` |
+| `cargo --version`, `--help`, `metadata`, `add`, ... | Cargo, with its own output |
+| `cargo size`, `watch`, `audit`, ... | The `cargo-size`, ... plugin. Forge's commands of those names stay with `forge` |
+| `cargo` in a build script | Cargo. The build around it already uses Forge for its compilers |
+
+Forge skips links and shims that lead back to it on `PATH`, in `CARGO` and in `$CARGO_HOME/bin`. An explicit `FORGE_CARGO` that leads back to Forge is an error. Forge also stops if it finds no Cargo or calls still nest 20 deep. Set `FORGE_CARGO` to the path printed by `rustup which cargo` to use Cargo directly.
+
+The variable is in no store key, no-op seal or test verdict: `cargo build` and `forge build` share their units, and turning the shim on or off rebuilds nothing. Without it, or with `0`, the link is another name for `forge` and Cargo gets the same environment as from `forge`. Take its directory off `PATH` to get Cargo back.
 
 ## `forge test --fast`
 
@@ -947,7 +974,7 @@ On **stable**, Forge never sets `RUSTC_BOOTSTRAP` for metadata-only units of `fo
 
 Pure proc-macros, the impure proc-macro crate itself and unrelated dependencies can still hit the shared store. This includes read-only manifest readers and macros that spawn read-only subprocesses, even under forwarded third-party `cargo-*` commands.
 
-On Unix, when a reflink clone fails with `EXDEV` because the store and `target/` are on different filesystems, Forge falls back to copying and emits a once-per-build note pointing to `forge store config set --project <path>`. `forge doctor` and `forge store status` also check for a cross-filesystem mismatch.
+On Unix, when a reflink clone fails with `EXDEV` because the store and `target/` are on different filesystems, Forge falls back to copying and emits a once-per-build note pointing to `forge store config set --project <path>`. `forge doctor` and `forge store status` also check for a cross-filesystem mismatch. On Linux, the subvolumes of one btrfs filesystem (often `/` and `/home`) are not a mismatch: Forge clones files between them. Both commands try a clone to find out. If a directory takes no file to try it with (another user's, or a read-only mount), they report nothing between two btrfs directories. Hardlinks cannot leave a subvolume, so `FORGE_STORE_LINK_MODE=hardlink` still copies there and keeps the warning.
 
 On Unix without `ccache` on `PATH` (or with `FORGE_NATIVE_CACHE=1`), Forge caches C/C++ and assembly objects from build scripts in `$FORGE_HOME/native-cache`. For cached `-c` compiles (when the compiler supports `-ffile-prefix-map` and no prefix-map or coverage/profile flag is passed), Forge passes `-ffile-prefix-map=<target_dir>/=/forge-target/` so generated files under `target/` are shared across worktrees; workspace C/C++ files keep their real paths, and pass-through compiles (links, sanitizers, coverage/profiling) run unchanged. To debug generated files under `target/`, map `/forge-target` back to `<target_dir>` in your debugger (for example `settings set target.source-map /forge-target <target_dir>` in `lldb` or `set substitute-path /forge-target <target_dir>` in `gdb`).
 
@@ -1312,6 +1339,7 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_ALLOW_UNTRUSTED_BACKEND=1` | Load a plugin that other users could have replaced (with a warning) |
 | `FORGE_EXPERIMENTAL_WINDOWS=1` | Enable the x64 Windows targets and hosts |
 | `FORGE_EXPERIMENTAL_SHARE_GENERICS=1` | Request [shared generic instantiations](#sharing-generic-instantiations) at optimization levels 2 and 3 under whole-program LTO |
+| `FORGE_EXPERIMENTAL_CARGO_SHIM=1` | Let a link named `cargo` to `forge` stand in for Cargo. See [Cargo shim](#cargo-shim) |
 | `FORGE_RELOCATE_WORKSPACE=0` | Keep workspace crates tied to their checkout (no sharing across worktrees) |
 | `FORGE_TURBO` | Meta-flag (`1`/`true`/`yes`/`on` to enable; `0`/`false`/`no`/`off` or unset to disable) enabling `FORGE_FAST_NOOP=1`, `FORGE_CGU_CACHE=1`, and `FORGE_LINKER=auto` unless individually overridden. Excluded from store keys and stripped before Cargo/`rustc` |
 | `FORGE_FAST_NOOP` | Direct no-op build seal (`1` / `true` / `yes` / `on` / `enforce`, `shadow`, or `0`). When enabled, skips spawning Cargo on provably clean `build`/`check` no-ops after two consecutive settled no-ops verify identical file identities; `shadow` verifies the seal while still running Cargo and logs any disagreement to `$FORGE_HOME/noop-shadow.log` (surfaced by `forge doctor`). Excluded from store keys and stripped before Cargo |

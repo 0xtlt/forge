@@ -23,7 +23,8 @@
 //! filesystems with reflink support and Windows ReFS volumes (Dev Drives):
 //! the project's `target/` and the store share the same disk blocks, so
 //! neither can corrupt the other. Where cloning is unsupported (or across
-//! volumes), Forge falls back to a copy.
+//! volumes), Forge falls back to a copy. The subvolumes of one btrfs
+//! filesystem are one volume here, although each has its own `st_dev`.
 //!
 //! Integrity: every blob is named by the BLAKE3 digest of its content and every
 //! manifest records the digest and size of each output, so all reads are
@@ -246,6 +247,38 @@ mod reflink_cache {
     }
 }
 
+/// Whether a clone from the device `src_dev` to `dst_dev` is worth trying.
+/// Linux has to try even when they differ: btrfs gives each subvolume its
+/// own `st_dev`, and `FICLONE` works between those of one filesystem (often
+/// `/` and `/home`). Elsewhere a clone never leaves its device.
+#[cfg(unix)]
+fn may_clone_between(src_dev: u64, dst_dev: u64) -> bool {
+    (src_dev == dst_dev || cfg!(target_os = "linux")) && reflink_cache::get(src_dev, dst_dev) != Some(false)
+}
+
+/// Runs `clone`, which clones a file of the device `src_dev` to `dst_dev`,
+/// and remembers what that shows of the two. Once they turn out not to
+/// clone, it is not run again: it fails with `EXDEV` between devices, and
+/// as unsupported within one.
+#[cfg(unix)]
+fn clone_between(src_dev: u64, dst_dev: u64, clone: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    if may_clone_between(src_dev, dst_dev) {
+        match clone() {
+            Ok(()) => {
+                reflink_cache::set(src_dev, dst_dev, true);
+                return Ok(());
+            }
+            // `EXDEV` within one device says nothing about it: before
+            // Linux 5.18, two mounts of a filesystem did not clone.
+            Err(e) if reflink_cache::is_unsupported_error(&e) || (src_dev != dst_dev && is_exdev(&e)) => {
+                reflink_cache::set(src_dev, dst_dev, false);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(if src_dev == dst_dev { io::ErrorKind::Unsupported.into() } else { io::Error::from_raw_os_error(libc::EXDEV) })
+}
+
 /// Sets `file`'s modification time to the filesystem's own current clock.
 ///
 /// Using `futimens(fd, NULL)` (`UTIME_NOW`) on Unix avoids stamping files with
@@ -274,8 +307,14 @@ fn path_dev(path: &Path) -> Option<u64> {
     if let Ok(md) = fs::symlink_metadata(path) {
         return Some(md.dev());
     }
+    nearest_existing(path).map(|(_, dev)| dev)
+}
+
+/// `path` or its nearest existing ancestor, and the device it is on.
+#[cfg(unix)]
+fn nearest_existing(path: &Path) -> Option<(PathBuf, u64)> {
     let abs = std::path::absolute(path).ok()?;
-    abs.ancestors().find_map(|p| fs::metadata(p).ok().map(|m| m.dev()))
+    abs.ancestors().find_map(|p| fs::metadata(p).ok().map(|m| (p.to_path_buf(), m.dev())))
 }
 
 #[cfg(target_os = "macos")]
@@ -296,9 +335,62 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     if unsafe { clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
+/// Makes the open file `to` a copy-on-write clone of `from`.
+#[cfg(target_os = "linux")]
+fn ficlone(from: &fs::File, to: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: both descriptors stay open for the duration of the call.
+    if unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Whether files of the directory `from` can be cloned into `to`. Either
+/// may be missing: its nearest existing parent answers for it. Only
+/// `FICLONE` knows, so it is tried on two empty files without a name, which
+/// show in no directory and leave nothing behind.
+///
+/// None when it could not be tried: a directory that takes no such file (it
+/// is someone else's, it is mounted read-only, or its filesystem has no
+/// `O_TMPFILE`) says nothing about what the filesystem does with a clone.
+#[cfg(target_os = "linux")]
+fn can_reflink(from: &Path, to: &Path) -> Option<bool> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let ((from, from_dev), (to, to_dev)) = nearest_existing(from).zip(nearest_existing(to))?;
+    if let Some(known) = reflink_cache::get(from_dev, to_dev) {
+        return Some(known);
+    }
+    let unnamed = |dir: &Path| fs::File::options().read(true).write(true).mode(0o600).custom_flags(libc::O_TMPFILE).open(dir).ok();
+    let (src, dst) = unnamed(&from).zip(unnamed(&to))?;
+    reflink_answer(&clone_between(from_dev, to_dev, || ficlone(&src, &dst)))
+}
+
+/// What a clone that was tried says of its two directories. Only the errors
+/// of a filesystem that has no reflinks, or of two filesystems, are a no.
+/// The others are about the attempt (no space left, `nodatacow` on one side).
+#[cfg(target_os = "linux")]
+fn reflink_answer(tried: &io::Result<()>) -> Option<bool> {
+    match tried {
+        Ok(()) => Some(true),
+        Err(e) if is_exdev(e) || reflink_cache::is_unsupported_error(e) => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// Whether `path`, or its nearest existing parent, is on btrfs: the one
+/// filesystem whose directories can have different `st_dev`s.
+#[cfg(target_os = "linux")]
+fn on_btrfs(path: &Path) -> bool {
+    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+    let Some((dir, _)) = nearest_existing(path) else { return false };
+    let Ok(dir) = CString::new(dir.as_os_str().as_bytes()) else { return false };
+    // SAFETY: a `statfs` holds only integers.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is NUL-terminated, and `st` is where the call writes.
+    let known = unsafe { libc::statfs(dir.as_ptr(), &mut st) } == 0;
+    known && st.f_type as i64 == BTRFS_SUPER_MAGIC
+}
+
 #[cfg(target_os = "linux")]
 fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     if link_mode() == LinkMode::Copy {
         return Err(io::ErrorKind::Unsupported.into());
     }
@@ -311,13 +403,10 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     options.write(true).create_new(true);
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, perms.mode() & 0o777);
     let to = options.open(dst)?;
-    // SAFETY: both descriptors stay open for the duration of the call.
-    let result = if unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } == 0 {
+    let result = ficlone(&from, &to)
         // Like `clonefile`, keep the modification time: callers rely on it.
-        to.set_permissions(perms).and_then(|()| to.set_modified(modified))
-    } else {
-        Err(io::Error::last_os_error())
-    };
+        .and_then(|()| to.set_permissions(perms))
+        .and_then(|()| to.set_modified(modified));
     if result.is_err() {
         // Callers fall back to creating `dst` themselves.
         drop(to);
@@ -3888,13 +3977,17 @@ pub fn resolve_root_with_env(home: &Path, cwd: &Path, env_store: Option<&OsStr>)
 
 /// Returns `true` on Unix when `a` and `b` reside on different filesystems
 /// (`st_dev` mismatch), walking each path up to its nearest existing ancestor.
+/// On Linux, two that clone into each other count as one whatever their
+/// `st_dev`s: they are subvolumes of the same btrfs. So do two directories on
+/// btrfs where that cannot be tried, as nothing says they are apart. Not in
+/// `hardlink` mode, though: a hard link never leaves its subvolume.
 #[cfg(unix)]
 pub fn different_filesystems(a: &Path, b: &Path) -> bool {
-    let dev = |path: &Path| {
-        let abs = std::path::absolute(path).ok()?;
-        abs.ancestors().find_map(|p| fs::metadata(p).ok().map(|m| m.dev()))
-    };
-    matches!((dev(a), dev(b)), (Some(da), Some(db)) if da != db)
+    let dev = |path: &Path| nearest_existing(path).map(|(_, dev)| dev);
+    let differ = matches!((dev(a), dev(b)), (Some(da), Some(db)) if da != db);
+    #[cfg(target_os = "linux")]
+    let differ = differ && !(link_mode() == LinkMode::Auto && can_reflink(a, b).unwrap_or_else(|| on_btrfs(a) && on_btrfs(b)));
+    differ
 }
 
 /// Returns `true` on Windows when `a` and `b` are on different volumes and
@@ -3967,31 +4060,9 @@ impl Store {
         if link_mode() == LinkMode::Copy {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let devs = path_dev(src).zip(dst.parent().and_then(path_dev));
-        if let Some((src_dev, dst_dev)) = devs {
-            if src_dev != dst_dev {
-                return Err(io::Error::from_raw_os_error(libc::EXDEV));
-            }
-            if reflink_cache::get(src_dev, dst_dev) == Some(false) {
-                return Err(io::ErrorKind::Unsupported.into());
-            }
-        }
-        match clone_file(src, dst) {
-            Ok(()) => {
-                if let Some((src_dev, dst_dev)) = devs {
-                    reflink_cache::set(src_dev, dst_dev, true);
-                }
-                Ok(())
-            }
-            Err(e) => {
-                if let Some((src_dev, dst_dev)) = devs
-                    && src_dev == dst_dev
-                    && reflink_cache::is_unsupported_error(&e)
-                {
-                    reflink_cache::set(src_dev, dst_dev, false);
-                }
-                Err(e)
-            }
+        match path_dev(src).zip(dst.parent().and_then(path_dev)) {
+            Some((src_dev, dst_dev)) => clone_between(src_dev, dst_dev, || clone_file(src, dst)),
+            None => clone_file(src, dst),
         }
     }
 
@@ -4148,8 +4219,14 @@ impl Store {
     ///
     /// On clone-capable filesystems such as macOS APFS (same device),
     /// `ingest_hashed_file` clones the on-disk file instead of writing the
-    /// buffer, so holding large buffers in memory is unnecessary.
+    /// buffer, so holding large buffers in memory is unnecessary. Linux asks
+    /// the filesystems (`can_reflink`), which spares the ingest that follows
+    /// a first clone that cannot work.
     pub fn prefers_buffered_ingest(&self, out_dir: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        if link_mode() == LinkMode::Auto {
+            return can_reflink(out_dir, &self.root) != Some(true);
+        }
         if link_mode() == LinkMode::Copy || different_filesystems(&self.root, out_dir) {
             return true;
         }
@@ -5048,18 +5125,24 @@ impl Store {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let md = fs::symlink_metadata(file)?;
-        if !md.is_file() || md.len() != src.len() || md.dev() != src.dev()
+        if !md.is_file() || md.len() != src.len() || !may_clone_between(src.dev(), md.dev())
             || md.nlink() != 1 || md.uid() != src.uid() || md.gid() != src.gid()
             || !no_file_flags(&md) || !no_file_flags(src)
             || !can_replace_clone(file) || !can_replace_clone(blob)
         {
             return Err(io::Error::other("file cannot be safely replaced with a clone"));
         }
-        if reflink_cache::get(src.dev(), md.dev()) == Some(false) {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        let tmp = self.tmp_path();
-        self.with_store_parent(&tmp, || self.clone_into(blob, &tmp, file))?;
+        // The clone is renamed over `file`, and no rename leaves a btrfs
+        // subvolume: from the store's to another, start beside `file`.
+        let tmp = if md.dev() == src.dev() {
+            let tmp = self.tmp_path();
+            self.with_store_parent(&tmp, || self.clone_into(blob, &tmp, file))?;
+            tmp
+        } else {
+            let tmp = temp_sibling(file);
+            self.clone_into(blob, &tmp, file)?;
+            tmp
+        };
         let result = (|| {
             // A damaged store entry must never replace a successful compiler
             // output. Verify the temporary clone before publishing it.
@@ -5806,14 +5889,16 @@ impl Store {
                 Err(e) => return Err(e),
             };
             let same_fs = blob_dev == target_dev;
-            if !same_fs && mode != LinkMode::Copy {
+            let try_reflink = mode == LinkMode::Auto && may_clone_between(blob_dev, target_dev);
+            if !same_fs && !try_reflink && mode != LinkMode::Copy {
                 self.note_cross_device();
             }
 
-            // 1. In `auto` mode on the same filesystem, try copy-on-write reflink
-            //    first (cached per `(store_dev, target_dev)` so non-reflink mounts
-            //    such as ext4 skip failing `FICLONE` ioctls after the first probe).
-            if mode == LinkMode::Auto && same_fs && reflink_cache::get(blob_dev, target_dev) != Some(false) {
+            // 1. In `auto` mode, try copy-on-write reflink first (cached per
+            //    `(store_dev, target_dev)` so non-reflink mounts such as ext4, and
+            //    on Linux different filesystems, skip failing `FICLONE` ioctls
+            //    after the first one).
+            if try_reflink {
                 let cloned_tmp = loop {
                     let tmp = temp_sibling(&dest);
                     if tmp == dest { continue; }
@@ -8729,6 +8814,58 @@ pub(crate) fn test_dir(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// A [`test_dir`] on another filesystem than those, or none if this
+/// system has no other to write to.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_dir_elsewhere(name: &str) -> Option<PathBuf> {
+    let shm = Path::new("/dev/shm");
+    if fs::metadata(shm).ok()?.dev() == fs::metadata(std::env::temp_dir()).ok()?.dev() {
+        return None;
+    }
+    let dir = shm.join(format!("forge-tool-test-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// Two new subvolumes of one btrfs filesystem, in a [`test_dir`]. None if
+/// those are on another one: set `TMPDIR` to a btrfs to run such a test.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_subvolumes(name: &str) -> Option<[PathBuf; 2]> {
+    use std::os::fd::AsRawFd;
+    /// `struct btrfs_ioctl_vol_args`.
+    #[repr(C)]
+    struct VolArgs {
+        fd: i64,
+        name: [u8; 4088],
+    }
+    const BTRFS_IOC_SUBVOL_CREATE: u32 = 0x5000_940E;
+    let dir = test_dir(name);
+    let parent = fs::File::open(&dir).unwrap();
+    let created = ["one", "two"].map(|name| {
+        let mut args = VolArgs { fd: 0, name: [0; 4088] };
+        args.name[..name.len()].copy_from_slice(name.as_bytes());
+        // SAFETY: `args` is what the request reads, and its name ends in a NUL.
+        let result = unsafe { libc::ioctl(parent.as_raw_fd(), BTRFS_IOC_SUBVOL_CREATE as libc::Ioctl, &raw const args) };
+        (result == 0).then(|| dir.join(name))
+    });
+    match created {
+        [Some(one), Some(two)] => Some([one, two]),
+        _ => {
+            let _ = fs::remove_dir_all(&dir);
+            None
+        }
+    }
+}
+
+/// From now on files of `from` clone into `to` for this process, or do not,
+/// whatever their filesystems say: `test_dir`s are rarely on a btrfs.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn assume_reflinks(from: &Path, to: &Path, supported: bool) {
+    let ((_, from), (_, to)) = nearest_existing(from).zip(nearest_existing(to)).unwrap();
+    reflink_cache::set(from, to, supported);
 }
 
 #[cfg(test)]
@@ -12437,6 +12574,264 @@ mod tests {
         let _ = session;
         let _ = fs::remove_dir_all(&project);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clone_attempt_answers_for_its_two_devices() {
+        use io::ErrorKind::{CrossesDevices, InvalidInput, Unsupported};
+        // Whether the clone ran, and what came of it. No file is on these
+        // devices: no other test asks about them.
+        let clone = |src_dev: u64, dst_dev: u64, outcome: Result<(), i32>| {
+            let mut ran = false;
+            let result = clone_between(u64::MAX - src_dev, u64::MAX - dst_dev, || {
+                ran = true;
+                outcome.map_err(io::Error::from_raw_os_error)
+            });
+            (ran, result.map_err(|e| e.kind()))
+        };
+        // A filesystem without reflinks is asked once.
+        assert_eq!(clone(1, 1, Err(libc::EOPNOTSUPP)), (true, Err(Unsupported)));
+        assert_eq!(clone(1, 1, Ok(())), (false, Err(Unsupported)));
+        // One file that cannot be cloned (`nodatacow` on btrfs), or one
+        // mount that cannot (before Linux 5.18), says nothing of the others.
+        assert_eq!(clone(2, 2, Err(libc::EINVAL)), (true, Err(InvalidInput)));
+        assert_eq!(clone(2, 2, Err(libc::EXDEV)), (true, Err(CrossesDevices)));
+        assert_eq!(clone(2, 2, Ok(())), (true, Ok(())));
+
+        if !cfg!(target_os = "linux") {
+            assert_eq!(clone(3, 4, Ok(())), (false, Err(CrossesDevices)));
+            assert_eq!(reflink_cache::get(u64::MAX - 3, u64::MAX - 4), None);
+            return;
+        }
+        // Two subvolumes of one btrfs.
+        assert_eq!(clone(3, 4, Ok(())), (true, Ok(())));
+        assert_eq!(clone(3, 4, Err(libc::EINVAL)), (true, Err(InvalidInput)));
+        assert_eq!(clone(3, 4, Ok(())), (true, Ok(())));
+        // Two filesystems: asked once as well, and the first answer reads
+        // as the later ones do.
+        for (src_dev, dst_dev, errno) in [(5, 6, libc::EXDEV), (7, 8, libc::EOPNOTSUPP)] {
+            assert_eq!(clone(src_dev, dst_dev, Err(errno)), (true, Err(CrossesDevices)));
+            assert_eq!(clone(src_dev, dst_dev, Ok(())), (false, Err(CrossesDevices)));
+            // The way back has an answer of its own.
+            assert_eq!(clone(dst_dev, src_dev, Ok(())), (true, Ok(())));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_a_reflink_probe_agrees_with_a_clone_and_leaves_nothing() {
+        let dir = test_dir("linux-reflink-probe");
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        fs::write(&src, noise(4096, 4)).unwrap();
+        // A filesystem without O_TMPFILE cannot answer the probe.
+        if link_mode() != LinkMode::Copy
+            && let Some(supported) = can_reflink(&dir, &dir.join("missing/target"))
+        {
+            assert_eq!(supported, clone_file(&src, &dst).is_ok());
+        }
+        let _ = fs::remove_file(&dst);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Nothing can be created in `/proc`, and that is no answer.
+        let proc = Path::new("/proc");
+        if let (Ok(proc_md), Ok(md)) = (fs::metadata(proc), fs::metadata(&dir))
+            && proc_md.dev() != md.dev()
+        {
+            assert_eq!((can_reflink(proc, &dir), can_reflink(&dir, proc)), (None, None));
+            assert_eq!(reflink_cache::get(proc_md.dev(), md.dev()), None);
+            assert_eq!(reflink_cache::get(md.dev(), proc_md.dev()), None);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_only_a_refused_clone_means_no_reflinks() {
+        let answer = |errno: i32| reflink_answer(&Err(io::Error::from_raw_os_error(errno)));
+        assert_eq!(reflink_answer(&Ok(())), Some(true));
+        for errno in [libc::EXDEV, libc::EOPNOTSUPP, libc::ENOSYS, libc::ENOTTY] {
+            assert_eq!(answer(errno), Some(false), "{}", io::Error::from_raw_os_error(errno));
+        }
+        for errno in [libc::EACCES, libc::EPERM, libc::EROFS, libc::EINVAL, libc::ENOSPC, libc::EDQUOT, libc::EIO] {
+            assert_eq!(answer(errno), None, "{}", io::Error::from_raw_os_error(errno));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_a_directory_that_takes_no_file_does_not_deny_reflinks() {
+        const NAME: &str = "store::tests::linux_a_directory_that_takes_no_file_does_not_deny_reflinks";
+        const FLAG: &str = "__FORGE_TEST_UNWRITABLE_PROBE";
+        if std::env::var_os(FLAG).is_none() {
+            // What other tests learn about these filesystems is process-wide.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env(FLAG, "1")
+                .env_remove("FORGE_STORE_LINK_MODE")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        // root writes to any directory.
+        if running_as_root() {
+            return;
+        }
+        let unwritable = |parent: &Path| {
+            let dir = parent.join("project");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            dir
+        };
+        let known = |from: &Path, to: &Path| {
+            let dev = |dir: &Path| fs::metadata(dir).unwrap().dev();
+            reflink_cache::get(dev(from), dev(to))
+        };
+        // Two subvolumes of one btrfs: nothing says that they are apart.
+        if let Some([one, two]) = test_subvolumes("linux-unwritable-subvolume") {
+            let project = unwritable(&two);
+            for (from, to) in [(&one, &project), (&project, &one)] {
+                assert_eq!((can_reflink(from, to), known(from, to)), (None, None));
+                assert!(!different_filesystems(&from.join("store"), &to.join("target")));
+            }
+            assert!(Store::new(&one).prefers_buffered_ingest(&project));
+            let answer = can_reflink(&one, &two);
+            assert_ne!(answer, Some(false));
+            assert_eq!(known(&one, &two), answer);
+            fs::remove_dir_all(one.parent().unwrap()).unwrap();
+        }
+        // Any other two devices are two filesystems, tried or not.
+        let Some(other) = test_dir_elsewhere("linux-unwritable-directory") else { return };
+        let dir = test_dir("linux-unwritable-directory");
+        let project = unwritable(&other);
+        for (from, to) in [(&dir, &project), (&project, &dir)] {
+            assert_eq!((can_reflink(from, to), known(from, to)), (None, None));
+            assert!(different_filesystems(&from.join("store"), &to.join("target")));
+        }
+        assert!(Store::new(&dir).prefers_buffered_ingest(&project));
+        let answer = can_reflink(&dir, &other);
+        assert_ne!(answer, Some(true));
+        assert_eq!(known(&dir, &other), answer);
+        fs::remove_dir_all(other).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_a_store_on_another_filesystem_copies_after_one_attempt_each_way() {
+        if link_mode() != LinkMode::Auto {
+            return;
+        }
+        let Some(other) = test_dir_elsewhere("linux-two-filesystems") else { return };
+        let dir = test_dir("linux-two-filesystems");
+        let dev = |path: &Path| fs::metadata(path).unwrap().dev();
+        let target = dir.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let bytes = noise(64 * 1024, 5);
+        let sha = hash::hex_of(&bytes);
+        let (out, restored) = (target.join("libx.rlib"), target.join("restored.rlib"));
+        fs::write(&out, &bytes).unwrap();
+
+        let noted = |store: &Store| store.exdev_logged.load(Ordering::Relaxed);
+        let root = other.join("store");
+        let store = Store::open(&root).unwrap();
+        assert_eq!(store.ingest_file(&out, &sha).unwrap(), Method::Copy);
+        assert_eq!(reflink_cache::get(dev(&target), dev(&root)), Some(false));
+        assert!(noted(&store));
+        // The store has these bytes by now, and the output stays a file of
+        // its own.
+        assert_eq!(store.ingest_file(&out, &sha).unwrap(), Method::Copy);
+        // The first restore tries and the second knows: both say so.
+        for _ in 0..2 {
+            let store = Store::open(&root).unwrap();
+            assert_eq!(materialize(&store, &sha, &restored, false).unwrap(), Method::Copy);
+            assert_eq!(reflink_cache::get(dev(&root), dev(&target)), Some(false));
+            assert!(noted(&store));
+        }
+        assert_eq!(fs::read(&restored).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 2, "a failed clone leaves nothing behind");
+        assert!(fs::read_dir(root.join("v2/tmp")).unwrap().next().is_none());
+
+        assert!(different_filesystems(&root, &target.join("missing")));
+        assert!(store.prefers_buffered_ingest(&target));
+        let _ = fs::remove_dir_all(&other);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_filesystems_that_clone_are_not_different() {
+        const NAME: &str = "store::tests::linux_filesystems_that_clone_are_not_different";
+        const MODE: &str = "__FORGE_TEST_CLONING_FILESYSTEMS";
+        if std::env::var_os(MODE).is_none() {
+            // The link mode and `assume_reflinks` are process-wide.
+            for mode in ["auto", "hardlink"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([NAME, "--exact", "--test-threads=1"])
+                    .env(MODE, "1")
+                    .env("FORGE_STORE_LINK_MODE", mode)
+                    .env_remove("FORGE_STORE_NO_CLONE")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && stdout.contains("1 passed"), "{mode}: {stdout}{}", String::from_utf8_lossy(&out.stderr));
+            }
+            return;
+        }
+        let Some(other) = test_dir_elsewhere("linux-cloning-filesystems") else { return };
+        let dir = test_dir("linux-cloning-filesystems");
+        let (root, target) = (other.join("store"), dir.join("target"));
+        let store = Store::new(&root);
+        assert!(different_filesystems(&root, &target));
+        assert!(store.prefers_buffered_ingest(&target));
+        // As between the subvolumes of one btrfs.
+        assume_reflinks(&root, &target, true);
+        assume_reflinks(&target, &root, true);
+        // Nothing but a clone leaves a subvolume.
+        let hardlinks = link_mode() == LinkMode::Hardlink;
+        assert_eq!(different_filesystems(&root, &target), hardlinks);
+        assert_eq!(store.prefers_buffered_ingest(&target), hardlinks);
+        let _ = fs::remove_dir_all(&other);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_btrfs_subvolumes_share_blocks() {
+        if link_mode() != LinkMode::Auto {
+            return;
+        }
+        let Some([one, two]) = test_subvolumes("linux-btrfs-subvolumes") else { return };
+        assert_ne!(fs::metadata(&one).unwrap().dev(), fs::metadata(&two).unwrap().dev());
+        let (root, target) = (one.join("store"), two.join("target"));
+        assert!(!different_filesystems(&root, &target));
+        let store = Store::open(&root).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        assert!(!store.prefers_buffered_ingest(&target));
+
+        let bytes = noise(256 * 1024, 6);
+        let sha = hash::hex_of(&bytes);
+        let [out, again, restored] = ["libx.rlib", "again.rlib", "restored.rlib"].map(|name| target.join(name));
+        fs::write(&out, &bytes).unwrap();
+        assert_eq!(store.ingest_file(&out, &sha).unwrap(), Method::Clone);
+        // The same bytes compiled again take the blocks of the store's.
+        fs::write(&again, &bytes).unwrap();
+        let modified = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options().write(true).open(&again).unwrap().set_modified(modified).unwrap();
+        assert_eq!(store.ingest_file(&again, &sha).unwrap(), Method::Clone);
+        assert_eq!(fs::metadata(&again).unwrap().modified().unwrap(), modified);
+        assert_eq!(materialize(&store, &sha, &restored, false).unwrap(), Method::Clone);
+        for file in [&out, &again, &restored, &store.blob_path(&sha)] {
+            assert_eq!(fs::read(file).unwrap(), bytes, "{}", file.display());
+            assert_eq!(private_size(file), Some(0), "{}", file.display());
+        }
+        assert!(!store.exdev_logged.load(Ordering::Relaxed));
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 3);
+        assert!(fs::read_dir(root.join("v2/tmp")).unwrap().next().is_none());
+        let _ = fs::remove_dir_all(one.parent().unwrap());
     }
 
     #[cfg(unix)]

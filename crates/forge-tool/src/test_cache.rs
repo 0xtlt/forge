@@ -1000,7 +1000,8 @@ where
     }).collect()
 }
 
-/// Skip cache controls, jobserver flags and volatile shell metadata.
+/// Skip cache controls, jobserver flags, volatile shell metadata and what only
+/// tells whether Forge was started as `cargo`.
 /// Keep `PWD` because the caller's directory can differ from the test's working directory.
 pub fn is_excluded_volatile_env(key: &OsStr) -> bool {
     let Some(name) = key.to_str() else {
@@ -1011,6 +1012,8 @@ pub fn is_excluded_volatile_env(key: &OsStr) -> bool {
         ENABLE_ENV
             | MAX_BYTES_ENV
             | EXCLUDE_ENV
+            | crate::cargo_shim::ENABLE_ENV
+            | crate::cargo_shim::DEPTH_ENV
             | "CARGO_MAKEFLAGS"
             | "MAKEFLAGS"
             | "MFLAGS"
@@ -1890,7 +1893,7 @@ mod tests {
 
     #[test]
     fn cache_controls_do_not_affect_compilation_or_verdict_keys() {
-        for name in [ENABLE_ENV, EXCLUDE_ENV, MAX_BYTES_ENV] {
+        for name in [ENABLE_ENV, EXCLUDE_ENV, MAX_BYTES_ENV, crate::cargo_shim::ENABLE_ENV, crate::cargo_shim::DEPTH_ENV] {
             assert!(crate::wrapper::FRONT_END_ONLY_ENV.contains(&name));
             assert!(is_excluded_volatile_env(OsStr::new(name)));
         }
@@ -2130,7 +2133,8 @@ mod tests {
         else {
             panic!("expected eligible binary");
         };
-        // Changes to shell metadata, cache controls and jobserver flags are ignored.
+        // Changes to shell metadata, cache controls, jobserver flags and the
+        // name Forge was started by are ignored.
         let BinaryCacheState::Eligible(p1_volatile) = prepare_binary_with_env(
             &make_bin(base_env.clone()),
             "x86_64-unknown-linux-gnu",
@@ -2141,6 +2145,8 @@ mod tests {
             vec![
                 ("OLDPWD".into(), "/elsewhere".into()),
                 ("FORGE_EXPERIMENTAL_TEST_CACHE".into(), "1".into()),
+                ("FORGE_EXPERIMENTAL_CARGO_SHIM".into(), "1".into()),
+                ("__FORGE_CARGO_SHIM_DEPTH".into(), "1".into()),
                 ("CARGO_MAKEFLAGS".into(), "--jobserver-fds=9,10".into()),
             ],
         ) else {
