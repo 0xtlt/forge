@@ -812,8 +812,9 @@ fn combine_inner(
     {
         pre_changed = true;
     }
-    if has_float_bitcast && narrow_float_loads(f) {
-        pre_changed = true;
+    if has_float_bitcast {
+        pre_changed |= crate::float_params::retype(f);
+        pre_changed |= split_float_words(f);
     }
     if has_non_entry_int_param && fold_ord_params(f) {
         pre_changed = true;
@@ -1207,26 +1208,20 @@ fn simplify_dead_param_bitfields(f: &mut Function) -> bool {
     changed
 }
 
-/// Replaces integer loads whose values are bitcast to floats (directly, or
-/// as 32-bit halves extracted from a 64-bit load) with typed float loads at
-/// the original load's exact program point. Eliminates int->FP domain
-/// crossings (`movd`/`shr`), lets x86-64 fold loads into `ucomiss`/`addss`,
-/// and exposes contiguous `load.f32` streams to SLP vectorization.
-fn narrow_float_loads(f: &mut Function) -> bool {
+/// Replaces 64-bit loads whose 32-bit halves are bitcast to floats with typed
+/// float loads at the original load's exact program point. Eliminates int->FP
+/// domain crossings (`movd`/`shr`), lets x86-64 fold loads into
+/// `ucomiss`/`addss`, and exposes contiguous `load.f32` streams to SLP
+/// vectorization. `float_params` handles whole words read as floats.
+fn split_float_words(f: &mut Function) -> bool {
     // Zero-allocation fast gate: skip building `users` unless at least one
-    // float `bitcast` reads a non-volatile integer load (directly or via a
-    // 32-bit half extract from `load.i64`).
+    // `bitcast.f32` reads a 32-bit half of a non-volatile `load.i64`.
     let has_cand = f.layout.iter().any(|&b| {
         f.block_insts(b).iter().any(|&i| {
-            let InstData::Unary { op: UnaryOp::Bitcast, ty, arg } = *f.inst(i) else { return false };
-            if !matches!(ty, Type::F32 | Type::F64) {
-                return false;
-            }
+            let InstData::Unary { op: UnaryOp::Bitcast, ty: Type::F32, arg } = *f.inst(i) else { return false };
             let a = f.resolve(arg);
             match f.value_inst_data(a) {
-                Some(InstData::Load { ty: lt, flags, .. })
-                    if !flags.contains(MemFlags::VOLATILE) && lt.bytes() == ty.bytes() => true,
-                Some(InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg: t_arg }) if ty == Type::F32 => {
+                Some(InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg: t_arg }) => {
                     let ta = f.resolve(*t_arg);
                     match f.value_inst_data(ta) {
                         Some(InstData::Load { ty: Type::I64, flags, .. }) if !flags.contains(MemFlags::VOLATILE) => true,
@@ -1263,7 +1258,7 @@ fn narrow_float_loads(f: &mut Function) -> bool {
         for pos in 0..n {
             let ld = f.blocks[b.index()].insts[pos];
             let InstData::Load { ty, flags, addr, offset } = *f.inst(ld) else { continue };
-            if flags.contains(MemFlags::VOLATILE) || !matches!(ty, Type::I32 | Type::I64) {
+            if flags.contains(MemFlags::VOLATILE) || ty != Type::I64 {
                 continue;
             }
             let ld_val = f.first_result(ld);
@@ -1273,45 +1268,7 @@ fn narrow_float_loads(f: &mut Function) -> bool {
             let addr = f.resolve(addr);
             let nflags = flags.without(MemFlags::BOOL);
 
-            // Case A: same-width `load.i32 -> bitcast.f32` or `load.i64 -> bitcast.f64`.
-            let fty = if ty == Type::I32 { Type::F32 } else { Type::F64 };
-            let mut bitcasts: SmallVec<[Inst; 4]> = SmallVec::new();
-            let mut has_store = false;
-            let mut other = false;
-            for &u in &users[ld_val.index()] {
-                match *f.inst(u) {
-                    InstData::Unary { op: UnaryOp::Bitcast, ty: t, .. } if t == fty => bitcasts.push(u),
-                    InstData::Store { value, addr: sa, .. } if f.resolve(value) == ld_val && f.resolve(sa) != ld_val => {
-                        has_store = true;
-                    }
-                    _ => {
-                        other = true;
-                        break;
-                    }
-                }
-            }
-            if !other && !bitcasts.is_empty() {
-                let (ni, nv) = make1(f, InstData::Load { ty: fty, flags: nflags, addr, offset }, fty);
-                f.copy_loc(ld, ni);
-                let mut batch = SmallVec::new();
-                batch.push(ni);
-                inserts.push((b, pos + 1, batch));
-                for u in bitcasts {
-                    f.replace_uses(f.first_result(u), nv);
-                    removed.insert(u.index());
-                }
-                if !has_store {
-                    removed.insert(ld.index());
-                }
-                continue;
-            }
-
-            // Case B: `load.i64` unpacked into 32-bit halves where at least one
-            // half is bitcast to `f32` (little-endian: low half at `offset`,
-            // high half at `offset + 4`).
-            if ty != Type::I64 {
-                continue;
-            }
+            // Little-endian: low half at `offset`, high half at `offset + 4`.
             let Some(hi_off) = offset.checked_add(4) else { continue };
             let mut lo_truncs: SmallVec<[Inst; 2]> = SmallVec::new();
             let mut hi_shifts: SmallVec<[Inst; 2]> = SmallVec::new();
@@ -5149,11 +5106,9 @@ fn udiv_const(c: &mut Cx, a: Value, k: u128, max: u128) -> Option<Value> {
         let cmp = c.ins(InstData::Icmp { cc: IntCC::Uge, args: [a, kv] }, Type::I8);
         return Some(if ty == Type::I8 { cmp } else { c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: cmp }, ty) });
     }
-    // Under `-Oz` (`MinSize`), keep scalar division/remainder by a
-    // non-power-of-two constant as a hardware div (or libcall for `i128`)
-    // instead of expanding into a larger magic-multiply sequence (matching
-    // LLVM's `isIntDivCheap` under `MinSize`).
-    if c.f.opt_size == OptSize::MinSize {
+    // A 128-bit reciprocal expands to several word-sized products, far
+    // larger than a helper call. At -Oz also keep narrower hardware divides.
+    if c.f.opt_size == OptSize::MinSize || (w == 128 && c.f.opt_size == OptSize::Size) {
         return None;
     }
     if w < 32 {
@@ -11356,7 +11311,7 @@ block0(p: i64, out_f: i64):
     }
 
     #[test]
-    fn minsize_keeps_non_pow2_const_div_rem_and_folds_pow2() {
+    fn size_modes_keep_expensive_const_div_rem_and_fold_pow2() {
         let src = r#"
 func @udiv10_i64(i64) -> i64 export {
 block0(x: i64):
@@ -11418,6 +11373,19 @@ block0(x: i128):
   r = udiv x, k
   return r
 }
+func @urem10_i128(i128) -> i128 export {
+block0(x: i128):
+  k = iconst.i128 10
+  r = urem x, k
+  return r
+}
+func @pow2_i128(i128) -> i128, i128 export {
+block0(x: i128):
+  k = iconst.i128 8
+  q = udiv x, k
+  r = urem x, k
+  return q, r
+}
 func @pow2_ops(i64, i64) -> i64, i64, i64, i64 export {
 block0(u: i64, s: i64):
   k8 = iconst.i64 8
@@ -11461,6 +11429,7 @@ block2:
             ("srem_neg3_i32", BinaryOp::Srem),
             ("udiv10_i8", BinaryOp::Udiv),
             ("udiv10_i128", BinaryOp::Udiv),
+            ("urem10_i128", BinaryOp::Urem),
         ];
 
         let has_binop = |f: &Function, target: BinaryOp| -> bool {
@@ -11474,11 +11443,9 @@ block2:
 
         let orig = parse_module(src).unwrap();
 
-        // Under OptSize::None and OptSize::Size, non-power-of-two constant
-        // division and remainder still expand to magic multiply.
-        for opt_size in [OptSize::None, OptSize::Size] {
+        let run = |level, opt_size| {
             let mut m = orig.clone();
-            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            let cx = PassCtx { decls: &m.decls, level, attrs: None };
             for f in m.bodies.iter_mut().flatten() {
                 f.opt_size = opt_size;
                 crate::run_passes(&["instcombine", "dce"], f, &cx);
@@ -11487,41 +11454,22 @@ block2:
             for (name, op) in non_pow2 {
                 let id = m.decls.func_by_name(name).unwrap();
                 let f = m.body(id).unwrap();
-                let ir = forge_ir::print::function_to_string(f, None);
-                assert!(
-                    !has_binop(f, op),
-                    "{name} at {opt_size:?} must expand {op:?} to magic multiply:\n{ir}"
-                );
-                assert!(
-                    has_mul(f),
-                    "{name} at {opt_size:?} must emit multiply sequence:\n{ir}"
-                );
+                let keep = match opt_size {
+                    OptSize::None => false,
+                    OptSize::Size => f.sig.params[0].ty == Type::I128,
+                    OptSize::MinSize => true,
+                };
+                assert_eq!(has_binop(f, op), keep, "{name} at {level:?} {opt_size:?}:\n{f}");
+                assert_eq!(has_mul(f), !keep, "{name} at {level:?} {opt_size:?}:\n{f}");
             }
-        }
-
-        // Under OptSize::MinSize (-Oz), non-power-of-two constant div/rem stays
-        // as div/rem while power-of-two and trivial identities still fold.
-        let mut m = orig.clone();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
-        for f in m.bodies.iter_mut().flatten() {
-            f.opt_size = OptSize::MinSize;
-            crate::run_passes(&["instcombine", "dce"], f, &cx);
-        }
-        verify_module(&m).unwrap();
-
-        for (name, op) in non_pow2 {
-            let id = m.decls.func_by_name(name).unwrap();
-            let f = m.body(id).unwrap();
-            let ir = forge_ir::print::function_to_string(f, None);
-            assert!(
-                has_binop(f, op),
-                "{name} at MinSize must keep {op:?}:\n{ir}"
-            );
-            assert!(
-                !has_mul(f),
-                "{name} at MinSize must not expand to multiply:\n{ir}"
-            );
-        }
+            let f = m.body(m.decls.func_by_name("pow2_i128").unwrap()).unwrap();
+            assert!(has_binop(f, BinaryOp::Ushr) && has_binop(f, BinaryOp::Band), "{level:?} {opt_size:?}:\n{f}");
+            m
+        };
+        run(crate::OptLevel::O2, OptSize::None);
+        run(crate::OptLevel::O3, OptSize::None);
+        run(crate::OptLevel::O2, OptSize::Size);
+        let m = run(crate::OptLevel::O2, OptSize::MinSize);
 
         let pow2_id = m.decls.func_by_name("pow2_ops").unwrap();
         let pow2_f = m.body(pow2_id).unwrap();

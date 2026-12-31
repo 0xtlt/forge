@@ -9312,3 +9312,117 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An i128 division by a divisor that fits a sign-extended 64-bit `iconst`
+/// stays an IR operation for instcombine and legalization. Other constant
+/// divisors (`1 << 64`, `i128::MIN`) and variable ones are helper calls.
+#[test]
+fn i128_division_by_an_iconst_divisor_stays_an_ir_operation() {
+    let Some(plugin) = plugin() else { return };
+    let targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin"];
+    let dir = scratch("i128-const-div");
+    let src = dir.join("divs.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)] pub fn udiv10(a: u128) -> u128 { a / 10 }
+#[unsafe(no_mangle)] pub fn urem_max(a: u128) -> u128 { const K: u128 = u128::MAX - 1; a % K }
+#[unsafe(no_mangle)] pub fn sdiv_neg2(a: i128) -> i128 { a / -2 }
+#[unsafe(no_mangle)] pub fn srem_i64_min(a: i128) -> i128 { const K: i128 = i64::MIN as i128; a % K }
+#[unsafe(no_mangle)] pub fn udiv_2_64(a: u128) -> u128 { const K: u128 = 1 << 64; a / K }
+#[unsafe(no_mangle)] pub fn srem_i128_min(a: i128) -> i128 { a % i128::MIN }
+#[unsafe(no_mangle)] pub fn udiv_var(a: u128, b: u128) -> u128 { a / b }
+"#).unwrap();
+    let expect = [
+        ("udiv10", "= udiv "),
+        ("urem_max", "= urem "),
+        ("sdiv_neg2", "= sdiv "),
+        ("srem_i64_min", "= srem "),
+        ("udiv_2_64", "call @__udivti3("),
+        ("srem_i128_min", "call @__modti3("),
+        ("udiv_var", "call @__udivti3("),
+    ];
+    for target in targets.into_iter().filter(|t| target_has_std(t)) {
+        let ll = dir.join(format!("{target}.ll"));
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-type=lib", "-Copt-level=0", "--emit=llvm-ir", "--target", target, "-o"])
+            .arg(&ll)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{target}: {}", String::from_utf8_lossy(&out.stderr));
+        let text = std::fs::read_to_string(&ll).unwrap();
+        for (name, want) in expect {
+            let start = text.find(&format!("func @{name}(")).unwrap_or_else(|| panic!("{target}: no {name} in {text}"));
+            let body = &text[start..start + text[start..].find("\n}\n").unwrap()];
+            assert!(body.contains(want), "{target}: {name} lacks `{want}`:\n{body}");
+            let ops = ["= udiv ", "= sdiv ", "= urem ", "= srem "].iter().filter(|op| body.contains(**op)).count();
+            let calls = ["@__udivti3(", "@__divti3(", "@__umodti3(", "@__modti3("].iter().filter(|c| body.contains(**c)).count();
+            assert_eq!(ops + calls, 1, "{target}: {name}:\n{body}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A full-width reciprocal costs much more code than a tail call on x86-64.
+#[test]
+fn x86_i128_div_rem_by_ten_use_helpers_for_size() {
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
+    let Some(plugin) = plugin() else { return };
+    let target = "x86_64-unknown-linux-gnu";
+    if !target_has_std(target) {
+        return;
+    }
+    let dir = scratch("i128-div-size");
+    let src = dir.join("divs.rs");
+    let obj = dir.join("divs.o");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)] pub fn udiv10(x: u128) -> u128 { x / 10 }
+#[unsafe(no_mangle)] pub fn urem10(x: u128) -> u128 { x % 10 }
+#[unsafe(no_mangle)] pub fn sdiv10(x: i128) -> i128 { x / 10 }
+#[unsafe(no_mangle)] pub fn srem10(x: i128) -> i128 { x % 10 }
+#[unsafe(no_mangle)] pub fn sdiv_nonneg(x: u128) -> i128 { ((x >> 1) as i128) / 10 }
+#[unsafe(no_mangle)] pub fn srem_nonneg(x: u128) -> i128 { ((x >> 1) as i128) % 10 }
+"#).unwrap();
+    for level in ["s", "z", "2", "3"] {
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "--crate-type=lib", "--emit=obj", "-Cpanic=abort", "--target", target])
+            .arg(format!("-Copt-level={level}"))
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let bytes = std::fs::read(&obj).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        for (name, helper) in [
+            ("udiv10", "__udivti3"),
+            ("urem10", "__umodti3"),
+            ("sdiv10", "__divti3"),
+            ("srem10", "__modti3"),
+            // A nonnegative signed dividend can use the unsigned expansion.
+            ("sdiv_nonneg", "__udivti3"),
+            ("srem_nonneg", "__umodti3"),
+        ] {
+            let sym = file.symbol_by_name(name).unwrap();
+            let text = file.section_by_index(sym.section_index().unwrap()).unwrap();
+            let range = sym.address()..sym.address() + sym.size();
+            let call = text.relocations().find_map(|(offset, r)| {
+                let RelocationTarget::Symbol(id) = r.target() else { return None };
+                if !range.contains(&(text.address() + offset)) {
+                    return None;
+                }
+                let callee = file.symbol_by_index(id).unwrap();
+                callee.is_undefined().then(|| callee.name().unwrap())
+            });
+            if matches!(level, "s" | "z") {
+                assert_eq!(call, Some(helper), "O{level}: {name}");
+                assert!((1..=32).contains(&sym.size()), "O{level}: {name} grew to {} bytes", sym.size());
+            } else if matches!(helper, "__udivti3" | "__umodti3") {
+                assert_eq!(call, None, "O{level}: expected inline arithmetic in {name}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
