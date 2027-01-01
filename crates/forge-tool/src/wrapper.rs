@@ -5708,7 +5708,7 @@ fn rendered_key(k1: &str, inv: &Invocation) -> String {
 
 /// Does stderr hold nothing but notifications for Cargo, which rustc writes
 /// the same whatever the terminal: the artifacts, and the dependencies the
-/// crate does not use (nightly Cargo asks every unit for them)?
+/// crate does not use (Cargo asks every unit for them)?
 fn is_quiet(stderr: &str) -> bool {
     const PLAIN: [&str; 2] = ["{\"$message_type\":\"artifact\"", "{\"$message_type\":\"unused_extern\""];
     stderr.lines().all(|line| PLAIN.iter().any(|start| line.starts_with(start)))
