@@ -481,6 +481,32 @@ fn only_the_impure_macro_expander_runs_again() {
 }
 
 #[test]
+fn verification_covers_the_crates_above_an_impure_macro_expander() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    for profile in ["", "[profile.dev.package.expanded]\nopt-level=3\n"] {
+        let p = Project::with_macros();
+        let manifest = fs::read_to_string(p.0.join("Cargo.toml")).unwrap();
+        p.write("Cargo.toml", &format!("{manifest}{profile}"));
+        p.write(
+            "app/Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nabove={path='../above'}\n",
+        );
+        p.write(
+            "app/src/main.rs",
+            "fn main() { println!(\"{}\", above::get()); }\n",
+        );
+        p.run(p.counted("1").args(["-p", "app"]), "1");
+        p.leaf(2);
+        let log = p.run(p.counted("verify").args(["-p", "app"]), "2");
+        assert!(!log.contains("relink: verified expanded"), "{log}");
+        assert!(log.contains("relink: verified above"), "{log}");
+        assert!(log.contains("relink: verified app"), "{log}");
+    }
+}
+
+#[test]
 fn new_expansions_change_the_next_builds_reuse_decision() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;

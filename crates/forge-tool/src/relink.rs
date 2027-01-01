@@ -656,7 +656,12 @@ impl<'a> Unit<'a> {
                 );
             }
             if let Some(session) = self.verify_session {
-                if self.unchanged || prev.interface == new.interface {
+                // The first part covers the dependencies' crate hashes, which
+                // are fresh here. Compare its other bytes instead.
+                if self.unchanged
+                    || prev.interface == new.interface
+                    || prev.interface[1..] == new.interface[1..] && prev.generated == new.generated
+                {
                     new.candidate = Some((session.to_owned(), prev.identity(&old.config)));
                 }
             } else if prev.interface == new.interface
@@ -851,7 +856,7 @@ pub(crate) struct Opaque<'a> {
     dep: PathBuf,
     dir: PathBuf,
     config: String,
-    candidate: Option<(PathBuf, String)>,
+    previous: Option<(PathBuf, State)>,
 }
 
 impl Drop for Opaque<'_> {
@@ -884,20 +889,10 @@ impl<'a> Opaque<'a> {
             configuration(ctx, inv, compiler, args, extra, sdkroot, verify).ok()?;
         let dir = directory(inv.out_dir)?;
         fs::create_dir_all(&dir).ok()?;
-        // Verification gives rustc fresh metadata of retained libraries, so
-        // this one's metadata changes too. Without an edit or a macro with
-        // hidden inputs, it would have stayed what it was.
         let substituted = config != previous;
-        let candidate = verify.filter(|_| substituted).and_then(|session| {
+        let previous = verify.filter(|_| substituted).and_then(|session| {
             let old = State::load(&dir)?;
-            let Output::Library(lib) = &old.output else {
-                return None;
-            };
-            (old.config == previous
-                && !inv.loads_impure_macro().is_impure()
-                && !inv.loads_manifest_reader()
-                && source_key(&old.depinfo, inputs::now())? == old.inputs)
-                .then(|| (session.to_owned(), lib.identity(&old.config)))
+            (old.config == previous).then(|| (session.to_owned(), old))
         });
         if let Err(error) = fs::remove_file(dir.join("state"))
             && error.kind() != io::ErrorKind::NotFound
@@ -911,7 +906,7 @@ impl<'a> Opaque<'a> {
             dep: inv.out_dir.join(format!("{stem}.d")),
             dir,
             config,
-            candidate,
+            previous,
         })
     }
 
@@ -919,15 +914,28 @@ impl<'a> Opaque<'a> {
         // rustc writes dep-info before it announces metadata.
         let depinfo = fs::read_to_string(&self.dep).ok()?;
         let inputs = source_key(&depinfo, started)?;
+        let meta = fs::read(&self.meta).ok()?;
+        let generated = metadata::generated(&meta)?;
+        // Verification gives rustc fresh metadata of retained libraries, so
+        // this one's metadata gets their new crate hashes. Without those, is
+        // it still what it was?
+        let candidate = self.previous.as_ref().and_then(|(session, old)| {
+            let Output::Library(lib) = &old.output else {
+                return None;
+            };
+            (old.inputs == inputs && lib.generated == generated)
+                .then(|| (session.clone(), lib.identity(&old.config)))
+        });
         Some(State {
             config: self.config.clone(),
             depinfo,
             stderr: String::new(),
             expansions: Err("not relinked".into()),
             output: Output::Library(Box::new(Archive {
-                metadata: hash::hex_of(&fs::read(&self.meta).ok()?),
+                metadata: hash::hex_of(&meta),
                 generation: inputs.clone(),
-                candidate: self.candidate.clone(),
+                generated,
+                candidate,
                 ..Archive::default()
             })),
             inputs,

@@ -106,12 +106,20 @@ pub(super) const PARTS: [&str; 6] = [
 ];
 
 pub(super) fn interface(bytes: &[u8], proof: &[u8]) -> Option<([String; 6], String)> {
-    let root = little(bytes.get(8..16)?)?;
-    let mut r = Reader { bytes, at: 40 };
-    if bytes.get(..8)? != MAGIC || r.string()? != VERSION || proof.len() != PARTS.len() * 32 {
+    if proof.len() != PARTS.len() * 32 {
         return None;
     }
     let parts = std::array::from_fn(|i| crate::hash::hex_of(&proof[i * 32..(i + 1) * 32]));
+    Some((parts, generated(bytes)?))
+}
+
+/// The digest of everything but the crate hashes.
+pub(super) fn generated(bytes: &[u8]) -> Option<String> {
+    let root = little(bytes.get(8..16)?)?;
+    let mut r = Reader { bytes, at: 40 };
+    if bytes.get(..8)? != MAGIC || r.string()? != VERSION {
+        return None;
+    }
     r.at = root;
     // CrateHeader, stable_crate_id, panic strategies, edition, allocator flags.
     if r.byte()? != 0 {
@@ -131,7 +139,7 @@ pub(super) fn interface(bytes: &[u8], proof: &[u8]) -> Option<([String; 6], Stri
     r.array(&mut last, root)?; // externally implementable items
     let count = Reader { bytes, at: r.at }.number()?;
     r.array(&mut last, root)?; // crate dependencies
-    Some((parts, Reader { bytes, at: last? }.verification(count)?))
+    Reader { bytes, at: last? }.verification(count)
 }
 
 /// The rlib's lib.rmeta is a wrapped CrateHeader, not just a filename.
