@@ -6736,6 +6736,76 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A whole program with debug information uses the function cache. Lines
+/// added above its functions, a new source file and an edited function leave
+/// the entries of the other functions valid, and `FORGE_CGU_CACHE=verify`
+/// finds the object, line tables and variables included, to be what a compile
+/// without the cache gives.
+#[test]
+fn whole_program_cache_covers_debug_info() {
+    use std::fmt::Write as _;
+    let Some(plugin) = plugin() else { return };
+    for debug in ["1", "2"] {
+        let dir = scratch(&format!("whole-program-debug-{debug}"));
+        let store = dir.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let dep = "#[inline]\npub fn mix(x: u64, k: u64) -> u64 {\n    let y = x ^ (x >> 29);\n    let z = y.wrapping_mul(0xbf58_476d_1ce4_e5b9);\n    if z & 64 != 0 {\n        z.rotate_left(k as u32)\n    } else {\n        z ^ k\n    }\n}\n";
+        // No bounds checks: the location a panic reports is data the function
+        // reads, so a moved line changes its key with or without debug info.
+        let mut app = String::new();
+        for i in 0..520u32 {
+            writeln!(
+                app,
+                "#[inline(never)]\nfn f{i}(x: u64) -> u64 {{\n    let mut y = x ^ {i};\n    let mut seen = [x; 3];\n    for k in 0..(x & 7) {{\n        y = dep::mix(y, k + {})\n            .wrapping_add({});\n        if y & 1 == 0 {{ seen[0] = y }} else {{ seen[1] = y }}\n    }}\n    std::hint::black_box(&mut seen);\n    y ^ seen[0].wrapping_sub(seen[2])\n}}",
+                i % 13,
+                i * 7 + 1,
+            )
+            .unwrap();
+        }
+        let table: Vec<String> = (0..520).map(|i| format!("f{i}")).collect();
+        write!(
+            app,
+            "static TABLE: [fn(u64) -> u64; 520] = [{}];\nfn main() {{\n    let mut acc = std::hint::black_box(3);\n    for f in std::hint::black_box(&TABLE) {{\n        acc = f(acc);\n    }}\n    println!(\"{{acc}}\");\n}}\n",
+            table.join(", ")
+        )
+        .unwrap();
+        let level = format!("-Cdebuginfo={debug}");
+        let build = |dep: &str, app: &str, mode: Option<&str>| {
+            std::fs::write(dir.join("dep.rs"), dep).unwrap();
+            std::fs::write(dir.join("app.rs"), app).unwrap();
+            build_whole_program(&plugin, &dir, "dep", false, &[&level]);
+            let mut cmd = whole_program_rustc(&plugin, &dir, "app", true, &[&level, "--extern", "dep"]);
+            cmd.env("__FORGE_LTO_CACHE", &store).env("__FORGE_LTO_CACHE_ID", "whole-program-debug-v1");
+            if let Some(mode) = mode {
+                cmd.env("FORGE_CGU_CACHE", mode);
+            }
+            let out = cmd.output().unwrap();
+            let text = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "debug={debug}:\n{text}");
+            text
+        };
+        // `early 1/2 bodies 3/4 codegen 5/6`: the hits and the lookups.
+        let counts = |text: &str| -> Vec<(usize, usize)> {
+            let line = text.lines().find_map(|l| l.split_once("whole-program cache ")).unwrap_or_else(|| panic!("no cache, debug={debug}:\n{text}")).1;
+            line.split(' ').filter_map(|w| w.split_once('/')).map(|(h, t)| (h.parse().unwrap(), t.parse().unwrap())).collect()
+        };
+        assert!(counts(&build(dep, &app, None)).iter().all(|&(_, lookups)| lookups > 0));
+
+        std::fs::write(dir.join("extra.rs"), "#[inline(never)]\npub fn extra(x: u64) -> u64 {\n    std::hint::black_box(x) ^ 5\n}\n").unwrap();
+        let moved = format!("// one\n// two\n\nmod extra;\n{app}").replace("black_box(3)", "black_box(extra::extra(3))");
+        let edited = moved.replace("x ^ 100;", "x ^ 100100;");
+        assert_ne!(edited, moved);
+        let moved_dep = format!("// one\n{dep}");
+        for (what, dep, app) in [("lines and a file added", moved_dep.as_str(), &moved), ("one function edited", dep, &edited)] {
+            let text = build(dep, app, Some("verify"));
+            for (hits, lookups) in counts(&text) {
+                assert!(hits * 100 >= lookups * 95, "debug={debug}, {what}: {hits} hits of {lookups}:\n{text}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// `FORGE_CGU_CACHE=verify` and a whole-program object:
 /// - It compiles and compares even when the store has the object.
 /// - After a mismatch the store has nothing left of it: no object, no list of
