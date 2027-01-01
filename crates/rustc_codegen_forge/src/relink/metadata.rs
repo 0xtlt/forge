@@ -45,6 +45,14 @@ impl<'a> Reader<'a> {
         (self.take(1)? == [0xc1]).then_some(value)
     }
 
+    fn symbol(&mut self) -> Option<()> {
+        match self.take(1)?[0] {
+            0 => self.string().map(drop),
+            1 | 2 => self.number().map(drop),
+            _ => None,
+        }
+    }
+
     fn array(&mut self, last: &mut usize, root: usize) -> Option<usize> {
         let n = self.number()?;
         if n != 0 {
@@ -238,8 +246,9 @@ fn hygiene(
 }
 
 // Header and dependencies, exported MIR, definitions, exported symbols,
-// hygiene and file names, source guard. Order also identifies a miss.
-pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
+// hygiene and file names, source guard, fresh dependencies. Order also
+// identifies a miss.
+pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 7]> {
     if tcx.sess.opts.unstable_opts.incremental_ignore_spans {
         return None;
     }
@@ -279,6 +288,7 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
     let mut last = 0;
     let mut stripped = None;
     let mut indexes = [0; 3];
+    let mut deps = None;
     for i in 0..16 {
         let n = r.array(&mut last, root)?;
         header.update(&n.to_le_bytes());
@@ -289,7 +299,9 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
                 header.update(&last.to_le_bytes());
             }
         }
-        if i == 7 && n != 0 {
+        if i == 1 && n != 0 {
+            deps = Some((last, n));
+        } else if i == 7 && n != 0 {
             stripped = Some(last);
         } else if (8..=12).contains(&i) && n != 0 {
             // Only discount stripped-cfg positions if the def-key table
@@ -473,12 +485,38 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
     let hash: Fingerprint = hasher.finish();
     definitions.update(&hash.to_le_bytes());
     let mir = mir.min(defs);
-    if let Some(pos) = stripped {
-        field(&mut header, data.get(40..pos)?);
-        field(&mut header, data.get(keys..mir)?);
-    } else {
-        field(&mut header, data.get(40..mir)?);
+    // Verification compiles against fresh dependencies. Keep what that
+    // changes, their hashes and the positions of their items, out of the
+    // other parts.
+    let mut fresh = blake3::Hasher::new();
+    let mut from = 40;
+    if let Some((pos, count)) = deps {
+        let mut r = Reader { data, pos };
+        for _ in 0..count {
+            r.symbol()?;
+            field(&mut header, data.get(from..r.pos)?);
+            fresh.update(r.take(16)?);
+            from = r.pos;
+            match r.number()? {
+                0 => {}
+                1 => {
+                    r.take(16)?;
+                }
+                _ => return None,
+            }
+            r.take(2)?;
+        }
     }
+    field(&mut header, data.get(from..stripped.unwrap_or(keys))?);
+    // rustc encodes the root module's children twice and only refers to the
+    // second copy. Without MIR the first one, with the positions of glob
+    // re-exports, ends up in this range. The tables cover its definitions.
+    let keys_and_impls = if mir_slots.is_empty() {
+        &mut fresh
+    } else {
+        &mut header
+    };
+    field(keys_and_impls, data.get(keys..mir)?);
     let mut bodies = blake3::Hasher::new();
     field(&mut bodies, &mir_values(tcx, &mir_slots)?);
     // Keep the allocation graph as an extra guard against alias changes:
@@ -580,5 +618,6 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
         *blake3::hash(&exports.to_le_bytes()).as_bytes(),
         *auxiliary.finalize().as_bytes(),
         super::source_guard(tcx, &encoded)?,
+        *fresh.finalize().as_bytes(),
     ])
 }

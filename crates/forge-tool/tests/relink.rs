@@ -507,6 +507,49 @@ fn verification_covers_the_crates_above_an_impure_macro_expander() {
 }
 
 #[test]
+fn verification_ignores_moved_reexports_and_covers_stacked_edits() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    for profile in ["", "[profile.dev.package.middle]\nopt-level=3\n"] {
+        let p = Project::new(true);
+        let manifest = fs::read_to_string(p.0.join("Cargo.toml")).unwrap();
+        p.write("Cargo.toml", &format!("{manifest}{profile}"));
+        let edit = |leaf: &str, middle: &str| {
+            p.write(
+                "leaf/src/lib.rs",
+                &format!("fn helper() -> i32 {{ {leaf} }}\npub fn get() -> i32 {{ helper() }}\n"),
+            );
+            // A glob keeps the spans of the names in the edited crate.
+            p.write(
+                "middle/src/lib.rs",
+                &format!("pub use leaf::*;\npub fn own() -> i32 {{ {middle} }}\n"),
+            );
+        };
+        edit("1", "1");
+        p.build("verify", "1");
+        for (body, answer) in [("1000", "1000"), ("\n\n7\n", "7")] {
+            edit(body, "1");
+            let log = p.build("verify", answer);
+            assert_eq!(
+                log.contains("relink: verified middle"),
+                profile.is_empty(),
+                "{log}"
+            );
+            assert!(log.contains("relink: verified app"), "{log}");
+        }
+        edit("8", "1000");
+        let log = p.build("verify", "8");
+        assert!(!log.contains("relink: verified middle"), "{log}");
+        assert_eq!(
+            log.contains("relink: verified app"),
+            profile.is_empty(),
+            "{log}"
+        );
+    }
+}
+
+#[test]
 fn new_expansions_change_the_next_builds_reuse_decision() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;
@@ -1280,7 +1323,7 @@ fn verification_names_the_unit_and_mismatched_output() {
     let state = fs::read_to_string(&path).unwrap();
     let mut state: serde_json::Value =
         serde_json::from_str(state.split_once('\n').unwrap().1).unwrap();
-    state["output"]["Library"]["generated"] = "unexpected".into();
+    state["output"]["Library"]["interface"][0] = "unexpected".into();
     let body = state.to_string();
     fs::write(path, format!("{}\n{body}", blake3::hash(body.as_bytes()))).unwrap();
     p.leaf(2);

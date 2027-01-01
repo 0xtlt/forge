@@ -67,7 +67,7 @@ enum Output {
 #[derive(Default, Serialize, Deserialize)]
 struct Archive {
     // The interface of the *retained* rmeta, never the last proposed one.
-    interface: [String; 6],
+    interface: metadata::Interface,
     metadata: String,
     // Incremental rustc can emit the same bytes after a protected
     // column changes. Carry the generation across proven matches only.
@@ -613,10 +613,8 @@ impl<'a> Unit<'a> {
     }
 
     fn archive(&self, meta: &[u8]) -> Option<(Archive, [u8; 16])> {
-        let (interface, generated) = metadata::interface(meta, &fs::read(&self.proof).ok()?)?;
         let archive = Archive {
-            interface,
-            generated,
+            interface: metadata::interface(&fs::read(&self.proof).ok()?)?,
             ..self.fresh(meta)?
         };
         Some((archive, meta.get(metadata::SVH)?.try_into().ok()?))
@@ -638,8 +636,11 @@ impl<'a> Unit<'a> {
             if prev.interface == new.interface {
                 new.generation.clone_from(&prev.generation);
             }
+            let verified = self.verify_session.is_some()
+                && metadata::same_when_fresh(&prev.interface, &new.interface);
             if env::var_os("FORGE_VERBOSE").is_some()
                 && !self.unchanged
+                && !verified
                 && new.interface != prev.interface
             {
                 let parts = metadata::PARTS
@@ -656,12 +657,7 @@ impl<'a> Unit<'a> {
                 );
             }
             if let Some(session) = self.verify_session {
-                // The first part covers the dependencies' crate hashes, which
-                // are fresh here. Compare its other bytes instead.
-                if self.unchanged
-                    || prev.interface == new.interface
-                    || prev.interface[1..] == new.interface[1..] && prev.generated == new.generated
-                {
+                if self.unchanged || verified {
                     new.candidate = Some((session.to_owned(), prev.identity(&old.config)));
                 }
             } else if prev.interface == new.interface
@@ -713,7 +709,7 @@ impl<'a> Unit<'a> {
                 let previous = object_hashes(&fs::read(self.dir.join("lib"))?);
                 if objects.is_none() || previous != objects {
                     Some("object contents")
-                } else if a.generated != b.generated {
+                } else if !metadata::same_when_fresh(&a.interface, &b.interface) {
                     Some("metadata")
                 } else {
                     None
@@ -857,6 +853,8 @@ pub(crate) struct Opaque<'a> {
     dir: PathBuf,
     config: String,
     previous: Option<(PathBuf, State)>,
+    // Expands no macro with hidden inputs.
+    plain: bool,
 }
 
 impl Drop for Opaque<'_> {
@@ -907,6 +905,7 @@ impl<'a> Opaque<'a> {
             dir,
             config,
             previous,
+            plain: !inv.loads_impure_macro().is_impure() && !inv.loads_manifest_reader(),
         })
     }
 
@@ -917,13 +916,13 @@ impl<'a> Opaque<'a> {
         let meta = fs::read(&self.meta).ok()?;
         let generated = metadata::generated(&meta)?;
         // Verification gives rustc fresh metadata of retained libraries, so
-        // this one's metadata gets their new crate hashes. Without those, is
-        // it still what it was?
+        // this one's metadata gets their new crate hashes, and new positions
+        // if it re-exports their items. Would it have stayed what it was?
         let candidate = self.previous.as_ref().and_then(|(session, old)| {
             let Output::Library(lib) = &old.output else {
                 return None;
             };
-            (old.inputs == inputs && lib.generated == generated)
+            (old.inputs == inputs && (self.plain || lib.generated == generated))
                 .then(|| (session.clone(), lib.identity(&old.config)))
         });
         Some(State {

@@ -64,8 +64,8 @@ impl<'a> Reader<'a> {
         Some(())
     }
 
-    // A verification compile sees fresh dependency SVHs, unlike the
-    // would-be hit. Compare every other byte (even diagnostic positions).
+    // For libraries without an interface proof. A verification compile sees
+    // fresh dependency SVHs, unlike a normal one. Cover every other byte.
     // This digest is never used to permit a skip.
     fn verification(mut self, deps: usize) -> Option<String> {
         let mut h = Hasher::derive_key("forge relink verification v1");
@@ -96,21 +96,26 @@ fn little(bytes: &[u8]) -> Option<usize> {
     Some(usize::from_le_bytes(buf))
 }
 
-pub(super) const PARTS: [&str; 6] = [
+pub(super) const PARTS: [&str; 7] = [
     "header, dependencies or def paths",
     "exported MIR or allocations",
     "definitions or types",
     "exported symbols",
     "hygiene or source files",
     "source outside ordinary bodies or protected locations",
+    "dependency hashes or re-exported positions",
 ];
 
-pub(super) fn interface(bytes: &[u8], proof: &[u8]) -> Option<([String; 6], String)> {
-    if proof.len() != PARTS.len() * 32 {
-        return None;
-    }
-    let parts = std::array::from_fn(|i| crate::hash::hex_of(&proof[i * 32..(i + 1) * 32]));
-    Some((parts, generated(bytes)?))
+pub(super) type Interface = [String; PARTS.len()];
+
+pub(super) fn interface(proof: &[u8]) -> Option<Interface> {
+    (proof.len() == PARTS.len() * 32)
+        .then(|| std::array::from_fn(|i| crate::hash::hex_of(&proof[i * 32..(i + 1) * 32])))
+}
+
+/// Verification compiles against fresh dependencies, which changes the last part.
+pub(super) fn same_when_fresh(a: &Interface, b: &Interface) -> bool {
+    a[..PARTS.len() - 1] == b[..PARTS.len() - 1]
 }
 
 /// The digest of everything but the crate hashes.
