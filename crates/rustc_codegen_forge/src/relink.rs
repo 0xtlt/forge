@@ -3,8 +3,11 @@
 
 mod metadata;
 
+extern crate rustc_lexer;
+
 use rustc_hir::def::DefKind;
 use rustc_middle::ty::{InstanceKind, TyCtxt};
+use rustc_span::BytePos;
 use std::io::Write;
 use std::path::Path;
 
@@ -26,9 +29,52 @@ pub(crate) fn record(tcx: TyCtxt<'_>, path: &Path) {
     }
 }
 
+// rustc records the stripped item's name, not the body span. Walk tokens
+// so that braces in strings and comments don't hide a following live item.
+fn stripped_module(tcx: TyCtxt<'_>, span: rustc_span::Span) -> Option<(BytePos, BytePos)> {
+    use rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
+    if span.from_expansion() || span.is_dummy() {
+        return None;
+    }
+    let file = tcx.sess.source_map().lookup_source_file(span.lo());
+    let src = file.src.as_ref()?;
+    let before = src.get(..file.relative_position(span.lo()).0 as usize)?;
+    if !before.trim_end().ends_with("mod") {
+        return None;
+    }
+    let after = src.get(file.relative_position(span.hi()).0 as usize..)?;
+    let mut depth = 0;
+    let mut pos = span.hi();
+    let mut start = pos;
+    for token in tokenize(after, FrontmatterAllowed::No) {
+        pos = pos + BytePos(token.len);
+        match token.kind {
+            TokenKind::Whitespace => continue,
+            TokenKind::OpenBrace => {
+                if depth == 0 {
+                    start = pos;
+                }
+                depth += 1;
+            }
+            _ if depth == 0 => return None,
+            TokenKind::CloseBrace => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((start, pos - BytePos(1)));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn source_guard(tcx: TyCtxt<'_>, encoded: &rustc_hir::def_id::LocalDefIdSet) -> Option<[u8; 32]> {
     let mut holes = Vec::new();
     let mut protected = Vec::new();
+    for item in tcx.stripped_cfg_items(rustc_hir::def_id::LOCAL_CRATE) {
+        holes.extend(stripped_module(tcx, item.ident.span));
+    }
     for id in tcx.hir_body_owners() {
         let span = tcx.hir_body_owned_by(id).value.span;
         if encoded.contains(&id) {
@@ -53,19 +99,16 @@ fn source_guard(tcx: TyCtxt<'_>, encoded: &rustc_hir::def_id::LocalDefIdSet) -> 
         }
     }
     holes.sort_unstable();
-    // Nested function definitions also have bodies. Keep the surrounding
-    // text in the guard in this case, including nested item declarations.
-    let holes: Vec<_> = holes
-        .iter()
-        .copied()
-        .enumerate()
-        .filter_map(|(i, range)| {
-            holes
-                .get(i + 1)
-                .is_none_or(|next| next.0 >= range.1)
-                .then_some(range)
-        })
-        .collect();
+    // Nested items are independently checked by the definition tables.
+    // Don't hash an ordinary enclosing body just because it has a helper.
+    let mut until = BytePos(0);
+    holes.retain(|&(lo, hi)| {
+        if lo < until {
+            return false;
+        }
+        until = hi;
+        true
+    });
     let mut files = Vec::new();
     for file in tcx
         .sess

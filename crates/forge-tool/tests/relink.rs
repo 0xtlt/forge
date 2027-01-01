@@ -267,6 +267,32 @@ fn first_edit_keeps_rustcs_incremental_cache() {
 }
 
 #[test]
+fn stripped_test_locations_and_nested_private_helpers_do_not_escape() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    for (body, test, answer) in [
+        ("helper(1)", "", "1"),
+        ("\n    helper(2)", "", "2"),
+        ("\n    helper(2)", "fn new_test() {}\n", "2"),
+    ] {
+        p.write(
+            "leaf/src/lib.rs",
+            &format!(
+                "pub fn get() -> i32 {{ fn helper(x: i32) -> i32 {{ x }} {body} }}\n\
+                 #[cfg(test)] mod tests {{ {test} }}\n\
+                 #[cfg(test)] mod later_tests {{}}\n"
+            ),
+        );
+        let log = p.build("1", answer);
+        if answer == "2" {
+            assert!(log.contains("relink: reused middle"), "{log}");
+        }
+    }
+}
+
+#[test]
 fn shifting_unexported_bodies_and_trivial_consts_reuses_dependents() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;

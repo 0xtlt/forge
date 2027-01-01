@@ -168,9 +168,25 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
     let mut header = blake3::Hasher::new();
     field(&mut header, data.get(root..r.pos)?);
     let mut last = 0;
-    for _ in 0..16 {
+    let mut stripped = None;
+    let mut indexes = [0; 3];
+    for i in 0..16 {
         let n = r.array(&mut last, root)?;
-        header.update(&n.to_le_bytes()).update(&last.to_le_bytes());
+        header.update(&n.to_le_bytes());
+        if n != 0 {
+            if i >= 13 {
+                indexes[i - 13] = last;
+            } else {
+                header.update(&last.to_le_bytes());
+            }
+        }
+        if i == 7 && n != 0 {
+            stripped = Some(last);
+        } else if (8..=12).contains(&i) && n != 0 {
+            // Only discount stripped-cfg positions if the def-key table
+            // immediately follows them. Native libraries etc. stay raw.
+            stripped = None;
+        }
     }
     let allocs = r.array(&mut last, root)?;
     let alloc_index = last;
@@ -180,6 +196,17 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
     let tables = (0..82)
         .map(|_| r.table(&mut last))
         .collect::<Option<Vec<_>>>()?;
+    // Def keys are emitted immediately after foreign modules. From here
+    // onward make references relative to the first key: a diagnostic span
+    // in stripped_cfg_items can grow by a byte at a LEB128 boundary.
+    let mut keys = usize::MAX;
+    tables[67].slots(|_, value| {
+        keys = keys.min(little(value)?);
+        Some(())
+    })?;
+    for offset in indexes.into_iter().filter(|i| *i != 0) {
+        header.update(&offset.checked_sub(keys)?.to_le_bytes());
+    }
     let by_hash: FxHashMap<_, _> = tcx
         .iter_local_def_id()
         .map(|id| {
@@ -208,6 +235,9 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
     let mut success = None;
     tcx.with_stable_hashing_context(|mut hcx| {
         hcx.while_hashing_spans(false, |hcx| {
+            if stripped.is_some() {
+                tcx.stripped_cfg_items(LOCAL_CRATE).stable_hash(hcx, &mut hasher);
+            }
             success = tables.iter().enumerate().try_for_each(|(table, t)| {
                 definitions.update(&t.len.to_le_bytes());
                 t.slots(|index, value| {
@@ -230,13 +260,16 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
                         // def-path hashes, impl parents and coroutine IDs.
                         1..=4 | 15..=20 | 25 | 49 | 56 | 57 | 60 => { field(&mut definitions, value); return Some(()); }
                         // Impl information and def keys precede MIR.
-                        39 | 51 | 67 => { field(&mut definitions, value); return Some(()); }
+                        39 | 51 | 67 => {
+                            definitions.update(&little(value)?.checked_sub(keys)?.to_le_bytes());
+                            return Some(());
+                        }
                         // All MIR and CTFE tables (including trivial values)
                         // precede definition records. Preserve their offsets.
                         42..=48 | 52 | 53 => {
                             mir = mir.min(little(value)?);
                             if matches!(table, 42 | 43) { encoded.insert(id); }
-                            field(&mut definitions, value);
+                            definitions.update(&little(value)?.checked_sub(keys)?.to_le_bytes());
                             return Some(());
                         }
                         0 => hash!(tcx.intrinsic(did)),
@@ -324,7 +357,12 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
     let hash: Fingerprint = hasher.finish();
     definitions.update(&hash.to_le_bytes());
     let mir = mir.min(defs);
-    field(&mut header, data.get(40..mir)?);
+    if let Some(pos) = stripped {
+        field(&mut header, data.get(40..pos)?);
+        field(&mut header, data.get(keys..mir)?);
+    } else {
+        field(&mut header, data.get(40..mir)?);
+    }
     let mut bodies = blake3::Hasher::new();
     field(&mut bodies, data.get(mir..defs)?);
     if allocs != 0 {
