@@ -2119,8 +2119,18 @@ pub(crate) fn optimize_module_staged_owned(
 
     free_later((0..nf).filter(|&i| unreferenced.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
     let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || ("early-v4", level as u8 | info.size << 4));
-    let early_hot = if level >= OptLevel::O2 { pgo_early_hot() } else { HotRound { limit: 0, depth: 0, caller_max: 0 } };
-    let early_snapshot = hot_snapshot(m, early_hot.limit);
+    // By default only bodies that are done: inside a recursive cycle a copy of
+    // the caller in its helper would keep the late rounds from moving the
+    // helper, by then small and final, into the caller.
+    let automatic_early = hot_rounds_by_default(m, level, info.size) && std::env::var_os("FORGE_PGO_EARLY_HOT").is_none();
+    let early_hot = if level < OptLevel::O2 {
+        HotRound::OFF
+    } else if automatic_early {
+        HotRound { depth: 1, ..HotRound::DEFAULT }
+    } else {
+        pgo_early_hot()
+    };
+    let early_snapshot = if automatic_early { Vec::new() } else { hot_snapshot(m, early_hot.limit) };
     // Keep bodies in their module slots. One worker takes the exclusive
     // borrow and publishes a shared borrow to its callers once it is done.
     // Neither table needs space for a Function per declaration (including
@@ -2148,7 +2158,7 @@ pub(crate) fn optimize_module_staged_owned(
         // the thread timing: the bodies of its dependencies, done before
         // it, and otherwise those from before the round. A body that calls
         // a function that may or may not be done by then stays out.
-        let hot_ran = !early_snapshot.is_empty() && crate::pgo::has_hot_pgo(body) && {
+        let hot_ran = (automatic_early || !early_snapshot.is_empty()) && crate::pgo::has_hot_pgo(body) && {
             let cone = dependency_cone(fid, &succ);
             let known = |b: &Function| direct_callees(b).all(|h| h == fid || !info.ordered_bodies.contains(h.index()) || cone.contains(h.index()));
             inline_calls_of(body, fid, decls, early_hot.depth, true, false, Some(early_hot.caller_max), Some(info.pgo_hot_cutoff), &|g, _| {
@@ -2786,41 +2796,23 @@ pub(crate) fn optimize_module_staged_owned(
             hot_body_ok(g, b, callee_cost(b, decls, 0, &[]), PGO_WARM_MAX, decls).then(|| (g, b.clone()))
         })
         .collect();
-    // Hot sites take the bodies the first round made (see `HotRound`).
-    // Whole-program PGO knows both the actual hot sites and the remaining
-    // call sites. Let a single-use local helper move into a repeatedly
-    // executed caller after the recursive-family scheduling restrictions of
-    // the first round no longer apply. Keep the broader tuning rounds opt-in.
-    let automatic_hot = !pgo_gen
-        && level == OptLevel::O3
-        && size == 0
-        && m.decls.whole_program
-        && m.decls.target_arch() == Some(TargetArch::X86_64)
-        && std::env::var_os("FORGE_PGO_LATE_HOT").is_none()
-        && m.bodies.iter().flatten().any(|f| crate::pgo::has_hot_pgo(f));
-    let (late_hot, very) = if pgo_gen {
-        (HotRound { limit: 0, depth: 0, caller_max: 0 }, true)
+    // Hot sites take the bodies the first round made (see `HotRound`), after
+    // the recursive-family scheduling restrictions of that round no longer
+    // apply. By default a larger body also moves into its caller when this
+    // is its only site (see `single_hot_snapshot`).
+    let automatic_hot = hot_rounds_by_default(m, level, size) && std::env::var_os("FORGE_PGO_LATE_HOT").is_none();
+    let (late_hot, very) = if pgo_gen || level < OptLevel::O2 {
+        (HotRound::OFF, true)
     } else if automatic_hot {
-        (HotRound { limit: 2000, depth: 0, caller_max: MAX_CALLER_SIZE }, false)
-    } else if level >= OptLevel::O2 {
+        (HotRound { depth: 2, ..HotRound::DEFAULT }, false)
+    } else {
         pgo_late_hot()
-    } else {
-        (HotRound { limit: 0, depth: 0, caller_max: 0 }, true)
     };
-    let (late_snapshot, late_owners, late_cutoff) = if automatic_hot {
-        let (hot, _) = compute_pgo_cutoffs(m);
-        let (snapshot, owners) = single_hot_snapshot(m, late_hot.limit, hot);
-        (snapshot, owners, hot)
-    } else {
-        let snapshot = hot_snapshot(m, late_hot.limit);
-        let cutoff = if snapshot.is_empty() {
-            u64::MAX
-        } else {
-            let (hot, very_hot) = compute_pgo_cutoffs(m);
-            if very { very_hot } else { hot }
-        };
-        (snapshot, Vec::new(), cutoff)
-    };
+    let late_snapshot = hot_snapshot(m, late_hot.limit);
+    let (hot, very_hot) = if automatic_hot || !late_snapshot.is_empty() { compute_pgo_cutoffs(m) } else { (u64::MAX, u64::MAX) };
+    let late_cutoff = if very { very_hot } else { hot };
+    let single_hot = HotRound { limit: 2000, depth: 0, caller_max: MAX_CALLER_SIZE };
+    let (single_snapshot, single_owners) = if automatic_hot { single_hot_snapshot(m, single_hot.limit, hot) } else { (Vec::new(), Vec::new()) };
     // Each key covers the summaries of the functions its body reaches
     // (`facts` below), not the module's.
     let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || ("bodies-v2", level as u8 | size << 4));
@@ -2850,11 +2842,15 @@ pub(crate) fn optimize_module_staged_owned(
             run_passes(cleanup, f, &PassCtx { level: lv, ..cx });
             clean = 0;
         }
-        if !late_snapshot.is_empty()
-            && (!automatic_hot || (lv == OptLevel::O3 && fsize == 0))
+        let single = !single_snapshot.is_empty()
+            && lv == OptLevel::O3
+            && fsize == 0
             && crate::pgo::has_hot_pgo(f)
-            && inline_hot_snapshot(f, fid, decls, late_hot, late_cutoff, &late_snapshot, &late_owners)
-        {
+            && inline_hot_snapshot(f, fid, decls, single_hot, hot, &single_snapshot, &single_owners);
+        let broad = !late_snapshot.is_empty()
+            && crate::pgo::has_hot_pgo(f)
+            && inline_hot_snapshot(f, fid, decls, late_hot, late_cutoff, &late_snapshot, &[]);
+        if single || broad {
             run_passes(LATE_CLEANUP, f, &PassCtx { level: lv, ..cx });
             clean = 0;
         }
@@ -2951,7 +2947,7 @@ pub(crate) fn optimize_module_staged_owned(
             forge_ir::verify::verify_module(m).unwrap_or_else(|e| panic!("bounded slots: {e}"));
         }
     }
-    if any_tiny || !late_snapshot.is_empty() || !warm.is_empty() {
+    if any_tiny || !late_snapshot.is_empty() || !single_snapshot.is_empty() || !warm.is_empty() {
         // Functions whose calls are all gone after the late rounds.
         remove_dead_functions(m);
     }
@@ -3074,19 +3070,36 @@ fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Optio
 
 /// Inlining at profile-hot call sites, past the first round's cost model
 /// (LLVM takes up to ~3000 cost units at a hot call site, members of
-/// recursive cycles included). Opt-in, for profiled code:
+/// recursive cycles included). On for a profiled whole program at O3 on
+/// x86-64 ([`hot_rounds_by_default`]), and otherwise opt-in:
 /// `FORGE_PGO_EARLY_HOT=<max cost>` in the first round, right after a
 /// caller's own inlining; `FORGE_PGO_LATE_HOT=<max cost>` before the late
-/// pipeline. `*_DEPTH`: levels of calls inside the inlined bodies (0);
-/// `*_CALLER_MAX`: caller size cap. The late round takes the very hot sites
-/// only, unless `FORGE_PGO_LATE_HOT_VERY=0`. By default, whole-program
-/// x86-64 O3 PGO instead uses the selective single-site late round (see
-/// `single_hot_snapshot`); `FORGE_PGO_LATE_HOT=0` disables it.
+/// pipeline; 0 disables either. `*_DEPTH`: levels of calls inside the inlined
+/// bodies (0); `*_CALLER_MAX`: caller size cap. A late round that is asked
+/// for takes the very hot sites only, unless `FORGE_PGO_LATE_HOT_VERY=0`.
 #[derive(Clone, Copy)]
 struct HotRound {
     limit: usize,
     depth: u8,
     caller_max: usize,
+}
+
+impl HotRound {
+    const OFF: HotRound = HotRound { limit: 0, depth: 0, caller_max: 0 };
+    /// A call of a body this large costs little beside the body, but not the
+    /// constants, checks and loads that the caller already has. Hot sites are
+    /// few: Parseable's binary grows by 0.2% for 5% fewer instructions.
+    const DEFAULT: HotRound = HotRound { limit: 1500, depth: 0, caller_max: 4 * MAX_CALLER_SIZE };
+}
+
+/// Whether the hot rounds run without being asked for. Only a whole program
+/// has all sites in its profile.
+fn hot_rounds_by_default(m: &Module, level: OptLevel, size: u8) -> bool {
+    level == OptLevel::O3
+        && size == 0
+        && m.decls.whole_program
+        && m.decls.target_arch() == Some(TargetArch::X86_64)
+        && m.bodies.iter().flatten().any(|f| crate::pgo::has_hot_pgo(f))
 }
 
 fn hot_round(prefix: &str) -> HotRound {
@@ -19265,6 +19278,36 @@ block2:
         assert!(calls(&m, "hot", "weak_big"), "{mode}: {m}");
         assert!(calls(&m, "lukewarm0", "big"), "{mode}: {m}");
         check_run(&orig, &m, "hot", &[3, 5]);
+    }
+
+    /// A profiled whole program for x86-64 gets the hot rounds unasked: each
+    /// hot site takes the body, a cold one and an unprofiled program do not.
+    #[test]
+    fn hot_rounds_are_on_for_a_profiled_whole_program() {
+        let mut src = format!("func @big(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{}  return v200\n}}\n", chain("v", "x", "y", 200));
+        for name in ["hot_a", "hot_b", "cool"] {
+            writeln!(src, "func @{name}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  a = call @big(x, y)\n  return a\n}}").unwrap();
+        }
+        for (profiled, whole, x86_64) in [(true, true, true), (false, true, true), (true, false, true), (true, true, false)] {
+            let mut orig = parse_module(&src).unwrap();
+            orig.decls.whole_program = whole;
+            orig.decls.x86_64 = x86_64;
+            orig.decls.aarch64 = !x86_64;
+            if profiled {
+                for (name, count) in [("big", 200_000), ("hot_a", 100_000), ("hot_b", 100_000), ("cool", 1)] {
+                    profile(&mut orig, name, count);
+                }
+            }
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            optimize_module_with_inlining(&mut m, OptLevel::O3);
+            verify_module(&m).unwrap();
+            let on = profiled && whole && x86_64;
+            assert_eq!(calls(&m, "hot_a", "big"), !on, "{m}");
+            assert_eq!(calls(&m, "hot_b", "big"), !on, "{m}");
+            assert!(calls(&m, "cool", "big"), "{m}");
+            check_run(&orig, &m, "hot_a", &[3, 5]);
+        }
     }
 
     /// With the hot rounds on, the threads' timing changes nothing. Each
