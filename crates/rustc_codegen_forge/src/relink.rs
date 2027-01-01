@@ -3,7 +3,7 @@
 //! inferred attributes, dependency hashes and the exported symbol tables.
 
 use rustc_hir::def::DefKind;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{InstanceKind, TyCtxt};
 use std::io::Write;
 use std::path::Path;
 
@@ -43,8 +43,16 @@ fn source_guard(tcx: TyCtxt<'_>) -> Option<blake3::Hash> {
         }
     }
     for id in tcx.iter_local_def_id() {
-        if matches!(tcx.def_kind(id), DefKind::Macro(_)) {
-            protected.push(tcx.def_span(id).source_callsite());
+        match tcx.def_kind(id) {
+            DefKind::Macro(_) => protected.push(tcx.def_span(id).source_callsite()),
+            // Taking a function pointer can generate a downstream shim whose
+            // call site (and thus Location::caller()) is the definition.
+            DefKind::Fn | DefKind::AssocFn
+                if InstanceKind::Item(id.to_def_id()).requires_caller_location(tcx) =>
+            {
+                protected.push(tcx.def_span(id).source_callsite());
+            }
+            _ => {}
         }
     }
     holes.sort_unstable();

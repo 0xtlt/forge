@@ -1158,7 +1158,7 @@ impl<'a> Invocation<'a> {
     }
 
     /// Does rustc write debug info for this unit? Yes if in doubt.
-    fn has_debuginfo(&self) -> bool {
+    pub(crate) fn has_debuginfo(&self) -> bool {
         let options = codegen_options(self.hashed.iter().copied()).filter(|(key, _)| key == "debuginfo");
         self.hashed.iter().any(|(flag, _)| *flag == "-g") || options.last().is_some_and(|(_, level)| !matches!(level, Some("0" | "none")))
     }

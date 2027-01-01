@@ -80,6 +80,46 @@ impl Project {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_post_link_strip_and_packed_debug() {
+    use object::{Object, ObjectSymbol};
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    let symbols = || {
+        let bytes = fs::read(p.0.join("target/debug/app")).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        file.symbols().filter(|s| s.is_definition()).count()
+    };
+    p.leaf(1);
+    p.run(
+        p.command("1").env("CARGO_PROFILE_DEV_STRIP", "symbols"),
+        "1",
+    );
+    let stripped = symbols();
+    p.leaf(2);
+    let log = p.run(
+        p.command("1").env("CARGO_PROFILE_DEV_STRIP", "symbols"),
+        "2",
+    );
+    assert!(log.contains("relink: linked app"), "{log}");
+    assert_eq!(stripped, symbols(), "a replay must also strip symbols");
+    p.run(
+        p.command("1")
+            .env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "packed"),
+        "2",
+    );
+    p.leaf(3);
+    let log = p.run(
+        p.command("1")
+            .env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "packed"),
+        "3",
+    );
+    assert!(!log.contains("relink: linked app"), "{log}");
+}
+
 #[test]
 fn relinked_tests_invalidate_cached_verdicts() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
@@ -177,6 +217,31 @@ impl Project {
 }
 
 #[test]
+fn definition_locations_used_by_track_caller_shims_are_not_diagnostic_only() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    p.write(
+        "middle/src/lib.rs",
+        "pub fn get() -> i32 { let f: fn() -> i32 = leaf::line; f() }\n",
+    );
+    let line =
+        "#[track_caller]\npub fn line() -> i32 { std::panic::Location::caller().line() as i32 }\n";
+    p.write(
+        "leaf/src/lib.rs",
+        &format!("pub fn noop() {{ /* */ }}\n{line}"),
+    );
+    p.build("1", "3");
+    p.write(
+        "leaf/src/lib.rs",
+        &format!("pub fn noop() {{ /*\n*/ }}\n{line}"),
+    );
+    let log = p.build("1", "4");
+    assert!(!log.contains("relink: reused middle"), "{log}");
+}
+
+#[test]
 fn interface_and_shared_instances_invalidate_the_whole_chain() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;
@@ -206,6 +271,21 @@ fn interface_and_shared_instances_invalidate_the_whole_chain() {
             "const fn",
             "pub const fn get() -> i32 { 1 }",
             "pub const fn get() -> i32 { 2 }",
+        ),
+        (
+            "same byte offsets, shifted inline lines",
+            "pub fn noop() { /* */ } #[inline] pub fn get() -> i32 { line!() as i32 }",
+            "pub fn noop() { /*\n*/ } #[inline] pub fn get() -> i32 { line!() as i32 }",
+        ),
+        (
+            "opaque return",
+            "pub fn f() -> impl Copy { 1u8 } pub fn get() -> i32 { std::mem::size_of_val(&f()) as i32 }",
+            "pub fn f() -> impl Copy { 1u16 } pub fn get() -> i32 { std::mem::size_of_val(&f()) as i32 }",
+        ),
+        (
+            "static",
+            "pub static N: i32 = 1; pub fn get() -> i32 { N }",
+            "pub static N: i32 = 2; pub fn get() -> i32 { N }",
         ),
         (
             "constant",
@@ -289,6 +369,26 @@ fn recovery_and_tracked_inputs() {
     p.leaf(5);
     let log = p.build("1", "10");
     assert!(!log.contains("relink: reused middle"), "{log}");
+    assert!(
+        p.forge("1")
+            .args(["clean", "-p", "middle"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    p.build("1", "10");
+    p.leaf(6);
+    p.write(
+        "middle/src/lib.rs",
+        "pub fn get() -> u32 { leaf::get() as u32 + 1 }\n",
+    );
+    let log = p.build("1", "7");
+    assert!(
+        log.contains("relink: retained leaf") && !log.contains("relink: linked app"),
+        "{log}"
+    );
+    p.leaf(5);
     p.write("middle/src/n", "1");
     p.write("middle/src/lib.rs", r#"pub fn get() -> i32 { leaf::get() + include_str!("n").parse::<i32>().unwrap() + env!("N").parse::<i32>().unwrap() }"#);
     p.run(p.command("1").env("N", "2"), "8");

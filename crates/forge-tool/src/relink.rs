@@ -217,6 +217,7 @@ pub(crate) struct Unit<'a> {
     config: String,
     previous: Option<State>,
     binary: bool,
+    objcopy: Option<(PathBuf, &'static str)>,
     verify_link: Option<String>,
     unchanged: bool,
 }
@@ -239,7 +240,6 @@ impl<'a> Unit<'a> {
         extra: &[String],
         sdkroot: Option<&str>,
     ) -> Option<Self> {
-        env::var_os(ACTIVE)?;
         let binary = inv.is_link() && matches!(inv.crate_types.as_slice(), [] | ["bin"]);
         let library = !inv.is_test && matches!(inv.crate_types.as_slice(), ["lib" | "rlib"]);
         if !matches!(inv.uncacheable, None | Some("incremental"))
@@ -258,6 +258,39 @@ impl<'a> Unit<'a> {
             })
         {
             return None;
+        }
+        // rustc does more than just invoke cc for some profiles. Never
+        // promise a dSYM, DWP or separate DWARF object that we don't save.
+        let mut objcopy = None;
+        if binary {
+            for (key, value) in wrapper::codegen_options(inv.hashed.iter().copied()) {
+                match (key.as_ref(), value) {
+                    ("split-debuginfo", Some("packed")) => return None,
+                    ("split-debuginfo", Some("unpacked"))
+                        if cfg!(target_os = "linux") && inv.has_debuginfo() =>
+                    {
+                        return None;
+                    }
+                    ("strip", Some("none")) => objcopy = None,
+                    ("strip", mode) if cfg!(target_os = "macos") => {
+                        let flag = match mode? {
+                            "debuginfo" => "--strip-debug",
+                            "symbols" => "--strip-all",
+                            _ => return None,
+                        };
+                        let root = wrapper::rustc_sysroot(ctx, inv, Some(compiler.first()?))?;
+                        let tool = root
+                            .join("lib/rustlib")
+                            .join(&ctx.host)
+                            .join("bin/rust-objcopy");
+                        if !tool.is_file() {
+                            return None;
+                        }
+                        objcopy = Some((tool, flag));
+                    }
+                    _ => {}
+                }
+            }
         }
         let config = configuration(ctx, inv, compiler, args, extra, sdkroot)?;
         let stem = inv.output_stem();
@@ -305,6 +338,7 @@ impl<'a> Unit<'a> {
             config,
             previous,
             binary,
+            objcopy,
             verify_link: None,
             unchanged,
         })
@@ -342,8 +376,17 @@ impl<'a> Unit<'a> {
                 "relink: reused"
             }
             Output::Executable(plan) => {
-                if !plan.run(&self.dep.with_extension("")) {
+                let bin = self.dep.with_extension("");
+                if bin.exists() || !plan.run(&bin) {
                     return None;
+                }
+                if let Some((tool, flag)) = &self.objcopy {
+                    let mut cmd = Command::new(tool);
+                    strip(&mut cmd);
+                    crate::s3::strip_child_env(&mut cmd);
+                    if !cmd.arg(flag).arg(&bin).output().ok()?.status.success() {
+                        return None;
+                    }
                 }
                 "relink: linked"
             }
