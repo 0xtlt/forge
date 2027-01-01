@@ -277,7 +277,7 @@ fn object_hashes(archive: &[u8]) -> Option<Vec<String>> {
 pub(crate) struct Unit<'a> {
     ctx: &'a Ctx,
     pub(crate) proof: PathBuf,
-    name: String,
+    inv: &'a Invocation<'a>,
     meta: PathBuf,
     dep: PathBuf,
     dir: PathBuf,
@@ -310,7 +310,7 @@ impl Drop for Unit<'_> {
 impl<'a> Unit<'a> {
     pub(crate) fn begin(
         ctx: &'a Ctx,
-        inv: &Invocation<'_>,
+        inv: &'a Invocation<'a>,
         compiler: &[String],
         args: &[String],
         extra: &[String],
@@ -445,13 +445,16 @@ impl<'a> Unit<'a> {
         {
             return None;
         }
-        if library && previous.is_none() {
-            miss(ctx, inv.crate_name, reason);
+        if library {
+            wrapper::retire_warm_incr_records(inv);
+            if previous.is_none() {
+                miss(ctx, inv.crate_name, reason);
+            }
         }
         Some(Self {
             ctx,
             proof: store::temp_sibling(&meta),
-            name: inv.crate_name.into(),
+            inv,
             meta,
             dep,
             dir,
@@ -497,6 +500,9 @@ impl<'a> Unit<'a> {
             Output::Library(_) => {
                 restore(&self.dir.join("meta"), &self.meta).ok()?;
                 restore(&self.dir.join("lib"), &self.meta.with_extension("rlib")).ok()?;
+                for path in [&self.meta, &self.meta.with_extension("rlib")] {
+                    wrapper::write_macro_records(self.inv, path, stamp(path).as_deref());
+                }
                 "relink: reused"
             }
             Output::Executable(plan) => {
@@ -517,7 +523,7 @@ impl<'a> Unit<'a> {
         };
         wrapper::write_artifact_record(&self.dep, &old.depinfo).ok()?;
         old.save(&self.dir, &self.meta, false);
-        wrapper::session_line(self.ctx, event, &self.name, 0, 0, "");
+        wrapper::session_line(self.ctx, event, self.inv.crate_name, 0, 0, "");
         let _ = io::stderr().write_all(old.stderr.as_bytes());
         Some(())
     }
@@ -571,7 +577,7 @@ impl<'a> Unit<'a> {
                     .collect::<Vec<_>>();
                 miss(
                     self.ctx,
-                    &self.name,
+                    self.inv.crate_name,
                     &format!("interface changed: {}", parts.join(", ")),
                 );
             }
@@ -590,7 +596,7 @@ impl<'a> Unit<'a> {
             } else if prev.interface == new.interface {
                 miss(
                     self.ctx,
-                    &self.name,
+                    self.inv.crate_name,
                     if prev.metadata == new.metadata {
                         "metadata already identical"
                     } else {
@@ -600,10 +606,14 @@ impl<'a> Unit<'a> {
             }
             self.proposed = Some((new, svh));
         }
+        // A pipelined consumer needs the sidecars of the *announced*
+        // metadata. Never give these local artifacts a shared-store ID.
+        let id = stamp(&self.meta);
+        wrapper::write_macro_records(self.inv, &self.meta, id.as_deref());
         let Some(path) = pending(self.ctx, &self.meta) else {
             return;
         };
-        let Some(id) = stamp(&self.meta) else { return };
+        let Some(id) = id else { return };
         let cold;
         let archive = if let Some((new, _)) = &self.proposed {
             new
@@ -650,7 +660,7 @@ impl<'a> Unit<'a> {
                 "verification failed: {what} differ"
             )));
         }
-        wrapper::session_line(self.ctx, "relink: verified", &self.name, 0, 0, "");
+        wrapper::session_line(self.ctx, "relink: verified", self.inv.crate_name, 0, 0, "");
         Ok(())
     }
 
@@ -682,7 +692,17 @@ impl<'a> Unit<'a> {
                 .ok_or_else(|| io::Error::other("unexpected rlib metadata stub"))?;
             file.seek(SeekFrom::Start(stub))?;
             file.write_all(&fs::read(&self.meta)?[metadata::SVH])?;
-            wrapper::session_line(self.ctx, "relink: retained", &self.name, 0, 0, "metadata");
+            wrapper::session_line(
+                self.ctx,
+                "relink: retained",
+                self.inv.crate_name,
+                0,
+                0,
+                "metadata",
+            );
+        }
+        if !self.binary {
+            wrapper::write_macro_records(self.inv, &lib, stamp(&lib).as_deref());
         }
         let capture = || {
             let depinfo = fs::read_to_string(&self.dep).ok()?;
@@ -718,7 +738,7 @@ impl<'a> Unit<'a> {
             if !self.binary {
                 miss(
                     self.ctx,
-                    &self.name,
+                    self.inv.crate_name,
                     "ineligible: no compiler proof, unsupported artifacts or untracked inputs",
                 );
             }

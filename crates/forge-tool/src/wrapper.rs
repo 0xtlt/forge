@@ -4213,7 +4213,7 @@ fn retire_artifact_records(artifact: &Path) {
     let _ = fs::remove_file(crate::dev_dylib::graph_file(artifact));
 }
 
-fn retire_warm_incr_records(inv: &Invocation) {
+pub(crate) fn retire_warm_incr_records(inv: &Invocation) {
     let stem = inv.output_stem();
     retire_artifact_records(&inv.out_dir.join(format!("lib{stem}.rmeta")));
     retire_artifact_records(&inv.out_dir.join(format!("lib{stem}.rlib")));
@@ -4231,6 +4231,10 @@ fn retire_warm_incr_records(inv: &Invocation) {
 
 fn write_warm_incr_records(inv: &Invocation, path: &Path, stamp: Option<&str>) {
     write_warm_incr_id_with_stamp(path, stamp);
+    write_macro_records(inv, path, stamp);
+}
+
+pub(crate) fn write_macro_records(inv: &Invocation, path: &Path, stamp: Option<&str>) {
     write_manifest_reader_stamp_only(path, inv.loads_manifest_reader(), stamp);
     write_impure_macro_stamp_only(path, inv.loads_impure_macro(), stamp);
     note_impure_provenance(path, inv, None);

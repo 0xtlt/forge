@@ -245,6 +245,175 @@ impl Project {
             &format!("pub fn get() -> i32 {{ {n} }}\n"),
         );
     }
+
+    fn with_macros() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Self::new(false);
+        p.leaf(1);
+        p.write(
+            "Cargo.toml",
+            "[workspace]\nmembers=['leaf','middle','app','effect','expanded','above']\nresolver='2'\n",
+        );
+        for (name, extra, src) in [
+            (
+                "effect",
+                "[lib]\nproc-macro=true",
+                r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn empty(_: TokenStream) -> TokenStream {
+    let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    std::fs::create_dir_all(path.join("ran")).unwrap();
+    TokenStream::new()
+}
+"#,
+            ),
+            (
+                "expanded",
+                "[dependencies]\nmiddle={path='../middle'}\neffect={path='../effect'}",
+                "pub use effect::empty;\nempty!();\npub fn get() -> i32 { middle::get() }\n",
+            ),
+            (
+                "above",
+                "[dependencies]\nexpanded={path='../expanded'}",
+                "pub fn get() -> i32 { expanded::get() }\n",
+            ),
+        ] {
+            fs::create_dir_all(p.0.join(name).join("src")).unwrap();
+            p.write(
+                &format!("{name}/Cargo.toml"),
+                &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{extra}\n"),
+            );
+            p.write(&format!("{name}/src/lib.rs"), src);
+        }
+        fs::create_dir(p.0.join("calls")).unwrap();
+        fs::create_dir(p.0.join("unrelated")).unwrap();
+        p.write(
+            "rustc",
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+prev=
+for arg in "$@"; do
+    if test "$prev" = --crate-name; then
+        case "$arg" in
+            leaf|middle|expanded|above|app) touch "$dir/calls/$arg.$$" ;;
+        esac
+    fi
+    prev=$arg
+done
+exec "$REAL_RUSTC" "$@"
+"#,
+        );
+        fs::set_permissions(p.0.join("rustc"), fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn counted(&self, mode: &str) -> Command {
+        let sysroot = Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()
+            .unwrap();
+        let sysroot = String::from_utf8(sysroot.stdout).unwrap();
+        let mut cmd = self.forge(mode);
+        cmd.env("FORGE_RUSTC", self.0.join("rustc"))
+            .env("REAL_RUSTC", format!("{}/bin/rustc", sysroot.trim()))
+            // The counting proxy has no sibling rust-objcopy on Darwin.
+            .env("CARGO_PROFILE_DEV_STRIP", "none")
+            .env(
+                "RUSTFLAGS",
+                format!(
+                    "-Z threads=8 -Z share-generics=y -Ldependency={}",
+                    self.0.join("unrelated").display()
+                ),
+            )
+            .arg("build");
+        cmd
+    }
+
+    fn calls(&self) -> Vec<String> {
+        let mut calls = Vec::new();
+        for entry in fs::read_dir(self.0.join("calls")).unwrap() {
+            let path = entry.unwrap().path();
+            calls.push(path.file_stem().unwrap().to_str().unwrap().to_owned());
+            fs::remove_file(path).unwrap();
+        }
+        calls.sort();
+        calls
+    }
+
+    fn check_records(&self, krate: &str, flag: u8) {
+        use std::os::unix::fs::MetadataExt;
+        let unit = self.unit(krate);
+        let hash = unit.file_name().unwrap().to_str().unwrap();
+        for kind in ["rmeta", "rlib"] {
+            let name = format!("lib{krate}-{hash}.{kind}");
+            let m = fs::metadata(unit.join("out").join(&name)).unwrap();
+            let stamp = format!(
+                "{}:{}:{}:{}:{}:{}:{}",
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec()
+            );
+            let ids = unit.join("out/.forge-ids");
+            for suffix in ["impure-macro", "manifest-reader"] {
+                let path = ids.join(format!("{name}.{suffix}"));
+                assert_eq!(
+                    fs::read_to_string(&path).ok().as_deref(),
+                    Some(format!("2\t{flag}\t-\t{stamp}\n").as_str()),
+                    "{path:?}"
+                );
+            }
+            assert_eq!(ids.join(format!("{name}.impure-why")).exists(), flag == 1);
+        }
+    }
+}
+
+#[test]
+fn pipelined_relink_outputs_do_not_inherit_an_unrelated_impure_macro() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::with_macros();
+    let seed = p.counted("1").args(["-p", "effect"]).output().unwrap();
+    assert!(
+        seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let dylib = fs::read_dir(p.unit("effect").join("out"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.extension()
+                .is_some_and(|e| e == std::env::consts::DLL_EXTENSION)
+        })
+        .unwrap();
+    fs::copy(
+        &dylib,
+        p.0.join("unrelated").join(dylib.file_name().unwrap()),
+    )
+    .unwrap();
+    let log = p.run(p.counted("1").args(["-p", "app"]), "1");
+    assert!(p.unit("app").join(".forge-relink/state").exists(), "{log}");
+    assert_eq!(p.calls(), ["app", "leaf", "middle"]);
+    p.check_records("leaf", 0);
+    p.check_records("middle", 0);
+    for n in [2, 3] {
+        p.leaf(n);
+        let log = p.run(p.counted("1").args(["-p", "app"]), &n.to_string());
+        p.check_records("leaf", 0);
+        p.check_records("middle", 0);
+        assert_eq!(p.calls(), ["leaf"], "{log}");
+        assert!(log.contains("relink: reused middle"), "{log}");
+        assert!(log.contains("relink: linked app"), "{log}");
+    }
+    p.leaf(4);
+    let log = p.run(p.counted("").args(["-p", "app"]), "4");
+    assert!(!log.contains("relink:"), "{log}");
 }
 
 #[test]
