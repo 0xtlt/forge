@@ -341,6 +341,27 @@ exec "$REAL_RUSTC" "$@"
         calls
     }
 
+    fn through_expander(incremental: bool) -> Self {
+        let mut p = Self::with_macros();
+        p.1 = incremental;
+        p.write(
+            "app/Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nabove={path='../above'}\n",
+        );
+        p.write(
+            "app/src/main.rs",
+            "fn main() { println!(\"{}\", above::get()); }\n",
+        );
+        let log = p.run(p.counted("1").args(["-p", "app"]), "1");
+        assert_eq!(
+            p.calls(),
+            ["above", "app", "expanded", "leaf", "middle"],
+            "{log}"
+        );
+        fs::remove_dir(p.0.join("expanded/ran")).unwrap();
+        p
+    }
+
     fn check_records(&self, krate: &str, flag: u8) {
         use std::os::unix::fs::MetadataExt;
         let unit = self.unit(krate);
@@ -370,6 +391,45 @@ exec "$REAL_RUSTC" "$@"
             assert_eq!(ids.join(format!("{name}.impure-why")).exists(), flag == 1);
         }
     }
+}
+
+#[test]
+fn only_the_impure_macro_expander_runs_again() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    for incremental in [false, true] {
+        let p = Project::through_expander(incremental);
+        p.leaf(2);
+        let log = p.run(p.counted("1").args(["-p", "app"]), "2");
+        assert_eq!(p.calls(), ["expanded", "leaf"], "{log}");
+        assert!(p.0.join("expanded/ran").is_dir());
+        assert!(log.contains("impure macro expanded: effect"), "{log}");
+        assert!(log.contains("relink: reused above"), "{log}");
+        assert!(log.contains("relink: linked app"), "{log}");
+        p.check_records("expanded", 1);
+        p.check_records("above", 1);
+    }
+}
+
+#[test]
+fn new_expansions_change_the_next_builds_reuse_decision() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::through_expander(false);
+    p.write(
+        "above/src/lib.rs",
+        "expanded::empty!();\npub fn get() -> i32 { expanded::get() }\n",
+    );
+    p.run(p.counted("1").args(["-p", "app"]), "1");
+    assert!(p.calls().contains(&"above".to_string()));
+    fs::remove_dir(p.0.join("above/ran")).unwrap();
+    p.leaf(2);
+    let log = p.run(p.counted("1").args(["-p", "app"]), "2");
+    assert_eq!(p.calls(), ["above", "expanded", "leaf"], "{log}");
+    assert!(p.0.join("above/ran").is_dir());
+    assert!(log.contains("relink: linked app"), "{log}");
 }
 
 #[test]

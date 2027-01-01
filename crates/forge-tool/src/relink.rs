@@ -52,6 +52,9 @@ struct State {
     inputs: String,
     depinfo: String,
     stderr: String,
+    // Required even for a link plan. An absent record (including older
+    // state formats) must never be interpreted as a clean expansion.
+    expansions: Result<(), String>,
     output: Output,
 }
 
@@ -432,6 +435,12 @@ impl<'a> Unit<'a> {
             }
         });
         let unchanged = previous.as_ref().is_some_and(|old| {
+            // This blocks only skipping rustc, not comparing its fresh
+            // metadata against the previous interface after expansion.
+            if let Err(reason) = &old.expansions {
+                miss(ctx, inv.crate_name, reason);
+                return false;
+            }
             source_key(&old.depinfo, inputs::now()).as_ref() == Some(&old.inputs)
         });
         // The destination is part of rustc's incremental command-line
@@ -651,6 +660,7 @@ impl<'a> Unit<'a> {
             _ => Some("output types"),
         };
         let what = what
+            .or_else(|| (old.expansions != state.expansions).then_some("macro expansions"))
             .or_else(|| (old.depinfo != state.depinfo).then_some("dep-info"))
             .or_else(|| {
                 (old.stderr != state.stderr || !stdout.is_empty()).then_some("diagnostics")
@@ -669,6 +679,7 @@ impl<'a> Unit<'a> {
         stderr: &[u8],
         stdout: &[u8],
         started: SystemTime,
+        expansions: Result<(), String>,
     ) -> io::Result<()> {
         let lib = self.meta.with_extension("rlib");
         if self.redirect {
@@ -730,6 +741,7 @@ impl<'a> Unit<'a> {
                 inputs,
                 depinfo,
                 stderr,
+                expansions,
                 output,
             };
             Some(state)

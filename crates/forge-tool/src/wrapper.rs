@@ -7143,7 +7143,7 @@ struct Exit {
 /// as it comes.
 #[derive(Default)]
 struct Forward<'a> {
-    relink_proof: Option<&'a Path>,
+    relink_proof: Option<(&'a Path, &'a UnitReport)>,
     /// The unit is compiled again with LLVM if the backend fails on it
     /// ([`retry_with_llvm`]): from the first line that says rustc failed
     /// ([`starts_failure`]) on, nothing goes to cargo until the wrapper
@@ -7249,8 +7249,10 @@ fn run_rustc<T>(
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire_for(job);
     let (mut cmd, _args_file) = command(compiler, args, extra, sdkroot, bootstrap);
-    if let Some(path) = forward.relink_proof {
-        cmd.env(crate::relink::PROOF, path);
+    if let Some((path, report)) = forward.relink_proof {
+        cmd.env(crate::relink::PROOF, path)
+            .env("__FORGE_UNIT_REPORT", &report.path)
+            .env("__FORGE_UNIT_TOKEN", &report.token);
     }
     if let Some(mode) = forward.llvm_mode {
         cmd.env(LLVM_CODEGEN_ENV, mode);
@@ -9306,6 +9308,26 @@ impl UnitReport {
         match fs::read_to_string(&self.path) {
             Ok(text) => parse_unit_report(&text, &self.token),
             Err(_) => ReportOutcome::default(),
+        }
+    }
+
+    // Relinking requires a complete expansion record even if no dylib was
+    // queried. An actual manifest reader can have inputs absent from dep-info.
+    fn relink_guard(&self) -> Result<(), String> {
+        let unknown = || "macro expansions unproven".to_owned();
+        let text = fs::read_to_string(&self.path).map_err(|_| unknown())?;
+        match parse_unit_report(&text, &self.token).guard {
+            GuardVerdict::Clean if text.lines().any(|l| l.starts_with("expanded ")) => Ok(()),
+            GuardVerdict::Expanded(paths) => {
+                if let Some(path) = impure_expansion(&paths) {
+                    return Err(format!("impure macro expanded: {}", dylib_crate_name(Path::new(path))));
+                }
+                if let Some(path) = paths.iter().map(Path::new).find(|p| dylib_reads_manifest(p)) {
+                    return Err(format!("manifest-reader macro expanded: {}", dylib_crate_name(path)));
+                }
+                Ok(())
+            }
+            _ => Err(unknown()),
         }
     }
 }
@@ -12902,7 +12924,7 @@ fn run_unit(
             && uses_forge && inv.input_is_relative() && !clippy && !is_response_file && active_alloc_id.is_none()
             && compiler.len() == 1 && !ctx.dev_dylib && !planned_test && !ctx.cross
             && !inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some())
-            && !inv.has_sanitizer() && !inv.has_prefer_dynamic() && !inv.loads_impure_macro().is_impure()
+            && !inv.has_sanitizer() && !inv.has_prefer_dynamic()
         {
             crate::relink::Unit::begin(ctx, inv, compiler, rargs, &extra, sdkroot)
         } else {
@@ -12932,8 +12954,12 @@ fn run_unit(
         }
         let started = SystemTime::now();
         let proof = relink.as_ref().map(|unit| unit.proof.clone());
+        let report = proof.as_ref().map(|path| UnitReport {
+            path: store::temp_sibling(path),
+            token: format!("{:032x}", crate::private_tmp::random_u128()),
+        });
         let mut forward = Forward {
-            relink_proof: proof.as_deref(),
+            relink_proof: proof.as_deref().zip(report.as_ref()),
             hold_metadata: relink.as_ref().is_some_and(crate::relink::Unit::await_proof),
             hold_failure: relink.is_some() || inline_retry || linker_fallback.is_some() || dev_dylib_fallback.is_some(),
             ..Forward::default()
@@ -12968,7 +12994,9 @@ fn run_unit(
         }
         return match run {
             Ok((Exit { code: Some(0), .. }, stderr, stdout)) => {
-                if let Some(unit) = &mut relink && let Err(error) = unit.finish(&stderr, &stdout, started) {
+                if let Some(unit) = &mut relink
+                    && let Err(error) = unit.finish(&stderr, &stdout, started, report.as_ref().unwrap().relink_guard())
+                {
                     eprintln!("forge: relink: {}: {error}", inv.crate_name);
                     return UnitResult { code: 1, backend: initial_backend };
                 }
