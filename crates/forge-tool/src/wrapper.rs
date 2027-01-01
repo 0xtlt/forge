@@ -4396,11 +4396,11 @@ fn write_impure_macro_with_stamp(
     } else if let Some(prev) = existing_impure_flag_for_sha(artifact, sha) {
         prev
     } else {
-        fs::read(artifact).ok().is_some_and(|bytes| {
-            let is_pm = crate::macro_scan::is_proc_macro_dylib_bytes(&bytes);
-            write_proc_macro_marker(artifact, is_pm, stamp);
-            is_pm && crate::macro_scan::dylib_is_impure(&bytes)
-        })
+        // Without its bytes nothing is known: no record, and the next unit looks.
+        let Ok(bytes) = fs::read(artifact) else { return };
+        let is_pm = crate::macro_scan::is_proc_macro_dylib_bytes(&bytes);
+        write_proc_macro_marker(artifact, is_pm, stamp);
+        is_pm && crate::macro_scan::dylib_is_impure(&bytes)
     };
     if dep == ImpureDep::FallbackImpure && !own_impure {
         return;
@@ -4932,7 +4932,7 @@ fn extern_stamp_path_with_metadata(path: &Path, md: &fs::Metadata) -> Option<Str
 }
 
 /// Does `path` still have the bytes of the record with the stamp `recorded`?
-fn extern_stamp_holds(path: &Path, recorded: &str, at: SystemTime) -> bool {
+pub(crate) fn extern_stamp_holds(path: &Path, recorded: &str, at: SystemTime) -> bool {
     store::FileIdentity::from_path(path).is_some_and(|id| id.holds(recorded, at))
 }
 
@@ -13724,7 +13724,10 @@ mod tests {
 
     impl Fixture {
         fn new(name: &str) -> Fixture {
-            let dir = store::test_dir(name);
+            Fixture::at(store::test_dir(name))
+        }
+
+        fn at(dir: PathBuf) -> Fixture {
             let target = dir.join("proj/target");
             fs::create_dir_all(target.join("release/deps")).unwrap();
             fs::write(target.join("CACHEDIR.TAG"), "").unwrap();
@@ -20834,7 +20837,8 @@ mod tests {
     /// Restores a library into a fresh fixture: its path and its digest.
     #[cfg(target_os = "linux")]
     fn restored_library(name: &str) -> (Fixture, PathBuf, String) {
-        let f = Fixture::new(name);
+        // On a disk: nothing in memory is trusted at once.
+        let f = Fixture::at(store::test_dir_on_disk(name));
         let (sha, lib) = {
             let cmd = f.cmdline();
             let inv = parse_invocation(&cmd).unwrap();
@@ -20855,10 +20859,12 @@ mod tests {
     #[test]
     fn a_restored_extern_is_trusted_at_once_and_only_while_unchanged() {
         let (f, lib, sha) = restored_library("restored-extern");
-        if !store::FileIdentity::from_path(&lib).unwrap().exact(&lib) {
+        let file = fs::File::open(&lib).unwrap();
+        if !store::FileIdentity::from_file(&file).unwrap().exact(&file) {
             eprintln!("skipped: no multigrain timestamps in {}", f.dir.display());
             return;
         }
+        drop(file);
         let _ = take_extern_hash_count();
         assert_eq!(extern_id(&lib), (unit_id("k1", &sha), true));
         assert_eq!(cached_manifest_reader(&lib), Some(false));

@@ -981,12 +981,12 @@ impl FileIdentity {
     }
 
     /// Must any later change of this file leave another `ctime`, however soon
-    /// it comes? `path` is where the file is, for its filesystem. This holds
-    /// from the moment the identity was read, so unlike [`Self::settled`] it
-    /// needs no time to pass.
+    /// it comes? `file` is the open file, for its filesystem. This holds from
+    /// the moment the identity was read, so unlike [`Self::settled`] it needs
+    /// no time to pass.
     #[cfg(target_os = "linux")]
-    pub(crate) fn exact(&self, path: &Path) -> bool {
-        self.ctime_nsec != 0 && multigrain::stamps(self.dev, path)
+    pub(crate) fn exact(&self, file: &fs::File) -> bool {
+        self.ctime_nsec != 0 && multigrain::stamps(file)
     }
 
     /// A [`Self::stamp_string`] that [`Self::holds`] at once: nothing was
@@ -1029,42 +1029,33 @@ impl FileIdentity {
 /// time of the last tick.
 #[cfg(target_os = "linux")]
 mod multigrain {
-    use std::ffi::{CStr, CString};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::ffi::CStr;
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+    use std::sync::OnceLock;
 
-    /// The filesystems that had them from the start (`FS_MGTIME`). ext4
-    /// shares its number with ext2, which only keeps whole seconds
+    /// The filesystems on disk that had them from the start (`FS_MGTIME`).
+    /// ext4 shares its number with ext2, which only keeps whole seconds
     /// ([`super::FileIdentity::exact`] refuses those).
+    ///
+    /// Not tmpfs, which has them too: a program that maps one of its files
+    /// and reads a page before it writes there changes no time at all.
     const EXT4: i64 = 0xEF53;
     const XFS: i64 = 0x5846_5342;
     const BTRFS: i64 = 0x9123_683E;
-    const TMPFS: i64 = 0x0102_1994;
 
-    /// Does the filesystem of `path`, the device `dev`, have them?
-    pub(super) fn stamps(dev: u64, path: &Path) -> bool {
+    /// Does the filesystem of the open file `file` have them?
+    pub(super) fn stamps(file: &File) -> bool {
         static KERNEL: OnceLock<bool> = OnceLock::new();
-        static KNOWN: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
-        if !*KERNEL.get_or_init(|| release().is_some_and(|release| since_6_13(&release))) {
-            return false;
-        }
-        let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, answer)) = known.iter().find(|(seen, _)| *seen == dev) {
-            return *answer;
-        }
-        let Some(kind) = filesystem(path) else { return false };
-        let answer = matches!(kind, EXT4 | XFS | BTRFS | TMPFS);
-        known.push((dev, answer));
-        answer
+        *KERNEL.get_or_init(|| release().is_some_and(|release| since_6_13(&release)))
+            && matches!(filesystem(file), Some(EXT4 | XFS | BTRFS))
     }
 
-    fn filesystem(path: &Path) -> Option<i64> {
-        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    fn filesystem(file: &File) -> Option<i64> {
         // SAFETY: a `statfs` holds only integers.
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-        // SAFETY: `path` is NUL-terminated, and `st` is where the call writes.
-        (unsafe { libc::statfs(path.as_ptr(), &mut st) } == 0).then_some(st.f_type as i64)
+        // SAFETY: the descriptor is open, and `st` is where the call writes.
+        (unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } == 0).then_some(st.f_type as i64)
     }
 
     fn release() -> Option<String> {
@@ -1086,9 +1077,10 @@ mod multigrain {
 
 /// A read lease on a file (`F_SETLEASE`): proof that nobody opened it for
 /// writing since. It is only given while no writer has the file open or
-/// mapped, and an open for writing or a truncation breaks it first. A rename,
-/// a link and a new date leave it, and the writer waits only as long as this
-/// is held.
+/// mapped, and an open for writing breaks it first. A rename, a link and a
+/// new date leave it, and so does an open for reading that empties the file
+/// (`O_RDONLY | O_TRUNC`): the length shows that one. A writer waits only as
+/// long as this is held.
 #[cfg(target_os = "linux")]
 struct ReadLease(fs::File);
 
@@ -1129,22 +1121,19 @@ impl ReadLease {
         given.then_some(lease)
     }
 
-    /// Opens the file `path` under a lease, if it still is the version `md`.
-    fn of_version(path: &Path, md: &fs::Metadata) -> Option<Self> {
-        let lease = Self::take(&open_regular(path).ok()?)?;
-        same_file_version(md, &lease.0.metadata().ok()?).then_some(lease)
-    }
-
-    /// The identity of the file now at `path`, if it still has the bytes it
-    /// had when the lease was taken, and any later change must show in it.
-    fn identity(&self, path: &Path) -> Option<FileIdentity> {
+    /// The identity the file has now, if it still has the bytes of the
+    /// version `verified`, read under this lease, and any later change must
+    /// show in it.
+    fn identity(&self, verified: &fs::Metadata) -> Option<FileIdentity> {
         use std::os::fd::AsRawFd;
         // In this order: a write before this line broke the lease, and a
         // write after it changes the `ctime` read here.
         let id = FileIdentity::from_file(&self.0)?;
+        let before = FileIdentity::from_metadata(verified)?;
+        let same = id.same_file(&before) && (id.len, id.mtime, id.mtime_nsec) == (before.len, before.mtime, before.mtime_nsec);
         // SAFETY: the descriptor is open.
         let unbroken = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_GETLEASE) } == libc::F_RDLCK;
-        (unbroken && id.exact(path)).then_some(id)
+        (same && unbroken && id.exact(&self.0)).then_some(id)
     }
 }
 
@@ -3165,7 +3154,8 @@ pub(super) struct StagedOutput {
     published: bool,
     #[cfg(unix)]
     verified_metadata: Option<fs::Metadata>,
-    /// Held since before the bytes were verified.
+    /// Held since before the bytes were verified. Never for a copy: what is
+    /// verified then is what was read from the store, not the new file.
     #[cfg(target_os = "linux")]
     lease: Option<ReadLease>,
     #[cfg(windows)]
@@ -3290,9 +3280,6 @@ impl StagedOutput {
         if self.method != Method::Copy {
             return Ok(());
         }
-        // The open below would wait for it.
-        #[cfg(target_os = "linux")]
-        drop(self.lease.take());
         let mut opts = fs::File::options();
         opts.write(true);
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
@@ -3385,7 +3372,7 @@ impl StagedOutput {
             // The rename changed the `ctime`: the verified identity is not the
             // one of the published file, and would never be found again.
             #[cfg(target_os = "linux")]
-            if let Some(id) = lease.and_then(|lease| lease.identity(&dest)) {
+            if let Some(id) = lease.zip(md.as_ref()).and_then(|(lease, md)| lease.identity(md)) {
                 return Ok((dest, method, Some((id, true))));
             }
             let id = md.as_ref().and_then(FileIdentity::from_metadata);
@@ -6234,11 +6221,6 @@ impl Store {
         if md.len() != output.size {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
         }
-        #[cfg(target_os = "linux")]
-        {
-            drop(to);
-            staged.lease = ReadLease::of_version(&staged.tmp, &md);
-        }
         staged.verified_metadata = Some(md);
         Ok(staged)
     }
@@ -9049,6 +9031,17 @@ pub(crate) fn test_dir_elsewhere(name: &str) -> Option<PathBuf> {
     Some(dir)
 }
 
+/// A [`test_dir`] next to the test executable: on a disk, where [`test_dir`]
+/// often is in memory.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_dir_on_disk(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap().join(format!("forge-tool-test-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 /// Two new subvolumes of one btrfs filesystem, in a [`test_dir`]. None if
 /// those are on another one: set `TMPDIR` to a btrfs to run such a test.
 #[cfg(all(test, target_os = "linux"))]
@@ -9639,11 +9632,11 @@ mod tests {
     /// A store in each place whose stamps are exact, by how it restores.
     #[cfg(target_os = "linux")]
     fn exact_places(name: &str) -> Vec<PathBuf> {
-        let dirs = [Some(test_dir(name)), test_dir_elsewhere(name)];
         let (exact, others): (Vec<_>, Vec<_>) =
-            dirs.into_iter().flatten().partition(|dir| {
+            [test_dir(name), test_dir_on_disk(name)].into_iter().partition(|dir| {
                 fs::write(dir.join("probe"), b"x").unwrap();
-                FileIdentity::from_path(&dir.join("probe")).unwrap().exact(dir)
+                let probe = fs::File::open(dir.join("probe")).unwrap();
+                FileIdentity::from_file(&probe).unwrap().exact(&probe)
             });
         for dir in others {
             eprintln!("skipped: no multigrain timestamps in {}", dir.display());
@@ -9703,13 +9696,30 @@ mod tests {
             assert!(ReadLease::take(&reader).is_none());
             drop(writer);
             assert!(ReadLease::take(&reader).is_some());
-            // The version read before must still be there under the lease.
+            // An open for reading can empty the file under the lease.
             let old = reader.metadata().unwrap();
-            drop(reader);
-            assert!(ReadLease::of_version(&dest, &old).is_some());
-            fs::write(&dest, b"modified").unwrap();
-            fs::File::open(&dest).unwrap().set_modified(old.modified().unwrap()).unwrap();
-            assert!(ReadLease::of_version(&dest, &old).is_none());
+            let lease = ReadLease::take(&reader).unwrap();
+            assert!(lease.identity(&old).is_some());
+            // SAFETY: the path ends in a NUL, and the descriptor is closed.
+            unsafe {
+                let path = std::ffi::CString::new(dest.as_os_str().as_bytes()).unwrap();
+                libc::close(libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_TRUNC));
+            }
+            assert_eq!(fs::metadata(&dest).unwrap().len(), 0);
+            reader.set_modified(old.modified().unwrap()).unwrap();
+            assert_eq!(lease.identity(&old), None);
+            drop(lease);
+
+            // Nobody read a copy again after it was written.
+            let elsewhere = test_dir("staged-copy");
+            let store = Store::open(&elsewhere.join("store")).unwrap();
+            store.ingest_bytes(b"original").unwrap();
+            let staged = store.stage_output(&output, dest.clone(), &mut Vec::new()).unwrap();
+            if staged.method == Method::Copy {
+                let (_, _, stamp) = staged.publish_with_stamp().unwrap();
+                assert!(!stamp.unwrap().ends_with(PROVEN));
+            }
+            fs::remove_dir_all(elsewhere).unwrap();
             fs::remove_dir_all(dir).unwrap();
         }
     }
@@ -9752,7 +9762,11 @@ mod tests {
         }
         // Whole seconds say nothing, whatever the filesystem.
         let whole = FileIdentity { dev: 1, ino: 1, len: 1, mtime: 1, mtime_nsec: 0, ctime: 1, ctime_nsec: 0 };
-        assert!(!whole.exact(Path::new("/")));
+        assert!(!whole.exact(&fs::File::open("/").unwrap()));
+        // Nor does a file in memory, which can change through a mapping.
+        if let Ok(shm) = fs::File::open("/dev/shm") {
+            assert!(!fresh.exact(&shm));
+        }
         for (release, answer) in [("6.13.0", true), ("7.2.5-3-omarchy", true), ("6.100-rc1", true), ("10.0", true), ("6.12.9", false), ("5.15.167.4-microsoft-standard-WSL2", false), ("6", false), ("", false)] {
             assert_eq!(multigrain::since_6_13(release), answer, "{release}");
         }

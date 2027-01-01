@@ -7779,13 +7779,10 @@ fn proc_macro_cache_file(artifact: &Path) -> PathBuf {
 fn is_proc_macro_dylib(path: &Path) -> bool {
     let started = SystemTime::now();
     let cache = proc_macro_cache_file(path);
-    if let Ok(md) = fs::metadata(path)
-        && store::settled(&md, started)
-        && let Some(cur_stamp) = crate::wrapper::extern_stamp(&md)
-        && let Ok(text) = fs::read_to_string(&cache)
+    if let Ok(text) = fs::read_to_string(&cache)
         && let Some(rest) = text.trim_end().strip_prefix("1\t")
         && let Some((flag, recorded_stamp)) = rest.split_once('\t')
-        && recorded_stamp == cur_stamp
+        && crate::wrapper::extern_stamp_holds(path, recorded_stamp, started)
     {
         match flag {
             "0" => return false,
