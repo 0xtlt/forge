@@ -96,21 +96,37 @@ fn little(bytes: &[u8]) -> Option<usize> {
     Some(usize::from_le_bytes(buf))
 }
 
-pub(super) const PARTS: [&str; 7] = [
-    "header, dependencies or def paths",
-    "exported MIR or allocations",
+pub(super) const PARTS: [&str; 5] = [
+    "header or dependencies",
     "definitions or types",
+    "exported MIR or macros",
     "exported symbols",
-    "hygiene or source files",
-    "source outside ordinary bodies or protected locations",
-    "dependency hashes or re-exported positions",
+    "dependency hashes",
 ];
 
 pub(super) type Interface = [String; PARTS.len()];
 
-pub(super) fn interface(proof: &[u8]) -> Option<Interface> {
-    (proof.len() == PARTS.len() * 32)
-        .then(|| std::array::from_fn(|i| crate::hash::hex_of(&proof[i * 32..(i + 1) * 32])))
+/// Whether rustc kept the metadata of older sources, the parts, and the sorted
+/// hashes of the shared generic instances.
+pub(super) fn interface(proof: &[u8]) -> Option<(bool, Interface, &[u8])> {
+    let (&old, proof) = proof.split_first()?;
+    let (parts, instances) = proof.split_at_checked(PARTS.len() * 32)?;
+    instances.len().is_multiple_of(INSTANCE).then(|| {
+        let part = |i| crate::hash::hex_of(&parts[i * 32..(i + 1) * 32]);
+        (old != 0, std::array::from_fn(part), instances)
+    })
+}
+
+const INSTANCE: usize = 8;
+
+/// A dependent can have left out its own copy of each instance it found. One
+/// it didn't know about is only a second copy.
+pub(super) fn keeps_instances(old: &[u8], new: &[u8]) -> bool {
+    let mut new = new.as_chunks::<INSTANCE>().0.iter();
+    old.as_chunks::<INSTANCE>()
+        .0
+        .iter()
+        .all(|instance| new.any(|other| other == instance))
 }
 
 /// Verification compiles against fresh dependencies, which changes the last part.

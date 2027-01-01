@@ -68,6 +68,15 @@ enum Output {
 struct Archive {
     // The interface of the *retained* rmeta, never the last proposed one.
     interface: metadata::Interface,
+    // The digest of the shared instances it lists. Every dependent loads
+    // this state, so they have a file of their own.
+    instances: String,
+    #[serde(skip)]
+    new_instances: Option<Vec<u8>>,
+    // rustc kept this metadata from older sources, so the interface is not
+    // proven to describe it. It can only confirm what is already retained.
+    #[serde(skip)]
+    outdated: bool,
     metadata: String,
     // Incremental rustc can emit the same bytes after a protected
     // column changes. Carry the generation across proven matches only.
@@ -189,6 +198,9 @@ impl State {
             let lib = meta.with_extension("rlib");
             archive.meta_stamp = stamp(meta)?;
             archive.lib_stamp = stamp(&lib)?;
+            if let Some(instances) = archive.new_instances.take() {
+                fs::write(dir.join("instances"), instances).ok()?;
+            }
             if fresh {
                 archive.saved_meta = snapshot(meta, &dir.join("meta"))?;
                 archive.saved_lib = snapshot(&lib, &dir.join("lib"))?;
@@ -613,11 +625,25 @@ impl<'a> Unit<'a> {
     }
 
     fn archive(&self, meta: &[u8]) -> Option<(Archive, [u8; 16])> {
+        let proof = fs::read(&self.proof).ok()?;
+        let (outdated, interface, instances) = metadata::interface(&proof)?;
         let archive = Archive {
-            interface: metadata::interface(&fs::read(&self.proof).ok()?)?,
+            interface,
+            instances: hash::hex_of(instances),
+            new_instances: Some(instances.to_owned()),
+            outdated,
             ..self.fresh(meta)?
         };
         Some((archive, meta.get(metadata::SVH)?.try_into().ok()?))
+    }
+
+    fn keeps_instances(&self, old: &Archive, new: &Archive) -> bool {
+        old.instances == new.instances
+            || new.new_instances.as_ref().is_some_and(|new| {
+                fs::read(self.dir.join("instances")).is_ok_and(|known| {
+                    hash::matches(&known, &old.instances) && metadata::keeps_instances(&known, new)
+                })
+            })
     }
 
     // Called exactly before the artifact notification reaches Cargo. Never
@@ -633,42 +659,54 @@ impl<'a> Unit<'a> {
             && let Output::Library(prev) = &old.output
             && let Some((mut new, svh)) = self.archive(&meta)
         {
-            if prev.interface == new.interface {
+            let kept = self.keeps_instances(prev, &new);
+            let same = kept && prev.interface == new.interface;
+            if same {
                 new.generation.clone_from(&prev.generation);
             }
             let verified = self.verify_session.is_some()
                 && metadata::same_when_fresh(&prev.interface, &new.interface);
-            if env::var_os("FORGE_VERBOSE").is_some()
-                && !self.unchanged
-                && !verified
-                && new.interface != prev.interface
-            {
-                let parts = metadata::PARTS
+            if env::var_os("FORGE_VERBOSE").is_some() && !self.unchanged && !same {
+                let mut parts = metadata::PARTS
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, &name)| {
-                        (prev.interface[i] != new.interface[i]).then_some(name)
-                    })
+                    .filter(|&(i, _)| prev.interface[i] != new.interface[i])
+                    .map(|(_, &name)| name)
                     .collect::<Vec<_>>();
-                miss(
-                    self.ctx,
-                    self.inv.crate_name,
-                    &format!("interface changed: {}", parts.join(", ")),
-                );
+                if !kept {
+                    parts.push("shared generic instances");
+                }
+                if !(verified && kept) {
+                    miss(
+                        self.ctx,
+                        self.inv.crate_name,
+                        &format!("interface changed: {}", parts.join(", ")),
+                    );
+                }
             }
             if let Some(session) = self.verify_session {
-                if self.unchanged || verified {
+                // rustc gets the fresh metadata. Given new instances, it
+                // would leave copies out of objects which rightly have them.
+                if prev.instances == new.instances && (self.unchanged || verified) {
                     new.candidate = Some((session.to_owned(), prev.identity(&old.config)));
+                } else if kept && (self.unchanged || verified) {
+                    miss(
+                        self.ctx,
+                        self.inv.crate_name,
+                        "cannot verify dependents: new shared generic instances",
+                    );
                 }
-            } else if prev.interface == new.interface
+            } else if same
                 && prev.metadata != new.metadata
-                && let Ok(kept) = fs::read(self.dir.join("meta"))
-                && hash::matches(&kept, &prev.metadata)
+                && let Ok(saved) = fs::read(self.dir.join("meta"))
+                && hash::matches(&saved, &prev.metadata)
                 && restore(&self.dir.join("meta"), &self.meta).is_ok()
             {
                 new.metadata.clone_from(&prev.metadata);
+                new.instances.clone_from(&prev.instances);
+                new.new_instances = None;
                 self.retained = true;
-            } else if prev.interface == new.interface {
+            } else if same {
                 miss(
                     self.ctx,
                     self.inv.crate_name,
@@ -679,6 +717,7 @@ impl<'a> Unit<'a> {
                     },
                 );
             }
+            new.outdated &= !same || prev.metadata != new.metadata;
             self.proposed = Some((new, svh));
         }
         // A pipelined consumer needs the sidecars of the *announced*
@@ -709,7 +748,9 @@ impl<'a> Unit<'a> {
                 let previous = object_hashes(&fs::read(self.dir.join("lib"))?);
                 if objects.is_none() || previous != objects {
                     Some("object contents")
-                } else if !metadata::same_when_fresh(&a.interface, &b.interface) {
+                } else if !metadata::same_when_fresh(&a.interface, &b.interface)
+                    || !self.keeps_instances(a, b)
+                {
                     Some("metadata")
                 } else {
                     None
@@ -834,6 +875,8 @@ impl<'a> Unit<'a> {
         }
         if !stdout.is_empty() {
             ineligible(self.ctx, self.inv.crate_name, "unexpected rustc stdout");
+        } else if matches!(&state.output, Output::Library(new) if new.outdated) {
+            ineligible(self.ctx, self.inv.crate_name, "rustc kept older metadata");
         } else if state.save(&self.dir, &self.meta, true).is_none() {
             ineligible(self.ctx, self.inv.crate_name, "cannot save outputs");
         }

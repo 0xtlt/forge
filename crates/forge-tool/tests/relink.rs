@@ -976,11 +976,6 @@ fn interface_and_shared_instances_invalidate_the_whole_chain() {
             "pub static N: i32 = 2; pub fn get() -> i32 { N }",
         ),
         (
-            "constant",
-            "const N: i32 = 1; pub fn get() -> i32 { N }",
-            "const N: i32 = 2; pub fn get() -> i32 { N }",
-        ),
-        (
             "signature",
             "pub fn get() -> i32 { 1 }",
             "pub fn get() -> u32 { 2 }",
@@ -1012,6 +1007,232 @@ fn interface_and_shared_instances_invalidate_the_whole_chain() {
             "{description}: {log}"
         );
     }
+}
+
+#[test]
+fn private_items_are_not_part_of_the_interface() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    for (description, before, after) in [
+        (
+            "function added",
+            "pub fn get() -> i32 { 1 }",
+            "pub fn get() -> i32 { two() }\nfn two() -> i32 { 2 }",
+        ),
+        (
+            "function removed",
+            "pub fn get() -> i32 { one() }\nfn one() -> i32 { 1 }",
+            "pub fn get() -> i32 { 2 }",
+        ),
+        (
+            "signature",
+            "pub fn get() -> i32 { add(1) }\nfn add(a: i32) -> i32 { a }",
+            "pub fn get() -> i32 { add(1, &1) }\nfn add(a: i64, b: &i64) -> i32 { (a + b) as i32 }",
+        ),
+        (
+            "method",
+            "pub struct P(pub i32); impl P { pub fn get(&self) -> i32 { self.0 } }
+            pub fn get() -> i32 { P(1).get() }",
+            "pub struct P(pub i32); impl P { pub fn get(&self) -> i32 { self.twice() } fn twice(&self) -> i32 { self.0 * 2 } }
+            pub fn get() -> i32 { P(1).get() }",
+        ),
+        (
+            "expansions, closures and instances above a derive",
+            "pub fn get() -> i32 { 1 }
+            #[derive(Clone, Debug, PartialEq)] pub struct P<T> { pub x: T, y: u8 }",
+            "pub fn get() -> i32 { let v = vec![format!(\"{}\", 1u8)]; v.iter().map(|s| s.parse::<i32>().unwrap() + 1).sum() }
+            #[derive(Clone, Debug, PartialEq)] pub struct P<T> { pub x: T, y: u8 }",
+        ),
+        (
+            "constant",
+            "const N: i32 = 1; pub fn get() -> i32 { N }",
+            "const N: i32 = 2; pub fn get() -> i32 { N }",
+        ),
+        (
+            "import, macro and static",
+            "pub fn get() -> i32 { 1 }",
+            "pub fn get() -> i32 { max(two!(), N) }\nuse std::cmp::max; static N: i32 = 0;
+            macro_rules! two { () => { 2 } } use two;",
+        ),
+        (
+            "module, type and trait",
+            "pub fn get() -> i32 { 1 }",
+            "pub fn get() -> i32 { let p = inner::P(2); p.clone().value().abs() }
+            use inner::Value;
+            mod inner {
+                #[derive(Clone, Debug, Default)] pub struct P(pub i32);
+                pub trait Value { fn value(&self) -> i32; }
+                impl Value for P { fn value(&self) -> i32 { self.0 } }
+                impl Value for u8 { fn value(&self) -> i32 { 0 } }
+                impl<T> Value for Vec<T> { fn value(&self) -> i32 { 0 } }
+                impl Drop for P { fn drop(&mut self) {} }
+            }",
+        ),
+        (
+            "documentation",
+            "/// One.\npub fn get() -> i32 { 1 }",
+            "/// Two!\npub fn get() -> i32 { 2 }",
+        ),
+        (
+            // Another `Debug` impl makes rustc build the MIR of `Error`'s
+            // again. It reads `Kind`'s back from the incremental cache, with
+            // a second copy of the literal they share.
+            "derive next to exported code which shares a literal",
+            "#[derive(Debug)] pub enum Kind { Disk, Net }
+            #[derive(Debug)] pub enum Error { Disk(Kind), Net(u8) }
+            pub fn get() -> i32 { 1 }",
+            "#[derive(Debug)] pub enum Kind { Disk, Net }
+            #[derive(Debug)] pub enum Error { Disk(Kind), Net(u8) }
+            pub fn get() -> i32 { format!(\"{:?}\", P(2)).len() as i32 - 2 }
+            #[derive(Debug)] struct P(i32);",
+        ),
+        (
+            "body of a function generic code calls",
+            "pub fn f<T>() -> i32 { h() }\npub fn get() -> i32 { f::<u8>() }\nfn h() -> i32 { 1 }",
+            "pub fn f<T>() -> i32 { h() }\npub fn get() -> i32 { f::<u8>() }\nfn h() -> i32 { k() }\nfn k() -> i32 { 2 }",
+        ),
+    ] {
+        p.write("leaf/src/lib.rs", before);
+        p.build("1", "1");
+        p.write("leaf/src/lib.rs", after);
+        let log = p.build("1", "2");
+        assert!(
+            log.contains("relink: retained leaf")
+                && log.contains("relink: reused middle")
+                && log.contains("relink: linked app"),
+            "{description}: {log}"
+        );
+    }
+}
+
+#[test]
+fn private_items_other_crates_can_observe_are_part_of_the_interface() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    for (description, before, after) in [
+        (
+            "inline function generic code calls",
+            "pub fn f<T>() -> i32 { h() } #[inline] fn h() -> i32 { 1 }",
+            "pub fn f<T>() -> i32 { h() } #[inline] fn h() -> i32 { 2 }",
+        ),
+        (
+            "signature of a function generic code calls",
+            "pub fn f<T>() -> i32 { h(1) } fn h(n: i32) -> i32 { n }",
+            "pub fn f<T>() -> i32 { h(1) } fn h(n: i64) -> i32 { n as i32 }",
+        ),
+        (
+            "constant in generic code",
+            "pub fn f<T>() -> i32 { N } const N: i32 = 1;",
+            "pub fn f<T>() -> i32 { N } const N: i32 = 2;",
+        ),
+        (
+            "static in generic code",
+            "pub fn f<T>() -> i32 { unsafe { N } } static mut N: i32 = 1;",
+            "pub fn f<T>() -> i32 { unsafe { N as i32 } } static mut N: i64 = 1;",
+        ),
+        (
+            "type of a private field",
+            "pub struct P { a: A } struct A(i32);",
+            "pub struct P { a: A } struct A(i64);",
+        ),
+        (
+            "drop of a private field",
+            "pub struct P { a: A } struct A(i32);",
+            "pub struct P { a: A } struct A(i32); impl Drop for A { fn drop(&mut self) {} }",
+        ),
+        (
+            "hidden type behind an opaque one",
+            "pub fn f() -> impl Sized { A(1) } struct A(i32);",
+            "pub fn f() -> impl Sized { A(1) } struct A(i64);",
+        ),
+        (
+            "conversion from a private type",
+            "pub struct P; struct A;",
+            "pub struct P; struct A; impl From<A> for P { fn from(_: A) -> P { P } }",
+        ),
+        (
+            "supertrait",
+            "pub trait T: S {} mod m { pub trait S { fn s(&self) {} } } use m::S;",
+            "pub trait T: S {} mod m { pub trait S { fn s(&self) {} fn t(&self) {} } } use m::S;",
+        ),
+        (
+            "name hiding a glob import",
+            "pub use m::*; mod m { pub fn x() {} }",
+            "pub use m::*; mod m { pub fn x() {} } fn x() {}",
+        ),
+        (
+            "function a macro can reach",
+            "pub macro f() { h() } fn h() {}",
+            "pub macro f() { h() } fn h() {} fn k() {}",
+        ),
+        (
+            "exported symbol",
+            "fn h() {}",
+            "#[no_mangle] extern \"C\" fn h() {}",
+        ),
+        ("public function", "fn h() {}", "pub fn h() {}"),
+    ] {
+        let leaf = |source: &str, n: i32| {
+            p.write(
+                "leaf/src/lib.rs",
+                &format!("#![feature(decl_macro)]\npub fn get() -> i32 {{ {n} }}\n{source}"),
+            );
+        };
+        leaf(before, 1);
+        p.build("1", "1");
+        leaf(after, 2);
+        let log = p.build("1", "2");
+        assert!(
+            !log.contains("relink: retained leaf") && !log.contains("relink: reused middle"),
+            "{description}: {log}"
+        );
+        leaf(after, 3);
+        let log = p.build("1", "3");
+        // A macro exports its tokens, which can be asked for their file.
+        assert_eq!(
+            log.contains("relink: reused middle"),
+            !after.contains("macro"),
+            "{description}: {log}"
+        );
+    }
+}
+
+#[test]
+fn a_kept_library_still_offers_only_the_instances_it_had() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(false);
+    p.write(
+        "middle/src/lib.rs",
+        "pub fn get() -> i32 { std::hint::black_box(leaf::get() as u32) as i32 }\n",
+    );
+    let build = |mode: &str, n: i32, more: &str| {
+        p.write(
+            "leaf/src/lib.rs",
+            &format!("pub fn get() -> i32 {{ (std::hint::black_box({n}u32) + {more}) as i32 }}\n"),
+        );
+        p.build(mode, &n.to_string())
+    };
+    let more = "std::hint::black_box(0i64) as u32";
+    build("1", 1, "0");
+    let log = build("1", 2, more);
+    assert!(log.contains("relink: reused middle"), "{log}");
+    // Nothing above has seen the other instance. It can go again.
+    let log = build("1", 3, "0");
+    assert!(log.contains("relink: reused middle"), "{log}");
+    let log = build("verify", 4, more);
+    assert!(log.contains("cannot verify dependents"), "{log}");
+    let log = build("1", 5, "0");
+    assert!(
+        log.contains("interface changed: shared generic instances")
+            && !log.contains("relink: reused middle"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -1188,6 +1409,41 @@ fn libraries_that_always_compile_do_not_rebuild_their_dependents() {
                 "{log}"
             );
         }
+    }
+}
+
+#[test]
+fn comments_do_not_rebuild_dependents() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    for incremental in [false, true] {
+        let p = Project::new(incremental);
+        let leaf = |comment: &str, n| {
+            p.write(
+                "leaf/src/lib.rs",
+                &format!(
+                    "// {comment}\npub fn get() -> i32 {{ {n} }}\n\
+                     pub fn same<T>(t: T) -> T {{ t }} // {comment}\n// {comment}\n"
+                ),
+            )
+        };
+        p.write(
+            "middle/src/lib.rs",
+            "pub fn get() -> i32 { leaf::same(leaf::get()) }\n",
+        );
+        leaf("a", "1");
+        p.build("1", "1");
+        // Incremental rustc keeps its metadata after each new comment. Once
+        // the body changed, that is not the metadata dependents compiled with.
+        for (comment, n) in [("b", "1"), ("b", "2"), ("c", "2"), ("dd", "2")] {
+            leaf(comment, n);
+            let log = p.build("1", n);
+            assert!(log.contains("relink: reused middle"), "{comment}: {log}");
+        }
+        leaf("e", "2");
+        let log = p.build("verify", "2");
+        assert!(log.contains("relink: verified middle"), "{log}");
     }
 }
 

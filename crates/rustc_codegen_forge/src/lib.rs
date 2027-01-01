@@ -44,7 +44,6 @@ extern crate rustc_index;
 extern crate rustc_lint_defs;
 extern crate rustc_metadata;
 extern crate rustc_middle;
-#[cfg(test)]
 extern crate rustc_serialize;
 extern crate rustc_session;
 extern crate rustc_span;
@@ -68,6 +67,8 @@ mod lto;
 mod memory;
 mod num;
 mod place;
+// Reads the metadata encoding of the pinned compiler. Others have no proof.
+#[cfg(forge_rustc_1_102)]
 mod relink;
 mod shims;
 mod simd;
@@ -403,8 +404,9 @@ impl CodegenBackend for ForgeCodegenBackend {
             timings::backend_started(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
         }
         unit_report::expanded(tcx);
-        if let Some(path) = std::env::var_os("__FORGE_RELINK_PROOF") {
-            relink::record(tcx, path.as_ref());
+        if let Some(_path) = std::env::var_os("__FORGE_RELINK_PROOF") {
+            #[cfg(forge_rustc_1_102)]
+            relink::record(tcx, _path.as_ref());
             // The wrapper may already have rustc's metadata notification.
             // Wake it even when no proof was possible, without polling.
             eprintln!("__FORGE_RELINK_READY");

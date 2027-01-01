@@ -257,11 +257,22 @@ Forge uses `FORGE_EXPERIMENTAL_<FEATURE>` environment variables for experimental
 
 ### Relinking dev builds
 
-`FORGE_EXPERIMENTAL_RELINK=1 forge build` can avoid recompiling workspace dependents after an ordinary function-body edit. The first build records local state. On later builds Cargo still reports the dirty units as `Compiling`; `FORGE_VERBOSE=1` shows `relink: retained` for unchanged library interfaces, `relink: reused` for skipped libraries and `relink: linked` for replayed executable links. Look for `relink: compiled` to see why a library wasn't retained, for example `no previous state`, `interface changed: exported symbols` or an ineligible configuration.
+`FORGE_EXPERIMENTAL_RELINK=1 forge build` can avoid recompiling workspace dependents after an edit they can't observe: a comment, an ordinary function body, or a private function, type, trait, constant or import. The first build records local state. On later builds Cargo still reports the dirty units as `Compiling`; `FORGE_VERBOSE=1` shows `relink: retained` for unchanged library interfaces, `relink: reused` for skipped libraries and `relink: linked` for replayed executable links. Look for `relink: compiled` to see why a library wasn't retained, for example `no previous state`, `interface changed: exported symbols` or an ineligible configuration.
 
-To check the decision, run `FORGE_EXPERIMENTAL_RELINK=verify forge build` before and after an edit. Forge recompiles would-be hits against fresh metadata. It fails on a mismatch in object contents (not archive member names), metadata, link command, dep-info or diagnostics. The metadata check covers everything a dependent can observe; it leaves out the fresh crate hashes and the positions of re-exported items. It checks the executable's link inputs, not the final binary byte for byte.
+To check the decision, run `FORGE_EXPERIMENTAL_RELINK=verify forge build` before and after an edit. Forge recompiles would-be hits against fresh metadata. It fails on a mismatch in object contents (not archive member names), metadata, link command, dep-info or diagnostics. The metadata check covers everything a dependent can observe; it leaves out the fresh crate hashes, private items and the positions of definitions without exported code. If the edit made a library share more generic instances, dependents compile without this check, because fresh ones would link to the new instances instead of keeping their own copies. It checks the executable's link inputs, not the final binary byte for byte.
 
 This is for native Forge dev/test units at opt-level 0 on macOS and Linux with the pinned nightly and Cargo's per-unit output directories. Both Cargo incremental modes work. It does not apply to release, LTO, embedded bitcode, `check`, Clippy, docs, LLVM units or `FORGE_DEV_DYLIB`. Missing state, uncertain metadata and changes to externally compiled bodies (including generics and `#[inline]`) mean normal compilation.
+
+A private item still counts when something public leads to it. These edits rebuild dependents:
+
+- a new, removed or changed public item;
+- a private type used in a public type, signature or `impl Trait`, or its `Drop`;
+- a private constant, `#[inline]` or generic function, or the signature of any private function, used by generic or inlinable code;
+- an impl of a public trait for a public type, even one which names a private type such as `impl From<Private> for Public`;
+- a `#[no_mangle]`, `#[used]` or other externally visible symbol;
+- any item of a crate that defines a macros 2.0 `macro`, because its expansions can name private items;
+- an impl added above other impls in the same module: rustc numbers them, so the symbols of the later ones change;
+- removing the last use of a generic instance that the library shares with dependents.
 
 A workspace library that is optimized (for example by `[profile.dev.package.<name>] opt-level = 3`) or built with LLVM compiles again after an edit below it. If its metadata comes out the same, the crates above it can still be reused.
 
@@ -271,9 +282,11 @@ Link replay targets binaries, tests and examples using the native `cc` driver. O
 
 Forge keeps private snapshots and link inputs alongside Cargo's `out/` under `.forge-relink/`. This trades disk space and cold build time for faster edits: local workspace units and consumers of their private outputs bypass the shared store, while unrelated registry dependencies can still use it. Unset the variable to return to ordinary builds.
 
-Retained metadata can show stale definition locations in later diagnostics. Inserting lines inside an ordinary function can still be a hit even if it moves a private closure, a trivial constant or a definition across a metadata encoding boundary. Widening a line can also be a hit when it changes only the byte offsets of later lines. Moving a protected position to a different line or column forces a rebuild. Protected positions include exported MIR (including derived methods and nontrivial constants), macros and `#[track_caller]` shims.
+Retained metadata can be stale in later diagnostics: they can show old definition locations and documentation, and leave out a new private item, for example in a hint about why a name isn't accessible. `forge check` and other commands that don't relink are unaffected. Inserting lines can still be a hit if it only moves definitions without exported code. Widening a line can also be a hit when it changes only the byte offsets of later lines. Moving a protected position to a different line or column forces a rebuild. Protected positions include exported MIR (including derived methods and nontrivial constants), macros and `#[track_caller]` shims.
 
-Edits in files that supply public macro tokens can still force a rebuild: downstream proc macros can observe file offsets. Even private declaration changes, a changed set of shared generic instances or a change to compiler hygiene data can block reuse.
+Edits in files that supply public macro tokens force a rebuild: downstream proc macros can observe file offsets and source text.
+
+A retained library offers dependents only the shared generic instances it had when they were compiled. A dependent that needs a newer one generates its own copy, so the executable can contain a few more copies than a clean build.
 
 ### Sharing generic instantiations
 
