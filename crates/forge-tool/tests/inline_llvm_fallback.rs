@@ -79,8 +79,9 @@ impl Sandbox {
             &dir.join("bin/rustc"),
             &format!(
                 "#!/bin/sh\n\
-                 crate=$(printf '%s\\n' \"$@\" | grep -A1 -x -- --crate-name | tail -1)\n\
-                 case \" $* \" in *codegen-backend=*) be=forge ;; *) be=llvm ;; esac\n\
+                 args=$(for a; do case $a in (@*) cat \"${{a#@}}\"; echo ;; (*) printf '%s\\n' \"$a\" ;; esac; done)\n\
+                 crate=$(printf '%s\\n' \"$args\" | grep -A1 -x -- --crate-name | tail -1)\n\
+                 case $(printf '%s\\n' \"$args\" | grep codegen-backend= | tail -1) in ''|*=llvm) be=llvm ;; *) be=forge ;; esac\n\
                  [ \"${{__FORGE_LLVM_CODEGEN:-0}}\" = 1 ] && be=forge+llvm\n\
                  [ -n \"$crate\" ] && echo \"$crate $be\" >> {calls:?}\n\
                  if [ -n \"${{INLINE_FALLBACK_SYNC:-}}\" ] && [ \"$crate $be\" = 'mid forge' ]; then\n\
@@ -270,4 +271,57 @@ fn a_retry_leaves_the_metadata_cargo_used_and_the_next_build_does_nothing() {
     }
     let run = Command::new(sb.0.join("ws/target/debug/app")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&run.stdout), "43 \"x\"\n");
+}
+
+/// `ignore-llvm-pins`: Forge compiles a crate that the profile gives to LLVM.
+#[test]
+fn an_ignored_llvm_pin_is_compiled_with_forge() {
+    let Some(plugin) = backend() else { return };
+    for env in [&[][..], &[("__CARGO_TEST_FORCE_ARGFILE", "1")]] {
+        let sb = Sandbox::new("pin", "");
+        let manifest = sb.0.join("ws/Cargo.toml");
+        let workspace = fs::read_to_string(&manifest).unwrap();
+        let ignore = |setting: &str| {
+            let text = format!(
+                "cargo-features = [\"codegen-backend\"]\n{workspace}\n[profile.dev.package.dep]\ncodegen-backend = \"llvm\"\n\n\
+                 [workspace.metadata.forge]\nignore-llvm-pins = {setting}\n"
+            );
+            fs::write(&manifest, text).unwrap();
+        };
+        let build = |args: &[&str]| {
+            let out = sb.forge(args, &plugin, env);
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.success(), sb.calls("dep"), sb.calls("mid"), stderr)
+        };
+        ignore("[]");
+        let (ok, dep, mid, stderr) = build(&["build"]);
+        assert!(ok && dep == ["llvm"] && mid == ["forge"], "{env:?} {dep:?} {mid:?}\n{stderr}");
+
+        // What LLVM compiled stays until the crate compiles again.
+        ignore("[\"dep\"]");
+        let (ok, dep, _, stderr) = build(&["build"]);
+        assert!(ok && dep.is_empty(), "{env:?} {dep:?}\n{stderr}");
+        let source = sb.0.join("ws/dep/src/lib.rs");
+        fs::write(&source, fs::read_to_string(&source).unwrap() + "pub fn more() {}\n").unwrap();
+        let (ok, dep, _, stderr) = build(&["build"]);
+        assert!(ok && dep == ["forge"], "{env:?} {dep:?}\n{stderr}");
+        let run = Command::new(sb.0.join("ws/target/debug/app")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "43 \"x\"\n", "{env:?}");
+
+        // Out of the list, it goes back to LLVM without an edit.
+        ignore("[]");
+        let (ok, dep, _, stderr) = build(&["build"]);
+        assert!(ok && dep == ["llvm"], "{env:?} {dep:?}\n{stderr}");
+
+        // `--no-llvm-fallback` refuses the pin, and takes a crate in the list.
+        let (ok, _, _, stderr) = build(&["build", "--no-llvm-fallback"]);
+        assert!(!ok && stderr.contains("--no-llvm-fallback forbids that"), "{env:?}\n{stderr}");
+        ignore("[\"dep\"]");
+        let (ok, dep, _, stderr) = build(&["build", "--no-llvm-fallback"]);
+        assert!(ok && dep == ["forge"], "{env:?} {dep:?}\n{stderr}");
+
+        ignore("\"dep\"");
+        let (ok, _, _, stderr) = build(&["build"]);
+        assert!(!ok && stderr.contains("forge: error: workspace.metadata.forge: `ignore-llvm-pins` is not a list of strings"), "{env:?}\n{stderr}");
+    }
 }

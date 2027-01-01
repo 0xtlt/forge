@@ -2838,6 +2838,10 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
     "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
 ];
 
+/// The packages whose `codegen-backend = "llvm"` Forge ignores, separated by
+/// commas (`front::ignored_llvm_pins`).
+pub(crate) const IGNORE_LLVM_PINS: &str = "__FORGE_IGNORE_LLVM_PINS";
+
 /// Settings the front-end has already acted on before cargo runs the
 /// wrapper. The plugin does not know them, and they are not in the key.
 /// The rest only configure `forge` subcommands (watch, docker, self-update,
@@ -11636,6 +11640,10 @@ pub fn run(args: &[String]) -> i32 {
     {
         return code;
     }
+    let unpin = |args: &[String]| ctx.backend.is_some().then(|| without_ignored_llvm_pin(args)).flatten();
+    let unpinned = unpin(rargs);
+    let mut pin_ignored = unpinned.is_some();
+    let rargs = unpinned.as_deref().unwrap_or(rargs);
     // Cargo retries long rustc commands as a single @file (one UTF-8
     // argument per line). Inspect the same arguments for routing and
     // store keys, but keep the short command line when launching rustc.
@@ -11643,7 +11651,11 @@ pub fn run(args: &[String]) -> i32 {
     let file_args;
     let expanded = if let [arg] = rargs && let Some(path) = arg.strip_prefix('@') {
         let Ok(text) = fs::read_to_string(path) else { return exec_plain(compiler, rargs, &[], None, false) };
-        file_args = text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let args = text.lines().map(str::to_owned).collect::<Vec<_>>();
+        // The pin stays in the file: rustc takes the backend we add after it.
+        let unpinned = unpin(&args);
+        pin_ignored = unpinned.is_some();
+        file_args = unpinned.unwrap_or(args);
         &file_args
     } else {
         rargs
@@ -11741,6 +11753,9 @@ pub fn run(args: &[String]) -> i32 {
         if let Some(ref alloc_env) = alloc_dep_env {
             deps.push((alloc_env.as_str(), std::env::var(alloc_env).ok()));
         }
+        if pin_ignored {
+            deps.push((IGNORE_LLVM_PINS, std::env::var(IGNORE_LLVM_PINS).ok()));
+        }
         if apple {
             deps.extend(APPLE_TOOL_ENV.iter().map(|&k| (k, std::env::var(k).ok())));
         }
@@ -11756,6 +11771,31 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     code
+}
+
+/// The arguments without the profile's `codegen-backend = "llvm"`, for a
+/// package in [`IGNORE_LLVM_PINS`].
+fn without_ignored_llvm_pin(args: &[String]) -> Option<Vec<String>> {
+    let packages = std::env::var(IGNORE_LLVM_PINS).ok()?;
+    let package = std::env::var("CARGO_PKG_NAME").ok()?;
+    packages.split(',').any(|name| name == package).then(|| without_llvm_backend(args)).flatten()
+}
+
+/// Cargo puts the profile's backend before the user's flags: only the first
+/// one goes, and only if it is LLVM.
+fn without_llvm_backend(args: &[String]) -> Option<Vec<String>> {
+    for (i, arg) in args.iter().enumerate() {
+        let (option, len) = match arg.strip_prefix("-Z") {
+            Some("") => (args.get(i + 1)?.as_str(), 2),
+            Some(option) => (option, 1),
+            None => continue,
+        };
+        let Some((name, backend)) = option.split_once('=') else { continue };
+        if same_flag_name(name, "codegen-backend") {
+            return (backend == "llvm").then(|| [&args[..i], &args[i + len..]].concat());
+        }
+    }
+    None
 }
 
 /// Do the user's flags in the environment name an incremental directory?
@@ -15496,6 +15536,22 @@ mod tests {
         assert!(Invocation::parse(["-δ"]).is_none());
         assert!(Invocation::parse(["@args"]).is_none());
         assert!(Invocation::parse(["--crate-name"]).is_none());
+    }
+
+    #[test]
+    fn only_the_first_llvm_backend_is_dropped() {
+        let drop = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+            without_llvm_backend(&args).map(|args| args.join(" "))
+        };
+        for pin in ["-Zcodegen-backend=llvm", "-Z codegen-backend=llvm", "-Zcodegen_backend=llvm"] {
+            assert_eq!(drop(&format!("--crate-name a {pin} -C debuginfo=0")).as_deref(), Some("--crate-name a -C debuginfo=0"), "{pin}");
+        }
+        // The user's own flag comes last and wins.
+        assert_eq!(drop("-Zcodegen-backend=llvm -Zcodegen-backend=llvm").as_deref(), Some("-Zcodegen-backend=llvm"));
+        for kept in ["-Zcodegen-backend=cranelift", "-Zcodegen-backend=cranelift -Zcodegen-backend=llvm", "-Zthreads=8 -C codegen-units=1", "-Z"] {
+            assert_eq!(drop(kept), None, "{kept}");
+        }
     }
 
     #[test]
