@@ -99,6 +99,15 @@ fn pending(ctx: &Ctx, meta: &Path) -> Option<PathBuf> {
     Some(ctx.session.as_ref()?.parent()?.join(format!("relink-{id}")))
 }
 
+fn announce(path: &Path, id: &str, archive: &Archive, config: &str) {
+    let actual = archive.identity(config);
+    let candidate = archive.candidate.as_ref().map_or(&actual, |(_, key)| key);
+    if let Ok(body) = serde_json::to_string(&(id, &archive.metadata, &actual, candidate)) {
+        let text = format!("{}\n{body}", hash::hex_of(body.as_bytes()));
+        let _ = wrapper::write_artifact_record(path, &text);
+    }
+}
+
 fn miss(ctx: &Ctx, name: &str, reason: &str) {
     if env::var_os("FORGE_VERBOSE").is_some() {
         wrapper::session_line(ctx, "relink: compiled", name, 0, 0, reason);
@@ -689,12 +698,7 @@ impl<'a> Unit<'a> {
             cold = fresh;
             &cold
         };
-        let actual = archive.identity(&self.config);
-        let candidate = archive.candidate.as_ref().map_or(&actual, |(_, key)| key);
-        if let Ok(body) = serde_json::to_string(&(id, &archive.metadata, &actual, candidate)) {
-            let text = format!("{}\n{body}", hash::hex_of(body.as_bytes()));
-            let _ = wrapper::write_artifact_record(&path, &text);
-        }
+        announce(&path, &id, archive, &self.config);
     }
 
     fn verify(&self, old: &State, state: &State, stdout: &[u8]) -> io::Result<()> {
@@ -833,6 +837,110 @@ impl<'a> Unit<'a> {
             ineligible(self.ctx, self.inv.crate_name, "cannot save outputs");
         }
         Ok(())
+    }
+}
+
+/// A workspace library that always runs rustc, such as an optimized one.
+///
+/// Its dependents read only its metadata, so identify it by those bytes. By
+/// file time, each rebuild of it would also rebuild everything above it.
+pub(crate) struct Opaque<'a> {
+    ctx: &'a Ctx,
+    meta: PathBuf,
+    dep: PathBuf,
+    dir: PathBuf,
+    config: String,
+    candidate: Option<(PathBuf, String)>,
+}
+
+impl Drop for Opaque<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = pending(self.ctx, &self.meta) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl<'a> Opaque<'a> {
+    pub(crate) fn begin(
+        ctx: &'a Ctx,
+        inv: &Invocation<'_>,
+        compiler: &[String],
+        args: &[String],
+        extra: &[String],
+        sdkroot: Option<&str>,
+    ) -> Option<Self> {
+        if inv.is_test
+            || !matches!(inv.crate_types.as_slice(), ["lib" | "rlib"])
+            || !["link", "metadata", "dep-info"]
+                .iter()
+                .all(|kind| inv.emit.contains(kind))
+        {
+            return None;
+        }
+        let verify = env::var_os(VERIFY).and(ctx.session.as_deref());
+        let (config, previous) =
+            configuration(ctx, inv, compiler, args, extra, sdkroot, verify).ok()?;
+        let dir = directory(inv.out_dir)?;
+        fs::create_dir_all(&dir).ok()?;
+        // Verification gives rustc fresh metadata of retained libraries, so
+        // this one's metadata changes too. Without an edit or a macro with
+        // hidden inputs, it would have stayed what it was.
+        let candidate = verify.and_then(|session| {
+            let old = State::load(&dir)?;
+            let Output::Library(lib) = &old.output else {
+                return None;
+            };
+            (old.config == previous
+                && !inv.loads_impure_macro().is_impure()
+                && !inv.loads_manifest_reader()
+                && source_key(&old.depinfo, inputs::now())? == old.inputs)
+                .then(|| (session.to_owned(), lib.identity(&old.config)))
+        });
+        if let Err(error) = fs::remove_file(dir.join("state"))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return None;
+        }
+        let stem = inv.output_stem();
+        Some(Self {
+            ctx,
+            meta: inv.out_dir.join(format!("lib{stem}.rmeta")),
+            dep: inv.out_dir.join(format!("{stem}.d")),
+            dir,
+            config,
+            candidate,
+        })
+    }
+
+    fn archive(&self) -> Option<Archive> {
+        Some(Archive {
+            metadata: hash::hex_of(&fs::read(&self.meta).ok()?),
+            candidate: self.candidate.clone(),
+            ..Archive::default()
+        })
+    }
+
+    pub(crate) fn publish(&self) {
+        if let Some(path) = pending(self.ctx, &self.meta)
+            && let Some(id) = stamp(&self.meta)
+            && let Some(archive) = self.archive()
+        {
+            announce(&path, &id, &archive, &self.config);
+        }
+    }
+
+    pub(crate) fn finish(&self, started: SystemTime) -> Option<()> {
+        let depinfo = fs::read_to_string(&self.dep).ok()?;
+        State {
+            config: self.config.clone(),
+            inputs: source_key(&depinfo, started).unwrap_or_default(),
+            depinfo,
+            stderr: String::new(),
+            expansions: Err("not relinked".into()),
+            output: Output::Library(Box::new(self.archive()?)),
+        }
+        .save(&self.dir, &self.meta, false)
     }
 }
 

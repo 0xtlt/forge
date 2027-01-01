@@ -795,7 +795,7 @@ pub struct Invocation<'a> {
 /// Whether a compilation unit can load an impure proc-macro (directly or
 /// transitively through a re-exporting library).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ImpureDep {
+pub(crate) enum ImpureDep {
     Clean,
     /// Detected via a verified `--extern` sidecar or direct dylib inspection;
     /// propagates a `1` sidecar onto this unit's extern-able outputs.
@@ -807,7 +807,7 @@ enum ImpureDep {
 }
 
 impl ImpureDep {
-    fn is_impure(self) -> bool {
+    pub(crate) fn is_impure(self) -> bool {
         self != ImpureDep::Clean
     }
 
@@ -1676,7 +1676,7 @@ impl<'a> Invocation<'a> {
     ///   `--extern` is not matched to a verified-clean dylib, or `-L all=` /
     ///   `-L crate=` search dirs are present, do we conservatively fall back to
     ///   scanning `-L` directories.
-    fn loads_manifest_reader(&self) -> bool {
+    pub(crate) fn loads_manifest_reader(&self) -> bool {
         *self.loads_manifest_reader.get_or_init(|| self.compute_loads_manifest_reader())
     }
 
@@ -1776,7 +1776,7 @@ impl<'a> Invocation<'a> {
     /// Uses the same verified sidecar propagation graph as
     /// [`Invocation::loads_manifest_reader`] so unrelated crates sharing a
     /// `deps/` directory keep hitting the shared store normally.
-    fn loads_impure_macro(&self) -> ImpureDep {
+    pub(crate) fn loads_impure_macro(&self) -> ImpureDep {
         *self.loads_impure_macro.get_or_init(|| self.compute_loads_impure_macro())
     }
 
@@ -12920,6 +12920,7 @@ fn run_unit(
             let marker_path = linker_fallback_marker_path(&cache_dir, ctx, inv, &spec.primary_tag);
             apply_linker_fallback_if_cached(spec, marker_path, &mut extra, None)
         });
+        let mut opaque = None;
         let mut relink = if std::env::var_os(crate::relink::ACTIVE).is_some() && inv.input_is_relative() {
             let unit = if inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some()) {
                 Err("build script")
@@ -12948,7 +12949,11 @@ fn run_unit(
             } else {
                 crate::relink::Unit::begin(ctx, inv, compiler, rargs, &extra, sdkroot)
             };
-            unit.inspect_err(|reason| crate::relink::ineligible(ctx, inv.crate_name, reason)).ok()
+            unit.inspect_err(|reason| {
+                crate::relink::ineligible(ctx, inv.crate_name, reason);
+                opaque = crate::relink::Opaque::begin(ctx, inv, compiler, rargs, &extra, sdkroot);
+            })
+            .ok()
         } else {
             None
         };
@@ -12958,7 +12963,7 @@ fn run_unit(
         }
         let job = inv.job_profile();
         // Nothing of Forge's is in this rustc: its failures are its own.
-        if marker.is_none() && !ctx.host_macros && linker_fallback.is_none() && dev_dylib_fallback.is_none() {
+        if marker.is_none() && !ctx.host_macros && linker_fallback.is_none() && dev_dylib_fallback.is_none() && opaque.is_none() {
             let code = exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job));
             if code == 0 {
                 record_rlib_graph_for_unit(ctx, inv);
@@ -12980,8 +12985,12 @@ fn run_unit(
         let original_len = extra.len();
         extra.extend(relink.as_ref().and_then(crate::relink::Unit::redirect));
         let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |line| {
-            if let Some(unit) = &mut relink && announces_metadata(line) {
-                unit.publish();
+            if announces_metadata(line) {
+                if let Some(unit) = &mut relink {
+                    unit.publish();
+                } else if let Some(library) = &opaque {
+                    library.publish();
+                }
             }
         }, |_| {});
         extra.truncate(original_len);
@@ -13013,6 +13022,8 @@ fn run_unit(
                     eprintln!("forge: relink: {}: {error}", inv.crate_name);
                     return UnitResult { code: 1, backend: initial_backend };
                 }
+                // Without a record, dependents compile.
+                let _ = opaque.as_ref().and_then(|library| library.finish(started));
                 release_held(&stderr, forward.held.as_ref());
                 record_rlib_graph_for_unit(ctx, inv);
                 UnitResult { code: 0, backend: initial_backend }

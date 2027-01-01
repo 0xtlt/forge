@@ -263,6 +263,8 @@ To check the decision, run `FORGE_EXPERIMENTAL_RELINK=verify forge build` before
 
 This is for native Forge dev/test units at opt-level 0 on macOS and Linux with the pinned nightly and Cargo's per-unit output directories. Both Cargo incremental modes work. It does not apply to release, LTO, embedded bitcode, `check`, Clippy, docs, LLVM units or `FORGE_DEV_DYLIB`. Missing state, uncertain metadata and changes to externally compiled bodies (including generics and `#[inline]`) mean normal compilation.
 
+A workspace library that is optimized (for example by `[profile.dev.package.<name>] opt-level = 3`) or built with LLVM compiles again after an edit below it. If its metadata comes out the same, the crates above it can still be reused.
+
 Build scripts, proc macros and libraries that bundle native archives still compile normally. A crate that **expanded** a known impure or manifest-reading proc macro must run rustc again, even if the macro emitted nothing. So must a crate whose expansion record is missing or inconclusive. Its library interface can still be retained after that compile. Merely depending on a library that exposes such a macro doesn't prevent reuse or relinking.
 
 Link replay targets binaries, tests and examples using the native `cc` driver. Other link kinds such as `cdylib`, packed debug information and separate Linux DWARF files fall back to rustc. On macOS this mode keeps local linker labels instead of computing a temporary strip list; an explicit profile `strip` setting still applies.

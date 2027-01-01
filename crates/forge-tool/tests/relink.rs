@@ -1054,6 +1054,103 @@ fn proc_macro_and_build_script_use_the_new_code() {
     );
 }
 
+impl Project {
+    /// `leaf` <- `middle` (never relinked: `profile`) <- `upper` <- `app`.
+    fn below_upper(incremental: bool, profile: &str) -> Self {
+        let p = Self::new(incremental);
+        p.write("Cargo.toml", &format!("cargo-features=['codegen-backend']\n[workspace]\nmembers=['leaf','middle','upper','app']\nresolver='2'\n[profile.dev.package.middle]\n{profile}\n"));
+        fs::create_dir_all(p.0.join("upper/src")).unwrap();
+        p.write("upper/Cargo.toml", "[package]\nname='upper'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmiddle={path='../middle'}\n");
+        p.write(
+            "upper/src/lib.rs",
+            "pub fn get() -> i32 { middle::get() }\n",
+        );
+        p.write("app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nupper={path='../upper'}\n");
+        p.write(
+            "app/src/main.rs",
+            "fn main() { println!(\"{}\", upper::get()); }\n",
+        );
+        p
+    }
+}
+
+#[test]
+fn libraries_that_always_compile_do_not_rebuild_their_dependents() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    for (profile, reason) in [
+        ("opt-level=3", "nonzero opt-level"),
+        ("codegen-backend='llvm'", "non-Forge backend"),
+    ] {
+        for incremental in [true, false] {
+            let p = Project::below_upper(incremental, profile);
+            p.leaf(1);
+            p.build("1", "1");
+            p.leaf(2);
+            let log = p.build("1", "2");
+            assert!(log.contains(&format!("ineligible: {reason}")), "{log}");
+            assert!(
+                log.contains("relink: retained leaf")
+                    && !log.contains("relink: reused middle")
+                    && log.contains("relink: reused upper")
+                    && log.contains("relink: linked app"),
+                "{log}"
+            );
+            // Its own edit changes the metadata its dependents read.
+            p.write(
+                "middle/src/lib.rs",
+                "pub fn get() -> i32 { leaf::get() + 10 }\n",
+            );
+            let log = p.build("1", "12");
+            assert!(!log.contains("relink: reused upper"), "{log}");
+            p.leaf(3);
+            let log = p.build("verify", "13");
+            assert!(
+                log.contains("relink: verified upper") && log.contains("relink: verified app"),
+                "{log}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_changed_macro_is_seen_through_a_library_with_the_same_metadata() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::below_upper(true, "opt-level=3");
+    let manifest = fs::read_to_string(p.0.join("Cargo.toml")).unwrap();
+    p.write(
+        "Cargo.toml",
+        &manifest.replace("'leaf',", "'leaf','derive',"),
+    );
+    fs::create_dir_all(p.0.join("derive/src")).unwrap();
+    p.write("derive/Cargo.toml", "[package]\nname='derive'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n[dependencies]\nleaf={path='../leaf'}\n");
+    p.write("derive/src/lib.rs", "use proc_macro::TokenStream;\n#[proc_macro] pub fn value(_: TokenStream) -> TokenStream { leaf::get().to_string().parse().unwrap() }\n");
+    p.write("middle/Cargo.toml", "[package]\nname='middle'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nderive={path='../derive'}\n");
+    p.write("middle/src/lib.rs", "pub use derive::value;\n");
+    p.write(
+        "upper/src/lib.rs",
+        "pub fn get() -> i32 { middle::value!() }\n",
+    );
+    let metadata = || {
+        fs::read_dir(p.unit("middle").join("out"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "rmeta"))
+            .map(|path| fs::read(path).unwrap())
+            .unwrap()
+    };
+    p.leaf(1);
+    p.build("1", "1");
+    let before = metadata();
+    p.leaf(2);
+    let log = p.build("1", "2");
+    assert!(!log.contains("relink: reused upper"), "{log}");
+    assert!(before == metadata(), "only the macro's behavior changed");
+}
+
 #[test]
 fn consumers_outside_the_workspace_do_not_publish_retained_hashes() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
