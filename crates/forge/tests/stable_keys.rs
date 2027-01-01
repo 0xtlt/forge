@@ -3,13 +3,17 @@
 //! if no cached phase lets either choose its result, which these tests
 //! check: they fill the cache from one program, compile the same program
 //! with its symbols in another order and its generated names renumbered, and
-//! do the work of every hit again (`BodyCacheOptions::verify`).
+//! do the work of every hit again (`BodyCacheOptions::verify`). The same goes
+//! for source locations, whose files and lines the keys leave out.
 
 #[path = "common/shuffle.rs"]
 mod shuffle;
 
 use forge::ir::body_cache::{BodyCacheOptions, BodyCacheStats, with_body_cache_opts};
-use forge::ir::{DataKind, Linkage, Module, merge_modules, parse::parse_module, verify::verify_module};
+use forge::ir::{
+    DataKind, DebugFunc, DebugInfo, DebugLevel, DebugTypeKind, DebugVar, FuncId, Linkage, Module, StackSlot, merge_modules, pack_loc,
+    parse::parse_module, verify::verify_module,
+};
 use forge_interp::progen;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -31,7 +35,7 @@ fn triples() -> Vec<&'static str> {
 }
 
 const VERIFY: BodyCacheOptions =
-    BodyCacheOptions { allow_non_whole_program: true, allow_debug: false, min_funcs: 1, min_insts: 1, verify: true };
+    BodyCacheOptions { allow_non_whole_program: true, allow_debug: true, min_funcs: 1, min_insts: 1, verify: true };
 
 /// Compiles `m`, then `m` shuffled by each seed with the cache `m` left.
 /// Every hit is checked in place; the object is compared with one made
@@ -111,6 +115,42 @@ fn program(functions: usize, seed: usize, ptr32: bool) -> Module {
     m
 }
 
+/// Gives every function of `m` source locations in three of five files, runs
+/// of instructions at one location, some at none and lines that come back
+/// (an inlined body's), and a variable in each of its stack slots.
+fn add_debug_info(m: &mut Module, level: DebugLevel) {
+    let mut dbg = DebugInfo { producer: "test".into(), name: "unit".into(), comp_dir: "/src".into(), level, ..Default::default() };
+    dbg.files = (0..5).map(|k| format!("file{k}.rs")).collect();
+    for (k, body) in m.bodies.iter_mut().enumerate() {
+        let Some(f) = body else { continue };
+        let (func, first) = (FuncId::new(k), 20 * k as u32 + 1);
+        let loc = |i: usize| match i % 11 {
+            3 => 0,
+            7 | 8 => pack_loc((k % 5 + 2) as u32 % 5, 7, 3),
+            _ => pack_loc(((k + i / 25) % 5) as u32, first + (i / 3) as u32 % 17, (i / 2 % 4) as u32),
+        };
+        f.locs = (0..f.insts.len()).map(loc).collect();
+        let name = f.name.clone();
+        dbg.funcs.push(DebugFunc { func, name: name.clone(), linkage_name: name, file: (k % 5) as u32, line: first });
+        if level == DebugLevel::Full {
+            f.debug_slot_map = (0..f.slots.len()).map(StackSlot::new).collect();
+            dbg.vars.extend(f.slots.iter().enumerate().map(|(i, s)| DebugVar {
+                func,
+                name: format!("v{i}"),
+                type_name: "u64".into(),
+                type_size: s.size,
+                type_kind: DebugTypeKind::Unsigned,
+                file: (k % 5) as u32,
+                line: first + i as u32,
+                arg: false,
+                slot: Some(i as u32),
+                offset: 0,
+            }));
+        }
+    }
+    m.decls.debug = Some(Box::new(dbg));
+}
+
 fn assert_reused(tag: &str, stats: BodyCacheStats, percent: usize) {
     for (phase, s) in [("early", stats.early), ("bodies", stats.bodies), ("codegen", stats.codegen)] {
         assert!(s.total() > 0 && s.hits * 100 >= s.total() * percent, "{tag} {phase}: {} hits of {}", s.hits, s.total());
@@ -130,12 +170,26 @@ fn a_shuffled_program_hits_what_it_would_compile() {
     }
 }
 
+/// The same with debug information: other lines and file numbers leave every
+/// entry valid, and the line tables are the new program's.
+#[test]
+fn moved_lines_hit_and_keep_their_line_tables() {
+    for triple in triples() {
+        for (n, debug) in [DebugLevel::Limited, DebugLevel::Full].into_iter().enumerate() {
+            let mut m = program(48, n, triple.starts_with("wasm32"));
+            add_debug_info(&mut m, debug);
+            let tag = format!("{triple}-{debug:?}");
+            assert_reused(&tag, check(&tag, &m, &options(triple, forge::OptLevel::O3), 1..4), 60);
+        }
+    }
+}
+
 /// The same for random programs (`forge_interp::progen`), several merged.
 #[test]
 fn shuffled_random_programs_hit_what_they_would_compile() {
     let scale: u64 = std::env::var("FORGE_FUZZ_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     for (n, triple) in triples().into_iter().filter(|t| !t.starts_with("wasm32")).enumerate() {
-        for round in 0..scale {
+        for (round, debug) in (0..scale).flat_map(|round| [(round, false), (round, true)]) {
             let first = 100 * round + 10 * n as u64;
             let parts = (first..first + 6).map(|seed| {
                 let mut m = progen::generate(seed, &progen::GenConfig::default()).module;
@@ -153,8 +207,11 @@ fn shuffled_random_programs_hit_what_they_would_compile() {
             });
             let mut m = merge_modules(parts.collect());
             m.decls.whole_program = true;
+            if debug {
+                add_debug_info(&mut m, DebugLevel::Full);
+            }
             verify_module(&m).unwrap();
-            let tag = format!("{triple}-progen{first}");
+            let tag = format!("{triple}-progen{first}{}", if debug { "-debug" } else { "" });
             assert_reused(&tag, check(&tag, &m, &options(triple, forge::OptLevel::O3), 1..3), 30);
         }
     }
