@@ -10974,14 +10974,16 @@ impl<'a> Unit<'a> {
     /// `FORGE_STORE_S3_SYNC_UPLOAD=1` or no build-scoped uploader is running.
     fn enqueue_or_upload_s3(&self, key: &str, k2: &str, m: &Manifest) {
         if self.ctx.no_store
-            || self.inv.is_link()
             || self.inv.is_target_cpu_native()
             || crate::s3::is_offline()
             || crate::s3::is_breaker_tripped(self.ctx.session.as_deref())
         {
             return;
         }
-        if !crate::s3::sync_upload_requested()
+        // The background uploader knows nothing of test link scopes.
+        // `upload_s3` applies the scope, and keeps every other link local.
+        if !self.inv.is_link()
+            && !crate::s3::sync_upload_requested()
             && let Some(queue_dir) = &self.ctx.s3_upload_queue
             && crate::s3::enqueue_upload(queue_dir, key, k2, m).is_ok()
         {
