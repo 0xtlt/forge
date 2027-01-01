@@ -164,6 +164,37 @@ fn relinked_tests_invalidate_cached_verdicts() {
 }
 
 #[test]
+fn lto_sidecars_are_never_dropped_on_reuse() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(false);
+    let build = |n| {
+        p.leaf(n);
+        p.run(
+            p.command("1")
+                .env_remove("FORGE_LTO")
+                .env("RUSTFLAGS", "-Cembed-bitcode=yes"),
+            &n.to_string(),
+        )
+    };
+    let sidecar = || {
+        fs::read_dir(p.unit("middle").join("out"))
+            .unwrap()
+            .any(|e| {
+                e.unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "forge-lto")
+            })
+    };
+    build(1);
+    assert!(sidecar());
+    let log = build(2);
+    assert!(sidecar() && !log.contains("relink: reused middle"), "{log}");
+}
+
+#[test]
 fn native_bundles_are_not_reused() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;

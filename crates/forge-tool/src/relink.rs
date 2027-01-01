@@ -286,38 +286,50 @@ impl<'a> Unit<'a> {
         {
             return None;
         }
-        // rustc does more than just invoke cc for some profiles. Never
-        // promise a dSYM, DWP or separate DWARF object that we don't save.
+        // Even at opt-level 0 a bitcode request can produce Forge LTO
+        // sidecars, which are not part of our snapshots.
+        let mut bitcode = true;
         let mut objcopy = None;
-        if binary {
-            for (key, value) in wrapper::codegen_options(inv.hashed.iter().copied()) {
-                match (key.as_ref(), value) {
-                    ("split-debuginfo", Some("packed")) => return None,
-                    ("split-debuginfo", Some("unpacked"))
-                        if cfg!(target_os = "linux") && inv.has_debuginfo() =>
-                    {
+        for (key, value) in wrapper::codegen_options(inv.hashed.iter().copied()) {
+            match (key.as_ref(), value) {
+                ("opt-level", v) if v != Some("0") => return None,
+                (
+                    "linker-plugin-lto"
+                    | "profile-generate"
+                    | "profile-use"
+                    | "instrument-coverage",
+                    _,
+                ) => return None,
+                ("embed-bitcode", v) => bitcode = v != Some("no"),
+                // Don't promise a dSYM, DWP or separate DWARF object.
+                ("split-debuginfo", Some("packed")) => return None,
+                ("split-debuginfo", Some("unpacked"))
+                    if cfg!(target_os = "linux") && inv.has_debuginfo() =>
+                {
+                    return None;
+                }
+                ("strip", Some("none")) => objcopy = None,
+                ("strip", mode) if binary && cfg!(target_os = "macos") => {
+                    let flag = match mode? {
+                        "debuginfo" => "--strip-debug",
+                        "symbols" => "--strip-all",
+                        _ => return None,
+                    };
+                    let root = wrapper::rustc_sysroot(ctx, inv, Some(compiler.first()?))?;
+                    let tool = root
+                        .join("lib/rustlib")
+                        .join(&ctx.host)
+                        .join("bin/rust-objcopy");
+                    if !tool.is_file() {
                         return None;
                     }
-                    ("strip", Some("none")) => objcopy = None,
-                    ("strip", mode) if cfg!(target_os = "macos") => {
-                        let flag = match mode? {
-                            "debuginfo" => "--strip-debug",
-                            "symbols" => "--strip-all",
-                            _ => return None,
-                        };
-                        let root = wrapper::rustc_sysroot(ctx, inv, Some(compiler.first()?))?;
-                        let tool = root
-                            .join("lib/rustlib")
-                            .join(&ctx.host)
-                            .join("bin/rust-objcopy");
-                        if !tool.is_file() {
-                            return None;
-                        }
-                        objcopy = Some((tool, flag));
-                    }
-                    _ => {}
+                    objcopy = Some((tool, flag));
                 }
+                _ => {}
             }
+        }
+        if bitcode {
+            return None;
         }
         let verify_session = if env::var_os(VERIFY).is_some() {
             Some(ctx.session.as_deref()?)
@@ -433,6 +445,11 @@ impl<'a> Unit<'a> {
     }
 
     fn archive(&self) -> Option<(Output, u64)> {
+        for ext in store::IR_EXTENSIONS {
+            if self.meta.with_extension(ext).try_exists().ok()? {
+                return None;
+            }
+        }
         let meta = fs::read(&self.meta).ok()?;
         let (interface, generated) = metadata::interface(&meta, &fs::read(&self.proof).ok()?)?;
         let stub = metadata::stub(

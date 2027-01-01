@@ -12885,10 +12885,6 @@ fn run_unit(
             && compiler.len() == 1 && !ctx.dev_dylib && !planned_test && !ctx.cross
             && !inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some())
             && !inv.has_sanitizer() && !inv.has_prefer_dynamic() && !inv.loads_impure_macro().is_impure()
-            && !codegen_options(inv.hashed.iter().copied()).any(|(k, v)| {
-                (k == "opt-level" && v != Some("0"))
-                    || matches!(k.as_ref(), "linker-plugin-lto" | "profile-generate" | "profile-use" | "instrument-coverage")
-            })
         {
             crate::relink::Unit::begin(ctx, inv, compiler, rargs, &extra, sdkroot)
         } else {
