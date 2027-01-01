@@ -527,6 +527,21 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
     let map = last.checked_add(r.number()?)?;
     last = map;
     let files = r.table(&mut last)?;
+    // Incremental rustc can reuse an old metadata work product after a
+    // column hash collision. Never certify its old line tables with this
+    // session's locations. Compare within a compile, not across edits.
+    let mut sources = FxHashMap::default();
+    for source in tcx.sess.source_map().files().iter() {
+        if !source.is_imported()
+            && let rustc_span::FileName::Real(name) = &source.name
+        {
+            let path = name.path(rustc_span::RemapPathScopeComponents::DEBUGINFO);
+            let key = path.as_os_str().as_encoded_bytes().to_owned();
+            if sources.insert(key, source.src_hash).is_some() {
+                return None;
+            }
+        }
+    }
     let mut end = usize::MAX;
     files.slots(|idx, value| {
         let at = little(value)?;
@@ -535,12 +550,18 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
         if file.take(2)? != [0, 0] {
             return None;
         }
-        for _ in 0..3 {
-            file.string()?;
-        }
+        let expected = sources.remove(file.string()?)?;
+        file.string()?;
+        file.string()?;
         file.take(1)?;
         auxiliary.update(&idx.to_le_bytes());
         field(&mut auxiliary, data.get(at..file.pos)?);
+        if file.number()? != expected.kind as usize
+            || file.number()? != 32
+            || !file.take(32)?.starts_with(expected.hash_bytes())
+        {
+            return None;
+        }
         Some(())
     })?;
     field(&mut auxiliary, data.get(map..end)?);

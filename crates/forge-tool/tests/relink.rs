@@ -764,14 +764,28 @@ fn changed_position_proof_invalidates_even_byte_identical_incremental_metadata()
         return;
     }
     let p = Project::new(true);
-    for pad in ["ab", "é"] {
+    p.write("middle/src/lib.rs", "pub fn get() -> i32 { 42 }");
+    for (pad, value) in [("ab", 1), ("é", 1), ("é", 10000)] {
+        let prefix = format!("pub fn local() {{ /*{pad}*/ }} #[track_caller] ");
         p.write(
             "leaf/src/lib.rs",
             &format!(
-                "pub fn local() {{ /*{pad}*/ }} #[track_caller] pub fn get() -> i32 {{ 42 }}\n"
+                "pub fn value() -> u32 {{ {value} }}\n\
+                 {prefix}pub fn get() -> u32 {{ std::panic::Location::caller().column() }}\n"
             ),
         );
-        let log = p.build("1", "42");
+        // A later body edit must not keep the stale metadata for a
+        // newly instantiated caller-location shim.
+        let expected = if value == 1 {
+            "42".to_owned()
+        } else {
+            p.write(
+                "middle/src/lib.rs",
+                "pub fn get() -> u32 { let f: fn() -> u32 = leaf::get; f() }",
+            );
+            (prefix.chars().count() + 1).to_string()
+        };
+        let log = p.build("1", &expected);
         assert!(!log.contains("relink: reused middle"), "{log}");
     }
 }
