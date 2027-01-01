@@ -295,6 +295,7 @@ dir=$(dirname "$0")
 prev=
 for arg in "$@"; do
     if test "$prev" = --crate-name; then
+        if test -f "$dir/no-report-$arg"; then unset __FORGE_UNIT_REPORT; fi
         case "$arg" in
             leaf|middle|expanded|above|app) touch "$dir/calls/$arg.$$" ;;
         esac
@@ -344,6 +345,11 @@ exec "$REAL_RUSTC" "$@"
     fn through_expander(incremental: bool) -> Self {
         let mut p = Self::with_macros();
         p.1 = incremental;
+        // The inert derive helper also gets an expansion ID in rustc.
+        p.write(
+            "middle/src/lib.rs",
+            "#[derive(Default)] pub enum Kind { #[default] A }\npub fn get() -> i32 { leaf::get() }\n",
+        );
         p.write(
             "app/Cargo.toml",
             "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nabove={path='../above'}\n",
@@ -391,6 +397,58 @@ exec "$REAL_RUSTC" "$@"
             assert_eq!(ids.join(format!("{name}.impure-why")).exists(), flag == 1);
         }
     }
+}
+
+#[test]
+fn missing_expansion_report_forces_rustc_without_blocking_dependents() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::with_macros();
+    p.write("no-report-middle", "");
+    p.run(p.counted("1").args(["-p", "app"]), "1");
+    p.calls();
+    p.leaf(2);
+    let log = p.run(p.counted("1").args(["-p", "app"]), "2");
+    assert_eq!(p.calls(), ["leaf", "middle"], "{log}");
+    assert!(log.contains("macro expansions unproven"), "{log}");
+    assert!(log.contains("relink: linked app"), "{log}");
+}
+
+#[test]
+fn manifest_reader_must_run_but_can_keep_its_interface() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::with_macros();
+    p.write(
+        "effect/src/lib.rs",
+        r#"extern crate proc_macro;
+#[proc_macro]
+pub fn read(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    std::fs::read_to_string(path.join("value")).unwrap().parse().unwrap()
+}
+"#,
+    );
+    p.write("middle/Cargo.toml", "[package]\nname='middle'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='../leaf'}\neffect={path='../effect'}\n");
+    p.write(
+        "middle/src/lib.rs",
+        "pub fn get() -> i32 { leaf::get() + effect::read!() }\n",
+    );
+    p.write("middle/value", "1");
+    p.run(p.counted("1").args(["-p", "app"]), "2");
+    p.calls();
+    p.write("middle/value", "3");
+    p.leaf(2);
+    let log = p.run(p.counted("1").args(["-p", "app"]), "5");
+    assert_eq!(p.calls(), ["leaf", "middle"], "{log}");
+    assert!(
+        log.contains("manifest-reader macro expanded: effect"),
+        "{log}"
+    );
+    assert!(log.contains("relink: retained middle"), "{log}");
+    assert!(log.contains("relink: linked app"), "{log}");
 }
 
 #[test]

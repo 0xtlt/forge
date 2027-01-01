@@ -43,6 +43,7 @@ use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
 use rustc_metadata::creader::{MetadataLoader, MetadataLoaderDyn};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::LocalExpnId;
+use rustc_span::hygiene::{ExpnKind, MacroKind};
 use rustc_target::spec::Target;
 
 /// The report file and the token of this invocation, when the wrapper
@@ -158,7 +159,13 @@ fn expanded_dylibs(tcx: TyCtxt<'_>) -> Option<BTreeSet<String>> {
         let data = id.expn_data();
         if let Some(def) = data.macro_def_id {
             crates.insert(def.krate.as_u32());
-        } else if relink && matches!(data.kind, rustc_span::hygiene::ExpnKind::Macro(..)) {
+        } else if relink && let ExpnKind::Macro(kind, _) = data.kind {
+            // In rustc_resolve::macros, a successfully resolved attribute
+            // is either Def(Macro, id) or NonMacroAttr. The latter includes
+            // inert derive helpers and tool attributes, not macro calls.
+            if kind == MacroKind::Attr && data.def_site.is_dummy() && data.parent_module.is_none() {
+                continue;
+            }
             return None;
         }
     }

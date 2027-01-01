@@ -117,6 +117,12 @@ fn source_guard(tcx: TyCtxt<'_>, encoded: &rustc_hir::def_id::LocalDefIdSet) -> 
         .iter()
         .filter(|f| !f.is_imported())
     {
+        // TokenStream::from_str uses a scratch parser buffer, then assigns
+        // call-site spans. Its generated definitions and MIR are checked
+        // above; metadata::interface rejects any non-real exported file.
+        if matches!(file.name, rustc_span::FileName::ProcMacroSourceCode(_)) {
+            continue;
+        }
         let mut h = blake3::Hasher::new();
         let mut field = |bytes: &[u8]| {
             h.update(&(bytes.len() as u64).to_le_bytes());
