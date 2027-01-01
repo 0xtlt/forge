@@ -257,7 +257,7 @@ Forge uses `FORGE_EXPERIMENTAL_<FEATURE>` environment variables for experimental
 
 ### Relinking dev builds
 
-`FORGE_EXPERIMENTAL_RELINK=1 forge build` can avoid recompiling workspace dependents after an ordinary function-body edit. The first build records local state. On later builds Cargo still reports the dirty units as `Compiling`; `FORGE_VERBOSE=1` shows `relink: retained` for unchanged library interfaces, `relink: reused` for skipped libraries and `relink: linked` for replayed executable links.
+`FORGE_EXPERIMENTAL_RELINK=1 forge build` can avoid recompiling workspace dependents after an ordinary function-body edit. The first build records local state. On later builds Cargo still reports the dirty units as `Compiling`; `FORGE_VERBOSE=1` shows `relink: retained` for unchanged library interfaces, `relink: reused` for skipped libraries and `relink: linked` for replayed executable links. Look for `relink: compiled` to see why a library wasn't retained, for example `no previous state`, `interface changed: exported symbols` or an ineligible configuration.
 
 To check the decision, run `FORGE_EXPERIMENTAL_RELINK=verify forge build` before and after an edit. Forge recompiles would-be hits against fresh metadata. It fails on a mismatch in object contents (not archive member names), metadata apart from the new crate hashes, link command, dep-info or diagnostics. It checks the executable's link inputs, not the final binary byte for byte.
 
@@ -267,7 +267,7 @@ Build scripts, proc macros, units exposed to known impure macros, and libraries 
 
 Forge keeps private snapshots and link inputs alongside Cargo's `out/` under `.forge-relink/`. This trades disk space and cold build time for faster edits: local workspace units and consumers of their private outputs bypass the shared store, while unrelated registry dependencies can still use it. Unset the variable to return to ordinary builds.
 
-Retained metadata can show stale definition locations in later diagnostics. Some line shifts are reusable, but shifts that can affect positions in cross-crate code (including `#[track_caller]` shims) or change the layout of the encoded metadata force a rebuild.
+Retained metadata can show stale definition locations in later diagnostics. Inserting lines inside an ordinary function can still be a hit even if it moves a private closure, a trivial constant or a definition across a metadata encoding boundary. Shifts that can affect positions in exported MIR (including derived methods and nontrivial constants), macros or `#[track_caller]` shims force a rebuild. The comparison is conservative: even private declaration changes, a changed set of shared generic instances or a change to compiler hygiene data can block reuse.
 
 ### Sharing generic instantiations
 
