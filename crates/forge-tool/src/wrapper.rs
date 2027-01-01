@@ -5706,9 +5706,12 @@ fn rendered_key(k1: &str, inv: &Invocation) -> String {
     h.hex()
 }
 
-/// Does stderr hold nothing but artifact notifications?
+/// Does stderr hold nothing but notifications for Cargo, which rustc writes
+/// the same whatever the terminal: the artifacts, and the dependencies the
+/// crate does not use (nightly Cargo asks every unit for them)?
 fn is_quiet(stderr: &str) -> bool {
-    stderr.lines().all(|line| line.starts_with("{\"$message_type\":\"artifact\""))
+    const PLAIN: [&str; 2] = ["{\"$message_type\":\"artifact\"", "{\"$message_type\":\"unused_extern\""];
+    stderr.lines().all(|line| PLAIN.iter().any(|start| line.starts_with(start)))
 }
 
 /// The path in one of rustc's JSON artifact notifications.
@@ -15497,6 +15500,9 @@ mod tests {
         assert!(Invocation::parse(["@args"]).is_none());
         assert!(Invocation::parse(["--crate-name"]).is_none());
     }
+        let unused = "{\"$message_type\":\"unused_extern\",\"lint_level\":\"force-warn\",\"unused_extern_names\":[\"log\"]}\n";
+        assert!(is_quiet(unused));
+        assert!(!is_quiet(&format!("{unused}{{\"$message_type\":\"diagnostic\",\"rendered\":\"warning: unused\"}}\n")));
 
     #[test]
     fn explicit_codegen_backend_is_not_replaced() {
