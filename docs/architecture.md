@@ -86,7 +86,7 @@ Retained metadata includes its own source line tables. For exported MIR, macro d
 
 Forge cannot use rustc's incremental span hash directly: it can use parent-relative offsets or truncated columns. If rustc reuses old metadata whose source hashes disagree with this compile's source map, Forge refuses to save a proof for it. Each fresh interface gets a new session generation, even if incremental rustc emitted identical metadata bytes. Only a matching proof lets dependents keep using the old generation.
 
-A workspace library that cannot be relinked itself, such as an optimized one, always runs rustc. Forge identifies it by a hash of its fresh metadata and its own inputs instead of its file time. The inputs matter because such a library can re-export a proc macro whose behavior changed.
+A workspace library that cannot be relinked itself, such as an optimized one, always runs rustc. Forge identifies it by a hash of its fresh metadata, its sources and its configuration instead of its file time. The configuration matters because such a library can re-export a proc macro whose behavior changed. The sources matter because incremental rustc can keep metadata that holds an old source hash.
 
 Dependents can restore local outputs or rerun the native linker with saved objects and today's rlibs. Cargo still schedules each dirty unit; Forge does not edit its fingerprints.
 

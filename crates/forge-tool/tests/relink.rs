@@ -241,6 +241,14 @@ impl Project {
             .path()
     }
 
+    fn metadata(&self, name: &str) -> Vec<u8> {
+        let path = fs::read_dir(self.unit(name).join("out"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "rmeta"));
+        fs::read(path.unwrap()).unwrap()
+    }
+
     fn leaf(&self, n: i32) {
         self.write(
             "leaf/src/lib.rs",
@@ -1115,6 +1123,47 @@ fn libraries_that_always_compile_do_not_rebuild_their_dependents() {
 }
 
 #[test]
+fn stale_incremental_metadata_does_not_stand_for_new_sources() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::below_upper(true, "codegen-backend='llvm'");
+    let middle = |comment| {
+        p.write(
+            "middle/src/lib.rs",
+            &format!("pub fn get() -> i32 {{ leaf::get() }}\n// {comment}\n"),
+        )
+    };
+    p.leaf(1);
+    middle("a");
+    p.build("1", "1");
+    let before = p.metadata("middle");
+    middle("b");
+    let log = p.build("1", "1");
+    assert!(
+        before == p.metadata("middle"),
+        "rustc no longer keeps the metadata: this test checks nothing"
+    );
+    assert!(!log.contains("relink: reused upper"), "{log}");
+
+    // Without its session rustc writes the right hash. An ordinary build
+    // would compile `upper`, so verification must not expect a hit.
+    let sessions = p.0.join("target/debug/incremental");
+    for path in [sessions, p.unit("middle")] {
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("middle-") || name == "incremental" {
+                fs::remove_dir_all(entry.path()).unwrap();
+            }
+        }
+    }
+    middle("b");
+    let log = p.build("verify", "1");
+    assert!(before != p.metadata("middle"), "the session was kept");
+    assert!(!log.contains("relink: verified upper"), "{log}");
+}
+
+#[test]
 fn a_changed_macro_is_seen_through_a_library_with_the_same_metadata() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;
@@ -1134,21 +1183,16 @@ fn a_changed_macro_is_seen_through_a_library_with_the_same_metadata() {
         "upper/src/lib.rs",
         "pub fn get() -> i32 { middle::value!() }\n",
     );
-    let metadata = || {
-        fs::read_dir(p.unit("middle").join("out"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "rmeta"))
-            .map(|path| fs::read(path).unwrap())
-            .unwrap()
-    };
     p.leaf(1);
     p.build("1", "1");
-    let before = metadata();
+    let before = p.metadata("middle");
     p.leaf(2);
     let log = p.build("1", "2");
     assert!(!log.contains("relink: reused upper"), "{log}");
-    assert!(before == metadata(), "only the macro's behavior changed");
+    assert!(
+        before == p.metadata("middle"),
+        "only the macro's behavior changed"
+    );
 }
 
 #[test]

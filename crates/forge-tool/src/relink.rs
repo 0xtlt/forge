@@ -842,8 +842,9 @@ impl<'a> Unit<'a> {
 
 /// A workspace library that always runs rustc, such as an optimized one.
 ///
-/// Its dependents read only its metadata, so identify it by those bytes. By
-/// file time, each rebuild of it would also rebuild everything above it.
+/// Its dependents read only its metadata, so identify it by those bytes and
+/// its sources: incremental rustc can keep metadata with an old source hash.
+/// By file time, each rebuild of it would also rebuild everything above it.
 pub(crate) struct Opaque<'a> {
     ctx: &'a Ctx,
     meta: PathBuf,
@@ -886,7 +887,8 @@ impl<'a> Opaque<'a> {
         // Verification gives rustc fresh metadata of retained libraries, so
         // this one's metadata changes too. Without an edit or a macro with
         // hidden inputs, it would have stayed what it was.
-        let candidate = verify.and_then(|session| {
+        let substituted = config != previous;
+        let candidate = verify.filter(|_| substituted).and_then(|session| {
             let old = State::load(&dir)?;
             let Output::Library(lib) = &old.output else {
                 return None;
@@ -913,34 +915,39 @@ impl<'a> Opaque<'a> {
         })
     }
 
-    fn archive(&self) -> Option<Archive> {
-        Some(Archive {
-            metadata: hash::hex_of(&fs::read(&self.meta).ok()?),
-            candidate: self.candidate.clone(),
-            ..Archive::default()
+    fn state(&self, started: SystemTime) -> Option<State> {
+        // rustc writes dep-info before it announces metadata.
+        let depinfo = fs::read_to_string(&self.dep).ok()?;
+        let inputs = source_key(&depinfo, started)?;
+        Some(State {
+            config: self.config.clone(),
+            depinfo,
+            stderr: String::new(),
+            expansions: Err("not relinked".into()),
+            output: Output::Library(Box::new(Archive {
+                metadata: hash::hex_of(&fs::read(&self.meta).ok()?),
+                generation: inputs.clone(),
+                candidate: self.candidate.clone(),
+                ..Archive::default()
+            })),
+            inputs,
         })
     }
 
-    pub(crate) fn publish(&self) {
+    pub(crate) fn publish(&self, started: SystemTime) {
         if let Some(path) = pending(self.ctx, &self.meta)
             && let Some(id) = stamp(&self.meta)
-            && let Some(archive) = self.archive()
+            && let Some(State {
+                output: Output::Library(archive),
+                ..
+            }) = self.state(started)
         {
             announce(&path, &id, &archive, &self.config);
         }
     }
 
     pub(crate) fn finish(&self, started: SystemTime) -> Option<()> {
-        let depinfo = fs::read_to_string(&self.dep).ok()?;
-        State {
-            config: self.config.clone(),
-            inputs: source_key(&depinfo, started).unwrap_or_default(),
-            depinfo,
-            stderr: String::new(),
-            expansions: Err("not relinked".into()),
-            output: Output::Library(Box::new(self.archive()?)),
-        }
-        .save(&self.dir, &self.meta, false)
+        self.state(started)?.save(&self.dir, &self.meta, false)
     }
 }
 

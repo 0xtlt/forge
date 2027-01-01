@@ -12989,7 +12989,7 @@ fn run_unit(
                 if let Some(unit) = &mut relink {
                     unit.publish();
                 } else if let Some(library) = &opaque {
-                    library.publish();
+                    library.publish(started);
                 }
             }
         }, |_| {});
