@@ -405,6 +405,9 @@ impl CodegenBackend for ForgeCodegenBackend {
         unit_report::expanded(tcx);
         if let Some(path) = std::env::var_os("__FORGE_RELINK_PROOF") {
             relink::record(tcx, path.as_ref());
+            // The wrapper may already have rustc's metadata notification.
+            // Wake it even when no proof was possible, without polling.
+            eprintln!("__FORGE_RELINK_READY");
         }
         driver::note_deferred_deps(tcx);
         if let lto::Role::Write(path) = driver::lto_role(tcx) {

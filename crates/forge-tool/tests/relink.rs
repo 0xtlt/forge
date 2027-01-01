@@ -544,6 +544,78 @@ fn verification_names_the_unit_and_mismatched_output() {
 }
 
 #[test]
+fn metadata_is_pipelined_but_codegen_failure_cannot_publish_a_hit() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    let proxy = p.0.join("rustc");
+    let sysroot = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    let sysroot = String::from_utf8(sysroot.stdout).unwrap();
+    // Simulate a failing codegen job after rustc has announced metadata.
+    // If Cargo waits for its exit, middle cannot start in time.
+    p.write(
+        "rustc",
+        r#"#!/bin/sh
+dir=$(dirname "$0")
+case " $* " in
+  *" --crate-name middle "*)
+      "$REAL_RUSTC" "$@" || exit 1
+      touch "$dir/middle-finished"
+      exit 0 ;;
+  *" --crate-name leaf "*) if test -f "$dir/fail"; then
+      "$REAL_RUSTC" "$@" || exit 1
+      for i in $(seq 1 200); do
+          if test -f "$dir/middle-finished"; then touch "$dir/pipelined"; exit 1; fi
+          sleep .02
+      done
+      exit 1
+  fi ;;
+esac
+exec "$REAL_RUSTC" "$@"
+"#,
+    );
+    fs::set_permissions(&proxy, fs::Permissions::from_mode(0o755)).unwrap();
+    let build = || {
+        p.command("1")
+            .env("FORGE_RUSTC", &proxy)
+            .env("REAL_RUSTC", format!("{}/bin/rustc", sysroot.trim()))
+            .args(["-j", "4"])
+            .output()
+            .unwrap()
+    };
+    for n in [1, 2] {
+        p.leaf(n);
+        p.write(
+            "middle/src/lib.rs",
+            &format!("pub fn get() -> i32 {{ leaf::get() + {n} }}\n"),
+        );
+        p.write("fail", "");
+        let out = build();
+        assert!(
+            !out.status.success() && p.0.join("pipelined").exists(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!p.unit("leaf").join(".forge-relink/state").exists());
+        for path in ["fail", "pipelined", "middle-finished"] {
+            fs::remove_file(p.0.join(path)).unwrap();
+        }
+        let out = build();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = fs::remove_file(p.0.join("middle-finished"));
+    }
+}
+
+#[test]
 fn edit_loop() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         eprintln!("skipping: needs FORGE_BACKEND");

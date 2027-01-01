@@ -288,7 +288,7 @@ pub(super) fn interface(bytes: &[u8], proof: &[u8]) -> Option<(String, String)> 
 
 /// The rlib's lib.rmeta is a wrapped CrateHeader, not just a filename.
 /// Its SVH must match. Never patch full embedded metadata.
-pub(super) fn stub(file: &std::fs::File, meta: &[u8]) -> Option<u64> {
+pub(super) fn stub(file: &std::fs::File, svh: &[u8; 16]) -> Option<u64> {
     let data = object::ReadCache::new(file);
     let archive = &data;
     let mut found = None;
@@ -305,7 +305,7 @@ pub(super) fn stub(file: &std::fs::File, meta: &[u8]) -> Option<u64> {
             || r.string()? != VERSION
             || little(bytes.get(8..16)?)? != r.at
             || little(bytes.get(16..24)?)? != 0
-            || bytes.get(SVH)? != meta.get(SVH)?
+            || bytes.get(SVH)? != svh
             || r.byte()? != 0
         {
             return None;

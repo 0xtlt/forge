@@ -7284,6 +7284,18 @@ fn run_rustc<T>(
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
+        if forward.relink_proof.is_some() && line == b"__FORGE_RELINK_READY\n" {
+            forward.hold_metadata = false;
+            if let Some(held) = forward.held.take() {
+                held.kept(&stderr_all).split_inclusive(|&b| b == b'\n').for_each(&mut tell);
+            }
+            continue;
+        }
+        if forward.relink_proof.is_some() && announces_metadata(&line)
+            && let Some(at) = memchr::memmem::rfind(&line, b".rmeta.forge\"")
+        {
+            line.drain(at + 6..at + 12);
+        }
         if let Some((rel, abs)) = rel_out_dir
             && let Some(expanded) = expand_rel_out_dir_in_artifact(&line, rel, abs)
         {
@@ -7353,7 +7365,7 @@ fn run_rustc<T>(
     #[cfg(windows)]
     let signal = None;
     let exit = Exit { code: status.code(), signal };
-    if forward.hold_metadata && forward.relink_proof.is_none()
+    if forward.hold_metadata
         && exit.code == Some(0)
         && let Some(held) = forward.held.take()
     {
@@ -12906,16 +12918,35 @@ fn run_unit(
             return UnitResult { code, backend: initial_backend };
         }
         let started = SystemTime::now();
+        let proof = relink.as_ref().map(|unit| unit.proof.clone());
         let mut forward = Forward {
-            relink_proof: relink.as_ref().map(|unit| unit.proof.as_path()),
-            hold_metadata: relink.is_some(),
+            relink_proof: proof.as_deref(),
+            hold_metadata: relink.as_ref().is_some_and(crate::relink::Unit::await_proof),
             hold_failure: relink.is_some() || inline_retry || linker_fallback.is_some() || dev_dylib_fallback.is_some(),
             ..Forward::default()
         };
-        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |_| {}, |_| {});
+        let original_len = extra.len();
+        extra.extend(relink.as_ref().and_then(crate::relink::Unit::redirect));
+        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |line| {
+            if let Some(unit) = &mut relink && announces_metadata(line) {
+                unit.publish();
+            }
+        }, |_| {});
+        extra.truncate(original_len);
+        // A replacement compiler cannot retract the SVH Cargo has consumed.
+        if relink.as_ref().is_some_and(|unit| unit.retained)
+            && !matches!(&run, Ok((Exit { code: Some(0), .. }, ..)))
+        {
+            if let Ok((_, stderr, _)) = &run {
+                release_held(stderr, forward.held.as_ref());
+            }
+            return UnitResult { code: 1, backend: initial_backend };
+        }
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(ctx, inv, *exit, stderr, started)
         {
+            relink = None;
+            forward.relink_proof = None;
             let first = *exit;
             run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |_| {}, |_| {});
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
@@ -12924,7 +12955,7 @@ fn run_unit(
         }
         return match run {
             Ok((Exit { code: Some(0), .. }, stderr, stdout)) => {
-                if let Some(unit) = &relink && let Err(error) = unit.finish(&stderr, &stdout, started) {
+                if let Some(unit) = &mut relink && let Err(error) = unit.finish(&stderr, &stdout, started) {
                     eprintln!("forge: relink: {}: {error}", inv.crate_name);
                     return UnitResult { code: 1, backend: initial_backend };
                 }
