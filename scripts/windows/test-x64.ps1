@@ -11,6 +11,7 @@ param(
     [ValidateSet('x86_64-pc-windows-gnu', 'x86_64-pc-windows-msvc')][string]$Target
 )
 $ErrorActionPreference = 'Stop'
+$script:failures = 0
 $env:FORGE_EXPERIMENTAL_WINDOWS = '1'
 $env:RUST_BACKTRACE = '0'
 if (!$Target) {
@@ -28,41 +29,50 @@ function Compare-Program([string]$source, [string]$strategy) {
         default { 0 }
     }
     foreach ($opt in $OptLevels) {
-        $outputs = @{}
-        $errors = @{}
-        foreach ($compiler in @('llvm', 'forge')) {
-            $exe = Join-Path $dir "$name.O$opt.$compiler.exe"
-            $options = @('--edition=2021', '--target', $Target, "-Cpanic=$strategy", "-Copt-level=$opt")
-            if ($opt -eq 3) { $options += "-Cstrip=debuginfo" }
-            if ($compiler -eq 'forge') { $options += "-Zcodegen-backend=$dll" }
-            $runArgs = ''
-            if ($name -eq 'harness') {
-                $options += '--test'
-                $runArgs = '--test-threads=1'
-            }
-            & rustc @options $source -o $exe
-            if ($LASTEXITCODE -ne 0) { throw "$compiler compile failed for $name O$opt ($LASTEXITCODE)" }
-
-            # Windows PowerShell transcodes native streams. Let cmd copy the bytes.
-            & cmd.exe /d /c "`"`"$exe`" $runArgs > `"$exe.stdout`" 2> `"$exe.stderr`"`""
-            if ($LASTEXITCODE -ne $expected) { throw "$compiler $name O$opt exited $LASTEXITCODE, expected $expected. See $dir" }
-            # The panic hook includes an OS-assigned thread ID in these fixtures.
-            if ($name -in @('catch_inlined_cleanup', 'double_panic')) {
-                $errors[$compiler] = [IO.File]::ReadAllText("$exe.stderr") -replace '\(\d+\) panicked', '(tid) panicked'
-            } else {
-                $errors[$compiler] = (Get-FileHash "$exe.stderr").Hash
-            }
-            if ($name -eq 'harness') {
-                $output = [IO.File]::ReadAllText("$exe.stdout")
-                $outputs[$compiler] = $output -replace '\(\d+\) panicked', '(tid) panicked' -replace 'finished in [0-9.]+s', 'finished'
-            } else {
-                $outputs[$compiler] = (Get-FileHash "$exe.stdout").Hash
-            }
+        try {
+            Compare-AtLevel $source $strategy $name $expected $opt
+        } catch {
+            Write-Output "FAIL  $name O$opt $strategy - $($_.Exception.Message)"
+            $script:failures++
         }
-        if ($outputs.llvm -cne $outputs.forge) { throw "stdout differs for $name O$opt. See $dir" }
-        if ($errors.llvm -cne $errors.forge) { throw "stderr differs for $name O$opt. See $dir" }
-        Write-Output "$name O$opt $strategy matched (exit $expected)"
     }
+}
+
+function Compare-AtLevel([string]$source, [string]$strategy, [string]$name, [int]$expected, [int]$opt) {
+    $outputs = @{}
+    $errors = @{}
+    foreach ($compiler in @('llvm', 'forge')) {
+        $exe = Join-Path $dir "$name.O$opt.$compiler.exe"
+        $options = @('--edition=2021', '--target', $Target, "-Cpanic=$strategy", "-Copt-level=$opt")
+        if ($opt -eq 3) { $options += "-Cstrip=debuginfo" }
+        if ($compiler -eq 'forge') { $options += "-Zcodegen-backend=$dll" }
+        $runArgs = ''
+        if ($name -eq 'harness') {
+            $options += '--test'
+            $runArgs = '--test-threads=1'
+        }
+        & rustc @options $source -o $exe
+        if ($LASTEXITCODE -ne 0) { throw "$compiler compile failed for $name O$opt ($LASTEXITCODE)" }
+
+        # Windows PowerShell transcodes native streams. Let cmd copy the bytes.
+        & cmd.exe /d /c "`"`"$exe`" $runArgs > `"$exe.stdout`" 2> `"$exe.stderr`"`""
+        if ($LASTEXITCODE -ne $expected) { throw "$compiler $name O$opt exited $LASTEXITCODE, expected $expected. See $dir" }
+        # The panic hook includes an OS-assigned thread ID in these fixtures.
+        if ($name -in @('catch_inlined_cleanup', 'double_panic')) {
+            $errors[$compiler] = [IO.File]::ReadAllText("$exe.stderr") -replace '\(\d+\) panicked', '(tid) panicked'
+        } else {
+            $errors[$compiler] = (Get-FileHash "$exe.stderr").Hash
+        }
+        if ($name -eq 'harness') {
+            $output = [IO.File]::ReadAllText("$exe.stdout")
+            $outputs[$compiler] = $output -replace '\(\d+\) panicked', '(tid) panicked' -replace 'finished in [0-9.]+s', 'finished'
+        } else {
+            $outputs[$compiler] = (Get-FileHash "$exe.stdout").Hash
+        }
+    }
+    if ($outputs.llvm -cne $outputs.forge) { throw "stdout differs for $name O$opt. See $dir" }
+    if ($errors.llvm -cne $errors.forge) { throw "stderr differs for $name O$opt. See $dir" }
+    Write-Output "$name O$opt $strategy matched (exit $expected)"
 }
 
 # Each library emits its own panic type descriptor. Both objects must
@@ -97,8 +107,14 @@ if ($PSCmdlet.ParameterSetName -eq 'program' -or $Suite -eq 'Smoke') {
         foreach ($file in Get-ChildItem tests\rust\*.rs) { Compare-Program $file.FullName 'abort' }
     }
     if ($Suite -in @('Unwind', 'All')) {
-        if ($Target -eq 'x86_64-pc-windows-msvc') { Test-CatchUnwindCrates }
+        if ($Target -eq 'x86_64-pc-windows-msvc') {
+            try { Test-CatchUnwindCrates } catch {
+                Write-Output "FAIL  catch_unwind_crates - $($_.Exception.Message)"
+                $script:failures++
+            }
+        }
         foreach ($file in Get-ChildItem tests\rust_unwind\*.rs) { Compare-Program $file.FullName 'unwind' }
     }
 }
+if ($script:failures) { throw "$script:failures comparisons failed. See $dir" }
 Remove-Item -Recurse $dir

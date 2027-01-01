@@ -17,8 +17,10 @@
 //!
 //! Soundness invariants:
 //! * Disabled on Windows ARM64 (`frame.ms`), variadic functions with register
-//!   save homes (`frame.varargs_home != 0`), and stack-protector functions
-//!   (`lc.canary_slot.is_some()`).
+//!   save homes (`frame.varargs_home != 0`), functions whose body reads the
+//!   frame pointer (`lc.reads_fp`, set by `variadic_start` and `return_address`: `x29` only holds
+//!   the function's own frame after `prologue()`), and stack-protector
+//!   functions (`lc.canary_slot.is_some()`).
 //! * Every non-sunk instruction, allocator edit, rematerialized value, and
 //!   hoisted select in pre-prologue blocks touches neither callee-saved
 //!   registers (`x19..=x28`, `v8..=v15`) nor `sp`/`fp`/`lr` nor any stack
@@ -747,7 +749,7 @@ pub(super) fn plan(
     selects: &[edge_csel::Select],
     live: &[usize],
 ) -> Option<ShrinkWrapPlan> {
-    if !enabled() || !frame.needs_frame || frame.ms || frame.varargs_home != 0 || lc.canary_slot.is_some() || live.len() < 2 {
+    if !enabled() || !frame.needs_frame || frame.ms || frame.varargs_home != 0 || lc.swift_tail || lc.reads_fp || lc.canary_slot.is_some() || live.len() < 2 {
         return None;
     }
     let callee_saved = regs::callee_saved();
@@ -1186,8 +1188,12 @@ mod tests {
             ms: false,
             probe_page: 16384,
             varargs_home: 0,
+            stack_in: 0,
+            tail_home: 0,
+            tail_args: smallvec::SmallVec::new(),
+            context: None,
             needs_frame: true,
-            pairs: vec![(regs::x(19), regs::x(20))],
+            pairs: smallvec::smallvec![(regs::x(19), regs::x(20))],
             cs_size: 16,
             locals: 0,
             realign: 0,

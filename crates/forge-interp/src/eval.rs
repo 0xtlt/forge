@@ -170,6 +170,73 @@ pub fn smulhi128(a: u128, b: u128) -> u128 {
     hi
 }
 
+const Q_SIGN: u128 = 1 << 127;
+const Q_ONE: u128 = 0x3fff << 112;
+const Q_INF: u128 = 0x7fff << 112;
+
+// Darwin's long double is not IEEE binary128. Work directly on the
+// encoding for math functions that Rust would call through the C ABI.
+fn quad_unary(op: UnaryOp, x: u128) -> u128 {
+    use UnaryOp::*;
+    let (sign, mag) = (x & Q_SIGN, x & !Q_SIGN);
+    match op {
+        Fneg => return x ^ Q_SIGN,
+        Fabs => return mag,
+        _ if mag > Q_INF => return x | (1 << 111),
+        _ if mag == 0 => return x,
+        Sqrt if sign != 0 => return Q_INF | (1 << 111),
+        _ if mag == Q_INF => return x,
+        Sqrt => return quad_sqrt(mag),
+        _ => {}
+    }
+    let exponent = (mag >> 112) as i32 - 0x3fff;
+    if exponent >= 112 {
+        return x;
+    }
+    let (whole, unit, fraction, halfway, odd) = if exponent < 0 {
+        (0, Q_ONE, mag, Q_ONE - (1 << 112), false)
+    } else {
+        let unit = 1 << (112 - exponent);
+        (mag & !(unit - 1), unit, mag & (unit - 1), unit / 2, mag & unit != 0)
+    };
+    let up = match op {
+        Floor => fraction != 0 && sign != 0,
+        Ceil => fraction != 0 && sign == 0,
+        FTrunc => false,
+        Round => fraction >= halfway,
+        Nearest => fraction > halfway || (fraction == halfway && odd),
+        _ => unreachable!(),
+    };
+    sign | (whole + if up { unit } else { 0 })
+}
+
+// Digit-by-digit square root of the normalized 226-bit radicand. The
+// remainder fits in u128. It rounds up exactly when it exceeds the root.
+fn quad_sqrt(mag: u128) -> u128 {
+    let mut exp = (mag >> 112) as i32 - 0x3fff;
+    let mut mantissa = mag & ((1 << 112) - 1);
+    if exp == -0x3fff {
+        let shift = mantissa.leading_zeros() - 15;
+        mantissa <<= shift;
+        exp += 1 - shift as i32;
+    } else {
+        mantissa |= 1 << 112;
+    }
+    mantissa <<= exp & 1;
+    let (mut root, mut rem) = (0u128, 0u128);
+    for k in (0..113).rev() {
+        let pair = if k < 56 { 0 } else { (mantissa >> (2 * k - 112)) & 3 };
+        rem = (rem << 2) | pair;
+        let trial = (root << 2) | 1;
+        root <<= 1;
+        if rem >= trial {
+            rem -= trial;
+            root += 1;
+        }
+    }
+    (((exp.div_euclid(2) + 0x3ffe) as u128) << 112) + root + u128::from(rem > root)
+}
+
 pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
     use UnaryOp::*;
     let w = from.bits();
@@ -192,6 +259,9 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
             // Forge's x86 `round` is `addsd` + `roundsd`, which quiet a
             // signaling NaN. The host's `round` need not: glibc's does, the
             // Windows UCRT's does not.
+            if from == Type::F128 {
+                return quad_unary(op, x);
+            }
             let rounds = matches!(op, Sqrt | Floor | Ceil | FTrunc | Nearest | Round);
             let quiet_x86 = x86_nans() && rounds;
             // A rounding operation returns a NaN operand quieted on every
@@ -246,6 +316,7 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
         SToF => {
             let v = sext(from, x);
             match to {
+                Type::F128 => (v as f128).to_bits(),
                 Type::F16 => of_f16(v as f32 as f16),
                 Type::F32 => of_f32(v as f32),
                 _ => of_f64(v as f64),
@@ -254,11 +325,17 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
         UToF => {
             let v = mask(from, x);
             match to {
+                Type::F128 => (v as f128).to_bits(),
                 Type::F16 => of_f16(v as f32 as f16),
                 Type::F32 => of_f32(v as f32),
                 _ => of_f64(v as f64),
             }
         }
+        FToSSat if from == Type::F128 => {
+            let v = f128::from_bits(x) as i128;
+            mask(to, v.clamp(signed_min(to), signed_max(to)) as u128)
+        }
+        FToUSat if from == Type::F128 => (f128::from_bits(x) as u128).min(ty_mask(to)),
         FToSSat => {
             let f = float_as_f64(from, x);
             // f32 -> f64 is exact, so converting through f64 gives the same result.
@@ -284,6 +361,12 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
         }
         // f16 -> f32 -> f64 are exact; demoting rounds once, to the target.
         FPromote | FDemote => match (from, to) {
+            (Type::F16, Type::F128) => (f16_of(x) as f128).to_bits(),
+            (Type::F32, Type::F128) => (f32_of(x) as f128).to_bits(),
+            (Type::F64, Type::F128) => (f64_of(x) as f128).to_bits(),
+            (Type::F128, Type::F16) => of_f16(f128::from_bits(x) as f16),
+            (Type::F128, Type::F32) => of_f32(f128::from_bits(x) as f32),
+            (Type::F128, Type::F64) => of_f64(f128::from_bits(x) as f64),
             (Type::F16, Type::F32) => of_f32(f16_of(x) as f32),
             (Type::F16, _) => of_f64(f16_of(x) as f64),
             (Type::F32, Type::F16) => of_f16(f32_of(x) as f16),
@@ -374,68 +457,124 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Result<u128, Trap> {
             }
         }
         Swizzle => unreachable!("swizzle is not lane-wise"),
-        Fadd | Fsub | Fmul | Fdiv if x86_nans() => {
+        Fcopysign if ty == Type::F128 => (a & !Q_SIGN) | (b & Q_SIGN),
+        Fadd | FaddFast | Fsub | FsubFast | Fmul | FmulFast | Fdiv if ty == Type::F128 => {
+            let (x, y) = (f128::from_bits(a), f128::from_bits(b));
+            match op {
+                Fadd | FaddFast => x + y,
+                Fsub | FsubFast => x - y,
+                Fmul | FmulFast => x * y,
+                _ => x / y,
+            }
+            .to_bits()
+        }
+        Fadd | FaddFast | Fsub | FsubFast | Fmul | FmulFast | Fdiv if x86_nans() => {
             if ty == Type::F16 {
                 let (x, y) = (f16_of(a), f16_of(b));
                 let r = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     _ => x / y,
                 };
                 of_f16(x86_nan16(r, x, Some(y)))
             } else if ty == Type::F32 {
                 let (x, y) = (f32_of(a), f32_of(b));
                 let r = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     _ => x / y,
                 };
                 of_f32(x86_nan32(r, x, Some(y)))
             } else {
                 let (x, y) = (f64_of(a), f64_of(b));
                 let r = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     _ => x / y,
                 };
                 of_f64(x86_nan64(r, x, Some(y)))
             }
         }
         Fmin | Fmax => float_minmax_bits(ty, a, b, op == Fmax),
-        Fadd | Fsub | Fmul | Fdiv | Fcopysign => {
+        Fadd | FaddFast | Fsub | FsubFast | Fmul | FmulFast | Fdiv | Fcopysign => {
             if ty == Type::F16 {
                 let (x, y) = (f16_of(a), f16_of(b));
                 of_f16(match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     Fdiv => x / y,
                     _ => x.copysign(y),
                 })
             } else if ty == Type::F32 {
                 let (x, y) = (f32_of(a), f32_of(b));
                 of_f32(match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     Fdiv => x / y,
                     _ => x.copysign(y),
                 })
             } else {
                 let (x, y) = (f64_of(a), f64_of(b));
                 of_f64(match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     Fdiv => x / y,
                     _ => x.copysign(y),
                 })
             }
         }
     })
+}
+
+/// Exact single-rounded `a * b + c` for `f32` or `f64`.
+pub fn fma(ty: Type, a: u128, b: u128, c: u128) -> u128 {
+    if ty == Type::F32 {
+        let (x, y, z) = (f32_of(a), f32_of(b), f32_of(c));
+        let r = x.mul_add(y, z);
+        if x86_nans() {
+            const QUIET: u32 = 0x0040_0000;
+            let r = if !r.is_nan() {
+                r
+            } else if x.is_nan() {
+                f32::from_bits(x.to_bits() | QUIET)
+            } else if y.is_nan() {
+                f32::from_bits(y.to_bits() | QUIET)
+            } else if z.is_nan() {
+                f32::from_bits(z.to_bits() | QUIET)
+            } else {
+                f32::from_bits(0xFFC0_0000)
+            };
+            of_f32(r)
+        } else {
+            of_f32(r)
+        }
+    } else {
+        let (x, y, z) = (f64_of(a), f64_of(b), f64_of(c));
+        let r = x.mul_add(y, z);
+        if x86_nans() {
+            const QUIET: u64 = 0x0008_0000_0000_0000;
+            let r = if !r.is_nan() {
+                r
+            } else if x.is_nan() {
+                f64::from_bits(x.to_bits() | QUIET)
+            } else if y.is_nan() {
+                f64::from_bits(y.to_bits() | QUIET)
+            } else if z.is_nan() {
+                f64::from_bits(z.to_bits() | QUIET)
+            } else {
+                f64::from_bits(0xFFF8_0000_0000_0000)
+            };
+            of_f64(r)
+        } else {
+            of_f64(r)
+        }
+    }
 }
 
 /// Returns `(value, overflow flag)`.
@@ -512,6 +651,19 @@ pub fn icmp(cc: IntCC, ty: Type, a: u128, b: u128) -> bool {
 }
 
 pub fn fcmp(cc: FloatCC, ty: Type, a: u128, b: u128) -> bool {
+    if ty == Type::F128 {
+        let (x, y) = (f128::from_bits(a), f128::from_bits(b));
+        return match cc {
+            FloatCC::Eq => x == y,
+            FloatCC::Ne => x != y,
+            FloatCC::Lt => x < y,
+            FloatCC::Le => x <= y,
+            FloatCC::Gt => x > y,
+            FloatCC::Ge => x >= y,
+            FloatCC::Ord => !x.is_nan() && !y.is_nan(),
+            FloatCC::Uno => x.is_nan() || y.is_nan(),
+        };
+    }
     let (x, y) = (float_as_f64(ty, a), float_as_f64(ty, b));
     match cc {
         FloatCC::Eq => x == y,
@@ -610,6 +762,11 @@ pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> u128 {
     })
 }
 
+pub fn vfma(shape: VecShape, a: u128, b: u128, c: u128) -> u128 {
+    debug_assert!(shape.bits() == 128);
+    lanewise(shape, |i| fma(shape.lane_ty(), lane(shape, a, i), lane(shape, b, i), lane(shape, c, i)))
+}
+
 pub fn vicmp(cc: IntCC, shape: VecShape, a: u128, b: u128) -> u128 {
     debug_assert!(shape.bits() == 128);
     let t = shape.lane_ty();
@@ -694,6 +851,10 @@ pub fn vunary_wide(op: UnaryOp, shape: VecShape, x: [u128; 4]) -> [u128; 4] {
 
 pub fn vbinary_wide(op: BinaryOp, shape: VecShape, a: [u128; 4], b: [u128; 4]) -> [u128; 4] {
     wordwise(shape, |h, w| vbinary(op, h, a[w], b[w]))
+}
+
+pub fn vfma_wide(shape: VecShape, a: [u128; 4], b: [u128; 4], c: [u128; 4]) -> [u128; 4] {
+    wordwise(shape, |h, w| vfma(h, a[w], b[w], c[w]))
 }
 
 pub fn vicmp_wide(cc: IntCC, shape: VecShape, a: [u128; 4], b: [u128; 4]) -> [u128; 4] {
@@ -821,5 +982,173 @@ mod nan_tests {
         // Anything else is left alone.
         assert_eq!(x86_nan64(1.0 + 2.0, 1.0, Some(2.0)), 3.0);
         assert_eq!(x86_nan32(1.0 / 0.0, 1.0, Some(0.0)), f32::INFINITY);
+    }
+
+    #[test]
+    fn fma_and_vfma_single_rounding_accuracy() {
+        // Exact single-rounding test where separate multiply + add loses all low bits:
+        // (1 + 2^-20) * (1 - 2^-20) + (-1) == -2^-40 in f32 (mul+add rounds to 0.0).
+        let a32 = 1.0f32 + f32::from_bits(0x3580_0000); // 1 + 2^-20
+        let b32 = 1.0f32 - f32::from_bits(0x3580_0000); // 1 - 2^-20
+        let c32 = -1.0f32;
+        assert_eq!(a32 * b32 + c32, 0.0f32, "double-rounded f32 must cancel to 0.0");
+        let want32 = -f32::from_bits(0x2b80_0000); // -2^-40
+        assert_eq!(fma(Type::F32, of_f32(a32), of_f32(b32), of_f32(c32)), of_f32(want32));
+
+        // Same for f64: (1 + 2^-30) * (1 - 2^-30) + (-1) == -2^-60 (mul+add cancels to 0.0).
+        let eps64 = 2.0f64.powi(-30);
+        let a64 = 1.0f64 + eps64;
+        let b64 = 1.0f64 - eps64;
+        let c64 = -1.0f64;
+        assert_eq!(a64 * b64 + c64, 0.0f64, "double-rounded f64 must cancel to 0.0");
+        let want64 = -2.0f64.powi(-60);
+        assert_eq!(fma(Type::F64, of_f64(a64), of_f64(b64), of_f64(c64)), of_f64(want64));
+
+        // Vector FMA across 128-, 256-, and 512-bit float shapes.
+        for shape in [VecShape::F32x4, VecShape::F32x8, VecShape::F32x16] {
+            let va = splat_wide(shape, of_f32(a32));
+            let vb = splat_wide(shape, of_f32(b32));
+            let vc = splat_wide(shape, of_f32(c32));
+            let vr = vfma_wide(shape, va, vb, vc);
+            for lane in 0..shape.lanes() {
+                assert_eq!(lane_wide(shape, vr, lane), of_f32(want32), "{shape} lane {lane}");
+            }
+        }
+        for shape in [VecShape::F64x2, VecShape::F64x4, VecShape::F64x8] {
+            let va = splat_wide(shape, of_f64(a64));
+            let vb = splat_wide(shape, of_f64(b64));
+            let vc = splat_wide(shape, of_f64(c64));
+            let vr = vfma_wide(shape, va, vb, vc);
+            for lane in 0..shape.lanes() {
+                assert_eq!(lane_wide(shape, vr, lane), of_f64(want64), "{shape} lane {lane}");
+            }
+        }
+
+        // End-to-end interpreter execution of IR `fma` and `vfma`.
+        let ir = r#"
+func @check(f32, f32, f32, f64, f64, f64) -> f32, f64 export {
+block0(a32: f32, b32: f32, c32: f32, a64: f64, b64: f64, c64: f64):
+  va = splat.f32x8 a32
+  vb = splat.f32x8 b32
+  vc = splat.f32x8 c32
+  vr = vfma.f32x8 va, vb, vc
+  r32 = extractlane.f32x8 vr, 7
+  r64 = fma a64, b64, c64
+  return r32, r64
+}
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let fid = m.decls.func_by_name("check").unwrap();
+        let out = crate::run_outcome(
+            &m,
+            fid,
+            &[
+                crate::Val::f32(a32),
+                crate::Val::f32(b32),
+                crate::Val::f32(c32),
+                crate::Val::f64(a64),
+                crate::Val::f64(b64),
+                crate::Val::f64(c64),
+            ],
+            1000,
+        )
+        .result
+        .unwrap();
+        assert_eq!(out[0].bits, of_f32(want32));
+        assert_eq!(out[1].bits, of_f64(want64));
+    }
+
+    #[test]
+    fn algebraic_fp_eval_matches_ieee() {
+        let a32 = 3.5f32.to_bits() as u128;
+        let b32 = (-1.25f32).to_bits() as u128;
+        assert_eq!(
+            binary(BinaryOp::FaddFast, Type::F32, a32, b32),
+            binary(BinaryOp::Fadd, Type::F32, a32, b32)
+        );
+        assert_eq!(
+            binary(BinaryOp::FsubFast, Type::F32, a32, b32),
+            binary(BinaryOp::Fsub, Type::F32, a32, b32)
+        );
+        assert_eq!(
+            binary(BinaryOp::FmulFast, Type::F32, a32, b32),
+            binary(BinaryOp::Fmul, Type::F32, a32, b32)
+        );
+
+        let a64 = 7.25f64.to_bits() as u128;
+        let b64 = 2.5f64.to_bits() as u128;
+        assert_eq!(
+            binary(BinaryOp::FaddFast, Type::F64, a64, b64),
+            binary(BinaryOp::Fadd, Type::F64, a64, b64)
+        );
+        assert_eq!(
+            binary(BinaryOp::FsubFast, Type::F64, a64, b64),
+            binary(BinaryOp::Fsub, Type::F64, a64, b64)
+        );
+        assert_eq!(
+            binary(BinaryOp::FmulFast, Type::F64, a64, b64),
+            binary(BinaryOp::Fmul, Type::F64, a64, b64)
+        );
+
+        // f16 support
+        let (one, two) = (0x3c00u128, 0x4000u128);
+        assert_eq!(binary(BinaryOp::FaddFast, Type::F16, one, one), Ok(two));
+        assert_eq!(binary(BinaryOp::FsubFast, Type::F16, two, one), Ok(one));
+        assert_eq!(binary(BinaryOp::FmulFast, Type::F16, two, two), Ok(0x4400));
+
+        // Vector binary and horizontal reduction
+        let mut va = [0u128; 4];
+        let mut vb = [0u128; 4];
+        for i in 0..8u32 {
+            va = set_lane_wide(VecShape::F32x8, va, i, ((i + 1) as f32).to_bits() as u128);
+            vb = set_lane_wide(VecShape::F32x8, vb, i, (2.0f32).to_bits() as u128);
+        }
+        let prod = vbinary_wide(BinaryOp::FmulFast, VecShape::F32x8, va, vb);
+        let sum = vreduce_wide(BinaryOp::FaddFast, VecShape::F32x8, prod);
+        assert_eq!(sum, (72.0f32).to_bits() as u128);
+    }
+}
+
+#[cfg(test)]
+mod binary128_tests {
+    use super::*;
+    use Type::{F64, F128, I128};
+    use UnaryOp::*;
+
+    #[test]
+    fn exact_arithmetic_casts_and_rounding() {
+        let one = 0x3fffu128 << 112;
+        let two = 0x4000u128 << 112;
+        let sign = 1u128 << 127;
+        let half = 0x3ffeu128 << 112;
+        let nan = (0x7fffu128 << 112) | 3;
+        let op = |op, x| unary(op, F128, F128, x);
+        assert!(fcmp(FloatCC::Lt, F128, one, one + 1));
+        assert!(fcmp(FloatCC::Uno, F128, 0, nan));
+        assert!(fcmp(FloatCC::Eq, F128, 0, sign));
+        assert_eq!(binary(BinaryOp::Fadd, F128, one + 1, one + 1), Ok(two + 1));
+        assert_eq!(binary(BinaryOp::Fdiv, F128, one, two), Ok(half));
+        assert_eq!(binary(BinaryOp::Fmul, F128, 1, two), Ok(2));
+        assert_eq!(op(Fneg, nan), sign | nan);
+        assert_eq!(op(Fabs, sign | 1), 1);
+        assert_eq!(op(Nearest, sign | half), sign);
+        assert_eq!(op(Nearest, half + 1), one);
+        assert_eq!(op(Nearest, one | (1 << 111)), two);
+        assert_eq!(op(Nearest, two | (1 << 110)), two);
+        assert_eq!(op(Round, sign | half), sign | one);
+        assert_eq!(op(Ceil, 1), one);
+        assert_eq!(op(Floor, sign | 1), sign | one);
+        assert_eq!(op(FTrunc, two - 1), one);
+        assert_eq!(op(Sqrt, 0x4001u128 << 112), two);
+        assert_eq!(op(Sqrt, two), 0x3fff6a09e667f3bcc908b2fb1366ea95);
+        assert_eq!(op(Sqrt, 1), (16383u128 - 8247) << 112);
+        assert_eq!(op(Sqrt, sign), sign);
+        assert_eq!(op(Sqrt, nan), nan | (1 << 111));
+        assert_eq!(unary(FPromote, F64, F128, 1f64.to_bits().into()), one);
+        assert_eq!(unary(FDemote, F128, F64, one + (1 << 59)), 1f64.to_bits() as u128);
+        assert_eq!(unary(FDemote, F128, F64, one + (1 << 59) + 1), 1f64.to_bits() as u128 + 1);
+        assert_eq!(unary(FToSSat, F128, I128, nan), 0);
+        let x = (1 << 109) + 7;
+        assert_eq!(unary(FToUSat, F128, I128, unary(UToF, I128, F128, x)), x);
     }
 }

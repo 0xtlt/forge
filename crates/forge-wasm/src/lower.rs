@@ -13,6 +13,9 @@ use crate::cfg::{CfgPlan, ReducibleInfo, analyze_cfg};
 use crate::encode::{ValType, catch, op, sleb32, sleb32_padded5, sleb64, uleb32, uleb32_padded5};
 use crate::locals::{Ctl, CtlOp, LocalOp, LocalOpKind};
 
+/// Guaranteed alignment of the incoming shadow stack pointer.
+const STACK_ALIGN: u32 = 16;
+
 /// Label stack entry for tracking Wasm structured control-flow branch depths.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Label {
@@ -203,12 +206,16 @@ struct LowerCx<'a> {
 
     /// Shadow stack frame size (16-byte aligned; 0 if no frame needed).
     frame_size: u32,
+    /// Alignment of the frame base, at least the ABI's 16 bytes.
+    frame_align: u32,
     /// Byte offset of each `StackSlot` inside the shadow stack frame.
     slot_offsets: Vec<u32>,
     /// Byte offset of the shared call scratch area (hidden sret / varargs) inside the frame.
     call_scratch_offset: u32,
     /// Local holding the function's shadow stack frame pointer (`$fp`).
     fp_local: Option<u32>,
+    /// Incoming stack pointer, saved only when realignment loses its low bits.
+    saved_sp: Option<u32>,
 
     /// Indirect call signatures used by this function.
     indirect_sigs: Vec<Signature>,
@@ -355,6 +362,9 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     if !decls.ptr_32 || !func.ptr_32 {
         return Err(CodegenError::Invalid("wasm32 requires 32-bit pointers in the module and function".into()));
     }
+    if func.values.iter().any(|v| v.ty == Type::F128) || func.sig.params.iter().chain(&func.sig.returns).any(|p| p.ty == Type::F128) {
+        return Err(CodegenError::Unsupported(format!("{}: f128 on wasm32", func.name)));
+    }
     if func.uses_v256() {
         return Err(CodegenError::Unsupported(format!(
             "{}: 256-bit vectors (v256) are not supported on wasm32",
@@ -365,6 +375,14 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         return Err(CodegenError::Unsupported(format!(
             "{}: 512-bit vectors (v512) are not supported on wasm32",
             func.name
+        )));
+    }
+    // C++ catch clauses need the Itanium LSDA (or Wasm EH's own tags).
+    if func.personality() != forge_ir::Personality::Rust {
+        return Err(CodegenError::Unsupported(format!(
+            "{}: landing pads of the {} personality routine on wasm32",
+            func.name,
+            func.personality().name()
         )));
     }
     // Landing pads are `try_table`s. Without `panic=unwind` an `invoke` is
@@ -383,7 +401,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         f
     });
     let func = split.as_ref().unwrap_or(func);
-    check_byval(&func.sig)?;
+    check_params(&func.sig)?;
     let entry = func.entry_block().ok_or_else(|| CodegenError::Invalid("function has no entry block".into()))?;
     // A local function returns its results on the operand stack
     // ([`crate::abi::multivalue_returns`]).
@@ -405,9 +423,11 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         sret_local: None,
         va_local: None,
         frame_size: 0,
+        frame_align: STACK_ALIGN,
         slot_offsets: Vec::with_capacity(func.slots.len()),
         call_scratch_offset: 0,
         fp_local: None,
+        saved_sp: None,
         indirect_sigs: Vec::new(),
         uses_stack_pointer: false,
         uses_indirect_table: false,
@@ -455,8 +475,6 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     // Only a function without a frame takes the tail calls nothing
     // guarantees: laid out again with the scratch of those calls.
     if cx.frame_size > 0 && cx.drop_unguaranteed_tail_calls() {
-        cx.slot_offsets.clear();
-        cx.call_scratch_offset = 0;
         cx.layout_frame()?;
     }
     cx.assign_locals(entry);
@@ -646,9 +664,12 @@ fn stack_frame_too_large() -> CodegenError {
     CodegenError::Unsupported("wasm32 stack frame exceeds the 32-bit address space".into())
 }
 
-fn check_byval(sig: &Signature) -> Result<(), CodegenError> {
+fn check_params(sig: &Signature) -> Result<(), CodegenError> {
     if sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. })) {
         return Err(CodegenError::Unsupported("wasm32 ByVal parameters require a caller-side copy".into()));
+    }
+    if sig.uses_swift_regs() || sig.is_swift_tail() {
+        return Err(CodegenError::Unsupported("wasm32 has no registers for Swift's self and error".into()));
     }
     Ok(())
 }
@@ -657,36 +678,51 @@ impl<'a> LowerCx<'a> {
     // ------------------------------------------------------------------ frame & locals
 
     fn layout_frame(&mut self) -> Result<(), CodegenError> {
-        let mut off = 0u32;
-        for slot in &self.func.slots {
-            // The wasm32 ABI guarantees 16-byte stack alignment.
-            if slot.align > 16 {
-                return Err(CodegenError::Unsupported(format!("wasm32 stack slot alignment {} exceeds 16 bytes", slot.align)));
-            }
-            let align = slot.align.max(1).next_power_of_two();
-            off = checked_align_up(off, align).ok_or_else(stack_frame_too_large)?;
-            self.slot_offsets.push(off);
-            // Even a zero-sized slot may have its address taken.
-            off = off.checked_add(slot.size.max(1)).ok_or_else(stack_frame_too_large)?;
-        }
-
         // Compute maximum call scratch buffer size needed by any single call
-        // (hidden sret return buffer and/or C variadic argument buffer).
+        // and mark slots whose addresses survived promotion. Unused slot
+        // declarations must not increase the frame's size or alignment.
+        self.slot_offsets.clear();
+        self.slot_offsets.resize(self.func.slots.len(), u32::MAX);
         let mut max_call_scratch = 0u32;
         let mut max_call_align = 1u32;
         for (_, inst) in self.func.layout_insts() {
+            if let InstData::StackAddr { slot, .. } = *self.func.inst(inst) {
+                self.slot_offsets[slot.index()] = 0;
+                continue;
+            }
             let (sz, al) = self.inst_scratch_need(inst)?;
             max_call_scratch = max_call_scratch.max(sz);
             max_call_align = max_call_align.max(al);
         }
 
+        let mut off = 0u32;
+        self.frame_align = STACK_ALIGN;
+        for (slot, offset) in self.func.slots.iter().zip(&mut self.slot_offsets) {
+            if *offset == u32::MAX {
+                continue;
+            }
+            if !slot.align.is_power_of_two() || slot.align > forge_ir::verify::MAX_SLOT_ALIGN {
+                return Err(CodegenError::Invalid(format!("invalid wasm32 stack slot alignment {}", slot.align)));
+            }
+            self.frame_align = self.frame_align.max(slot.align);
+            off = checked_align_up(off, slot.align).ok_or_else(stack_frame_too_large)?;
+            *offset = off;
+            // Even a zero-sized slot may have its address taken.
+            off = off.checked_add(slot.size.max(1)).ok_or_else(stack_frame_too_large)?;
+        }
+
+        self.call_scratch_offset = 0;
         if max_call_scratch > 0 {
+            self.frame_align = self.frame_align.max(max_call_align);
             off = checked_align_up(off, max_call_align).ok_or_else(stack_frame_too_large)?;
             self.call_scratch_offset = off;
             off = off.checked_add(max_call_scratch).ok_or_else(stack_frame_too_large)?;
         }
 
-        self.frame_size = checked_align_up(off, 16).ok_or_else(stack_frame_too_large)?;
+        self.frame_size = checked_align_up(off, STACK_ALIGN).ok_or_else(stack_frame_too_large)?;
+        // Both the incoming SP and frame size are multiples of 16, so
+        // rounding SP down can consume at most frame_align - 16 more bytes.
+        self.frame_size.checked_add(self.frame_align - STACK_ALIGN).ok_or_else(stack_frame_too_large)?;
         Ok(())
     }
 
@@ -834,7 +870,7 @@ impl<'a> LowerCx<'a> {
     }
 
     fn call_scratch_need(&self, sig: &Signature, args: &[Value]) -> Result<(u32, u32), CodegenError> {
-        check_byval(sig)?;
+        check_params(sig)?;
         let wsig = lower_sig(sig)?;
         let mut sz = 0u32;
         let mut al = 1u32;
@@ -886,6 +922,9 @@ impl<'a> LowerCx<'a> {
 
         if self.frame_size > 0 {
             self.fp_local = Some(self.alloc_local(ValType::I32));
+            if self.frame_align > STACK_ALIGN {
+                self.saved_sp = Some(self.alloc_local(ValType::I32));
+            }
         }
 
         // Pre-allocate non-param SSA values grouped by ValType to minimize local runs.
@@ -944,6 +983,7 @@ impl<'a> LowerCx<'a> {
                         | InstData::AtomicStore { .. }
                         | InstData::AtomicRmw { .. }
                         | InstData::AtomicCas { .. }
+                        | InstData::Fence { .. }
                 ));
                 f.for_each_arg(i, |v| {
                     let v = f.resolve(v);
@@ -1388,6 +1428,7 @@ impl<'a> LowerCx<'a> {
                         | InstData::AtomicStore { .. }
                         | InstData::AtomicRmw { .. }
                         | InstData::AtomicCas { .. }
+                        | InstData::Fence { .. }
                 );
                 clobbers.push(clobbers[clobbers.len() - 1] + u32::from(writes));
             }
@@ -1924,8 +1965,11 @@ impl<'a> LowerCx<'a> {
                         | BinaryOp::Umin
                         | BinaryOp::Umax
                         | BinaryOp::Fadd
+                        | BinaryOp::FaddFast
                         | BinaryOp::Fsub
+                        | BinaryOp::FsubFast
                         | BinaryOp::Fmul
+                        | BinaryOp::FmulFast
                         | BinaryOp::Fdiv
                         | BinaryOp::Fmin
                         | BinaryOp::Fmax
@@ -3946,10 +3990,16 @@ impl<'a> LowerCx<'a> {
 
     fn emit_prologue(&mut self) {
         let fp = self.fp_local.unwrap();
-        self.uses_stack_pointer = true;
         self.emit_global_get_sp();
+        if let Some(saved) = self.saved_sp {
+            self.emit_local_tee(saved);
+        }
         self.emit_i32_const(self.frame_size as i32);
         self.emit_op(op::I32_SUB);
+        if self.saved_sp.is_some() {
+            self.emit_i32_const(-(self.frame_align as i32));
+            self.emit_op(op::I32_AND);
+        }
         self.emit_local_tee(fp);
         self.emit_global_set_sp();
     }
@@ -3972,10 +4022,13 @@ impl<'a> LowerCx<'a> {
 
     fn emit_epilogue(&mut self) {
         if self.frame_size > 0 {
-            let fp = self.fp_local.unwrap();
-            self.emit_local_get(fp);
-            self.emit_i32_const(self.frame_size as i32);
-            self.emit_op(op::I32_ADD);
+            if let Some(saved) = self.saved_sp {
+                self.emit_local_get(saved);
+            } else {
+                self.emit_local_get(self.fp_local.unwrap());
+                self.emit_i32_const(self.frame_size as i32);
+                self.emit_op(op::I32_ADD);
+            }
             self.emit_global_set_sp();
         }
     }
@@ -4193,6 +4246,8 @@ impl<'a> LowerCx<'a> {
                 self.emit_local_get(va);
                 self.emit_local_set(res.lo);
             }
+            // WebAssembly code cannot see its return address.
+            InstData::ReturnAddress => return Err(CodegenError::Unsupported("the return address on WebAssembly".into())),
             InstData::SymbolAddr { sym, offset } => {
                 let res = self.slot(self.func.first_result(inst));
                 self.emit_symbol_addr(sym, offset);
@@ -4285,7 +4340,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_atomic_access(op::FE_I32_ATOMIC_RMW_CMPXCHG, form, off);
                 self.emit_local_set(dst.lo);
             }
-            InstData::Fence { .. } if self.atomics => {
+            InstData::Fence { singlethread: false, .. } if self.atomics => {
                 self.emit_fe(op::FE_ATOMIC_FENCE);
                 self.code.push(0x00);
             }
@@ -4307,13 +4362,16 @@ impl<'a> LowerCx<'a> {
                 self.emit_atomic_cas(ty, addr, expected, replacement, res)?;
             }
             InstData::Fence { .. } => {
-                // Single-threaded wasm32: memory fence is a no-op.
+                // Single-threaded wasm32 or compiler-only fence: no Wasm instruction emitted.
             }
             // Slots keep their own linear-memory range: nothing to do.
             InstData::Lifetime { .. } => {}
             // What the pad reads of its exception was written where the
             // `try_table` of its invoking call landed
             // ([`LowerCx::emit_invoking_call`]).
+            InstData::EhTypeId { .. } => {
+                return Err(CodegenError::Unsupported("eh_typeid on wasm32".into()));
+            }
             InstData::LandingPad if self.has_pads => {}
             InstData::LandingPad => {
                 let res = self.slot(self.func.first_result(inst));
@@ -4456,6 +4514,9 @@ impl<'a> LowerCx<'a> {
                 self.emit_local_get(self.slot(args[0]).lo);
                 self.emit_fd(op::FD_V128_BITSELECT);
                 self.emit_local_set(res.lo);
+            }
+            InstData::Fma { .. } | InstData::VFma { .. } => {
+                return Err(CodegenError::Unsupported("fma/vfma instructions are not supported on wasm32".into()));
             }
             InstData::Shuffle { args, idx } => {
                 let res = self.slot(self.func.first_result(inst));
@@ -4936,7 +4997,7 @@ impl<'a> LowerCx<'a> {
             Type::I16 | Type::F16 => 1,
             Type::I32 | Type::F32 => 2,
             Type::I64 | Type::F64 | Type::I128 => 3,
-            Type::V128 => 4,
+            Type::V128 | Type::F128 => 4,
             Type::V256 => 5,
             Type::V512 => 6,
         }
@@ -4996,7 +5057,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_fd(op::FD_V128_LOAD);
                 self.emit_memarg(align, off);
             }
-            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} load on wasm32"))),
+            Type::F128 | Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} load on wasm32"))),
             Type::F16 | Type::I128 => unreachable!(),
         }
         self.emit_local_set(dst.lo);
@@ -5072,7 +5133,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_fd(op::FD_V128_STORE);
                 self.emit_memarg(align, off);
             }
-            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} store on wasm32"))),
+            Type::F128 | Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} store on wasm32"))),
             Type::F16 | Type::I128 => unreachable!(),
         }
         Ok(())
@@ -5122,7 +5183,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_memarg(align, off);
             }
             Type::F16 => return Err(CodegenError::Unsupported("f16 load on wasm32".into())),
-            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} load on wasm32"))),
+            Type::F128 | Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} load on wasm32"))),
             Type::I128 => unreachable!(),
         }
         self.emit_local_set(dst.lo);
@@ -5179,7 +5240,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_memarg(align, off);
             }
             Type::F16 => return Err(CodegenError::Unsupported("f16 store on wasm32".into())),
-            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} store on wasm32"))),
+            Type::F128 | Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} store on wasm32"))),
             Type::I128 => unreachable!(),
         }
         Ok(())
@@ -5743,7 +5804,7 @@ impl<'a> LowerCx<'a> {
         if sig.variadic_from.is_some() || self.wasm_sig.variadic_from.is_some() {
             return Err("a C-variadic function keeps its arguments in the frame of its caller".into());
         }
-        check_byval(sig).map_err(|e| e.to_string())?;
+        check_params(sig).map_err(|e| e.to_string())?;
         let mine = &self.func.sig.returns;
         let narrow = |ty: Type| matches!(ty, Type::I8 | Type::I16);
         if sig.returns.len() != mine.len()
@@ -6727,7 +6788,13 @@ impl<'a> LowerCx<'a> {
 
     // ------------------------------------------------------------------ binary ops
 
-    fn emit_binary(&mut self, bop: BinaryOp, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
+    fn emit_binary(
+        &mut self,
+        bop: BinaryOp,
+        a: Value,
+        b: Value,
+        res: Value,
+    ) -> Result<(), CodegenError> {
         let ty = self.val_ty(res);
         if ty == Type::I128 {
             return self.emit_binary_i128(bop, a, b, res);
@@ -6989,18 +7056,25 @@ impl<'a> LowerCx<'a> {
                 self.emit_op(op::SELECT);
                 self.emit_local_set(dst.lo);
             }
-            BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv | BinaryOp::Fcopysign => {
+            BinaryOp::Fadd
+            | BinaryOp::FaddFast
+            | BinaryOp::Fsub
+            | BinaryOp::FsubFast
+            | BinaryOp::Fmul
+            | BinaryOp::FmulFast
+            | BinaryOp::Fdiv
+            | BinaryOp::Fcopysign => {
                 self.emit_local_get(sa.lo);
                 self.emit_local_get(sb.lo);
                 let opc = match (ty, bop) {
-                    (Type::F32, BinaryOp::Fadd) => op::F32_ADD,
-                    (Type::F32, BinaryOp::Fsub) => op::F32_SUB,
-                    (Type::F32, BinaryOp::Fmul) => op::F32_MUL,
+                    (Type::F32, BinaryOp::Fadd | BinaryOp::FaddFast) => op::F32_ADD,
+                    (Type::F32, BinaryOp::Fsub | BinaryOp::FsubFast) => op::F32_SUB,
+                    (Type::F32, BinaryOp::Fmul | BinaryOp::FmulFast) => op::F32_MUL,
                     (Type::F32, BinaryOp::Fdiv) => op::F32_DIV,
                     (Type::F32, BinaryOp::Fcopysign) => op::F32_COPYSIGN,
-                    (Type::F64, BinaryOp::Fadd) => op::F64_ADD,
-                    (Type::F64, BinaryOp::Fsub) => op::F64_SUB,
-                    (Type::F64, BinaryOp::Fmul) => op::F64_MUL,
+                    (Type::F64, BinaryOp::Fadd | BinaryOp::FaddFast) => op::F64_ADD,
+                    (Type::F64, BinaryOp::Fsub | BinaryOp::FsubFast) => op::F64_SUB,
+                    (Type::F64, BinaryOp::Fmul | BinaryOp::FmulFast) => op::F64_MUL,
                     (Type::F64, BinaryOp::Fdiv) => op::F64_DIV,
                     (Type::F64, BinaryOp::Fcopysign) => op::F64_COPYSIGN,
                     _ => return Err(CodegenError::Unsupported(format!("{bop:?} on {ty}"))),
@@ -8482,7 +8556,14 @@ impl<'a> LowerCx<'a> {
         Ok(())
     }
 
-    fn emit_vbinary(&mut self, bop: BinaryOp, shape: VecShape, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
+    fn emit_vbinary(
+        &mut self,
+        bop: BinaryOp,
+        shape: VecShape,
+        a: Value,
+        b: Value,
+        res: Value,
+    ) -> Result<(), CodegenError> {
         let sa = self.slot(a);
         let sb = self.slot(b);
         let dst = self.slot(res);
@@ -8551,13 +8632,13 @@ impl<'a> LowerCx<'a> {
             (VecShape::I64x2, BinaryOp::Iadd) => 206,
             (VecShape::I64x2, BinaryOp::Isub) => 209,
             (VecShape::I64x2, BinaryOp::Imul) => 213,
-            (VecShape::F32x4, BinaryOp::Fadd) => 228,
-            (VecShape::F32x4, BinaryOp::Fsub) => 229,
-            (VecShape::F32x4, BinaryOp::Fmul) => 230,
+            (VecShape::F32x4, BinaryOp::Fadd | BinaryOp::FaddFast) => 228,
+            (VecShape::F32x4, BinaryOp::Fsub | BinaryOp::FsubFast) => 229,
+            (VecShape::F32x4, BinaryOp::Fmul | BinaryOp::FmulFast) => 230,
             (VecShape::F32x4, BinaryOp::Fdiv) => 231,
-            (VecShape::F64x2, BinaryOp::Fadd) => 240,
-            (VecShape::F64x2, BinaryOp::Fsub) => 241,
-            (VecShape::F64x2, BinaryOp::Fmul) => 242,
+            (VecShape::F64x2, BinaryOp::Fadd | BinaryOp::FaddFast) => 240,
+            (VecShape::F64x2, BinaryOp::Fsub | BinaryOp::FsubFast) => 241,
+            (VecShape::F64x2, BinaryOp::Fmul | BinaryOp::FmulFast) => 242,
             (VecShape::F64x2, BinaryOp::Fdiv) => 243,
             _ => return Err(CodegenError::Unsupported(format!("vbinary {bop:?} on {shape}"))),
         };
@@ -8642,7 +8723,13 @@ impl<'a> LowerCx<'a> {
         Ok(())
     }
 
-    fn emit_vreduce(&mut self, bop: BinaryOp, shape: VecShape, arg: Value, res: Value) -> Result<(), CodegenError> {
+    fn emit_vreduce(
+        &mut self,
+        bop: BinaryOp,
+        shape: VecShape,
+        arg: Value,
+        res: Value,
+    ) -> Result<(), CodegenError> {
         let src = self.slot(arg);
         let dst = self.slot(res);
         let extract = match shape {
@@ -8680,8 +8767,8 @@ impl<'a> LowerCx<'a> {
             match (shape, bop) {
                 (VecShape::I8x16 | VecShape::I16x8 | VecShape::I32x4, BinaryOp::Iadd) => self.emit_op(op::I32_ADD),
                 (VecShape::I64x2, BinaryOp::Iadd) => self.emit_op(op::I64_ADD),
-                (VecShape::F32x4, BinaryOp::Fadd) => self.emit_op(op::F32_ADD),
-                (VecShape::F64x2, BinaryOp::Fadd) => self.emit_op(op::F64_ADD),
+                (VecShape::F32x4, BinaryOp::Fadd | BinaryOp::FaddFast) => self.emit_op(op::F32_ADD),
+                (VecShape::F64x2, BinaryOp::Fadd | BinaryOp::FaddFast) => self.emit_op(op::F64_ADD),
                 _ => return Err(CodegenError::Unsupported(format!("vreduce {bop:?} on {shape}"))),
             }
         }

@@ -80,14 +80,40 @@ pub(crate) fn expensive(d: &InstData) -> bool {
 
 /// Scalar floating-point arithmetic that [`schedule_recurrence`] reorders.
 fn fp_arith(d: &InstData) -> bool {
-    matches!(d, InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. })
+    matches!(
+        d,
+        InstData::Binary {
+            op: BinaryOp::Fadd
+                | BinaryOp::FaddFast
+                | BinaryOp::Fsub
+                | BinaryOp::FsubFast
+                | BinaryOp::Fmul
+                | BinaryOp::FmulFast,
+            ..
+        } | InstData::Fma { .. }
+    )
 }
 
 /// Cycles from an instruction's start to its result, roughly (additions and
 /// multiplications take three or four cycles on current cores, divisions
 /// and square roots over ten). Only the ratios matter.
 fn latency(d: &InstData) -> i64 {
-    if fp_arith(d) || matches!(d, InstData::VBinary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. }) {
+    if matches!(d, InstData::Fma { .. } | InstData::VFma { .. }) {
+        4
+    } else if fp_arith(d)
+        || matches!(
+            d,
+            InstData::VBinary {
+                op: BinaryOp::Fadd
+                    | BinaryOp::FaddFast
+                    | BinaryOp::Fsub
+                    | BinaryOp::FsubFast
+                    | BinaryOp::Fmul
+                    | BinaryOp::FmulFast,
+                ..
+            }
+        )
+    {
         3
     } else if expensive(d) {
         13
@@ -105,6 +131,8 @@ const MAX_LOOP_INSTS: usize = 64;
 /// reorders for: two dependent floating-point operations or more.
 const MIN_RECURRENCE: i64 = 6;
 
+mod vector_updates;
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // At O1, only the reordering of the blocks that qualify: the sinking
     // walks every value of every function, for less.
@@ -117,6 +145,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     changed |= sink_slack(f);
     changed |= crate::regpress::run(f, cx);
     changed |= schedule_blocks(f);
+    changed |= vector_updates::run(f, cx.decls);
     recycle_scratch(sc);
     changed
 }
@@ -794,7 +823,8 @@ fn sink_increments(f: &mut Function, sc: &mut FschedScratch) -> bool {
                     | InstData::Trap { .. }
                     | InstData::LandingPad
                     | InstData::Fence { .. }
-                    | InstData::VariadicStart => {}
+                    | InstData::VariadicStart
+                    | InstData::ReturnAddress => {}
                     InstData::Unary { arg, .. }
                     | InstData::Load { addr: arg, .. }
                     | InstData::AtomicLoad { addr: arg, .. }
@@ -1048,7 +1078,8 @@ fn sink_constants(f: &mut Function, sc: &mut FschedScratch) -> bool {
                     | InstData::Trap { .. }
                     | InstData::LandingPad
                     | InstData::Fence { .. }
-                    | InstData::VariadicStart => {}
+                    | InstData::VariadicStart
+                    | InstData::ReturnAddress => {}
                     InstData::Unary { arg, .. }
                     | InstData::Load { addr: arg, .. }
                     | InstData::AtomicLoad { addr: arg, .. }
@@ -1380,5 +1411,58 @@ block2: cold
         ] {
             check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&after, id, &args, 10_000)).unwrap();
         }
+    }
+
+    #[test]
+    fn recurrence_scheduling_handles_algebraic_fp_like_strict_fp() {
+        let strict_src = r#"
+func @f(f64, f64, f64, i64) -> f64 export {
+block0(a: f64, b: f64, c: f64, n: i64):
+  z = iconst.i64 0
+  jump block1(a, b, c, z)
+block1(x: f64, y: f64, s: f64, i: i64):
+  p1 = fmul x, y
+  p2 = fadd p1, c
+  s1 = fsub s, p2
+  s2 = fadd s1, x
+  x1 = fmul x, a
+  y1 = fadd y, b
+  one = iconst.i64 1
+  ni = iadd i, one
+  go = icmp ult ni, n
+  brif go, block1(x1, y1, s2, ni), block2(s2)
+block2(r: f64):
+  return r
+}
+"#;
+        let fast_src = strict_src
+            .replace("fmul ", "fmul_fast ")
+            .replace("fadd ", "fadd_fast ")
+            .replace("fsub ", "fsub_fast ");
+        let strict_m = sched(strict_src, OptLevel::O1);
+        let fast_m = sched(&fast_src, OptLevel::O1);
+        let sid = strict_m.decls.func_by_name("f").unwrap();
+        let fid = fast_m.decls.func_by_name("f").unwrap();
+        let ops_of = |m: &Module, id| -> Vec<BinaryOp> {
+            let f = m.body(id).unwrap();
+            f.block_insts(f.layout[1])
+                .iter()
+                .filter_map(|&i| match *f.inst(i) {
+                    InstData::Binary { op, .. } if op.is_float() => Some(match op {
+                        BinaryOp::FaddFast => BinaryOp::Fadd,
+                        BinaryOp::FsubFast => BinaryOp::Fsub,
+                        BinaryOp::FmulFast => BinaryOp::Fmul,
+                        other => other,
+                    }),
+                    _ => None,
+                })
+                .collect()
+        };
+        let orig_fast = parse_module(&fast_src).unwrap();
+        assert_ne!(
+            ops_of(&fast_m, fid),
+            ops_of(&orig_fast, orig_fast.decls.func_by_name("f").unwrap())
+        );
+        assert_eq!(ops_of(&fast_m, fid), ops_of(&strict_m, sid));
     }
 }

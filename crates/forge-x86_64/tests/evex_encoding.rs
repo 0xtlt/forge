@@ -23,12 +23,15 @@
 //! and through every base, index and scale.
 //!
 //! Without a `clang` that assembles x86-64 the tests are skipped; without
-//! an `llvm-objdump` only the read-back is.
+//! an `llvm-objdump` only the read-back is. A `clang` that gets the `disp8`
+//! of GFNI broadcasts wrong ([`clang_has_gfni_broadcast_disp8_bug`]) is not
+//! trusted for those cases; they are still read back.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use forge_x86_64::encode::{self as enc, KLogic, KWidth, Mask, Mem, NONE, VecLen};
 use forge_x86_64::evex::{self, Dst, EvexArgs, EvexOp, Masking, Opd, RegMem, RegSlot, RmKind, Tuple};
@@ -559,6 +562,25 @@ fn case_bytes(object: &[u8], count: usize) -> Vec<Vec<u8>> {
     (0..count).map(|i| bytes[start[i]..start[i + 1]].to_vec()).collect()
 }
 
+/// Whether `clang` scales the `disp8` of a broadcast `vgf2p8affine*qb` by 1
+/// instead of by the 8 bytes of the element, as LLVM 18 does: `[rax - 8]`
+/// then gets the displacement byte `0xf8` (-64 to a CPU) instead of `0xff`.
+fn clang_has_gfni_broadcast_disp8_bug() -> bool {
+    static BUG: OnceLock<bool> = OnceLock::new();
+    *BUG.get_or_init(|| {
+        let tag = "gfni-bcst-probe";
+        let line = "vgf2p8affineqb xmm0, xmm0, qword ptr [rax - 8]{1to2}, 0";
+        let object = assemble(tag, std::iter::once(line.to_string()));
+        let _ = std::fs::remove_file(tmp(&format!("evex-{tag}.o")));
+        case_bytes(&object, 1)[0] == [0x62, 0xF3, 0xFD, 0x18, 0xCE, 0x40, 0xF8, 0x00]
+    })
+}
+
+/// A `vgf2p8affineqb` or `vgf2p8affineinvqb` with a broadcast operand.
+fn is_gfni_broadcast(c: &Case) -> bool {
+    (c.asm.starts_with("vgf2p8affineqb ") || c.asm.starts_with("vgf2p8affineinvqb ")) && c.asm.contains("{1to")
+}
+
 /// `llvm-objdump`: `$LLVM_OBJDUMP`, the one on `PATH`, or the one of the
 /// toolchain's `llvm-tools` component.
 fn objdump() -> Option<PathBuf> {
@@ -613,12 +635,17 @@ fn check(tag: &str, cases: &[Case]) {
     }
     let mut report = String::new();
     let mut failed = 0;
+    let mut tolerated = 0;
 
     // Forge against the assembler.
     let object = assemble(tag, cases.iter().map(|c| if c.evex { format!("{{evex}} {}", c.asm) } else { c.asm.clone() }));
     let _ = std::fs::remove_file(tmp(&format!("evex-{tag}.o")));
     for (i, (c, want)) in cases.iter().zip(case_bytes(&object, cases.len())).enumerate() {
         if c.bytes != want {
+            if is_gfni_broadcast(c) && clang_has_gfni_broadcast_disp8_bug() {
+                tolerated += 1;
+                continue;
+            }
             failed += 1;
             if failed <= 60 {
                 writeln!(report, "case {i}: {}\n  forge: {}\n  clang: {}", c.asm, hex(&c.bytes), hex(&want)).unwrap();
@@ -627,9 +654,14 @@ fn check(tag: &str, cases: &[Case]) {
     }
     assert!(failed == 0, "{failed} of {} encodings differ from the assembler ({tag}):\n{report}", cases.len());
 
+    if tolerated > 0 {
+        eprintln!("EVEX encoding ({tag}): ignored {tolerated} GFNI broadcasts this clang encodes with an unscaled disp8");
+    }
+    let matched = cases.len() - tolerated;
+
     // Forge's bytes through the disassembler.
     let Some(objdump) = objdump() else {
-        eprintln!("EVEX encoding ({tag}): {} cases match the assembler; no llvm-objdump to read them back", cases.len());
+        eprintln!("EVEX encoding ({tag}): {matched} cases match the assembler; no llvm-objdump to read them back");
         return;
     };
     let rtag = format!("{tag}-readback");
@@ -648,7 +680,7 @@ fn check(tag: &str, cases: &[Case]) {
         }
     }
     assert!(failed == 0, "{failed} of {} encodings read back differently ({tag}):\n{report}", cases.len());
-    eprintln!("EVEX encoding ({tag}): {} cases match the assembler and the disassembler", cases.len());
+    eprintln!("EVEX encoding ({tag}): {matched} cases match the assembler, {} the disassembler", cases.len());
 }
 
 // ----------------------------------------------------------------- tests

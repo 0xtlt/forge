@@ -160,9 +160,25 @@ impl<'a> FunctionBuilder<'a> {
         self.cur
     }
 
+    /// Return the source of the sole incoming edge, once all edges are known.
+    pub fn single_predecessor(&self, block: Block) -> Option<Block> {
+        let state = self.ssa.blocks.get(block.index())?;
+        let &[(pred, _)] = state.preds.as_slice() else { return None };
+        state.sealed.then_some(pred)
+    }
+
     /// True if the current block already ends in a terminator.
     pub fn is_filled(&self) -> bool {
         self.cur.is_none_or(|b| self.func.terminator(b).is_some())
+    }
+
+    /// True if nothing can jump to the current block: it is sealed and has no
+    /// predecessor, and it is not the entry.
+    pub fn is_unreachable(&self) -> bool {
+        self.cur.is_some_and(|b| {
+            self.func.layout.first() != Some(&b)
+                && self.ssa.blocks.get(b.index()).is_some_and(|s| s.sealed && s.preds.is_empty())
+        })
     }
 
     pub fn append_block_param(&mut self, b: Block, ty: Type) -> Value {
@@ -175,14 +191,41 @@ impl<'a> FunctionBuilder<'a> {
 
     /// Declares that all predecessors of `b` are now known.
     pub fn seal_block(&mut self, b: Block) {
-        if self.ssa.block(b).sealed {
+        let block = self.ssa.block(b);
+        if block.sealed || block.incomplete.is_empty() {
+            block.sealed = true;
             return;
         }
-        let incomplete = std::mem::take(&mut self.ssa.block(b).incomplete);
-        for var in incomplete {
-            self.add_param_operands(var, b);
+        let preds = block.preds.len();
+        let mut incomplete = std::mem::take(&mut block.incomplete);
+        if incomplete.len() > 1 && preds > 1 {
+            // Alternating list_push across edges moves every growing
+            // argument list to the end of the pool for every variable.
+            // Read in the original order (reads can create more params),
+            // then append each edge's arguments together.
+            let mut values = SmallVec::<[Value; 16]>::with_capacity(incomplete.len() * preds);
+            for &var in &incomplete {
+                for i in 0..preds {
+                    let pred = self.ssa.blocks[b.index()].preds[i].0;
+                    values.push(self.read_var(var, pred));
+                }
+            }
+            for (i, &(_, edge)) in self.ssa.blocks[b.index()].preds.iter().enumerate() {
+                let mut args = *edge.args_mut(self.func);
+                for &v in values[i..].iter().step_by(preds) {
+                    self.func.list_push(&mut args, v);
+                }
+                *edge.args_mut(self.func) = args;
+            }
+        } else {
+            for &var in &incomplete {
+                self.add_param_operands(var, b);
+            }
         }
-        self.ssa.block(b).sealed = true;
+        incomplete.clear();
+        let block = self.ssa.block(b);
+        block.incomplete = incomplete;
+        block.sealed = true;
     }
 
     pub fn seal_all_blocks(&mut self) {
@@ -285,7 +328,7 @@ impl<'a> FunctionBuilder<'a> {
                 self.func.blocks[b.index()].insts.insert(0, inst);
                 self.func.first_result(inst)
             }
-            Type::F16 | Type::F32 | Type::F64 => {
+            Type::F16 | Type::F32 | Type::F64 | Type::F128 => {
                 let inst = self.func.make_inst(InstData::Fconst { ty, bits: 0 }, &[ty]);
                 self.func.blocks[b.index()].insts.insert(0, inst);
                 self.func.first_result(inst)
@@ -346,6 +389,12 @@ impl<'a> FunctionBuilder<'a> {
     pub fn f64const(&mut self, x: f64) -> Value {
         self.ins1(InstData::Fconst { ty: Type::F64, bits: x.to_bits() }, Type::F64)
     }
+    /// Keep a full 128-bit constant without widening the scalar immediate
+    /// in every instruction. The bitcast needs no machine instruction.
+    pub fn f128const_bits(&mut self, bits: u128) -> Value {
+        let v = self.vconst(bits);
+        self.unary(UnaryOp::Bitcast, Type::F128, v)
+    }
     pub fn fconst_bits(&mut self, ty: Type, bits: u64) -> Value {
         self.ins1(InstData::Fconst { ty, bits }, ty)
     }
@@ -356,6 +405,12 @@ impl<'a> FunctionBuilder<'a> {
         let ty = self.ty(a);
         debug_assert_eq!(ty, self.ty(b), "{} operand types differ", op.name());
         self.ins1(InstData::Binary { op, args: [a, b] }, ty)
+    }
+    pub fn fma(&mut self, a: Value, b: Value, c: Value) -> Value {
+        let ty = self.ty(a);
+        debug_assert_eq!(ty, self.ty(b), "fma operand types differ");
+        debug_assert_eq!(ty, self.ty(c), "fma operand types differ");
+        self.ins1(InstData::Fma { args: [a, b, c] }, ty)
     }
     pub fn iadd(&mut self, a: Value, b: Value) -> Value {
         self.binary(BinaryOp::Iadd, a, b)
@@ -445,6 +500,9 @@ impl<'a> FunctionBuilder<'a> {
     pub fn vbinary(&mut self, op: BinaryOp, shape: VecShape, a: Value, b: Value) -> Value {
         self.ins1(InstData::VBinary { op, shape, args: [a, b] }, shape.vec_type())
     }
+    pub fn vfma(&mut self, shape: VecShape, a: Value, b: Value, c: Value) -> Value {
+        self.ins1(InstData::VFma { shape, args: [a, b, c] }, shape.vec_type())
+    }
     pub fn vicmp(&mut self, cc: IntCC, shape: VecShape, a: Value, b: Value) -> Value {
         self.ins1(InstData::VIcmp { cc, shape, args: [a, b] }, shape.vec_type())
     }
@@ -494,6 +552,12 @@ impl<'a> FunctionBuilder<'a> {
         let ptr = self.func.ptr_ty();
         self.ins1(InstData::VariadicStart, ptr)
     }
+    /// The address the function returns to ([`InstData::ReturnAddress`]). Its
+    /// declaration must be [`InlineHint::Never`](crate::InlineHint::Never).
+    pub fn return_address(&mut self) -> Value {
+        let ptr = self.func.ptr_ty();
+        self.ins1(InstData::ReturnAddress, ptr)
+    }
     pub fn stack_addr(&mut self, slot: StackSlot, offset: i32) -> Value {
         let ptr = self.func.ptr_ty();
         self.ins1(InstData::StackAddr { slot, offset }, ptr)
@@ -533,8 +597,19 @@ impl<'a> FunctionBuilder<'a> {
         let ty = self.ty(expected);
         self.ins1(InstData::AtomicCas { ty, order, addr, expected, replacement }, ty)
     }
+    /// Order ordinary memory accesses in the compiler only. A relaxed
+    /// fence carries no hardware synchronization, but is a full IR barrier.
+    pub fn compiler_barrier(&mut self) {
+        self.fence(AtomicOrdering::Relaxed);
+    }
     pub fn fence(&mut self, order: AtomicOrdering) {
-        self.ins(InstData::Fence { order }, &[]);
+        self.ins(InstData::Fence { order, singlethread: false }, &[]);
+    }
+    /// A compiler-only scheduling barrier (`fence singlethread <order>`):
+    /// prevents compiler reordering of memory operations without emitting a
+    /// hardware fence instruction.
+    pub fn compiler_fence(&mut self, order: AtomicOrdering) {
+        self.ins(InstData::Fence { order, singlethread: true }, &[]);
     }
     /// A [`InstData::Lifetime`] marker of `slot`.
     pub fn lifetime(&mut self, kind: LifetimeKind, slot: StackSlot) {
@@ -560,16 +635,34 @@ impl<'a> FunctionBuilder<'a> {
             self.func.create_switch(SwitchData { cases, default: BlockCall { block: default, args: ValueList::EMPTY } });
         self.ins(InstData::Switch { arg, table }, &[]);
     }
-    /// Ends the block after its invoking call (see [`InstData::Invoke`]).
+    /// Ends the block after its invoking call (see [`InstData::Invoke`]):
+    /// a pad that catches every exception, or a cleanup.
     pub fn invoke(&mut self, normal: Block, unwind: Block, catch: bool) {
+        self.invoke_action(normal, unwind, if catch { crate::ACTION_CATCH_ALL } else { crate::ACTION_CLEANUP });
+    }
+    /// Ends the block after its invoking call, with the unwind `action`
+    /// (see [`InstData::Invoke`]).
+    pub fn invoke_action(&mut self, normal: Block, unwind: Block, action: u32) {
         let normal = self.func.block_call(normal, &[]);
         let unwind = self.func.block_call(unwind, &[]);
-        self.ins(InstData::Invoke { normal, unwind, catch }, &[]);
+        self.ins(InstData::Invoke { normal, unwind, action }, &[]);
     }
     /// The exception pointer at the start of an unwind destination.
     pub fn landingpad(&mut self) -> Value {
         let ptr = self.func.ptr_ty();
         self.ins1(InstData::LandingPad, ptr)
+    }
+    /// The exception pointer and the selector (`i32`) at the start of an
+    /// unwind destination.
+    pub fn landingpad_with_selector(&mut self) -> (Value, Value) {
+        let ptr = self.func.ptr_ty();
+        let inst = self.ins(InstData::LandingPad, &[ptr, Type::I32]);
+        (self.func.result(inst, 0), self.func.result(inst, 1))
+    }
+    /// The selector value of the catch clauses naming type `ty` (see
+    /// [`InstData::EhTypeId`]).
+    pub fn eh_typeid(&mut self, ty: u32) -> Value {
+        self.ins1(InstData::EhTypeId { ty }, Type::I32)
     }
     pub fn ret(&mut self, args: &[Value]) {
         let args = self.func.make_list(args);

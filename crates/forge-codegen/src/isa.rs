@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::fmt;
 
-use forge_ir::{DataId, FuncId, Function, ModuleDecls, Symbol};
+use forge_ir::{DataId, EhAction, EhClause, EhLayout, EhTable, FuncId, Function, ModuleDecls, Personality, Symbol};
 
 use crate::triple::Triple;
 
@@ -90,11 +90,14 @@ pub enum LibCall {
     SecurityCookie,
     /// `__security_check_cookie(cookie)` (Windows MSVC).
     SecurityCheckCookie,
+    /// IEEE binary128 arithmetic, comparisons and conversions.
+    Quad(crate::legalize::QuadCall),
 }
 
 impl LibCall {
     pub fn symbol_name(self) -> &'static str {
         match self {
+            LibCall::Quad(op) => op.name(),
             LibCall::Memcpy => "memcpy",
             LibCall::Memmove => "memmove",
             LibCall::Memset => "memset",
@@ -485,19 +488,51 @@ pub struct CompiledFunction {
     /// `(slot, offset)` sorted by `slot`. Empty when the function has no debug variables.
     #[serde(default)]
     pub debug_slots: Vec<(u32, i64)>,
+    /// For optimized stack variables, the proven PC interval per slot.
+    /// Empty intervals mean unavailable. None retains unoptimized locations.
+    #[serde(default)]
+    pub debug_slot_ranges: Option<Box<[std::ops::Range<u32>]>>,
     #[serde(default)]
     pub jump_tables: Vec<JumpTable>,
+    /// The type information objects the LSDA's type table points to:
+    /// `(offset in lsda, object)`, a 4-byte PC-relative reference to a
+    /// slot that holds the object's address (`DW_EH_PE_indirect |
+    /// DW_EH_PE_pcrel | DW_EH_PE_sdata4`; see [`build_lsda_eh`]).
+    #[serde(default)]
+    pub lsda_relocs: Vec<(u32, DataId)>,
+    /// The personality routine that reads the LSDA.
+    #[serde(default)]
+    pub personality: Personality,
     /// Read-only data the code refers to, placed by the object writer.
     #[serde(default)]
     pub constants: Vec<Constant>,
 }
 
-/// The symbols compiled code names: the targets of its relocations and the
-/// types its MSVC C++ EH handlers catch. The function cache saves them by
-/// position in the function's key and maps them back on restore.
+/// The symbols compiled code names: the targets of its relocations, the
+/// types its LSDA names and those its MSVC C++ EH handlers catch. The
+/// function cache saves them by position in the function's key and maps
+/// them back on restore. (Every field is named: a new one that holds an id
+/// must be mapped here.)
 impl forge_ir::body_cache::SymbolRefs for CompiledFunction {
     fn map_symbols(&mut self, map: &mut dyn FnMut(Symbol) -> Option<Symbol>) -> bool {
-        for r in &mut self.relocs {
+        let CompiledFunction {
+            code: _,
+            relocs,
+            align: _,
+            unwind,
+            num_insts: _,
+            lsda: _,
+            lines: _,
+            cold: _,
+            debug_frame_base: _,
+            debug_slots: _,
+            debug_slot_ranges: _,
+            jump_tables: _,
+            lsda_relocs,
+            personality: _,
+            constants: _,
+        } = self;
+        for r in relocs {
             r.target = match r.target {
                 RelocTarget::Func(id) => match map(Symbol::Func(id)) {
                     Some(Symbol::Func(g)) => RelocTarget::Func(g),
@@ -507,18 +542,38 @@ impl forge_ir::body_cache::SymbolRefs for CompiledFunction {
                     Some(Symbol::Data(d)) => RelocTarget::Data(d),
                     _ => return false,
                 },
-                other => other,
+                RelocTarget::LibCall(_)
+                | RelocTarget::WasmStackPointer
+                | RelocTarget::WasmIndirectTable
+                | RelocTarget::WasmType(_)
+                | RelocTarget::WasmUmulhi64
+                | RelocTarget::WasmTlsBase
+                | RelocTarget::WasmCppException => continue,
             };
         }
-        if let UnwindInfo::WindowsX64 { cxx: Some(cxx), .. } = &mut self.unwind {
-            for handler in cxx.try_blocks.iter_mut().flat_map(|t| &mut t.handlers) {
-                if let Some(td) = &mut handler.type_descriptor {
-                    match map(Symbol::Data(*td)) {
-                        Some(Symbol::Data(d)) => *td = d,
-                        _ => return false,
+        for (_, ty) in lsda_relocs {
+            match map(Symbol::Data(*ty)) {
+                Some(Symbol::Data(d)) => *ty = d,
+                _ => return false,
+            }
+        }
+        match unwind {
+            UnwindInfo::WindowsX64 { record: _, code_len: _, ranges: _, cxx } => {
+                for handler in cxx.iter_mut().flat_map(|cxx| &mut cxx.try_blocks).flat_map(|t| &mut t.handlers) {
+                    if let Some(td) = &mut handler.type_descriptor {
+                        match map(Symbol::Data(*td)) {
+                            Some(Symbol::Data(d)) => *td = d,
+                            _ => return false,
+                        }
                     }
                 }
             }
+            UnwindInfo::None
+            | UnwindInfo::CompactUnwind(_)
+            | UnwindInfo::CompactUnwindAt { .. }
+            | UnwindInfo::DwarfCfi(_)
+            | UnwindInfo::WindowsArm64 { .. }
+            | UnwindInfo::Wasm { .. } => {}
         }
         true
     }
@@ -533,9 +588,10 @@ pub struct CallSite {
     pub len: u32,
     /// Offset of the landing pad.
     pub pad: u32,
-    /// The landing pad catches (stops the search phase); otherwise it is a
-    /// cleanup.
-    pub catch: bool,
+    /// What the landing pad does: the [`forge_ir::InstData::Invoke`]
+    /// action (0: a cleanup; 1: it catches everything; more: an entry of
+    /// the function's [`EhTable`]).
+    pub action: u32,
 }
 
 /// Include a gap that cannot unwind in a neighbouring call site's range.
@@ -547,7 +603,7 @@ pub fn coalesce_call_sites(sites: &mut Vec<CallSite>, code_len: u32, mut non_cal
         let mut site = sites[i];
         let next_end = site.start + site.len;
         if non_call_gap(end, site.start) {
-            if kept > 0 && (sites[kept - 1].pad, sites[kept - 1].catch) == (site.pad, site.catch) {
+            if kept > 0 && (sites[kept - 1].pad, sites[kept - 1].action) == (site.pad, site.action) {
                 sites[kept - 1].len = next_end - sites[kept - 1].start;
                 end = next_end;
                 continue;
@@ -580,18 +636,90 @@ fn uleb(out: &mut Vec<u8>, mut v: u64) {
 }
 
 /// Builds the LSDA (`__gcc_except_tab` / `.gcc_except_table` contents) of a
-/// function of `code_len` bytes in the format the Itanium personality
-/// routines read (Rust's `rust_eh_personality` included): landing pads
-/// relative to the function start, a call-site table in ULEB128 covering
-/// the whole function (ranges without a landing pad say "keep unwinding";
-/// an address missing from the table would mean "terminate"), and, for
-/// catching pads, one action record with a catch-all type.
+/// function of `code_len` bytes whose pads use actions 0 and 1 only (see
+/// [`build_lsda_eh`]).
 pub fn build_lsda(sites: &mut [CallSite], code_len: u32) -> Vec<u8> {
+    build_lsda_eh(sites, code_len, None).0
+}
+
+fn sleb(out: &mut Vec<u8>, mut v: i64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if (v == 0 && b & 0x40 == 0) || (v == -1 && b & 0x40 != 0) {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+fn uleb_len(v: u64) -> usize {
+    let mut out = Vec::new();
+    uleb(&mut out, v);
+    out.len()
+}
+
+/// Builds the LSDA (`__gcc_except_tab` / `.gcc_except_table` contents) of a
+/// function of `code_len` bytes in the format the Itanium personality
+/// routines read (`rust_eh_personality` and `__gxx_personality_v0`):
+///
+/// * landing pads relative to the function start, a call-site table in
+///   ULEB128 covering the whole function (ranges without a landing pad say
+///   "keep unwinding"; an address missing from the table would mean
+///   "terminate");
+/// * an action record chain per action of the call sites: one record per
+///   clause, in order, with the selector [`EhLayout`] gives it as filter,
+///   then one with filter 0 if the pad is also a cleanup;
+/// * the type table of `eh`'s types, the last one first (indexed back
+///   from its end: `catch T` of type `ty` selects `ty + 1`), and a null
+///   entry before them for the catch-alls;
+/// * the exception specifications of the filters after it.
+///
+/// Without types the table holds the null entry only, `DW_EH_PE_udata4`
+/// (what Rust functions have always had). With types, it is aligned to 4
+/// bytes and encoded `DW_EH_PE_indirect | DW_EH_PE_pcrel |
+/// DW_EH_PE_sdata4`: each entry is left 0 and is the target of one of the
+/// returned relocations, `(offset, type)`, which the object writer turns
+/// into a PC-relative reference to a slot holding the type's address
+/// (`DW.ref.<type>` on ELF, the GOT on Mach-O).
+pub fn build_lsda_eh(sites: &mut [CallSite], code_len: u32, eh: Option<&EhTable>) -> (Vec<u8>, Vec<(u32, DataId)>) {
     const DW_EH_PE_OMIT: u8 = 0xff;
     const DW_EH_PE_ULEB128: u8 = 0x01;
     const DW_EH_PE_UDATA4: u8 = 0x03;
+    const DW_EH_PE_INDIRECT_PCREL_SDATA4: u8 = 0x9b;
     sites.sort_by_key(|s| s.start);
-    let any_catch = sites.iter().any(|s| s.catch);
+    let layout = EhLayout::of_table(eh);
+    let content = |action: u32| -> Option<EhAction> {
+        EhAction::fixed(action).or_else(|| eh.and_then(|t| t.actions.get(action.checked_sub(forge_ir::FIRST_TABLE_ACTION)? as usize).cloned()))
+    };
+    // Action records, one chain per action, in the order of first use.
+    let mut actions: Vec<u8> = Vec::new();
+    let mut chains: Vec<(u32, u64)> = Vec::new();
+    let (mut catch_all, mut filter) = (false, false);
+    let mut chain = |action: u32, actions: &mut Vec<u8>| -> u64 {
+        if action == forge_ir::ACTION_CLEANUP {
+            return 0;
+        }
+        if let Some(&(_, at)) = chains.iter().find(|c| c.0 == action) {
+            return at;
+        }
+        let Some(a) = content(action).filter(|a| !a.clauses.is_empty()) else { return 0 };
+        let at = 1 + actions.len() as u64;
+        let n = a.clauses.len() + usize::from(a.cleanup);
+        for (k, c) in a.clauses.iter().enumerate() {
+            catch_all |= *c == EhClause::CatchAll;
+            filter |= matches!(c, EhClause::Filter(_));
+            sleb(actions, i64::from(layout.selector(c)));
+            // The next record follows this byte.
+            sleb(actions, if k + 1 < n { 1 } else { 0 });
+        }
+        if a.cleanup {
+            actions.extend_from_slice(&[0, 0]);
+        }
+        chains.push((action, at));
+        at
+    };
     let mut cs = Vec::new();
     let mut at = 0u32;
     let entry = |cs: &mut Vec<u8>, start: u32, len: u32, pad: u32, action: u64| {
@@ -604,32 +732,60 @@ pub fn build_lsda(sites: &mut [CallSite], code_len: u32) -> Vec<u8> {
         if s.start > at {
             entry(&mut cs, at, s.start - at, 0, 0);
         }
-        entry(&mut cs, s.start, s.len, s.pad, if s.catch { 1 } else { 0 });
+        let a = chain(s.action, &mut actions);
+        entry(&mut cs, s.start, s.len, s.pad, a);
         at = s.start + s.len;
     }
     if code_len > at {
         entry(&mut cs, at, code_len - at, 0, 0);
     }
-    // Action table: one record (type filter 1 = the catch-all, no next).
-    let actions: &[u8] = if any_catch { &[1, 0] } else { &[] };
-    // Type table: one null entry (catch-all), indexed back from its end.
-    let types: &[u8] = if any_catch { &[0, 0, 0, 0] } else { &[] };
+    let types: &[DataId] = eh.map_or(&[], |t| &t.types);
+    // A filter's list sits after the type table, found from its base: a
+    // table without one would look corrupt to the personality routine.
+    let has_ttype = catch_all || filter || !types.is_empty();
+    let entries = types.len() + usize::from(catch_all);
     let mut cs_len = Vec::new();
     uleb(&mut cs_len, cs.len() as u64);
     let mut out = Vec::new();
     out.push(DW_EH_PE_OMIT); // landing pads are relative to the function start
-    if any_catch {
-        out.push(DW_EH_PE_UDATA4);
-        uleb(&mut out, (1 + cs_len.len() + cs.len() + actions.len() + types.len()) as u64);
-    } else {
+    if !has_ttype {
         out.push(DW_EH_PE_OMIT);
+        out.push(DW_EH_PE_ULEB128);
+        out.extend_from_slice(&cs_len);
+        out.extend_from_slice(&cs);
+        out.extend_from_slice(&actions);
+        return (out, Vec::new());
     }
+    // From the call-site encoding to the end of the action table.
+    let body = 1 + cs_len.len() + cs.len() + actions.len();
+    // Padding that puts the type table at a multiple of 4 (only with
+    // types: Rust's tables have never had any); the ULEB128 of the
+    // offset to the table's end depends on it, and it on that.
+    let pad = if types.is_empty() {
+        0
+    } else {
+        (0..).find(|&pad| (2 + uleb_len((body + pad + 4 * entries) as u64) + body + pad) % 4 == 0).unwrap()
+    };
+    out.push(if types.is_empty() { DW_EH_PE_UDATA4 } else { DW_EH_PE_INDIRECT_PCREL_SDATA4 });
+    uleb(&mut out, (body + pad + 4 * entries) as u64);
     out.push(DW_EH_PE_ULEB128);
     out.extend_from_slice(&cs_len);
     out.extend_from_slice(&cs);
-    out.extend_from_slice(actions);
-    out.extend_from_slice(types);
-    out
+    out.extend_from_slice(&actions);
+    out.resize(out.len() + pad, 0);
+    let ttype_at = out.len();
+    // Entry `p` from the start has type number `entries - 1 - p`; the
+    // null entry of the catch-alls comes first.
+    let mut relocs = Vec::with_capacity(types.len());
+    for p in 0..entries {
+        let filter = entries - p;
+        if filter <= types.len() {
+            relocs.push(((ttype_at + 4 * p) as u32, types[filter - 1]));
+        }
+    }
+    out.resize(ttype_at + 4 * entries, 0);
+    out.extend_from_slice(&layout.filters);
+    (out, relocs)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -829,5 +985,263 @@ mod literal256_tests {
         let mut code = vec![0x90; 5];
         assert_eq!(append_literals(&mut code, &mut empty, 0xCC), 4);
         assert_eq!(code.len(), 8);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    /// Machine code from the function cache names the symbols of the module
+    /// it is used in, in its relocations and in its handler tables.
+    #[test]
+    fn cached_code_gets_the_ids_of_the_current_module() {
+        use forge_ir::body_cache::{BodyCacheOptions, FunctionCache, with_body_cache_opts};
+        let dir = std::env::temp_dir().join(format!("forge-cached-code-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let options = BodyCacheOptions { allow_non_whole_program: true, allow_debug: true, min_funcs: 1, min_insts: 1 };
+        let text = "decl @callee() import\ndecl @other() import\ndata @typeinfo import data align 8 zero 8\n\
+            data @table import data align 8 zero 8\ndata @unused import data align 8 zero 8\n\
+            func @f() -> ptr export {\nblock0:\n  call @callee()\n  t = symbol_addr @typeinfo\n  p = symbol_addr @table\n  store t, p\n  return p\n}\n";
+        let added = "decl @added() import\ndecl @added_too() import\ndata @added_data import data align 8 zero 8\n";
+        // The code of `f`, which names `callee` and two objects.
+        let code = |m: &forge_ir::Module, callee: &str, typeinfo: &str| {
+            let reloc = |target| Reloc { offset: 1, kind: RelocKind::Abs64, target, addend: 3 };
+            let handler = |type_descriptor| CxxHandler { adjectives: 8, type_descriptor, catch_obj: 0, handler: 4, frame: 5 };
+            let typeinfo = m.decls.data_by_name(typeinfo).unwrap();
+            let handlers = vec![handler(Some(typeinfo)), handler(None)];
+            let cxx = CxxFuncInfo {
+                try_blocks: vec![CxxTryBlock { try_low: 0, try_high: 0, catch_high: 1, handlers }],
+                ..Default::default()
+            };
+            CompiledFunction {
+                code: vec![0x90; 16],
+                relocs: vec![
+                    reloc(RelocTarget::Func(m.decls.func_by_name(callee).unwrap())),
+                    reloc(RelocTarget::Data(m.decls.data_by_name("table").unwrap())),
+                    reloc(RelocTarget::WasmType(1)),
+                ],
+                unwind: UnwindInfo::WindowsX64 { record: vec![1], code_len: 16, ranges: vec![], cxx: Some(Box::new(cxx)) },
+                lsda_relocs: vec![(4, typeinfo)],
+                ..Default::default()
+            }
+        };
+        let run = |name: &str, text: &str, callee: &str, typeinfo: &str| {
+            let m = forge_ir::parse::parse_module(text).unwrap();
+            let f = m.decls.func_by_name("f").unwrap();
+            let code = code(&m, callee, typeinfo);
+            with_body_cache_opts(Some(dir.join(name)), options, || {
+                let cache = FunctionCache::open(&m, "codegen", || 0u8).unwrap();
+                let key = cache.key(f, m.body(f).unwrap(), &m.decls).unwrap();
+                let saved = cache.restore::<CompiledFunction>(&key);
+                if let Some(saved) = &saved {
+                    assert_eq!(format!("{saved:?}"), format!("{code:?}"));
+                }
+                cache.record(&key, &code);
+                cache.publish();
+                saved.is_some()
+            })
+            .0
+        };
+        let moved = format!("{added}{text}");
+        assert!(!run("a", text, "callee", "typeinfo"));
+        assert!(run("a", &moved, "callee", "typeinfo"));
+        assert!(run("a", text, "callee", "typeinfo"));
+        // A symbol `f` does not name is one its key says nothing about.
+        for (name, callee, typeinfo) in [("b", "other", "typeinfo"), ("c", "callee", "unused")] {
+            assert!(!run(name, text, callee, typeinfo));
+            assert!(!run(name, text, callee, typeinfo));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod lsda_tests {
+    use forge_ir::{DataId, EhAction, EhClause, EhTable, Personality};
+
+    use super::*;
+
+    fn read_uleb(b: &[u8], at: &mut usize) -> u64 {
+        let (mut v, mut shift) = (0u64, 0);
+        loop {
+            let x = b[*at];
+            *at += 1;
+            v |= u64::from(x & 0x7f) << shift;
+            shift += 7;
+            if x & 0x80 == 0 {
+                return v;
+            }
+        }
+    }
+
+    fn read_sleb(b: &[u8], at: &mut usize) -> i64 {
+        let (mut v, mut shift) = (0i64, 0);
+        loop {
+            let x = b[*at];
+            *at += 1;
+            v |= i64::from(x & 0x7f) << shift;
+            shift += 7;
+            if x & 0x80 == 0 {
+                if shift < 64 && x & 0x40 != 0 {
+                    v |= -1 << shift;
+                }
+                return v;
+            }
+        }
+    }
+
+    /// What `__gxx_personality_v0` reads: the TType base, and per call
+    /// site `(start, len, pad, filters of its action chain)`.
+    struct Parsed {
+        ttbase: Option<usize>,
+        encoding: u8,
+        sites: Vec<(u64, u64, u64, Vec<i64>)>,
+    }
+
+    fn parse(b: &[u8]) -> Parsed {
+        assert_eq!(b[0], 0xff, "landing pads relative to the function");
+        let encoding = b[1];
+        let mut at = 2;
+        let ttbase = (encoding != 0xff).then(|| {
+            let off = read_uleb(b, &mut at) as usize;
+            at + off
+        });
+        assert_eq!(b[at], 0x01, "ULEB128 call sites");
+        at += 1;
+        let len = read_uleb(b, &mut at) as usize;
+        let actions = at + len;
+        let mut sites = Vec::new();
+        while at < actions {
+            let start = read_uleb(b, &mut at);
+            let len = read_uleb(b, &mut at);
+            let pad = read_uleb(b, &mut at);
+            let action = read_uleb(b, &mut at) as usize;
+            let mut filters = Vec::new();
+            if action != 0 {
+                let mut p = actions + action - 1;
+                loop {
+                    filters.push(read_sleb(b, &mut p));
+                    let disp_at = p;
+                    let disp = read_sleb(b, &mut p);
+                    if disp == 0 {
+                        break;
+                    }
+                    p = (disp_at as i64 + disp) as usize;
+                }
+            }
+            sites.push((start, len, pad, filters));
+        }
+        Parsed { ttbase, encoding, sites }
+    }
+
+    #[test]
+    fn rust_tables_keep_their_bytes() {
+        let site = |start, len, pad, action| CallSite { start, len, pad, action };
+        let cleanup = [0xff, 0xff, 0x01, 0x08, 0, 4, 8, 0, 4, 8, 0, 0];
+        let catch_all = [0xff, 0x03, 0x10, 0x01, 0x08, 0, 4, 8, 1, 4, 8, 0, 0, 1, 0, 0, 0, 0, 0];
+        for eh in [None, Some(EhTable::new(Personality::Rust))] {
+            let (b, r) = build_lsda_eh(&mut [site(0, 4, 8, 0)], 12, eh.as_ref());
+            assert_eq!(b, cleanup);
+            assert!(r.is_empty());
+            let (b, r) = build_lsda_eh(&mut [site(0, 4, 8, 1)], 12, eh.as_ref());
+            assert_eq!(b, catch_all);
+            assert!(r.is_empty());
+        }
+        assert_eq!(build_lsda(&mut [site(0, 4, 8, 1)], 12), catch_all);
+    }
+
+    /// `catch (int)`, `catch (Derived)` then `catch (Base&)`, `catch
+    /// (...)`, a cleanup that catches int, and `throw()`.
+    #[test]
+    fn typed_clauses_filters_and_type_table() {
+        let (int, derived, base) = (DataId(7), DataId(3), DataId(9));
+        let a = |cleanup, clauses| EhAction { cleanup, clauses };
+        let eh = EhTable {
+            personality: Personality::Cxx,
+            types: vec![int, derived, base],
+            actions: vec![
+                a(false, vec![EhClause::Catch(0)]),
+                a(false, vec![EhClause::Catch(1), EhClause::Catch(2)]),
+                a(true, vec![EhClause::Catch(0)]),
+                a(false, vec![EhClause::Filter(Vec::new())]),
+            ],
+        };
+        let site = |start, action| CallSite { start, len: 4, pad: 100 + start, action };
+        let mut sites = [site(0, 2), site(8, 3), site(16, 1), site(24, 4), site(32, 5), site(40, 0)];
+        let (b, relocs) = build_lsda_eh(&mut sites, 48, Some(&eh));
+        let p = parse(&b);
+        assert_eq!(p.encoding, 0x9b, "DW_EH_PE_indirect | pcrel | sdata4");
+        let ttbase = p.ttbase.unwrap();
+        // Typed entries, then the catch-all's null one: 4 entries, aligned.
+        let table = ttbase - 16;
+        assert_eq!(table % 4, 0);
+        assert!(b[table..ttbase].iter().all(|&x| x == 0));
+        // Entry `k` (from 1, back from TTBase) is type `k - 1`: what
+        // `eh_typeid` gives.
+        for (ty, &d) in eh.types.iter().enumerate() {
+            let k = EhLayout::type_selector(ty as u32) as usize;
+            assert!(relocs.contains(&((ttbase - 4 * k) as u32, d)), "{ty}: {relocs:?}");
+        }
+        assert_eq!(relocs.len(), 3);
+        // The filters of each call site's chain: the selectors.
+        let filters: Vec<(u64, Vec<i64>)> = p.sites.iter().filter(|s| s.2 != 0).map(|s| (s.0, s.3.clone())).collect();
+        assert_eq!(
+            filters,
+            [(0, vec![1]), (8, vec![2, 3]), (16, vec![4]), (24, vec![1, 0]), (32, vec![-1]), (40, vec![])]
+        );
+        // The call sites cover the function, pads relative to its start.
+        let mut end = 0;
+        for &(start, len, pad, _) in &p.sites {
+            assert_eq!(start, end);
+            assert!(pad == 0 || pad == 100 + start);
+            end = start + len;
+        }
+        assert_eq!(end, 48);
+        // `throw()`'s list follows the type table: just its terminator.
+        assert_eq!(&b[ttbase..], [0]);
+    }
+
+    /// `throw()` alone: no types, but its list needs the type table's base.
+    #[test]
+    fn filter_only_tables_keep_a_type_base() {
+        let eh = EhTable {
+            personality: Personality::Cxx,
+            types: Vec::new(),
+            actions: vec![EhAction { cleanup: false, clauses: vec![EhClause::Filter(Vec::new())] }],
+        };
+        let mut sites = [CallSite { start: 0, len: 4, pad: 8, action: 2 }];
+        let (b, relocs) = build_lsda_eh(&mut sites, 12, Some(&eh));
+        let p = parse(&b);
+        assert_eq!(p.encoding, 0x03, "no type entries to relocate");
+        assert!(relocs.is_empty());
+        let ttbase = p.ttbase.expect("a type table base");
+        assert_eq!(&b[ttbase..], [0]);
+        assert_eq!(p.sites[0].3, [-1]);
+    }
+
+    /// The type table stays aligned however long the ULEB128 of its offset.
+    #[test]
+    fn type_table_alignment_across_uleb_sizes() {
+        let eh = EhTable {
+            personality: Personality::Cxx,
+            types: vec![DataId(1)],
+            actions: vec![EhAction { cleanup: true, clauses: vec![EhClause::Catch(0)] }],
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for n in 1..80u32 {
+            let mut sites: Vec<CallSite> = (0..n).map(|k| CallSite { start: 8 * k, len: 4, pad: 4 * n * 8 + k, action: 2 }).collect();
+            let (b, relocs) = build_lsda_eh(&mut sites, 8 * n, Some(&eh));
+            let p = parse(&b);
+            let ttbase = p.ttbase.unwrap();
+            assert_eq!(ttbase % 4, 0, "{n}");
+            assert_eq!(relocs, [((ttbase - 4) as u32, DataId(1))], "{n}");
+            assert!(p.sites.iter().filter(|s| s.2 != 0).all(|s| s.3 == [1, 0]));
+            let mut at = 2;
+            read_uleb(&b, &mut at);
+            seen.insert(at - 2);
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [1, 2], "both ULEB128 sizes");
     }
 }

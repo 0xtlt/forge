@@ -24,6 +24,7 @@
 //! * `FORGE_PGO_USE=<file-or-dir>`  consume merged `.fprof` profile(s) for C³/HFSort hot/cold layout
 //!   (neither mode applies to proc-macros and cargo's build scripts: they run during the build)
 //! * `__FORGE_LLVM_CODEGEN=1`       LLVM generates the code (see [`ForgeCodegenBackend::llvm`])
+//! * `__FORGE_LLVM_CODEGEN=guard`   LLVM checks metadata with the dylib guard armed
 
 #![feature(rustc_private)]
 #![allow(clippy::too_many_arguments)]
@@ -64,6 +65,7 @@ mod constant;
 mod driver;
 mod intrinsics;
 mod lto;
+mod memory;
 mod num;
 mod place;
 mod shims;
@@ -103,7 +105,7 @@ pub(crate) type InitSession = Session;
 pub struct ForgeCodegenBackend {
     #[cfg(not(forge_rustc_1_100))]
     thin_lto: std::sync::atomic::AtomicBool,
-    /// `__FORGE_LLVM_CODEGEN`: LLVM generates this crate's code, and Forge
+    /// `__FORGE_LLVM_CODEGEN=1`: LLVM generates this crate's code, and Forge
     /// still answers what decides the crate rustc compiles (the
     /// `cfg(target_feature)` set, the intrinsics whose fallback bodies MIR
     /// inlines). `forge`'s wrapper runs the same rustc command again this
@@ -146,11 +148,11 @@ pub(crate) fn is_win64(target: &rustc_target::spec::Target) -> bool {
 
 #[inline]
 pub(crate) fn layout_align(layout: rustc_middle::ty::layout::TyAndLayout<'_>) -> rustc_abi::Align {
-    #[cfg(forge_rustc_1_102)]
+    #[cfg(forge_rustc_1_101)]
     {
         layout.align
     }
-    #[cfg(not(forge_rustc_1_102))]
+    #[cfg(not(forge_rustc_1_101))]
     {
         *layout.align
     }
@@ -351,7 +353,7 @@ impl CodegenBackend for ForgeCodegenBackend {
 
     /// rustc's own loader, with every dylib query noted for `forge`'s
     /// wrapper (see `unit_report`). With LLVM generating the code
-    /// (`__FORGE_LLVM_CODEGEN`) the guard stays unarmed: such a unit is not
+    /// (`__FORGE_LLVM_CODEGEN=1`) the guard stays unarmed: such a unit is not
     /// stored whole on the strength of it.
     fn metadata_loader(&self) -> Box<rustc_metadata::creader::MetadataLoaderDyn> {
         let inner = Box::new(rustc_codegen_ssa::back::metadata::DefaultMetadataLoader);
@@ -391,6 +393,7 @@ impl CodegenBackend for ForgeCodegenBackend {
         if let Err(e) = lto::check_dylib_exports() {
             tcx.dcx().fatal(e);
         }
+        driver::init_session_allocator(tcx);
         // For the tests of what `forge` does when the plugin panics.
         if std::env::var("FORGE_TEST_PANIC").is_ok_and(|c| c == tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str()) {
             panic!("FORGE_TEST_PANIC: asked to panic in this crate");
@@ -398,7 +401,12 @@ impl CodegenBackend for ForgeCodegenBackend {
         if timings::enabled() {
             timings::backend_started(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
         }
+        unit_report::expanded(tcx);
         driver::note_deferred_deps(tcx);
+        if let lto::Role::Write(path) = driver::lto_role(tcx) {
+            lto::record::begin(tcx);
+            lto::c_ir::write(tcx, path);
+        }
         if let lto::Role::Link { paths, .. } = driver::lto_role(tcx)
             && std::env::var_os("FORGE_LTO_ONLY").is_none() {
                 // The crate's source, as rustc hashed it while reading: all
@@ -425,6 +433,17 @@ impl CodegenBackend for ForgeCodegenBackend {
         if let Some(llvm) = &self.llvm {
             return llvm.join_codegen(ongoing_codegen, sess, incr_comp_session, outputs, crate_info);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(session) = incr_comp_session {
+            // The `-working` directory rustc finalizes. Before 1.100 it is
+            // also where the previous session's files were linked.
+            #[cfg(forge_rustc_1_100)]
+            let working = &session.new_session_directory;
+            #[cfg(not(forge_rustc_1_100))]
+            let working = &session.session_directory;
+            unit_report::incremental(working);
+        }
+        memory::frontend_done();
         let (mut modules, products) = ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::ForgeDriver>>()
             .unwrap()
@@ -433,6 +452,14 @@ impl CodegenBackend for ForgeCodegenBackend {
         match driver::deferred_objects(outputs) {
             Ok(more) => modules.modules.extend(more),
             Err(e) => lto::missing_native_code(sess, e),
+        }
+        lto::record::release();
+        #[cfg(feature = "backend")]
+        if let Some(symbol) = lto::record::symbol() {
+            match driver::module_record_object(sess, outputs, &symbol) {
+                Ok(record) => modules.modules.push(record),
+                Err(e) => sess.dcx().fatal(e),
+            }
         }
         match driver::lto_assembly_objects(outputs) {
             Ok(more) => modules.modules.extend(more),
@@ -959,11 +986,125 @@ fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
     }
 }
 
+/// Metadata-only checks keep LLVM's configuration and query providers.
+/// A codegen retry must keep Forge's configuration to match
+/// the metadata already handed to downstream crates.
+struct GuardedLlvm(Box<dyn CodegenBackend>);
+
+impl CodegenBackend for GuardedLlvm {
+    fn metadata_loader(&self) -> Box<rustc_metadata::creader::MetadataLoaderDyn> {
+        Box::new(unit_report::GuardedLoader::new(self.0.metadata_loader(), true))
+    }
+
+    fn target_cpu(&self, sess: &Session) -> String {
+        // rustc skips codegen_crate for checks but still asks for the CPU
+        // when building CrateInfo, after parallel metadata encoding is done.
+        // Only then is it safe for expanded() to allocate an expansion id.
+        rustc_middle::ty::tls::with_opt(|tcx| {
+            if let Some(tcx) = tcx {
+                unit_report::expanded(tcx);
+            }
+        });
+        self.0.target_cpu(sess)
+    }
+
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    #[cfg(forge_rustc_1_100)]
+    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
+        self.0.init(sess)
+    }
+
+    #[cfg(not(forge_rustc_1_100))]
+    fn init(&self, sess: &Session) {
+        self.0.init(sess);
+    }
+
+    #[cfg(not(forge_rustc_1_100))]
+    fn replaced_intrinsics(&self) -> Vec<Symbol> {
+        self.0.replaced_intrinsics()
+    }
+
+    #[cfg(not(forge_rustc_1_100))]
+    fn fallback_intrinsics(&self) -> Vec<Symbol> {
+        self.0.fallback_intrinsics()
+    }
+
+    #[cfg(not(forge_rustc_1_100))]
+    fn thin_lto_supported(&self) -> bool {
+        self.0.thin_lto_supported()
+    }
+
+    fn target_config(&self, sess: &InitSession) -> TargetConfig {
+        self.0.target_config(sess)
+    }
+
+    fn supported_crate_types(&self, sess: &Session) -> Vec<CrateType> {
+        self.0.supported_crate_types(sess)
+    }
+
+    fn print(&self, req: &rustc_session::config::PrintRequest, out: &mut String, sess: &Session) {
+        self.0.print(req, out, sess);
+    }
+
+    fn print_passes(&self) {
+        self.0.print_passes();
+    }
+
+    fn print_version(&self) {
+        self.0.print_version();
+    }
+
+    fn has_zstd(&self) -> bool {
+        self.0.has_zstd()
+    }
+
+    fn has_mnemonic(&self, sess: &Session, mnemonic: &str) -> bool {
+        self.0.has_mnemonic(sess, mnemonic)
+    }
+
+    fn provide(&self, providers: &mut rustc_middle::util::Providers) {
+        self.0.provide(providers);
+    }
+
+    fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        self.0.codegen_crate(tcx)
+    }
+
+    fn join_codegen(
+        &self,
+        ongoing_codegen: Box<dyn Any>,
+        sess: &Session,
+        incr_comp_session: Option<&IncrCompSession>,
+        outputs: &OutputFilenames,
+        crate_info: &CrateInfo,
+    ) -> (CompiledModules, WorkProductMap) {
+        self.0.join_codegen(ongoing_codegen, sess, incr_comp_session, outputs, crate_info)
+    }
+
+    fn link(
+        &self,
+        sess: &Session,
+        compiled_modules: CompiledModules,
+        crate_info: CrateInfo,
+        metadata: rustc_metadata::EncodedMetadata,
+        outputs: &OutputFilenames,
+    ) {
+        self.0.link(sess, compiled_modules, crate_info, metadata, outputs);
+    }
+}
+
 /// Entry point for a hot-plugged codegen backend (`-Zcodegen-backend=...`).
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
+    let mode = std::env::var_os("__FORGE_LLVM_CODEGEN");
+    if mode.as_deref().is_some_and(|v| v == "guard") {
+        return Box::new(GuardedLlvm(rustc_codegen_llvm::LlvmCodegenBackend::new()));
+    }
     let mut backend = ForgeCodegenBackend::new();
-    if std::env::var_os("__FORGE_LLVM_CODEGEN").is_some_and(|v| v == "1") {
+    if mode.is_some_and(|v| v == "1") {
         backend.llvm = Some(rustc_codegen_llvm::LlvmCodegenBackend::new());
     }
     Box::new(backend)
@@ -1179,7 +1320,7 @@ fn host_aarch64_native_features() -> Vec<&'static str> {
         };
     }
     detect!(
-        "neon", "aes", "bti", "crc", "dit", "dpb", "dpb2", "flagm", "fp16", "jsconv", "lse", "lse2",
+        "neon", "aes", "bti", "crc", "dit", "dotprod", "dpb", "dpb2", "flagm", "fp16", "jsconv", "lse", "lse2",
         "paca", "pacg", "rcpc", "rcpc2", "rdm", "sb", "sha2", "sha3", "ssbs"
     );
     out
@@ -1211,20 +1352,27 @@ const AARCH64_CFG_FEATURES: [&str; 28] = [
     "lse2", "paca", "pacg", "pan", "pmuv3", "ras", "rcpc", "rcpc2", "rdm", "sb", "sha2", "sha3", "ssbs", "vh",
 ];
 
+/// AArch64 features consumed by `forge-aarch64` / `forge-opt` instruction
+/// selection that are propagated session-wide on non-Apple-Silicon targets
+/// (where `Aarch64Isa` defaults to an Armv8.0 baseline).
+const AARCH64_CODEGEN_FEATURES: [&str; 4] = ["crc", "dotprod", "fp16", "lse"];
+
 /// The features of `-Ctarget-cpu=<cpu>` as LLVM defines the CPU, limited to
-/// [`AARCH64_CFG_FEATURES`] and given as a base tier and the rest; the
-/// features each one implies come with it. Every CPU starts with `neon`
+/// [`AARCH64_CFG_FEATURES`] plus [`AARCH64_CODEGEN_FEATURES`] (notably
+/// `dotprod`, which stays out of `cfg(target_feature)` via
+/// [`aarch64_target_config_features`]) and given as a base tier and the rest;
+/// the features each one implies come with it. Every CPU starts with `neon`
 /// unless the target spec or `-Ctarget-feature` turns it off.
 fn aarch64_cpu_features(cpu: &str) -> [&'static [&'static str]; 2] {
     const V8_2: &[&str] = &["crc", "dpb", "fp16", "lor", "lse", "pan", "pmuv3", "ras", "rdm", "vh"];
     const V8_3: &[&str] = &["crc", "dpb", "fp16", "jsconv", "lor", "lse", "paca", "pacg", "pan", "pmuv3", "ras", "rcpc", "rdm", "vh"];
     const V8_4: &[&str] = &[
-        "crc", "dit", "dpb", "flagm", "fp16", "jsconv", "lor", "lse", "lse2", "paca", "pacg", "pan", "pmuv3", "ras",
-        "rcpc", "rcpc2", "rdm", "vh",
+        "crc", "dit", "dotprod", "dpb", "flagm", "fp16", "jsconv", "lor", "lse", "lse2", "paca", "pacg", "pan",
+        "pmuv3", "ras", "rcpc", "rcpc2", "rdm", "vh",
     ];
     const V8_5: &[&str] = &[
-        "bti", "crc", "dit", "dpb", "dpb2", "flagm", "flagm2", "fp16", "jsconv", "lor", "lse", "lse2", "paca", "pacg",
-        "pan", "pmuv3", "ras", "rcpc", "rcpc2", "rdm", "sb", "ssbs", "vh",
+        "bti", "crc", "dit", "dotprod", "dpb", "dpb2", "flagm", "flagm2", "fp16", "jsconv", "lor", "lse", "lse2",
+        "paca", "pacg", "pan", "pmuv3", "ras", "rcpc", "rcpc2", "rdm", "sb", "ssbs", "vh",
     ];
     match cpu {
         "apple-a7" | "apple-a8" | "apple-a9" | "cyclone" => [&["aes", "pmuv3", "sha2"], &[]],
@@ -1247,15 +1395,15 @@ fn aarch64_cpu_features(cpu: &str) -> [&'static [&'static str]; 2] {
         "cortex-a34" | "cortex-a35" | "cortex-a53" | "cortex-a57" | "cortex-a72" | "cortex-a73" => {
             [&["aes", "crc", "pmuv3", "sha2"], &[]]
         }
-        "cortex-a55" | "cortex-a75" => [V8_2, &["aes", "rcpc", "sha2"]],
+        "cortex-a55" | "cortex-a75" => [V8_2, &["aes", "dotprod", "rcpc", "sha2"]],
         "cortex-a65"
         | "cortex-a76"
         | "cortex-a77"
         | "cortex-a78"
         | "cortex-x1"
         | "neoverse-e1"
-        | "neoverse-n1" => [V8_2, &["aes", "rcpc", "sha2", "ssbs"]],
-        "cortex-a78c" => [V8_2, &["aes", "flagm", "paca", "pacg", "rcpc", "sha2", "ssbs"]],
+        | "neoverse-n1" => [V8_2, &["aes", "dotprod", "rcpc", "sha2", "ssbs"]],
+        "cortex-a78c" => [V8_2, &["aes", "dotprod", "flagm", "paca", "pacg", "rcpc", "sha2", "ssbs"]],
         "cortex-a510"
         | "cortex-a520"
         | "cortex-a710"
@@ -1275,23 +1423,23 @@ fn aarch64_cpu_features(cpu: &str) -> [&'static [&'static str]; 2] {
     }
 }
 
-/// Computes `TargetConfig::internal_target_features` for AArch64 from
-/// `-Ctarget-cpu`, `Target::features`, and `-Ctarget-feature` as rustc
-/// computes it for LLVM: `neon` plus the CPU's features, then each `+feature`
-/// with every feature it implies and each `-feature` with every feature that
-/// implies it, in order (target spec features first, then CLI flags). Only
-/// [`AARCH64_CFG_FEATURES`] are reported.
-fn aarch64_target_config_features(
+/// Resolves which features in `table` are enabled for AArch64 from
+/// `-Ctarget-cpu`, `Target::features`, and `-Ctarget-feature`: `neon` plus the
+/// CPU's features, then each `+feature` with every feature it implies and each
+/// `-feature` with every feature that implies it, in order (target spec
+/// features first, then CLI flags).
+fn resolve_aarch64_features<const N: usize>(
+    table: [&'static str; N],
     cpu: &str,
     target_features: &str,
     cli_features: &str,
     host_native: &[&str],
     implied: &dyn Fn(&str) -> &'static [&'static str],
-) -> Vec<&'static str> {
-    let mut on = [false; AARCH64_CFG_FEATURES.len()];
+) -> [bool; N] {
+    let mut on = [false; N];
     let mut set = |feature: &str, enable: bool| {
         let implied_by_feature = implied_closure(feature, implied);
-        for (on, cfg) in on.iter_mut().zip(AARCH64_CFG_FEATURES) {
+        for (on, cfg) in on.iter_mut().zip(table) {
             let hit = if enable {
                 implied_by_feature.contains(&cfg)
             } else {
@@ -1317,6 +1465,23 @@ fn aarch64_target_config_features(
             set(name, false);
         }
     }
+    on
+}
+
+/// Computes `TargetConfig::internal_target_features` for AArch64 from
+/// `-Ctarget-cpu`, `Target::features`, and `-Ctarget-feature` as rustc
+/// computes it for LLVM: `neon` plus the CPU's features, then each `+feature`
+/// with every feature it implies and each `-feature` with every feature that
+/// implies it, in order (target spec features first, then CLI flags). Only
+/// [`AARCH64_CFG_FEATURES`] are reported.
+fn aarch64_target_config_features(
+    cpu: &str,
+    target_features: &str,
+    cli_features: &str,
+    host_native: &[&str],
+    implied: &dyn Fn(&str) -> &'static [&'static str],
+) -> Vec<&'static str> {
+    let mut on = resolve_aarch64_features(AARCH64_CFG_FEATURES, cpu, target_features, cli_features, host_native, implied);
     // rustc checks `fp-armv8` in `internal_target_features` for ABI
     // compatibility against prebuilt `std` on hard-float AArch64 targets
     // (it is an internal ABI feature and is not printed by `--print cfg`).
@@ -1337,6 +1502,52 @@ fn aarch64_target_config_features(
     let fp_armv8_idx = AARCH64_CFG_FEATURES.iter().position(|&f| f == "fp-armv8").expect("fp-armv8 in AARCH64_CFG_FEATURES");
     on[fp_armv8_idx] = on[neon_idx] && !fp_armv8_disabled;
     AARCH64_CFG_FEATURES.into_iter().zip(on).filter_map(|(feature, on)| on.then_some(feature)).collect()
+}
+
+/// Whether `target` is guaranteed to run on Apple Silicon hardware (matching
+/// `Aarch64Isa`'s `apple_silicon` baseline: macOS, Catalyst, simulators, and
+/// visionOS, excluding Armv8.0 iOS/tvOS/watchOS device targets).
+pub(crate) fn is_apple_silicon_target(target: &rustc_target::spec::Target) -> bool {
+    use rustc_target::spec::Os;
+    target.arch == Arch::AArch64
+        && target.is_like_darwin
+        && (matches!(target.os, Os::MacOs | Os::VisionOs)
+            || target.llvm_target.ends_with("-simulator")
+            || target.llvm_target.ends_with("-sim")
+            || target.llvm_target.ends_with("-macabi"))
+}
+
+/// Resolves the subset of [`AARCH64_CODEGEN_FEATURES`] (`crc`, `dotprod`,
+/// `fp16`, `lse`) enabled for the given AArch64 CPU and target feature flags.
+fn aarch64_codegen_features(
+    cpu: &str,
+    target_features: &str,
+    cli_features: &str,
+    host_native: &[&str],
+    implied: &dyn Fn(&str) -> &'static [&'static str],
+) -> Vec<&'static str> {
+    let on = resolve_aarch64_features(AARCH64_CODEGEN_FEATURES, cpu, target_features, cli_features, host_native, implied);
+    AARCH64_CODEGEN_FEATURES.into_iter().zip(on).filter_map(|(feature, on)| on.then_some(feature)).collect()
+}
+
+/// Session-wide AArch64 codegen features (`crc`, `dotprod`, `fp16`, `lse`) to
+/// stamp onto function declarations on non-Apple-Silicon targets (Apple Silicon
+/// targets already enable all four in `Aarch64Isa`'s baseline).
+pub(crate) fn aarch64_session_codegen_features(sess: &Session) -> Vec<&'static str> {
+    if sess.target.arch != Arch::AArch64 || is_apple_silicon_target(&sess.target) {
+        return Vec::new();
+    }
+    let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+    let host_native = if cpu == "native" {
+        host_aarch64_native_features()
+    } else {
+        Vec::new()
+    };
+    let rust_features = sess.target.rust_target_features();
+    let implied = |feature: &str| {
+        rust_features.iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+    };
+    aarch64_codegen_features(cpu, &sess.target.features, &sess.opts.cg.target_feature, &host_native, &implied)
 }
 
 /// The default AArch64 features of `target` before `-Ctarget-cpu` and
@@ -1686,12 +1897,58 @@ type PartitionFn = for<'tcx> fn(TyCtxt<'tcx>, ()) -> rustc_middle::mono::MonoIte
 /// rustc's `collect_and_partition_mono_items`.
 static DEFAULT_PARTITION: std::sync::OnceLock<PartitionFn> = std::sync::OnceLock::new();
 
+/// `'static` key identifying a `MonoItem<'tcx>` inside a collapsed partition so
+/// `driver::lower_ahead` can reconstruct the original per-CGU slices for
+/// parallel MIR -> Forge IR lowering without storing `'tcx` references.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MonoItemKey {
+    Fn(Symbol),
+    Static(rustc_hir::def_id::DefId),
+    GlobalAsm(rustc_hir::ItemId),
+}
+
+pub(crate) struct CollapsedCgu {
+    pub(crate) name: Symbol,
+    pub(crate) is_primary: bool,
+    pub(crate) size_estimate: usize,
+    pub(crate) items: Vec<(MonoItemKey, rustc_middle::mono::MonoItemData)>,
+}
+
+pub(crate) struct CollapsedPartition {
+    pub(crate) merged_name: Symbol,
+    pub(crate) cgus: Vec<CollapsedCgu>,
+}
+
+static COLLAPSED_PARTITION: std::sync::Mutex<Option<CollapsedPartition>> = std::sync::Mutex::new(None);
+
+pub(crate) fn mono_item_key<'tcx>(tcx: TyCtxt<'tcx>, item: rustc_middle::mono::MonoItem<'tcx>) -> MonoItemKey {
+    match item {
+        rustc_middle::mono::MonoItem::Fn(instance) => MonoItemKey::Fn(Symbol::intern(tcx.symbol_name(instance).name)),
+        rustc_middle::mono::MonoItem::Static(def_id) => MonoItemKey::Static(def_id),
+        rustc_middle::mono::MonoItem::GlobalAsm(item_id) => MonoItemKey::GlobalAsm(item_id),
+    }
+}
+
+pub(crate) fn take_collapsed_partition(merged_name: Symbol) -> Option<CollapsedPartition> {
+    let mut slot = COLLAPSED_PARTITION.lock().unwrap();
+    if slot.as_ref().is_some_and(|p| p.merged_name == merged_name) {
+        slot.take()
+    } else {
+        None
+    }
+}
+
 /// rustc's partitioning, except for a library that writes its module for
 /// the whole-program mode (see `lto`) while rustc will not link its CGUs
 /// into one (`-C linker-plugin-lto`, or `Lto::No` such as `-C opt-level=0`):
-/// its CGUs become one, so that the module holds the whole crate.
+/// its CGUs become one for rustc so the emitted object and sidecar hold the
+/// whole crate, while the original multi-CGU slices are preserved in
+/// `COLLAPSED_PARTITION` so `driver::lower_ahead` lowers them in parallel and
+/// merges the resulting Forge IR modules in memory.
 fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItemPartitions<'_> {
+    use rustc_hash::FxHashMap;
     use rustc_middle::mono::{CodegenUnit, MonoItemPartitions};
+    *COLLAPSED_PARTITION.lock().unwrap() = None;
     let parts = DEFAULT_PARTITION.get().expect("rustc's partitioning")(tcx, ());
     let sess = tcx.sess;
     if parts.codegen_units.len() <= 1
@@ -1715,6 +1972,54 @@ fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItem
     }
     one.compute_size_estimate();
     one.make_primary();
+    if driver::frontend_threads(tcx) > 1
+        && !env_flag("FORGE_NO_LOWER_AHEAD")
+        && !tcx.dep_graph.is_fully_enabled()
+        && !sess.opts.unstable_opts.no_codegen
+        && sess.opts.output_types.should_codegen()
+    {
+        let mut seen: FxHashMap<MonoItemKey, rustc_middle::mono::MonoItem<'_>> =
+            FxHashMap::with_capacity_and_hasher(one.items().len(), Default::default());
+        let mut unique = true;
+        for &item in one.items().keys() {
+            let key = mono_item_key(tcx, item);
+            if let Some(prev) = seen.insert(key, item)
+                && prev != item
+            {
+                unique = false;
+                break;
+            }
+        }
+        if unique {
+            let mut has_primary = false;
+            let mut cgus: Vec<CollapsedCgu> = parts
+                .codegen_units
+                .iter()
+                .map(|cgu| {
+                    let is_primary = cgu.is_primary();
+                    has_primary |= is_primary;
+                    let items = cgu
+                        .items_in_deterministic_order(tcx)
+                        .into_iter()
+                        .map(|(item, data)| (mono_item_key(tcx, item), data))
+                        .collect();
+                    CollapsedCgu {
+                        name: cgu.name(),
+                        is_primary,
+                        size_estimate: cgu.size_estimate(),
+                        items,
+                    }
+                })
+                .collect();
+            if !has_primary && let Some(first) = cgus.first_mut() {
+                first.is_primary = true;
+            }
+            *COLLAPSED_PARTITION.lock().unwrap() = Some(CollapsedPartition {
+                merged_name: one.name(),
+                cgus,
+            });
+        }
+    }
     MonoItemPartitions { codegen_units: tcx.arena.alloc_from_iter([one]), all_mono_items: parts.all_mono_items }
 }
 
@@ -3762,6 +4067,46 @@ fn main() {
         }
     }
 
+    #[test]
+    fn black_box_large_value_uses_one_stack_slot() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rust/black_box_large.rs");
+        let dir = test_temp_dir("black-box-large");
+        let bin = exe_path(&dir.0, "deep");
+        for opt in ["1", "2", "3", "s"] {
+            let out = std::process::Command::new(&rustc)
+                .env("FORGE_NO_LLVM_FALLBACK", "1")
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .arg("--edition=2024")
+                .arg(&src)
+                .arg("-o")
+                .arg(&bin)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "rustc -O{opt}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let run = std::process::Command::new(&bin).output().unwrap();
+            assert!(
+                run.status.success(),
+                "-O{opt}: {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&run.stdout).trim(),
+                "3240",
+                "-O{opt}"
+            );
+        }
+    }
+
     /// `become` is a jump at every optimization level: each chain of
     /// `tests/rust/explicit_tail_calls.rs` is a million calls deep. Upstream
     /// `tests/ui/explicit-tail-calls/recursion-etc.rs` overflowed the stack
@@ -4222,5 +4567,58 @@ fn main() {
             ["neon", "fp-armv8", "aes", "bti", "crc", "fp16", "lse", "lse2"]
         );
         assert_eq!(aarch64_cfg("aarch64-unknown-linux-gnu", Some("native"), "", &[]), ["neon", "fp-armv8"]);
+    }
+
+    #[test]
+    fn aarch64_codegen_features_match_cpu_and_flags() {
+        use rustc_target::spec::{Target, TargetTuple};
+        let codegen = |tuple: &str, cpu: Option<&str>, cli_features: &str, host_native: &[&str]| -> Vec<&'static str> {
+            let target = Target::expect_builtin(&TargetTuple::from_tuple(tuple));
+            let rust_features = target.rust_target_features();
+            let implied = |feature: &str| {
+                rust_features.iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+            };
+            let cpu = cpu.unwrap_or(target.cpu.as_ref());
+            super::aarch64_codegen_features(cpu, &target.features, cli_features, host_native, &implied)
+        };
+
+        let all = ["crc", "dotprod", "fp16", "lse"];
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", None, "", &[]), Vec::<&str>::new());
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("cortex-a53"), "", &[]), ["crc"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("apple-a11"), "", &[]), ["crc", "fp16", "lse"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("neoverse-n1"), "", &[]), all);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("neoverse-n2"), "", &[]), all);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("neoverse-v1"), "", &[]), all);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("ampere1"), "", &[]), all);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("neoverse-n1"), "-lse,-crc,-dotprod,-fp16", &[]), Vec::<&str>::new());
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("neoverse-n1"), "-fp16,-dotprod", &[]), ["crc", "lse"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("neoverse-n1"), "-neon", &[]), ["crc", "lse"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", None, "+lse,+crc,+dotprod,+fp16", &[]), all);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", None, "+v8.1a", &[]), ["crc", "lse"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", None, "+v8.4a", &[]), ["crc", "dotprod", "lse"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", None, "+fhm,+lse128", &[]), ["fp16", "lse"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("native"), "", &["lse", "crc", "dotprod", "fp16"]), all);
+        assert_eq!(
+            codegen("aarch64-unknown-linux-gnu", Some("native"), "-dotprod", &["lse", "crc", "dotprod", "fp16"]),
+            ["crc", "fp16", "lse"]
+        );
+        assert_eq!(codegen("aarch64-pc-windows-msvc", None, "", &[]), Vec::<&str>::new());
+        assert_eq!(codegen("aarch64-pc-windows-msvc", Some("neoverse-n1"), "", &[]), all);
+        assert_eq!(codegen("aarch64-apple-ios", None, "", &[]), Vec::<&str>::new());
+        assert_eq!(codegen("aarch64-apple-ios", Some("apple-a14"), "", &[]), all);
+
+        let is_apple_silicon = |tuple: &str| {
+            let target = Target::expect_builtin(&TargetTuple::from_tuple(tuple));
+            super::is_apple_silicon_target(&target)
+        };
+        assert!(is_apple_silicon("aarch64-apple-darwin"));
+        assert!(is_apple_silicon("aarch64-apple-ios-sim"));
+        assert!(is_apple_silicon("aarch64-apple-ios-macabi"));
+        assert!(is_apple_silicon("aarch64-apple-visionos"));
+        assert!(!is_apple_silicon("aarch64-apple-ios"));
+        assert!(!is_apple_silicon("aarch64-apple-tvos"));
+        assert!(!is_apple_silicon("aarch64-unknown-linux-gnu"));
+        assert!(!is_apple_silicon("aarch64-pc-windows-msvc"));
+        assert!(!is_apple_silicon("x86_64-apple-darwin"));
     }
 }

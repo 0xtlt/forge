@@ -1,0 +1,17 @@
+[package]
+name = "forge-hash"
+version.workspace = true
+edition = "2021"
+rust-version = "1.85"
+license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
+keywords = ["hash", "sha256", "hmac", "blake3", "no-std"]
+categories = ["algorithms", "cryptography", "no-std"]
+description = "Fast hash tables, SHA-256, HMAC-SHA256 and BLAKE3 without dependencies"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]

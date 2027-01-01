@@ -14,9 +14,13 @@ use forge_ir::*;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
+use crate::util::iconst_sext;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    layout(f, Some(cx.decls))
+    let sunk = crate::sink::sink_probe_bounds(f, cx);
+    let placed = layout(f, Some(cx.decls));
+    let cloned = crate::sink::clone_cold_cmp_constants(f, cx);
+    sunk || placed || cloned
 }
 
 pub fn layout(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
@@ -61,9 +65,7 @@ fn place_blocks(f: &mut Function, decls: Option<&ModuleDecls>, place_for_emissio
         } else if has_pgo {
             ext_tsp_emission_order(f, &order, cfg, dt, li, &cold, latch_weight)
         } else {
-            let mut emit = emission_order(f, &order, cfg, dt, li, &cold, &stays, latch_weight);
-            move_aside(f, cfg, &cold, &mut emit);
-            emit
+            emission_order(f, &order, cfg, dt, li, &cold, &stays, latch_weight)
         };
         changed |= emit != f.emit_order;
         f.emit_order = emit;
@@ -74,21 +76,6 @@ fn place_blocks(f: &mut Function, decls: Option<&ModuleDecls>, place_for_emissio
     }
     f.layout = order;
     changed
-}
-
-/// Moves the [`BlockData::aside`] blocks after the other warm ones, which then
-/// fall through as if the extra loop were not there. Not when all paths go
-/// through them (the test that chose between the versions was folded).
-fn move_aside(f: &Function, cfg: &Cfg, cold: &BitSet, order: &mut [Block]) {
-    let entry = order[0];
-    let aside = |b: Block| f.blocks[b.index()].aside && b != entry && !cold.contains(b.index());
-    if !order.iter().any(|&b| aside(b)) {
-        return;
-    }
-    let chosen = |b: Block| cfg.preds(b).iter().all(|&p| aside(p) || cfg.succs(p).iter().any(|&s| !aside(s)));
-    if order.iter().all(|&b| !aside(b) || chosen(b)) {
-        order.sort_by_key(|&b| (b != entry && cold.contains(b.index()), aside(b)));
-    }
 }
 
 pub fn compute_cold(f: &Function, decls: Option<&ModuleDecls>, post: &[Block]) -> BitSet {
@@ -235,6 +222,58 @@ fn switch_fallthrough(f: &Function, sw: &SwitchData) -> (Block, Block) {
     }
 }
 
+/// The successor of `b` that its branch seldom takes, by the shape of the
+/// code (Ball and Larus, *Branch Prediction for Free*, PLDI 1993): the one
+/// that calls when the other one does not, else the one for the values that
+/// programs test for as exceptions (null, zero, negative, -1).
+fn unlikely_arm(f: &Function, cfg: &Cfg, term: Option<InstData>) -> Option<Block> {
+    let Some(InstData::Brif { cond, then_dest, else_dest }) = term else { return None };
+    let (yes, no) = (then_dest.block, else_dest.block);
+    let calls = |s: Block| {
+        cfg.preds(s).len() == 1
+            && f.block_insts(s).iter().any(|&i| matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. }))
+    };
+    match (calls(yes), calls(no)) {
+        (true, false) => return Some(yes),
+        (false, true) => return Some(no),
+        _ => {}
+    }
+    match f.value_inst_data(f.resolve(cond)) {
+        Some(&InstData::Icmp { cc, args: [_, k] }) => match (cc, iconst_sext(f, f.resolve(k))?) {
+            (IntCC::Eq | IntCC::Sle, 0 | -1) | (IntCC::Slt, 0 | 1) => Some(yes),
+            (IntCC::Ne | IntCC::Sgt, 0 | -1) | (IntCC::Sge, 0 | 1) => Some(no),
+            _ => None,
+        },
+        Some(InstData::Fcmp { .. }) => None,
+        // Any other condition is itself tested against zero.
+        _ => Some(no),
+    }
+}
+
+/// For each block, the deepest enclosing loop in which it dominates
+/// a call. Walk the dominator tree from children to parents. The header
+/// of every loop strictly enclosing a child also dominates its parent,
+/// which can reach the child and thus belongs to that loop. Only the
+/// child's own header can leave the loop on the way to its parent.
+fn dominated_call_depth(li: &LoopInfo, dt: &DomTree, calls: &BitSet) -> Vec<u32> {
+    if calls.is_empty() {
+        return Vec::new();
+    }
+    let mut depth = vec![0; li.block_loop.len()];
+    for &b in dt.rpo.iter().rev() {
+        let Some(l) = li.block_loop[b.index()] else { continue };
+        let lp = &li.loops[l as usize];
+        if calls.contains(b.index()) {
+            depth[b.index()] = lp.depth;
+        }
+        if let Some(p) = dt.idom(b) {
+            let shared = lp.depth - u32::from(lp.header == b);
+            depth[p.index()] = depth[p.index()].max(depth[b.index()].min(shared));
+        }
+    }
+    depth
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emission_order(
     f: &Function,
@@ -248,6 +287,12 @@ fn emission_order(
 ) -> Vec<Block> {
     let n = f.blocks.len();
     let entry = base[0];
+    // Blocks marked aside move after the other warm blocks unless a
+    // predecessor must enter that region. Inspect each successor list
+    // once, including switches with many destinations in the region.
+    let aside = |b: Block| f.blocks[b.index()].aside && b != entry && !cold.contains(b.index());
+    let separate = base.iter().any(|&b| aside(b))
+        && base.iter().all(|&b| aside(b) || cfg.succs(b).is_empty() || cfg.succs(b).iter().any(|&s| !aside(s)));
     let mut rank = vec![0; n];
     for (k, &b) in dt.rpo.iter().enumerate() {
         rank[b.index()] = k;
@@ -263,18 +308,19 @@ fn emission_order(
     // per iteration, not two.
     let mut fast_latch = BitSet::new(n);
     let mut has_call_blk = BitSet::new(n);
-    for (li_idx, lp) in li.loops.iter().enumerate() {
-        let h = lp.header;
-        for &b in &lp.blocks {
-            if !cold.contains(b.index())
-                && f.block_insts(b).iter().any(|&i| {
-                    matches!(*f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Invoke { .. })
-                })
-            {
-                has_call_blk.insert(b.index());
-            }
+    for &b in &dt.rpo {
+        if li.block_loop[b.index()].is_some()
+            && !cold.contains(b.index())
+            && f.block_insts(b).iter().any(|&i| {
+                matches!(*f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Invoke { .. })
+            })
+        {
+            has_call_blk.insert(b.index());
         }
-        for &p in cfg.preds(h) {
+    }
+    let call_depth = dominated_call_depth(li, dt, &has_call_blk);
+    for (li_idx, lp) in li.loops.iter().enumerate() {
+        for &p in cfg.preds(lp.header) {
             if li.block_loop[p.index()] == Some(li_idx as u32)
                 && !cold.contains(p.index())
                 && !has_call_blk.contains(p.index())
@@ -296,7 +342,7 @@ fn emission_order(
         let is_cold = cold.contains(b.index());
         let b_loop = li.block_loop[b.index()];
         let prefer_fast_latch = if let Some(bl) = b_loop
-            && !has_call_blk.is_empty()
+            && !call_depth.is_empty()
             && !has_call_blk.contains(b.index())
             && succs.len() == 2
             && succs.iter().all(|&s| li.block_loop[s.index()] == b_loop && !cold.contains(s.index()))
@@ -311,11 +357,12 @@ fn emission_order(
             // header (which trivially dominates every call in the loop).
             side != li.loops[bl as usize].header
                 && cfg.preds(fast).len() == 1
-                && li.loops[bl as usize].blocks.iter().any(|&x| has_call_blk.contains(x.index()) && dt.dominates(side, x))
+                && call_depth[side.index()] == li.loops[bl as usize].depth
         } else {
             false
         };
         let term = f.terminator(b).map(|t| *f.inst(t));
+        let unlikely = unlikely_arm(f, cfg, term);
         let probability = |s: Block| {
             if (!is_cold && cold.contains(s.index()))
                 || matches!(term, Some(InstData::Invoke { unwind, .. }) if unwind.block == s)
@@ -325,6 +372,8 @@ fn emission_order(
                 1.0 / 15.0
             } else if prefer_fast_latch && !fast_latch.contains(s.index()) {
                 0.25
+            } else if Some(s) == unlikely {
+                0.6
             } else {
                 1.0
             }
@@ -341,6 +390,11 @@ fn emission_order(
             let weight = incoming * (probability(s) / total);
             if rank[s.index()] > rank[b.index()] {
                 freq[s.index()] += weight;
+            }
+            // The edge still carries its full weight. A chain across
+            // the partition would lose its fallthrough in the final sort.
+            if separate && aside(b) != aside(s) {
+                continue;
             }
 
             // A conditional back edge that carries values gets an edge
@@ -396,6 +450,9 @@ fn emission_order(
         chains.emit(f, base, li, cold)
     };
     repair_fallthroughs(base, &mut order, li, cold, &rotated, &fallthroughs);
+    if separate {
+        order.sort_by_key(|&b| (b != entry && cold.contains(b.index()), aside(b)));
+    }
     order
 }
 
@@ -1143,9 +1200,69 @@ mod tests {
         (std::mem::take(f), blocks)
     }
 
+    #[test]
+    fn unlikely_arms_by_the_shape_of_the_code() {
+        let arm = |cond: &str, yes: &str, no: &str| {
+            let src = format!(
+                "decl @g() import\nfunc @f(i64, i64, f64) -> i64 export {{\nblock0(x: i64, y: i64, z: f64):\n  {cond}\n  brif c, block1, block2\n\
+                 block1:\n  {yes}\n  return x\nblock2:\n  {no}\n  return y\n}}\n"
+            );
+            let m = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            let f = m.bodies.iter().flatten().next().unwrap();
+            let term = f.terminator(f.layout[0]).map(|t| *f.inst(t));
+            unlikely_arm(f, &Cfg::compute(f), term).map(|b| f.layout.iter().position(|&l| l == b).unwrap())
+        };
+        // The one that calls, whatever the test.
+        assert_eq!(arm("c = icmp ult x, y", "call @g()", ""), Some(1));
+        assert_eq!(arm("c = icmp ult x, y", "", "call @g()"), Some(2));
+        assert_eq!(arm("k = iconst.i64 0\n  c = icmp eq x, k", "", "call @g()"), Some(2));
+        // Null, zero, negative and -1 are the exceptions.
+        for (cc, k, want) in [
+            ("eq", 0, Some(1)), ("ne", 0, Some(2)), ("eq", -1, Some(1)), ("ne", -1, Some(2)), ("slt", 0, Some(1)), ("sge", 0, Some(2)),
+            ("sle", 0, Some(1)), ("sgt", 0, Some(2)), ("sgt", -1, Some(2)), ("slt", 1, Some(1)), ("eq", 7, None), ("ne", 7, None), ("ult", 1, None),
+            ("sgt", 1, None),
+        ] {
+            let cond = format!("k = iconst.i64 {k}\n  c = icmp {cc} x, k");
+            assert_eq!(arm(&cond, "", ""), want, "{cond}");
+            assert_eq!(arm(&cond, "call @g()", "call @g()"), want, "{cond}, both call");
+        }
+        assert_eq!(arm("c = icmp ult x, y", "", ""), None);
+        assert_eq!(arm("c = fcmp lt z, z", "", ""), None);
+        assert_eq!(arm("c = trunc.i8 x", "", ""), Some(2));
+    }
+
     fn next(f: &Function, b: Block) -> Option<Block> {
         let k = f.emit_order.iter().position(|&x| x == b).unwrap();
         f.emit_order.get(k + 1).copied()
+    }
+
+    #[test]
+    fn a_partitioned_arm_cannot_claim_the_main_fallthrough() {
+        let (f, b) = lay_out(
+            r#"
+func @paths(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64):
+  jump block1
+block1:
+  brif a, block2, block3
+block2: aside
+  jump block4
+block3:
+  jump block4
+block4:
+  brif b, block6, block5
+block5:
+  jump block6
+block6:
+  brif c, block1, block7
+block7:
+  return b
+}
+"#,
+        );
+        assert_eq!(next(&f, b[1]), Some(b[3]), "{:?}", f.emit_order);
+        assert_eq!(next(&f, b[3]), Some(b[4]));
+        assert_eq!(f.emit_order.last(), Some(&b[2]));
     }
 
     /// Two versions of a loop meet before the scalar one: the first falls
@@ -1898,6 +2015,71 @@ block4(r: i64):
         // Header block1 loads the next byte and block2 is already the bottom-tested
         // counter latch; keep block1 ahead of block2 so entry falls through cleanly.
         assert_eq!(next(&f, b[1]), Some(b[2]), "emit_order: {:?}", f.emit_order);
+    }
+
+    #[test]
+    fn call_depth_agrees_with_a_search_of_each_loop() {
+        // A call after an inner loop can be dominated by its header but
+        // belong only to the outer loop. Include sibling loops and joins.
+        let check = |src: &str| {
+            let m = parse_module(src).unwrap();
+            let f = m.bodies.iter().flatten().next().unwrap();
+            let cfg = Cfg::compute(f);
+            let dt = DomTree::compute(f, &cfg);
+            let li = LoopInfo::compute(f, &cfg, &dt);
+            let mut calls = BitSet::new(f.blocks.len());
+            assert!(dominated_call_depth(&li, &dt, &calls).is_empty());
+            for &call in &dt.rpo {
+                for many in [false, true] {
+                    if !many {
+                        calls.clear();
+                    }
+                    calls.insert(call.index());
+                    if many {
+                        calls.insert(dt.rpo[(call.index() + 3) % dt.rpo.len()].index());
+                    }
+                    let depth = dominated_call_depth(&li, &dt, &calls);
+                    for &b in &dt.rpo {
+                        let Some(l) = li.block_loop[b.index()] else { continue };
+                        let lp = &li.loops[l as usize];
+                        let found = lp.blocks.iter().any(|&x| calls.contains(x.index()) && dt.dominates(b, x));
+                        assert_eq!(depth[b.index()] == lp.depth, found, "{b}, call at {call}, many={many}\n{src}");
+                    }
+                }
+            }
+        };
+        check(r#"
+func @nest(i64) -> i64 export {
+block0(n: i64):
+  jump block1
+block1:
+  brif n, block2, block7
+block2:
+  brif n, block3, block4
+block3:
+  jump block2
+block4:
+  brif n, block5, block6
+block5:
+  brif n, block5, block6
+block6:
+  jump block1
+block7:
+  return n
+}
+"#);
+        // Vary the back edges and the number of latches.
+        let mut state = 1u32;
+        for _ in 0..64 {
+            let mut src = String::from("func @f(i64) -> i64 export {\nblock0(n: i64):\n  jump block1\n");
+            for k in 1..13 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let other = (state >> 16) % 13 + 1;
+                src.push_str(&format!("block{k}:\n  brif n, block{}, block{other}\n", k + 1));
+            }
+            src.push_str("block13:\n  return n\n}\n");
+            check(&src);
+        }
     }
 
     #[test]

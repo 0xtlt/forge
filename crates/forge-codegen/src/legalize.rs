@@ -1,4 +1,6 @@
-//! Target-independent IR legalization: splitting `i128` into 64-bit halves.
+//! Target-independent IR legalization for 128-bit integers and floats.
+//! Binary128 operations become runtime calls and full-width register moves
+//! in the same pass as i128 splitting. Signatures keep both original types.
 //!
 //! [`legalize_i128`] rebuilds a function so that no value has type `i128`:
 //! every `i128` value becomes a `(lo, hi)` pair of `i64` values. The result
@@ -27,6 +29,9 @@
 //! switches on i128, block params, calls and returns, multiply with
 //! overflow, bitcasts to/from v128. Unsupported (clear error): atomics,
 //! variadic i128 arguments.
+
+mod binary128;
+pub use binary128::QuadCall;
 
 use smallvec::SmallVec;
 
@@ -66,20 +71,39 @@ const LIBCALLS: &[LibCall] = &[
 
 /// The reserved function id standing for a runtime-library call.
 pub fn libcall_func_id(lc: LibCall) -> FuncId {
-    let k = LIBCALLS.iter().position(|&l| l == lc).unwrap();
+    let k = match lc {
+        LibCall::Quad(op) => LIBCALLS.len() + op as usize,
+        _ => LIBCALLS.iter().position(|&l| l == lc).unwrap(),
+    };
     FuncId(u32::MAX - 1 - k as u32)
 }
 
 /// Inverse of [`libcall_func_id`].
 pub fn func_id_libcall(id: FuncId) -> Option<LibCall> {
     let k = (u32::MAX - 1).checked_sub(id.0)? as usize;
-    LIBCALLS.get(k).copied()
+    if k < LIBCALLS.len() { Some(LIBCALLS[k]) } else { QuadCall::ALL.get(k - LIBCALLS.len()).copied().map(LibCall::Quad) }
+}
+
+/// The function an indirect call of `callee` calls when that is the address of
+/// a symbol: with another signature than the declared one (`objc_msgSend`, or a
+/// C function without a prototype), or the call would be direct already. Not a
+/// pseudo-function, which the code generators expand.
+pub fn called_symbol(f: &Function, decls: &ModuleDecls, callee: Value) -> Option<FuncId> {
+    match f.value_inst(f.resolve(callee)).map(|i| f.inst(i)) {
+        Some(&InstData::SymbolAddr { sym: Symbol::Func(id), offset: 0 })
+            if func_id_libcall(id).is_none() && !decls.func(id).name.starts_with("__forge_") && !decls.func(id).name.starts_with("llvm.") =>
+        {
+            Some(id)
+        }
+        _ => None,
+    }
 }
 
 /// C signature of a runtime-library function.
 pub fn libcall_signature(lc: LibCall) -> Signature {
     use Type::*;
     match lc {
+        LibCall::Quad(op) => op.signature(),
         LibCall::Memcpy | LibCall::Memmove => Signature::new(&[I64, I64, I64], &[I64]),
         LibCall::Memset => Signature::new(&[I64, I32, I64], &[I64]),
         LibCall::Udivti3 | LibCall::Divti3 | LibCall::Umodti3 | LibCall::Modti3 => Signature::new(&[I128, I128], &[I128]),
@@ -114,23 +138,35 @@ pub fn is_v128_concat(f: &Function, inst: Inst) -> bool {
         && f.value_type(f.first_result(inst)) == Type::V128
 }
 
-/// Returns `Some(new function)` if `f` uses `i128` and had to be rewritten,
+/// Returns `Some(new function)` if `f` uses `i128` or `f128` and had to be rewritten,
 /// `None` if it is already legal.
 pub fn legalize_i128(f: &Function, decls: &ModuleDecls, s: &mut LegalizeScratch) -> Result<Option<Function>, CodegenError> {
-    let uses_i128 = f.values.iter().any(|v| v.ty == Type::I128);
-    if !uses_i128 {
+    if !f.values.iter().any(|v| matches!(v.ty, Type::I128 | Type::F128)) {
         return Ok(None);
     }
-    let mut l = Legalizer { old: f, decls, new: Function::new_with_ptr(f.name.clone(), f.sig.clone(), f.ptr_32), map: std::mem::take(&mut s.map) };
+    let quad = f.values.iter().any(|v| v.ty == Type::F128);
+    let mut l = Legalizer { quad, old: f, decls, new: Function::new_with_ptr(f.name.clone(), f.sig.clone(), f.ptr_32), map: std::mem::take(&mut s.map) };
     l.new.aarch64_fp16 = f.aarch64_fp16;
     l.new.stack_protector = f.stack_protector;
     l.new.opt_size = f.opt_size;
+    l.new.opt_speed = f.opt_speed;
+    l.new.eh = f.eh.clone();
     let r = l.run();
+    // Instruction selection sees the full-width register class, including
+    // the upper halves of live values across calls and on spill edges.
+    if quad {
+        for value in &mut l.new.values {
+            if value.ty == Type::F128 {
+                value.ty = Type::V128;
+            }
+        }
+    }
     s.map = std::mem::take(&mut l.map);
     r.map(|()| Some(l.new)).map_err(|e| CodegenError::Unsupported(format!("{}: {e}", f.name)))
 }
 
 struct Legalizer<'a> {
+    quad: bool,
     old: &'a Function,
     decls: &'a ModuleDecls,
     new: Function,
@@ -673,6 +709,12 @@ impl Legalizer<'_> {
         let old = self.old;
         let d = *old.inst(inst);
         let res: SmallVec<[Value; 2]> = old.inst_results(inst).collect();
+        if self.quad
+            && let [r] = res.as_slice()
+            && self.binary128(b, d, *r)?
+        {
+            return Ok(());
+        }
         let any128 = res.iter().any(|&r| old.value_type(r) == Type::I128) || {
             let mut a = false;
             old.for_each_arg(inst, |v| a |= self.is128(v));
@@ -916,10 +958,10 @@ impl Legalizer<'_> {
             InstData::Trap { code } => {
                 self.add(b, InstData::Trap { code }, &[]);
             }
-            InstData::Invoke { normal, unwind, catch } => {
+            InstData::Invoke { normal, unwind, action } => {
                 let normal = self.block_call(&normal);
                 let unwind = self.block_call(&unwind);
-                self.add(b, InstData::Invoke { normal, unwind, catch }, &[]);
+                self.add(b, InstData::Invoke { normal, unwind, action }, &[]);
             }
             _ => return Err(format!("i128 operand of `{}` is not supported", d.opcode_name())),
         }
@@ -962,6 +1004,7 @@ impl Legalizer<'_> {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
             | InstData::VariadicStart
+            | InstData::ReturnAddress
             | InstData::StackAddr { .. }
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
@@ -997,7 +1040,7 @@ impl Legalizer<'_> {
             InstData::MemOp { args, .. } => args.iter_mut().for_each(m),
             // Vector instructions never take i128 operands (`bitcast`
             // v128 <-> i128 is a `Unary` handled above).
-            InstData::Vconst { .. } | InstData::LandingPad => {}
+            InstData::Vconst { .. } | InstData::LandingPad | InstData::EhTypeId { .. } => {}
             InstData::Splat { arg, .. }
             | InstData::ExtractLane { arg, .. }
             | InstData::VUnary { arg, .. }
@@ -1010,7 +1053,9 @@ impl Legalizer<'_> {
             | InstData::VFcmp { args, .. }
             | InstData::Shuffle { args, .. }
             | InstData::VConcat { args } => args.iter_mut().for_each(m),
-            InstData::VSelect { args } => args.iter_mut().for_each(m),
+            InstData::Fma { args } | InstData::VFma { args, .. } | InstData::VSelect { args } => {
+                args.iter_mut().for_each(m)
+            }
             _ => return Err(format!("internal: unexpected {}", d.opcode_name())),
         }
         Ok(())
@@ -1102,7 +1147,7 @@ impl Legalizer<'_> {
                     };
                     self.set2(res, lo, hi);
                 }
-                Bitcast if aty == Type::V128 => {
+                Bitcast if matches!(aty, Type::V128 | Type::F128) => {
                     let a = self.v(arg);
                     if let Some(&InstData::Vconst { bits: [lo, hi] }) = self.new.value_inst_data(a) {
                         let lo = self.iconst(b, Type::I64, lo as i64);
@@ -1126,7 +1171,7 @@ impl Legalizer<'_> {
         }
         let (lo, hi) = self.pair(arg);
         match op {
-            Bitcast if ty == Type::V128 => {
+            Bitcast if matches!(ty, Type::V128 | Type::F128) => {
                 let v = if let (Some(l), Some(h)) = (self.k(lo), self.k(hi)) {
                     self.add1(b, InstData::Vconst { bits: [l as u64, h as u64] }, ty)
                 } else if let ValueDef::Result(i, 0) = self.new.value_def(lo)
@@ -1283,6 +1328,29 @@ mod tests {
         f.list(args)
     }
 
+    /// `objc_msgSend` has no prototype: each call has its own signature, and
+    /// the address for callee.
+    #[test]
+    fn a_call_of_a_symbol_is_direct() {
+        let called = |decl: &str, callee: &str| {
+            let src = format!("{decl}\nfunc @f(i64) -> i64 export {{\n  sig0 = (i64) -> i64\nblock0(x: i64):\n  p = {callee}\n  r = call_indirect sig0, p(x)\n  return r\n}}\n");
+            let m = forge_ir::parse::parse_module(&src).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let callee = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+                InstData::CallIndirect { callee, .. } => Some(callee),
+                _ => None,
+            });
+            called_symbol(f, &m.decls, callee.unwrap()).map(|id| m.decls.func(id).name.clone())
+        };
+        let send = "decl @objc_msgSend(i64, i64) import";
+        assert_eq!(called(send, "symbol_addr @objc_msgSend").as_deref(), Some("objc_msgSend"));
+        assert_eq!(called(send, "symbol_addr @objc_msgSend+4"), None);
+        assert_eq!(called(send, "load.i64 x"), None);
+        assert_eq!(called("data @table export rodata align 8 = \"\\00\"", "symbol_addr @table"), None);
+        // What the code generators expand is no function.
+        assert_eq!(called("decl @__forge_x86_pause() import", "symbol_addr @__forge_x86_pause"), None);
+    }
+
     #[test]
     fn lifetime_markers_stay_with_their_slot() {
         let f = legalized(
@@ -1306,7 +1374,7 @@ block0(x: i128):
     #[test]
     fn shift_and_rotate_constants_match_wrapping_i128() {
         let old = Function::default();
-        let mut l = Legalizer { old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
+        let mut l = Legalizer { quad: false, old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
         let b = l.new.append_block();
         for x in [0, 1, u128::MAX, 0xdeadbeef_01234567_fedcba98_76543210, 1 << 127] {
             let lo = l.iconst(b, Type::I64, x as i64);
@@ -1367,7 +1435,7 @@ block0(x: i128):
             assert_eq!(multiplies.count(), 8);
         }
         let old = Function::default();
-        let mut l = Legalizer { old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
+        let mut l = Legalizer { quad: false, old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
         let b = l.new.append_block();
         let values = [0, 1, 3, u64::MAX.into(), 1 << 64, (1 << 127) - 1, 1 << 127, u128::MAX - 2, u128::MAX];
         let pair = |l: &mut Legalizer, x: u128| (l.iconst(b, Type::I64, x as i64), l.iconst(b, Type::I64, (x >> 64) as i64));
@@ -1520,10 +1588,43 @@ block2:
     }
 
     #[test]
+    fn division_by_a_constant_calls_the_helper_with_the_sign_extended_divisor() {
+        for (op, lc) in [("udiv", LibCall::Udivti3), ("sdiv", LibCall::Divti3), ("urem", LibCall::Umodti3), ("srem", LibCall::Modti3)] {
+            for k in [10i64, -1, -2, -16, i64::MIN] {
+                let f = legalized(&format!(
+                    "
+func @f(i128) -> i128 export {{
+block0(x: i128):
+  k = iconst.i128 {k}
+  q = {op} x, k
+  return q
+}}
+"
+                ));
+                let call = f
+                    .layout_insts()
+                    .find_map(|(_, i)| match *f.inst(i) {
+                        InstData::Call { callee, args } if func_id_libcall(callee) == Some(lc) => Some((i, args)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{op} by {k}: no {lc:?} call\n{f}"));
+                let args = f.list(call.1);
+                assert_eq!(args.len(), 4, "{op} by {k}\n{f}");
+                let entry = f.block_params(f.layout[0]);
+                assert_eq!(&args[..2], entry, "{op} by {k}\n{f}");
+                assert_eq!(f.iconst_value(args[2]), Some(k), "{op} by {k}\n{f}");
+                assert_eq!(f.iconst_value(args[3]), Some(k >> 63), "{op} by {k}\n{f}");
+                let results: Vec<Value> = f.inst_results(call.0).collect();
+                assert_eq!(returned(&f), &results[..], "{op} by {k}\n{f}");
+            }
+        }
+    }
+
+    #[test]
     fn a_constant_and_its_sign_word_are_recognized() {
         // The halves of a constant `i128` that fits in a signed word.
         let old = Function::default();
-        let mut l = Legalizer { old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
+        let mut l = Legalizer { quad: false, old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
         let b = l.new.append_block();
         for x in [0i64, 1, -1, 7, -7, i64::MAX, i64::MIN] {
             let lo = l.iconst(b, Type::I64, x);

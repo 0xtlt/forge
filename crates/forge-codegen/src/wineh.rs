@@ -77,7 +77,8 @@ pub struct Colors {
     /// Per block (by index): its colors in order; empty for a block that
     /// does not run.
     pub of: Vec<SmallVec<[Color; 1]>>,
-    /// The pads that unwinding can reach, in the order found.
+    /// The pads that own states. A forwarding pad sharing another pad's
+    /// state has that pad's catch color and no entry of its own.
     pub pads: Vec<(Block, PadKind)>,
     /// Blocks ending in an `invoke` in cleanup code that is not a resume:
     /// a plain call on MSVC.
@@ -91,8 +92,9 @@ pub struct Pad {
     pub kind: PadKind,
     /// The block whose `invoke` unwinds to the pad.
     pub invoker: Block,
-    /// Where the invoking call runs: the parent or a catch funclet (a pad
-    /// that a cleanup's resume unwinds to takes that cleanup's region).
+    /// Where the invoking call runs: the parent or a catch funclet. For a
+    /// resume, only the innermost common region of the cleanups that reach
+    /// it is valid.
     pub region: Color,
     /// Where an exception continues that the pad's code lets through;
     /// `None` when that code cannot unwind.
@@ -152,8 +154,8 @@ impl WinEh {
 /// The `invoke` ending `b` and its invoking call.
 fn invoke(f: &Function, b: Block) -> Option<(Inst, Block, Block, bool)> {
     let t = f.terminator(b)?;
-    let InstData::Invoke { normal, unwind, catch } = *f.inst(t) else { return None };
-    Some((f.invoking_call(b)?, normal.block, unwind.block, catch))
+    let InstData::Invoke { normal, unwind, action } = *f.inst(t) else { return None };
+    Some((f.invoking_call(b)?, normal.block, unwind.block, action != forge_ir::ACTION_CLEANUP))
 }
 
 fn is_resume(f: &Function, decls: &ModuleDecls, call: Inst) -> bool {
@@ -414,6 +416,45 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
     // Function order, as LLVM numbers its funclets.
     let pos: FxHashMap<Block, usize> = f.layout.iter().enumerate().map(|(k, &b)| (b, k)).collect();
     pads.sort_by_key(|p| pos[&p.0]);
+    // Splitting unwind edges can give several calls in one funclet
+    // identical catch entries. They can share one state and handler.
+    // A color per edge would duplicate the entire nested handler tree.
+    // Wait for all colors before deciding which calls have a unique
+    // owner. Merging an outer group can make inner owners unique too.
+    loop {
+        let mut handlers = FxHashMap::default();
+        let mut aliases = FxHashMap::default();
+        pads.retain(|&(p, kind)| {
+            let invoker = catch_pad[&p].1;
+            if matches!(kind, PadKind::Catch { .. })
+                && let [owner] = of[invoker.index()].as_slice()
+                && *owner != Color::Cleanup
+                && let [lp, jump] = f.block_insts(p)
+                && matches!(f.inst(*lp), InstData::LandingPad)
+                && let InstData::Jump { dest } = *f.inst(*jump)
+                && f.list(dest.args) == [f.first_result(*lp)]
+            {
+                let handler = *handlers.entry((*owner, dest.block)).or_insert(p);
+                if handler != p {
+                    aliases.insert(Color::Catch(p), Color::Catch(handler));
+                    return false;
+                }
+            }
+            true
+        });
+        if aliases.is_empty() {
+            break;
+        }
+        for cs in &mut of {
+            for color in cs.iter_mut() {
+                if let Some(&handler) = aliases.get(color) {
+                    *color = handler;
+                }
+            }
+            cs.sort_unstable();
+            cs.dedup();
+        }
+    }
     Ok(Colors { of, pads, dropped })
 }
 
@@ -711,19 +752,40 @@ pub fn analyze(f: &Function, decls: &ModuleDecls) -> Result<Option<WinEh>, Strin
             };
         }
     }
-    // Regions: the color of the invoking call; through a resume, the
-    // region of the cleanup that resumes.
-    let mut region: Vec<Option<Color>> = c.pads.iter().map(|&(p, _)| color[invoker[&p].index()].filter(|&r| r != Color::Cleanup)).collect();
-    for _ in 0..=n {
+    // A resume shared by several cleanups belongs to their innermost
+    // common enclosing funclet. An inner handler unwinds out to that
+    // region through its catch state (see dest_of_catch below). Choosing
+    // the first cleanup instead makes the tables depend on block order.
+    let mut incoming = vec![SmallVec::<[usize; 1]>::new(); n];
+    for (k, &d) in dest.iter().enumerate() {
+        if let Some(Dest::Pad(p)) = d {
+            incoming[index[&p]].push(k);
+        }
+    }
+    let mut region = vec![None; n];
+    loop {
         let mut more = false;
-        for k in 0..n {
-            if let (Some(Dest::Pad(t)), Some(r)) = (dest[k], region[k]) {
-                let t = index[&t];
-                if region[t].is_none() {
-                    region[t] = Some(r);
-                    more = true;
-                }
+        for (k, &(p, _)) in c.pads.iter().enumerate() {
+            if region[k].is_some() {
+                continue;
             }
+            // Resolve enclosing regions first so each chain is complete
+            // when we intersect it with another.
+            let r = match color[invoker[&p].index()] {
+                Some(Color::Parent) => Some(Color::Parent),
+                Some(r @ Color::Catch(q)) => region[index[&q]].map(|_| r),
+                Some(Color::Cleanup) => {
+                    let Some((&first, rest)) = incoming[k].split_first() else { continue };
+                    let ancestors = |j: usize| std::iter::successors(region[j], |r| match r {
+                        Color::Catch(q) => region[index[q]],
+                        _ => None,
+                    });
+                    ancestors(first).find(|r| rest.iter().all(|&j| ancestors(j).any(|a| a == *r)))
+                }
+                None => None,
+            };
+            region[k] = r;
+            more |= r.is_some();
         }
         if !more {
             break;

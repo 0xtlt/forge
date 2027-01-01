@@ -3,7 +3,7 @@
 //! type-checked while the backend crates are being worked on).
 
 #[cfg(feature = "backend")]
-pub(crate) use forge::{CompileOptions, FramePointers, InlinePolicy, OptLevel, PgoMode, SystemAlloc, TlsModel, TlsOptions, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir, phase_times, enable_phase_times};
+pub(crate) use forge::{CompileOptions, ForgeAlloc, FramePointers, InlinePolicy, OptLevel, PgoMode, SystemAlloc, TlsModel, TlsOptions, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir, phase_times, enable_phase_times};
 
 /// The WebAssembly 2.0 features Forge's wasm32 code needs, and which of
 /// them a build's flags leave on.
@@ -37,6 +37,9 @@ mod stub {
     pub(crate) enum InlinePolicy {
         Default,
         ShareCallees,
+        WholeProgramSpeed,
+        SmallCallees,
+        FewCopies,
         Size,
         MinSize,
     }
@@ -56,18 +59,23 @@ mod stub {
         pub verify: bool,
         pub threads: usize,
         pub function_sections: bool,
+        pub section_groups: bool,
         pub private_statics: Vec<String>,
         pub import_redirects: Vec<(String, String)>,
         pub inline_policy: InlinePolicy,
         pub system_alloc: Option<SystemAlloc>,
+        pub forge_alloc: Option<ForgeAlloc>,
         pub tls: TlsOptions,
+        pub eager_binding: bool,
         pub frame_pointers: FramePointers,
         pub static_reloc: bool,
         pub no_unique_section_names: bool,
         pub fold_identical: bool,
+        pub share_bodies: bool,
         pub pgo: PgoMode,
         pub fast_o0: bool,
         pub relocatable_jump_tables: bool,
+        pub ir_payload: Option<Vec<u8>>,
     }
 
     #[derive(Copy, Clone, Debug, Default)]
@@ -92,6 +100,14 @@ mod stub {
         pub shared: bool,
         pub local_definitions: bool,
         pub model: TlsModel,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct ForgeAlloc {
+        pub names: [String; 4],
+        pub layout_id: u64,
+        pub allow_redirect: bool,
+        pub allow_fast_path: bool,
     }
 
     #[derive(Clone)]

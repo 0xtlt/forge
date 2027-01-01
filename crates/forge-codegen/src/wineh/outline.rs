@@ -128,6 +128,19 @@ pub fn outline(f: &Function, decls: &ModuleDecls) -> Result<Option<Outlined>, St
     // Cleanup pads whose calls continue in a shared landing, by pad.
     let mut via: FxHashMap<Block, Block> = FxHashMap::default();
     let mut shared_landings = Vec::new();
+    // A forwarding catch pad painted with another pad's color uses
+    // that handler. Keep its unique unwind edge as a jump to the common
+    // landing in the invoking funclet, outside the outlined handler.
+    let mut forwarding: FxHashMap<Block, Vec<Block>> = FxHashMap::default();
+    for &b in &g.layout {
+        if let Some((_, _, pad, true)) = invoke(&g, b)
+            && let Some(Color::Catch(handler)) = color[pad.index()]
+            && handler != pad
+        {
+            forwarding.entry(handler).or_default().push(pad);
+            color[pad.index()] = color[b.index()];
+        }
+    }
     for p in catches {
         let me = Color::Catch(p.block);
         let blocks: Vec<Block> = g.layout.iter().copied().filter(|b| color.get(b.index()).copied().flatten() == Some(me)).collect();
@@ -170,7 +183,8 @@ pub fn outline(f: &Function, decls: &ModuleDecls) -> Result<Option<Outlined>, St
         let direct = color[p.invoker.index()] == Some(p.region);
         let chained: Vec<&Pad> = eh.pads.iter().filter(|c| chain_catch(&eh, c) == Some(p.block)).collect();
         let l = new_block(&mut g, &mut color, p.region);
-        if direct && chained.is_empty() {
+        let aliases = forwarding.remove(&p.block).unwrap_or_default();
+        if direct && chained.is_empty() && aliases.is_empty() {
             let lp = g.make_inst(InstData::LandingPad, &[ptr]);
             g.append_inst(l, lp);
             retarget(&mut g, p.invoker, p.block, l);
@@ -180,6 +194,12 @@ pub fn outline(f: &Function, decls: &ModuleDecls) -> Result<Option<Outlined>, St
                 let d = jump_pad(&mut g, &mut color, p.region, Some(l));
                 retarget(&mut g, p.invoker, p.block, d);
                 pad_states.push((d, p.state));
+            }
+            for pad in aliases {
+                let jump = g.terminator(pad).unwrap();
+                let dest = g.block_call(l, &[]);
+                *g.inst_mut(jump) = InstData::Jump { dest };
+                pad_states.push((pad, p.state));
             }
             for c in chained {
                 via.insert(c.block, l);
@@ -572,27 +592,28 @@ fn demote(g: &mut Function, color: &mut Vec<Option<Color>>) -> Result<(), String
     demote_uses(g, color, uses)
 }
 
-/// The values that the code reached from the shared landing `l` uses and
-/// does not define go through stack slots: the CRT enters `l` from any of
-/// the calls that unwind to it, whose registers may differ.
+/// The values live into the shared landing `l` go through stack slots: the
+/// CRT enters `l` from any of the calls that unwind to it, whose registers
+/// may differ. A value is live there when code that `l` reaches reads it
+/// before running its definition (again): in a loop, `l` can reach the
+/// definition too.
 fn demote_live_into(g: &mut Function, color: &mut Vec<Option<Color>>, l: Block) -> Result<(), String> {
-    let c = color[l.index()];
-    let mut reach = rustc_hash::FxHashSet::default();
-    let mut stack = vec![l];
-    while let Some(b) = stack.pop() {
-        if color.get(b.index()).copied().flatten() == c && reach.insert(b) {
-            stack.extend(normal_successors(g, b));
-        }
-    }
-    let def = def_blocks(g, |b| color.get(b.index()).copied().flatten().is_some());
+    let of = |b: Block| color.get(b.index()).copied().flatten();
+    // Dominance with `l` as the entry: some path from `l` to a read avoids
+    // the definition exactly when the definition does not dominate the
+    // read. The unwind edges count: later calls may unwind to pads whose
+    // code reads the value.
+    let mut from_l = vec![l];
+    from_l.extend(g.layout.iter().copied().filter(|&b| b != l && of(b) == of(l)));
+    let layout = std::mem::replace(&mut g.layout, from_l);
+    let dt = DomTree::compute(g, &Cfg::compute(g));
+    let from_l = std::mem::replace(&mut g.layout, layout);
+    let def = def_blocks(g, |b| of(b).is_some());
     let mut uses: Vec<(Block, Value)> = Vec::new();
-    for &b in &g.layout {
-        if !reach.contains(&b) {
-            continue;
-        }
+    for b in from_l.into_iter().filter(|&b| dt.is_reachable(b)) {
         for &i in g.block_insts(b) {
             g.for_each_arg(i, |v| {
-                if !def(g, v).is_some_and(|d| reach.contains(&d)) {
+                if !def(g, v).is_some_and(|d| dt.dominates(d, b)) {
                     uses.push((b, v));
                 }
             });
@@ -675,22 +696,26 @@ fn demote_uses(g: &mut Function, color: &mut Vec<Option<Color>>, mut uses: Vec<(
         }
     }
     for (b, v) in uses {
-        // Before the first use; for a use by an invoke, before its call.
-        let insts = g.block_insts(b);
-        let uses_v = |i: Inst| {
-            let mut u = false;
-            g.for_each_arg(i, |a| u |= a == v);
-            u
-        };
-        let mut first = insts.iter().position(|&i| uses_v(i)).unwrap();
-        if let (InstData::Invoke { .. }, Some(c)) = (g.inst(insts[first]), g.invoking_call(b)) {
-            first = first.min(insts.iter().position(|&i| i == c).unwrap());
-        }
-        let ty = g.value_type(v);
-        let nv = load_slot(g, b, slot[&v], ty, Some(first));
-        let rest: Vec<Inst> = g.block_insts(b)[first + 2..].to_vec();
-        for i in rest {
-            g.map_args(i, |a| if a == v { nv } else { a });
+        // The arguments of a normal edge split above are read in the block on
+        // that edge now; `b` itself may read the value too, or not at all.
+        for b in std::iter::once(b).chain(normal_edge.get(&b).copied()) {
+            // Before the first use; for a use by an invoke, before its call.
+            let insts = g.block_insts(b);
+            let uses_v = |i: Inst| {
+                let mut u = false;
+                g.for_each_arg(i, |a| u |= a == v);
+                u
+            };
+            let Some(mut first) = insts.iter().position(|&i| uses_v(i)) else { continue };
+            if let (InstData::Invoke { .. }, Some(c)) = (g.inst(insts[first]), g.invoking_call(b)) {
+                first = first.min(insts.iter().position(|&i| i == c).unwrap());
+            }
+            let ty = g.value_type(v);
+            let nv = load_slot(g, b, slot[&v], ty, Some(first));
+            let rest: Vec<Inst> = g.block_insts(b)[first + 2..].to_vec();
+            for i in rest {
+                g.map_args(i, |a| if a == v { nv } else { a });
+            }
         }
     }
     Ok(())
@@ -705,6 +730,8 @@ fn funclet_function(g: &Function, params: &[Type], keep: impl Fn(Block) -> bool)
     h.ro_args.clear();
     h.noalias_args.clear();
     h.deref_args.clear();
+    h.entry_deref_args.clear();
+    h.entry_read_args.clear();
     h.stack_protector = Default::default();
     h.layout.retain(|&b| keep(b));
     h.emit_order.clear();

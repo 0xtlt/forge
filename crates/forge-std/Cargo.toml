@@ -1,0 +1,40 @@
+[package]
+name = "forge-std"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.85"
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
+keywords = ["json", "yaml", "toml", "serialization", "derive"]
+categories = ["encoding", "parser-implementations"]
+license = "MIT OR Apache-2.0"
+description = "JSON, YAML, TOML, allocation, hashing, time, logging and regex for Rust without external dependencies"
+
+[features]
+default = ["json", "yaml", "toml"]
+full = ["json", "yaml", "toml", "alloc", "hash", "time", "log", "regex"]
+json = ["dep:forge-json"]
+yaml = ["dep:forge-yaml"]
+toml = ["dep:forge-toml"]
+alloc = ["dep:forge-allocator-abi"]
+alloc-hardened = ["alloc", "forge-allocator-abi/hardened"]
+hash = ["dep:forge-hash"]
+time = ["dep:forge-time"]
+log = ["dep:forge-log", "forge-log/time"]
+regex = ["dep:forge-regex"]
+
+[dependencies]
+forge-serde = { version = "=0.3.0", path = "../forge-serde" }
+forge-rt = { version = "=0.3.0", path = "../forge-rt" }
+forge-serde-derive = { version = "=0.3.0", path = "../forge-serde-derive" }
+forge-json = { version = "=0.3.0", path = "../forge-json", default-features = false, optional = true }
+forge-yaml = { version = "=0.3.0", path = "../forge-yaml", optional = true }
+forge-toml = { version = "=0.3.0", path = "../forge-toml", optional = true }
+forge-allocator-abi = { version = "=0.3.0", path = "../forge-allocator-abi", optional = true }
+forge-hash = { version = "=0.3.0", path = "../forge-hash", optional = true }
+forge-time = { version = "=0.3.0", path = "../forge-time", optional = true }
+forge-log = { version = "=0.3.0", path = "../forge-log", optional = true }
+forge-regex = { version = "=0.3.0", path = "../forge-regex", optional = true }
+
+[package.metadata.docs.rs]
+all-features = true

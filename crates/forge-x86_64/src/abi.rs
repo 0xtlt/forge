@@ -17,6 +17,11 @@
 //! `zmm0`), and keeps only the low 128 bits of `xmm6`-`xmm15` across calls.
 //! * `ArgPurpose::StructReturn` is an ordinary first integer argument; the
 //!   callee also returns the pointer in rax.
+//! * `ArgPurpose::SwiftSelf` goes in r13 and `ArgPurpose::SwiftError` in r12,
+//!   which is also where the error comes back. They take no register of the
+//!   other arguments. With `CallConv::Swift` the struct-return pointer goes in
+//!   rax, and does not come back.
+//! * `CallConv::SwiftTail` and `ArgPurpose::SwiftAsync` are an error.
 //! * `i128` takes two consecutive GPRs when two are left, otherwise a
 //!   16-byte stack slot (the remaining GPR stays available).
 //! * C-variadic calls pass arguments like fixed ones; `al` holds the number
@@ -84,7 +89,7 @@ fn align_up(v: u32, a: u32) -> u32 {
 }
 
 pub(crate) fn uses_win64(sig: &Signature, windows: bool) -> bool {
-    sig.call_conv == forge_ir::CallConv::Win64 || (windows && sig.call_conv != forge_ir::CallConv::SysV64)
+    sig.call_conv == forge_ir::CallConv::Win64 || (windows && !matches!(sig.call_conv, forge_ir::CallConv::SysV64 | forge_ir::CallConv::Go))
 }
 
 /// Classifies `sig` for a call; `extra_tys` are the types of variadic
@@ -115,10 +120,26 @@ pub fn covered_params(sig: &Signature, nargs: usize) -> Option<(usize, usize)> {
 /// by `extra_tys`: a variadic call passes a prefix of the parameters its
 /// signature lists, and the omitted ones take no register or stack slot.
 pub fn classify_prefix(sig: &Signature, nparams: usize, extra_tys: &[Type], windows: bool) -> Result<AbiInfo, CodegenError> {
+    if sig.call_conv == forge_ir::CallConv::Go {
+        return classify_go(sig, nparams, extra_tys);
+    }
     let win64 = uses_win64(sig, windows);
     let mut info = AbiInfo::default();
     let (mut ni, mut nf, mut off) = (0usize, 0u8, 0u32);
     let params = &sig.params[..nparams];
+    let swift = sig.call_conv == forge_ir::CallConv::Swift;
+    if win64 && (swift || sig.uses_swift_regs()) {
+        return Err(CodegenError::Abi("the Swift calling convention on Windows".into()));
+    }
+    // Its callees take their stack arguments away, in a layout that counts the
+    // return address, and an asynchronous frame has the context next to a
+    // marked frame pointer. None of it is here.
+    if sig.is_swift_tail() || sig.params.iter().any(|p| p.purpose == forge_ir::ArgPurpose::SwiftAsync) {
+        return Err(CodegenError::Abi("Swift's asynchronous functions (swifttailcc) on x86-64".into()));
+    }
+    if win64 && (params.iter().chain(&sig.returns).any(|p| p.ty == Type::F128) || extra_tys.contains(&Type::F128)) {
+        return Err(CodegenError::Abi("binary128 requires the System V floating-point convention".into()));
+    }
     let tys = params.iter().map(|p| p.ty).chain(extra_tys.iter().copied());
     // LLVM lowers Rust i128 into two consecutive Win64 argument positions,
     // including the r9/stack boundary. C's indirect i128 parameter is a
@@ -175,6 +196,16 @@ pub fn classify_prefix(sig: &Signature, nparams: usize, extra_tys: &[Type], wind
             info.stack_align = info.stack_align.max(align);
             continue;
         }
+        let own_reg = match params.get(i).map(|p| p.purpose) {
+            Some(forge_ir::ArgPurpose::SwiftSelf) => Some(SWIFT_SELF),
+            Some(forge_ir::ArgPurpose::SwiftError) => Some(SWIFT_ERROR),
+            Some(forge_ir::ArgPurpose::StructReturn) if swift => Some(RAX),
+            _ => None,
+        };
+        if let Some(reg) = own_reg {
+            info.args.push(ArgLoc::Reg(reg));
+            continue;
+        }
         if ty == Type::I128 {
             if ni + 2 <= INT_ARGS.len() {
                 info.args.push(ArgLoc::RegPair(INT_ARGS[ni], INT_ARGS[ni + 1]));
@@ -200,7 +231,7 @@ pub fn classify_prefix(sig: &Signature, nparams: usize, extra_tys: &[Type], wind
         let size = match ty {
             Type::V512 => 64,
             Type::V256 => 32,
-            Type::V128 => 16,
+            Type::F128 | Type::V128 => 16,
             _ => 8,
         };
         off = align_up(off, size);
@@ -216,7 +247,9 @@ pub fn classify_prefix(sig: &Signature, nparams: usize, extra_tys: &[Type], wind
     info.stack_used = off;
     let (mut ri, mut rf) = (0usize, 0u8);
     for r in &sig.returns {
-        if r.ty == Type::I128 {
+        if r.purpose == forge_ir::ArgPurpose::SwiftError {
+            info.rets.push(ArgLoc::Reg(SWIFT_ERROR));
+        } else if r.ty == Type::I128 {
             if ri + 2 > INT_RETS.len() {
                 return Err(CodegenError::Abi("too many integer return values".into()));
             }
@@ -236,6 +269,33 @@ pub fn classify_prefix(sig: &Signature, nparams: usize, extra_tys: &[Type], wind
             ri += 1;
         }
     }
+    Ok(info)
+}
+
+/// [`forge_ir::CallConv::Go`]: integers and floats in registers only, up to
+/// 64 bits each.
+fn classify_go(sig: &Signature, nparams: usize, extra_tys: &[Type]) -> Result<AbiInfo, CodegenError> {
+    let refuse = || CodegenError::Abi("gocc passes scalars of up to 64 bits in registers only".into());
+    if sig.variadic_from.is_some() || !extra_tys.is_empty() || nparams != sig.params.len() {
+        return Err(refuse());
+    }
+    let place = |params: &[forge_ir::AbiParam]| {
+        let (mut ints, mut floats) = (GO_INTS.iter(), 0..GO_XSCRATCH);
+        params
+            .iter()
+            .map(|p| {
+                if p.purpose != forge_ir::ArgPurpose::Normal || p.ty.bytes() > 8 {
+                    return Err(refuse());
+                }
+                let reg = if p.ty.uses_fp_regs() { floats.next().map(xmm) } else { ints.next().copied() };
+                reg.map(ArgLoc::Reg).ok_or_else(refuse)
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let (args, rets) = (place(&sig.params)?, place(&sig.returns)?);
+    let mut info = AbiInfo::default();
+    info.args.extend(args);
+    info.rets.extend(rets);
     Ok(info)
 }
 
@@ -298,6 +358,28 @@ mod tests {
         assert_eq!(win_mixed.rets.as_slice(), &[ArgLoc::Reg(xmm(0))]);
     }
 
+    /// Swift's `self` and error have registers of their own, and its
+    /// struct-return pointer another one than C's.
+    #[test]
+    fn swift_registers() {
+        use forge_ir::{AbiParam, ArgPurpose, CallConv};
+        let own = |purpose| AbiParam::with_purpose(Type::I64, purpose);
+        let mut sig = Signature::new(&[Type::I64, Type::I64], &[Type::I64, Type::I64, Type::I64, Type::I64]);
+        sig.params.insert(1, own(ArgPurpose::SwiftSelf));
+        sig.params.push(own(ArgPurpose::SwiftError));
+        sig.returns.push(own(ArgPurpose::SwiftError));
+        let abi = classify(&sig, &[], false).unwrap();
+        assert_eq!(abi.args.as_slice(), &[ArgLoc::Reg(RDI), ArgLoc::Reg(R13), ArgLoc::Reg(RSI), ArgLoc::Reg(R12)]);
+        assert_eq!(abi.rets.as_slice(), &[ArgLoc::Reg(RAX), ArgLoc::Reg(RDX), ArgLoc::Reg(RCX), ArgLoc::Reg(R8), ArgLoc::Reg(R12)]);
+        assert!(classify(&sig, &[], true).is_err());
+
+        let mut sret = Signature::new(&[Type::I64], &[]);
+        sret.params.insert(0, own(ArgPurpose::StructReturn));
+        assert_eq!(classify(&sret, &[], false).unwrap().args.as_slice(), &[ArgLoc::Reg(RDI), ArgLoc::Reg(RSI)]);
+        sret.call_conv = CallConv::Swift;
+        assert_eq!(classify(&sret, &[], false).unwrap().args.as_slice(), &[ArgLoc::Reg(RAX), ArgLoc::Reg(RDI)]);
+    }
+
     /// A variadic call covers a prefix of the parameters listed after
     /// `...`; a prototyped `i128` takes two flattened arguments or none.
     #[test]
@@ -349,6 +431,21 @@ mod tests {
         assert_eq!((wide.num_gpr, wide.stack_used), (5, 16));
         let after = abi(&[Type::I64, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64, Type::I128]);
         assert_eq!((after.num_gpr, after.stack_used), (6, 32));
+    }
+
+    #[test]
+    fn binary128_sysv_registers_and_overflow_area() {
+        let mut params = [Type::F128; 11];
+        params[8] = Type::F64;
+        let sig = Signature::new(&params, &[Type::F128]);
+        let abi = classify(&sig, &[], false).unwrap();
+        assert_eq!(abi.num_xmm, 8);
+        for i in 0..8u8 {
+            assert_eq!(abi.args[i as usize], ArgLoc::Reg(xmm(i)));
+        }
+        assert_eq!(&abi.args[8..], &[ArgLoc::Stack(0), ArgLoc::Stack(16), ArgLoc::Stack(32)]);
+        assert_eq!(abi.rets.as_slice(), &[ArgLoc::Reg(xmm(0))]);
+        assert!(classify(&sig, &[], true).is_err());
     }
 
     #[test]

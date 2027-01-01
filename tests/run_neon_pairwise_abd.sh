@@ -25,11 +25,19 @@ done
 if command -v objdump >/dev/null 2>&1; then
     objdump -d --no-show-raw-insn "$OUT/forge-2" \
         | awk '/^[0-9a-f]+ <.*>:$/ { keep = index($0, "neon_pairwise_abd") > 0 } keep' > "$OUT/forge-2.s"
-    for op in uaddlp saddlp uadalp sadalp uabd sabd addp smaxp umaxp sminp uminp faddp fmaxp fminp fmaxnmp fminnmp; do
+    for op in uaddlp saddlp uadalp sadalp uabd sabd addp smaxp umaxp sminp uminp faddp fmaxp fminp fmaxnmp fminnmp fmaxv fminv fmaxnmv fminnmv facge facgt; do
         if ! grep -Eq "[[:space:]]$op[.[:space:]]" "$OUT/forge-2.s"; then
             echo "expected $op in Forge's neon_pairwise_abd code" >&2
             exit 1
         fi
+    done
+    for reg in s d; do
+        for op in frecpe frsqrte frecps frsqrts; do
+            if ! grep -Eq "[[:space:]]$op[[:space:]]+${reg}[0-9]" "$OUT/forge-2.s"; then
+                echo "expected scalar $op (${reg}N) in Forge's neon_pairwise_abd code" >&2
+                exit 1
+            fi
+        done
     done
     echo "NEON pairwise and abd disassembly check: OK"
 fi

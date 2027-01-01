@@ -73,6 +73,27 @@ fn mul_epi32_encodes_as_pmuldq_alone() {
     assert_eq!(body(&compile("v256", "avx2", &epi32_256), 5), VPMULDQ_Y);
 }
 
+// The optimizer extends the sign of a dword without the arithmetic shift of
+// qwords that x86-64 lacks: `(uext(x) ^ 2^31) - 2^31`.
+#[test]
+fn dwords_extended_by_xor_and_subtract_multiply_as_pmuldq() {
+    // The high dword of each lane from the zeros of `z`.
+    const LOW: &str = "[0, 1, 2, 3, 16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16]";
+    for (x, y) in [("s, a0", "b0, s"), ("a0, s", "b0, s"), ("s, a0", "s, b0")] {
+        let product = |sign: &str| {
+            format!(
+                "  z = vconst 0, 0\n  s = vconst {sign}, {sign}\n  a0 = shuffle a, z, {LOW}\n  b0 = shuffle b, z, {LOW}\n  \
+                 a1 = vbxor.i64x2 {x}\n  b1 = vbxor.i64x2 {y}\n  a2 = visub.i64x2 a1, s\n  b2 = visub.i64x2 b1, s\n  r = vimul.i64x2 a2, b2"
+            )
+        };
+        assert_eq!(body(&compile("v128", "", &product("0x80000000")), 5), PMULDQ);
+        assert_eq!(body(&compile("v128", "avx", &product("0x80000000")), 5), VPMULDQ_X);
+        // Another constant extends no sign.
+        let other = compile("v128", "", &product("0x40000000"));
+        assert!(!other.windows(4).any(|w| w == [0x66, 0x0f, 0x38, 0x28]), "{other:02x?}");
+    }
+}
+
 #[test]
 fn constant_and_shifted_operands_multiply_without_scalar_code() {
     // A constant with clear high halves is read from memory.
@@ -93,12 +114,18 @@ fn constant_and_shifted_operands_multiply_without_scalar_code() {
 
 #[test]
 fn full_64_bit_multiply_is_not_narrowed() {
-    for (ty, features, body) in [("v128", "", "  r = vimul.i64x2 a, b"), ("v256", "avx", "  r = vimul.i64x4 a, b")] {
-        let code = compile(ty, features, body);
-        // Two `imul r64, r64` for each 128 bits, lane by lane.
-        let imul = code.windows(3).filter(|w| w[0] & 0xf8 == 0x48 && w[1..] == [0x0f, 0xaf]).count();
-        assert_eq!(imul, if ty == "v128" { 2 } else { 4 }, "{code:02x?}");
-    }
+    // Baseline SSE2/SSE4.1 `i64x2`: full packed cross-products (`pmulld` + `pmuludq`),
+    // never narrowed to a lone `pmuludq` and never scalarized to `imul r64, r64`.
+    let code = compile("v128", "", "  r = vimul.i64x2 a, b");
+    assert_eq!(code.windows(4).filter(|w| *w == [0x66, 0x0f, 0x38, 0x40]).count(), 1, "{code:02x?}");
+    assert_eq!(code.windows(3).filter(|w| *w == [0x66, 0x0f, 0xf4]).count(), 1, "{code:02x?}");
+    assert!(!code.windows(3).any(|w| w[0] & 0xf8 == 0x48 && w[1..] == [0x0f, 0xaf]), "{code:02x?}");
+
+    // AVX1 without AVX2 `i64x4`: two 128-bit VEX `vpmulld` + `vpmuludq` halves, no scalar `imul`.
+    let code = compile("v256", "avx", "  r = vimul.i64x4 a, b");
+    assert_eq!(code.windows(4).filter(|w| w[0] == 0xc4 && w[1] & 0x1f == 2 && w[3] == 0x40).count(), 2, "{code:02x?}");
+    assert_eq!(code.windows(3).filter(|w| w[0] == 0xc5 && w[2] == 0xf4).count(), 2, "{code:02x?}");
+    assert!(!code.windows(3).any(|w| w[0] & 0xf8 == 0x48 && w[1..] == [0x0f, 0xaf]), "{code:02x?}");
 }
 
 #[test]

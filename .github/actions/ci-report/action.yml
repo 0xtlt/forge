@@ -1,0 +1,29 @@
+name: Upload CI results
+description: Preserve JUnit, command output on failure and exit codes for the run summary.
+inputs:
+  target:
+    description: Target triple
+    required: true
+  shard:
+    description: Shard, version or suite
+    default: all
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      if: always()
+      env:
+        TARGET: ${{ inputs.target }}
+        SHARD: ${{ inputs.shard }}
+        RESULT: ${{ job.status }}
+      run: |
+        mkdir -p ci-results
+        printf '%s\n' "$RUNNER_OS" "$TARGET" "$GITHUB_JOB" "$SHARD" "$RESULT" > ci-results/job
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: ci-report-${{ inputs.target }}-${{ github.job }}-${{ inputs.shard }}
+        path: ci-results
+        overwrite: true
+        retention-days: 7
+        if-no-files-found: error

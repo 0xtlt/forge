@@ -271,3 +271,55 @@ fn dense_cluster_with_sparse_outlier_uses_jump_table() {
         .collect();
     run("dense_cluster_outlier", &vec![(f, runs)]);
 }
+
+#[test]
+fn dense_byte_switches_cover_the_full_byte_without_a_range_check() {
+    let mut funcs = Vec::new();
+    for (lo, hi, step) in [(0, 255, 0), (11, 198, 0), (0, 191, 6), (19, 255, 4)] {
+        let cases: Vec<(u64, usize)> = (lo..=hi)
+            .filter(|&k| step == 0 || k % step != 1)
+            .enumerate()
+            .map(|(i, k)| (k, i % 29))
+            .collect();
+        let with_arg = dispatch_ir(8, &cases, 29)
+            .replace("switch x, block30 [", "switch x, block30(x) [")
+            .replace("block30:", "block30(arg: i8):")
+            .replace("z30 = bxor y, y", "z30 = uext.i64 arg");
+        let f = compile(&with_arg);
+        let code = words(&f.code);
+        assert!(
+            code.iter().take(6).all(|&w| cmp_imm(w).is_none()),
+            "{:08x?}",
+            &code[..6]
+        );
+        let runs = (0u64..=255)
+            .map(|x| {
+                (
+                    dirty(8, x),
+                    cases
+                        .iter()
+                        .find(|c| c.0 == x)
+                        .map_or(3000 + x, |c| (c.1 as u64 + 1) * 100),
+                )
+            })
+            .collect();
+        funcs.push((f, runs));
+    }
+    // A wide selector with exclusively byte-sized keys must still
+    // route values beyond 255 to the default.
+    let cases: Vec<_> = (0u64..=191).map(|k| (k, k as usize % 29)).collect();
+    let wide = compile(&dispatch_ir(16, &cases, 29));
+    funcs.push((
+        wide,
+        [0u64, 191, 192, 254, 255, 256, 511, 65535]
+            .into_iter()
+            .map(|x| {
+                (
+                    dirty(16, x),
+                    if x <= 191 { (x % 29 + 1) * 100 } else { 3000 },
+                )
+            })
+            .collect(),
+    ));
+    run("dense_byte", &funcs);
+}

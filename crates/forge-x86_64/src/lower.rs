@@ -93,6 +93,8 @@ impl LowerCtx {
 #[derive(Default)]
 pub struct LowerCtx {
     pub win64: bool,
+    /// A function of [`forge_ir::CallConv::Go`]: no literal pool.
+    pub go: bool,
     pub msvc: bool,
     /// Function target features enable AVX (`+avx` or higher).
     pub avx: bool,
@@ -114,19 +116,29 @@ pub struct LowerCtx {
     pub features: crate::X86Features,
     /// Any call in this function returns a `v256` value in `ymm`.
     pub has_v256_call_ret: bool,
+    /// Some call takes the object that the call before it returned
+    /// (`forge_codegen::objc`).
+    pub takes_returned_object: bool,
     /// Any call in this function returns a `v512` value in `zmm`.
     pub has_v512_call_ret: bool,
-    /// The words of each `MInst::VConst512`.
+    /// The words of each `MInst::VConst512` and `MInst::EvexEqPool`.
     pub consts512: Vec<[u64; 8]>,
+    /// Literals substituted for register operands in comparisons.
+    pool_compares: u8,
     /// The words of each `MInst::VexAluPool256` literal.
     pub consts256: Vec<[u64; 4]>,
     /// ELF thread-local options (`None` on other formats).
     pub tls: Option<forge_codegen::TlsOptions>,
+    /// Imported functions are bound at startup even on cold edges.
+    pub eager_binding: bool,
     /// Which functions keep their `rbp` frame record.
     pub frame_pointers: forge_codegen::FramePointers,
     /// An inline asm block uses the stack or names the frame pointer: the
     /// function keeps its frame record.
     pub asm_stack: bool,
+    /// `return_address` reads the word above the saved `rbp`: the function
+    /// keeps its frame record.
+    pub reads_return_address: bool,
     /// The function omits its frame record and may allocate rbp as a
     /// callee-saved GPR.
     pub allow_rbp: bool,
@@ -150,6 +162,10 @@ pub struct LowerCtx {
     /// Uses through a register alias (`nonnull`, `trunc`) are the constant's.
     mask_uses: Vec<u32>,
     non_mask_uses: Vec<u32>,
+    /// Per value: the block (`last_read_block`) and 1 + the position in it of
+    /// its last reader, filled for one block at a time on demand.
+    last_read: Vec<(u32, u32)>,
+    last_read_block: u32,
     /// The `iconst` each value is through value aliases (`ValueDef::Alias`)
     /// and register aliases (`nonnull`, `trunc`), or NONE: `iconst_root` of
     /// every value, found in one linear pass before lowering
@@ -170,6 +186,11 @@ pub struct LowerCtx {
     slot_narrow_mask: Vec<u64>,
     /// Payload masks that can read a rotate emitted by their sole predecessor.
     rotated_payloads: rustc_hash::FxHashMap<Inst, Reg>,
+    /// Logical right shifts whose consumers observe only a low truncated
+    /// field. Their low bits can be produced by a non-destructive RORX.
+    rotate_truncated: BitSet,
+    /// Integer results observed only through a single truncation to i32.
+    low_dword: BitSet,
     // per block
     in_edges: Vec<u32>,
     last_pred: Vec<Block>,
@@ -186,6 +207,8 @@ pub struct LowerCtx {
     order: Vec<Block>,
     /// Vreg holding the incoming struct-return pointer (returned in rax).
     sret: Option<Reg>,
+    /// Frame copy for the implicit return use, which IR outlining cannot see.
+    sret_slot: Option<u32>,
     /// Virtual YMM register holding the duplicated-u16 `vpshufb` mask loaded
     /// once at entry, when pre-scanned for a matching shift chain.
     pub(super) pshufb_mask: Option<Reg>,
@@ -239,6 +262,9 @@ pub struct LowerCtx {
     pub vreg_class: Vec<RegClass>,
     pub num_mblock_ids: u32,
     pub outgoing_size: u32,
+    /// The callee-saved registers the calls of this function pass something
+    /// in (`regs::SWIFT_SELF`, `regs::SWIFT_ERROR`): the frame saves them.
+    pub swift_regs: PRegSet,
     pub outgoing_align: u32,
     pub has_calls: bool,
     pub has_stack_addr: bool,
@@ -264,6 +290,9 @@ pub struct LowerCtx {
     /// A catch funclet returns in rax the address where its parent
     /// continues: a landing of this function ([`crate::LANDING_MARK`]).
     pub landing_of: Option<forge_ir::FuncId>,
+    /// The CRT can enter this piece at a catch landing. Dominance from the
+    /// ordinary entry alone cannot justify keeping constants in registers.
+    pub(super) has_landings: bool,
     // scratch
     cur: Vec<MInst>,
     rev: Vec<MInst>,
@@ -353,7 +382,7 @@ fn class_of(ty: Type) -> RegClass {
     match ty {
         Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => RegClass::Int,
         Type::F16 | Type::F32 | Type::F64 => RegClass::Float,
-        Type::V128 | Type::V256 | Type::V512 => RegClass::Vector,
+        Type::F128 | Type::V128 | Type::V256 | Type::V512 => RegClass::Vector,
     }
 }
 
@@ -717,7 +746,7 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::F16 => LoadOp::F16,
         Type::F32 => LoadOp::F32,
         Type::F64 => LoadOp::F64,
-        Type::V128 => LoadOp::V128,
+        Type::V128 | Type::F128 => LoadOp::V128,
         Type::V256 => LoadOp::V256,
         Type::V512 => LoadOp::V512,
         Type::I128 => unreachable!(),
@@ -733,7 +762,7 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::F16 => StoreOp::F16,
         Type::F32 => StoreOp::F32,
         Type::F64 => StoreOp::F64,
-        Type::V128 => StoreOp::V128,
+        Type::V128 | Type::F128 => StoreOp::V128,
         Type::V256 => StoreOp::V256,
         Type::V512 => StoreOp::V512,
         Type::I128 => unreachable!(),
@@ -751,6 +780,10 @@ impl<'a> Lower<'a> {
     // ------------------------------------------------------------ setup
 
     pub fn run(&mut self) -> R<()> {
+        self.run_with_landings(&[])
+    }
+
+    pub(super) fn run_with_landings(&mut self, landings: &[Block]) -> R<()> {
         let f = self.f;
         // No `zmm` register and no `EVEX` instruction without AVX512F. (One
         // walk answers both widths, and none is needed when both are allowed.)
@@ -781,6 +814,9 @@ impl<'a> Lower<'a> {
         c.mask_uses.resize(nv, 0);
         c.non_mask_uses.clear();
         c.non_mask_uses.resize(nv, 0);
+        c.last_read.clear();
+        c.last_read.resize(nv, (NONE, 0));
+        c.last_read_block = NONE;
         c.fprop.clear();
         c.param_zext.clear();
         c.alias.clear();
@@ -794,6 +830,8 @@ impl<'a> Lower<'a> {
         c.slot_narrow_mask.clear();
         c.slot_narrow_mask.resize(f.slots.len(), 0);
         c.rotated_payloads.clear();
+        c.rotate_truncated.reset(if c.features.bmi2 && !c.fast && f.opt_size == OptSize::None { nv } else { 0 });
+        c.low_dword.reset(nv);
         c.in_edges.clear();
         c.in_edges.resize(nb, 0);
         c.last_pred.clear();
@@ -819,6 +857,7 @@ impl<'a> Lower<'a> {
         c.loop_pgo.clear();
         c.pgo_entry_count = f.pgo_entry_count;
         c.opt_size = f.opt_size != forge_ir::OptSize::None;
+        c.go = f.sig.call_conv == forge_ir::CallConv::Go;
         c.skip_fetch_padding = c.opt_size || c.cold_padding.unwrap_or(false);
         c.pgo_block_counts.clear();
         if !f.pgo_block_counts.is_empty() {
@@ -842,17 +881,23 @@ impl<'a> Lower<'a> {
         c.vreg_class.clear();
         c.extra_slots.clear();
         c.outgoing_size = 0;
+        c.swift_regs = PRegSet::EMPTY;
         c.outgoing_align = 16;
         c.has_calls = false;
         c.asm_stack = false;
+        c.reads_return_address = false;
         c.has_v256_call_ret = false;
+        c.takes_returned_object = false;
         c.has_v512_call_ret = false;
         c.consts512.clear();
+        c.pool_compares = 0;
         c.consts256.clear();
         c.pshufb_mask = None;
         c.tail_call = None;
         c.invoke_call = None;
         c.sret = None;
+        c.sret_slot = None;
+        c.has_landings = !landings.is_empty();
         // Blocks are lowered before the entry parameters, so the slot of a
         // System V variadic definition is allocated up front.
         c.va_area = None;
@@ -873,6 +918,13 @@ impl<'a> Lower<'a> {
         let Some(entry) = f.entry_block() else { return Err(CodegenError::Invalid("function without blocks".into())) };
         // Reachability (DFS).
         c.stack.clear();
+        // The CRT can enter a shared landing even when only calls in
+        // nested handlers unwind to it. In that case no invoke in this
+        // piece reaches it. Outlining has demoted its live-ins to slots.
+        for &b in landings {
+            c.stack.push(b);
+            c.reachable[b.index()] = true;
+        }
         c.stack.push(entry);
         c.reachable[entry.index()] = true;
         while let Some(b) = self.c.stack.pop() {
@@ -1139,12 +1191,35 @@ impl<'a> Lower<'a> {
         // Multi-use narrow integer loads already zero-extend to 64 bits via
         // `movzbl`/`movzwl`/`movl` and cannot fuse into a single `uext`.
         // Alias their `uext` directly to the load's vreg to avoid a copy.
+        // Integer lane extracts also define the entire GPR (PEXTRB/W/D
+        // or MOVD), and can always share the register with a zero extension.
         for &b in &f.layout {
             for &inst in f.block_insts(b) {
+                if let InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg } = *f.inst(inst)
+                    && f.value_type(arg) == Type::I64
+                    && c.uses[f.resolve(arg).index()] == 1
+                {
+                    c.low_dword.insert(f.resolve(arg).index());
+                }
+                if c.features.bmi2 && !c.fast && !c.opt_size
+                    && let InstData::Unary { op: UnaryOp::Trunc, ty, arg } = *f.inst(inst)
+                    && ty.is_int()
+                    && let Some(InstData::Binary { op: BinaryOp::Ushr, args: [raw, amt] }) = f.value_inst_data(arg)
+                    && c.uses[f.resolve(*raw).index()] > 1
+                    && matches!(f.value_type(*raw), Type::I32 | Type::I64)
+                    && let Some(n) = const_val(*amt)
+                    && n > 0 && n % 8 == 0 && n < u64::from(f.value_type(*raw).bits())
+                    && n + u64::from(ty.bits()) <= u64::from(f.value_type(*raw).bits())
+                {
+                    c.rotate_truncated.insert(f.resolve(arg).index());
+                }
                 if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(inst) {
                     let ra = f.resolve(arg);
-                    if c.uses[ra.index()] > 1
-                        && matches!(f.value_inst_data(ra), Some(InstData::Load { ty, .. }) if ty.is_int() && ty.bits() <= 32)
+                    if (c.uses[ra.index()] > 1
+                        && matches!(f.value_inst_data(ra), Some(InstData::Load { ty, .. }) if ty.is_int() && ty.bits() <= 32))
+                        || (f.value_type(ra).is_int()
+                            && f.value_type(ra).bits() <= 32
+                            && matches!(f.value_inst_data(ra), Some(InstData::ExtractLane { .. })))
                     {
                         let r = f.first_result(inst);
                         if c.alias[r.index()] == NONE {
@@ -1154,18 +1229,48 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // A candidate may have additional users (including block arguments).
+        // Inspect the original IR, not the lowering-adjusted use counts, so
+        // no full-width use or too-wide truncation can see rotated-in bits.
+        if !c.rotate_truncated.is_empty() {
+            for (_, inst) in f.layout_insts() {
+                let narrow = match *f.inst(inst) {
+                    InstData::Unary { op: UnaryOp::Trunc, ty, arg } if ty.is_int() => {
+                        let v = f.resolve(arg);
+                        if c.rotate_truncated.contains(v.index())
+                            && let Some(InstData::Binary { args: [raw, amt], .. }) = f.value_inst_data(v)
+                            && const_val(*amt).is_some_and(|n| n + u64::from(ty.bits()) <= u64::from(f.value_type(*raw).bits()))
+                        {
+                            Some(v)
+                        } else { None }
+                    }
+                    _ => None,
+                };
+                f.for_each_arg(inst, |arg| {
+                    let v = f.resolve(arg);
+                    if Some(v) != narrow && c.rotate_truncated.contains(v.index()) {
+                        c.rotate_truncated.remove(v.index());
+                    }
+                });
+            }
+        }
         for v in &f.values {
             if v.ty == Type::I128 {
                 return unsupported("i128 values must be legalized before instruction selection");
             }
         }
-        if let Some(k) = f.sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn) {
+        if f.sig.call_conv != CallConv::Swift
+            && let Some(k) = f.sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn)
+        {
             let pi: usize = f.sig.params[..k].iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
             let r = match f.block_params(entry).get(pi).copied() {
                 Some(p) => self.vreg(p),
                 None => self.new_int(),
             };
             self.c.sret = Some(r);
+            if self.c.has_landings {
+                self.c.sret_slot = Some(self.scratch_slot(8, 8));
+            }
         }
         if !self.c.fast {
             self.compute_fprop(entry);
@@ -1184,7 +1289,9 @@ impl<'a> Lower<'a> {
                 if !f.pgo_block_counts.is_empty() {
                     self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
                 }
-                self.plan_constant_hoisting(&cfg, &dt, &li);
+                if !self.c.has_landings {
+                    self.plan_constant_hoisting(&cfg, &dt, &li);
+                }
                 self.keep_looped_masks(&li);
             } else if self.c.has_emit_order {
                 self.c.loop_of.resize(f.blocks.len(), NONE);
@@ -1193,7 +1300,7 @@ impl<'a> Lower<'a> {
             self.c.loop_of.resize(f.blocks.len(), NONE);
         }
 
-        let pre_scan_mask = !self.c.fast && self.c.avx2 && has_i32x8_shl;
+        let pre_scan_mask = !self.c.fast && !self.c.has_landings && self.c.avx2 && has_i32x8_shl;
         if pre_scan_mask {
             let mut found = false;
             'scan: for idx in 0..self.c.order.len() {
@@ -1537,7 +1644,15 @@ impl<'a> Lower<'a> {
             f.block_insts(b).iter().any(|&i| {
                 matches!(
                     *f.inst(i),
-                    InstData::Binary { op: BinaryOp::Fmin | BinaryOp::Fmax | BinaryOp::Fadd | BinaryOp::Fmul, .. }
+                    InstData::Binary {
+                        op: BinaryOp::Fmin
+                            | BinaryOp::Fmax
+                            | BinaryOp::Fadd
+                            | BinaryOp::FaddFast
+                            | BinaryOp::Fmul
+                            | BinaryOp::FmulFast,
+                        ..
+                    }
                 )
             })
         });
@@ -1653,7 +1768,7 @@ impl<'a> Lower<'a> {
                             let not_neg_zero = pa & pb & F_NOT_NEG_ZERO;
                             non_nan | non_neg | non_pos | not_neg_zero | not_pos_zero
                         }
-                        InstData::Binary { op: BinaryOp::Fadd, args: [a, b] } => {
+                        InstData::Binary { op: BinaryOp::Fadd | BinaryOp::FaddFast, args: [a, b] } => {
                             let pa = fprop[f.resolve(a).index()];
                             let pb = fprop[f.resolve(b).index()];
                             let mut m = 0;
@@ -1780,6 +1895,26 @@ impl<'a> Lower<'a> {
 
     #[inline]
     fn emit(&mut self, i: MInst) {
+        if self.c.go {
+            self.emit_go(i);
+        } else {
+            self.c.cur.push(i);
+        }
+    }
+
+    /// [`Self::emit`] without literal pools: their constants go to registers,
+    /// and to the preheader of a loop if [`crate::emit`] finds room.
+    fn emit_go(&mut self, i: MInst) {
+        let i = match i {
+            MInst::VAluPool { op, rd, rn, bits, .. } => MInst::VAluPoolV { op, rd, rn, bits: [bits, 0], wide: false },
+            MInst::VexAluPool256 { op, rd, rn, idx } => {
+                let bits = self.c.consts256[idx as usize];
+                let rm = self.new_vreg(RegClass::Vector);
+                self.c.cur.push(MInst::VConst256 { rd: rm, bits });
+                MInst::VexAlu256 { op, rd, rn, rm }
+            }
+            i => i,
+        };
         self.c.cur.push(i);
     }
 
@@ -1801,10 +1936,33 @@ impl<'a> Lower<'a> {
         self.new_vreg(RegClass::Vector)
     }
 
+    /// Converts scalar `f16` in `rn` to `f32` in `rd`.
+    /// Uses hardware F16C `vcvtph2ps xmm, xmm` when `+f16c` is enabled (no
+    /// GPR clobbers), otherwise falls back to the software `F16Cvt` routine.
+    pub(super) fn emit_f16_to_f32(&mut self, rd: Reg, rn: Reg) {
+        if self.c.f16c {
+            self.emit(MInst::VUn { op: sse::VCVTPH2PS, rd, rn });
+        } else {
+            self.emit(MInst::F16Cvt { kind: F16CvtKind::HToS, rd, rn });
+        }
+    }
+
     pub(super) fn promote_f16(&mut self, rn: Reg) -> Reg {
         let rd = self.new_float();
-        self.emit(MInst::F16Cvt { kind: F16CvtKind::HToS, rd, rn });
+        self.emit_f16_to_f32(rd, rn);
         rd
+    }
+
+    /// Converts scalar `f32` in `rn` to `f16` in `rd` (round-to-nearest-even).
+    /// Uses hardware F16C `vcvtps2ph xmm, xmm, 0` when `+f16c` is enabled
+    /// (immediate `0x00` guarantees round-to-nearest-even regardless of MXCSR,
+    /// with no GPR clobbers), otherwise falls back to software `F16Cvt`.
+    pub(super) fn emit_f32_to_f16(&mut self, rd: Reg, rn: Reg) {
+        if self.c.f16c {
+            self.emit(MInst::Vcvtps2ph { wide: false, rd, rn, imm: 0 });
+        } else {
+            self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn });
+        }
     }
 
     /// A scratch stack slot of the lowering; returns its slot number.
@@ -2074,6 +2232,26 @@ impl<'a> Lower<'a> {
         *u = u.saturating_sub(1);
     }
 
+    /// `v` is read again after `inst`, the instruction being lowered, in its block.
+    fn used_later_in_block(&mut self, v: Value, inst: Inst) -> bool {
+        let f = self.f;
+        let b = self.cur_block;
+        let insts = f.block_insts(Block::new(b as usize));
+        let at = self.cur_pos;
+        if insts.get(at) != Some(&inst) {
+            return false;
+        }
+        if self.c.last_read_block != b {
+            self.c.last_read_block = b;
+            for (k, &i) in insts.iter().enumerate() {
+                let last_read = &mut self.c.last_read;
+                f.for_each_arg(i, |a| last_read[f.resolve(a).index()] = (b, k as u32 + 1));
+            }
+        }
+        let (rb, k) = self.c.last_read[f.resolve(v).index()];
+        rb == b && k as usize > at + 1
+    }
+
     /// If `v` is defined by an instruction that may be folded into `user`
     /// (same block, single use, pure or a load with no intervening side
     /// effect), returns that instruction.
@@ -2128,6 +2306,9 @@ impl<'a> Lower<'a> {
         match self.f.value_def(v) {
             ValueDef::Result(i, n) => match self.f.inst(i) {
                 InstData::Load { ty, .. } => ty.is_int(),
+                // PEXTRB/W/D and MOVD write the entire 32-bit GPR,
+                // zeroing its unused bits and the high half.
+                InstData::ExtractLane { .. } => ty.is_int(),
                 InstData::Icmp { .. } | InstData::Fcmp { .. } | InstData::VBitmask { .. } => true,
                 InstData::Unary { op: UnaryOp::Ctz | UnaryOp::Clz | UnaryOp::Popcnt, .. } => true,
                 // Each instruction selecting these i32 operations writes a
@@ -2330,6 +2511,9 @@ impl<'a> Lower<'a> {
         if is_entry {
             self.c.cur.clear();
             self.lower_params()?;
+            if let (Some(rs), Some(slot)) = (self.c.sret, self.c.sret_slot) {
+                self.emit(MInst::Store { op: StoreOp::Q64, rs, mem: AMode::Slot { slot, off: 0 } });
+            }
             if let Some(mask) = self.c.pshufb_mask {
                 self.emit(MInst::VConst256 { rd: mask, bits: shuffle::duplicated_u16_shift_mask_qwords() });
             }
@@ -2351,6 +2535,9 @@ impl<'a> Lower<'a> {
         if self.c.loop_of.get(b.index()).is_some_and(|&l| l != NONE) && !f.blocks[b.index()].cold {
             let from = start as usize;
             let locs = if dbg { &mut self.c.inst_locs[from..] } else { &mut [][..] };
+            if self.c.avx && !self.c.opt_size {
+                schedule_lane_permutations(&mut self.c.insts[from..], locs);
+            }
             sink_vector_updates(&mut self.c.insts[from..], locs);
         }
         let end = self.c.insts.len() as u32;
@@ -2491,8 +2678,11 @@ impl<'a> Lower<'a> {
         for i in nf..8 {
             self.emit(MInst::Store { op: StoreOp::V128, rs: Reg::preg(xmm(i as u8)), mem: at(VA_XMM_OFFSET + 16 * i) });
         }
-        self.emit(MInst::StoreImm { sz: Sz::L, imm: 8 * ni, mem: at(VA_LIST_OFFSET) });
-        self.emit(MInst::StoreImm { sz: Sz::L, imm: VA_XMM_OFFSET + 16 * nf, mem: at(VA_LIST_OFFSET + 4) });
+        // In one store: the list is often copied right away, eight bytes at a
+        // time, and a load cannot take its bytes from two pending stores.
+        let offsets = self.new_int();
+        self.emit(MInst::MovImm { sz: Sz::Q, rd: offsets, value: 8 * ni as u64 + (((VA_XMM_OFFSET + 16 * nf) as u64) << 32) });
+        self.emit(MInst::Store { op: StoreOp::Q64, rs: offsets, mem: at(VA_LIST_OFFSET) });
         let overflow = self.new_int();
         self.emit(MInst::Lea { sz: Sz::Q, rd: overflow, mem: AMode::InArg { off: abi.stack_used.next_multiple_of(8) as i32 } });
         self.emit(MInst::Store { op: StoreOp::Q64, rs: overflow, mem: at(VA_LIST_OFFSET + 8) });
@@ -2567,7 +2757,7 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::Trap { code: code.0, after_noreturn });
                 Ok(none)
             }
-            InstData::Invoke { normal, unwind, catch } => {
+            InstData::Invoke { normal, unwind, action } => {
                 let b = Block::new(self.cur_block as usize);
                 let call = f.invoking_call(b).filter(|&c| match *f.inst(c) {
                     InstData::Call { callee, .. } => {
@@ -2611,7 +2801,7 @@ impl<'a> Lower<'a> {
                 // the trap that says so.
                 let to_unreachable = normal.args.is_empty() && matches!(*f.block_insts(normal.block), [t] if matches!(*f.inst(t), InstData::Trap { code } if code.0 == 1));
                 let noreturn = self.decls.no_trap_after_noreturn && self.never_returns(call, to_unreachable);
-                self.emit(MInst::Invoke { normal: id, pad, catch, noreturn });
+                self.emit(MInst::Invoke { normal: id, pad, action, noreturn });
                 Ok(none)
             }
             _ => Err(CodegenError::Invalid("block does not end in a terminator".into())),
@@ -2658,7 +2848,14 @@ impl<'a> Lower<'a> {
         if let Some(s) = self.c.sret
             && !uses.contains(RAX)
         {
-            moves.push((rr(RAX), s, Type::I64));
+            let ptr = if let Some(slot) = self.c.sret_slot {
+                let rd = self.new_int();
+                self.emit(MInst::Load { op: LoadOp::Q64, rd, mem: AMode::Slot { slot, off: 0 } });
+                rd
+            } else {
+                s
+            };
+            moves.push((rr(RAX), ptr, Type::I64));
             uses.insert(RAX);
         }
         if let Some(func) = self.c.landing_of {
@@ -2681,7 +2878,10 @@ impl<'a> Lower<'a> {
     /// back: so does a callee it passes the pointer on to as the callee's own.
     fn tail_call_candidate(&self, ret: Inst, ret_args: ValueList) -> Option<Inst> {
         let f = self.f;
-        if self.c.funclet || self.c.canary_slot.is_some() || crate::no_tail_calls() {
+        if f.has_returns_twice {
+            return None;
+        }
+        if self.c.funclet || self.c.canary_slot.is_some() || crate::no_tail_calls() || self.c.go {
             return None;
         }
         let block = Block::new(self.cur_block as usize);
@@ -2755,7 +2955,22 @@ impl<'a> Lower<'a> {
         if nflat != f.list(args).len() {
             return None;
         }
+        // The epilogue gives `r13` back as the function got it: the callee can
+        // only have the function's own `swiftself` there.
+        let own = |purpose| {
+            let k = f.sig.params.iter().position(|p| p.purpose == purpose)?;
+            f.block_params(f.entry_block()?).get(f.sig.flat_index(k)).copied()
+        };
+        if let Some(k) = sig.params.iter().position(|p| p.purpose == ArgPurpose::SwiftSelf)
+            && own(ArgPurpose::SwiftSelf) != Some(f.resolve(f.list(args)[sig.flat_index(k)]))
+        {
+            return None;
+        }
         if self.c.sret.is_some() {
+            // A Swift callee does not return the pointer.
+            if sig.call_conv == CallConv::Swift {
+                return None;
+            }
             let at = |sig: &Signature| {
                 let k = sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn)?;
                 Some(sig.params[..k].iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum::<usize>())
@@ -2888,6 +3103,44 @@ impl<'a> Lower<'a> {
             }
             _ => return None,
         };
+        Some(self.ptest_vector(v, user))
+    }
+
+    /// A comparison produces one boolean per lane. Testing all equality
+    /// bits (or none of the inequality bits) against a zero vector tests
+    /// every input bit. A partial mask or a change in lane shape need
+    /// not do so. Keep shared comparisons and masks for their other users.
+    fn ptest_bitmask(&mut self, mask: Value, expected: u64, user: Inst) -> Option<Cc> {
+        let d = self.fusable(mask, user)?;
+        let InstData::VBitmask { shape, arg } = *self.f.inst(d) else { return None };
+        if shape.is_float() || !(shape.bits() == 128 || (shape.bits() == 256 && self.c.avx)) {
+            return None;
+        }
+        let cmp = self.fusable(arg, d)?;
+        let InstData::VIcmp { cc, shape: lanes, args: [a, b] } = *self.f.inst(cmp) else { return None };
+        let all_zero = match cc {
+            IntCC::Eq => (1u64 << shape.lanes()) - 1,
+            IntCC::Ne => 0,
+            _ => return None,
+        };
+        if shape != lanes || expected != all_zero {
+            return None;
+        }
+        let (v, zero) = if self.zero_vector(b).is_some() {
+            (a, b)
+        } else {
+            self.zero_vector(a)?;
+            (b, a)
+        };
+        self.fuse(d);
+        self.fuse(cmp);
+        self.consume(zero);
+        Some(self.ptest_vector(v, user))
+    }
+
+    /// Set flags for an all-bits-zero test, including AND and AND-NOT.
+    fn ptest_vector(&mut self, v: Value, user: Inst) -> Cc {
+        let f = self.f;
         // The OR (or umax) of the halves of a v256 is zero when it is.
         let halves = |me: &Self, v: Value| -> Option<(Inst, Inst, Inst, Value)> {
             if !me.c.avx {
@@ -2945,7 +3198,7 @@ impl<'a> Lower<'a> {
             }
         };
         self.emit(MInst::VTest { op: sse::PTEST, wide, rn, rm });
-        Some(zero)
+        zero
     }
 
     /// A logical right shift compared to zero tests only the input's high
@@ -3106,6 +3359,25 @@ impl<'a> Lower<'a> {
         {
             return cc;
         }
+        if matches!(ty, Type::I32 | Type::I64)
+            && let Some(mask) = mask
+        {
+            for (base, shifted) in [(x, m), (m, x)] {
+                if let Some(d) = self.fusable(shifted, mask)
+                    && let InstData::Binary { op: BinaryOp::Ishl, args: [one, count] } = *self.f.inst(d)
+                    && self.iconst(one) == Some(1)
+                    && self.iconst(count).is_none()
+                {
+                    self.fuse(d);
+                    self.consume(one);
+                    let count = self.shift_count(count, d, ty.bits());
+                    let rn = self.reg(base);
+                    let rm = self.reg(count);
+                    self.emit(MInst::Bt { sz: nat_sz(ty), rn, rm });
+                    return Cc::B;
+                }
+            }
+        }
         if let Some(bits) = self.iconst(m) {
             let test = if bits <= 255 {
                 Some((Sz::B, bits as i32))
@@ -3247,6 +3519,47 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Compare a loaded field at its own width when the constant is in
+    /// the image of the extension. Sign extension preserves both signed
+    /// and unsigned order. Zero extension always gives unsigned order.
+    fn extended_load_cmp(&mut self, a: Value, b: Value, cc: IntCC, user: Inst, at: Inst) -> Option<Cc> {
+        let k = self.iconst(b)?;
+        let ext = self.fusable(a, user)?;
+        let InstData::Unary { op: op @ (UnaryOp::Sext | UnaryOp::Uext), arg, ty } = *self.f.inst(ext) else {
+            return None;
+        };
+        // Check the load against the actual flags consumer, which can
+        // be later than both the extension and the comparison.
+        let load = self.fusable(arg, at)?;
+        let InstData::Load { ty: field @ (Type::I8 | Type::I16 | Type::I32), addr, offset, .. } = *self.f.inst(load) else {
+            return None;
+        };
+        let imm = sext_bits(k, field.bits());
+        let wide = if op == UnaryOp::Sext { imm as u64 & ty.mask() } else { k & field.mask() };
+        if ty.bits() > 64 || wide != k {
+            return None;
+        }
+        let cc = match (op, cc) {
+            (UnaryOp::Uext, IntCC::Slt) => IntCC::Ult,
+            (UnaryOp::Uext, IntCC::Sle) => IntCC::Ule,
+            (UnaryOp::Uext, IntCC::Sgt) => IntCC::Ugt,
+            (UnaryOp::Uext, IntCC::Sge) => IntCC::Uge,
+            _ => cc,
+        };
+        self.fuse(ext);
+        self.fuse(load);
+        self.consume(b);
+        let mem = self.amode(addr, offset as i64, load);
+        self.emit(MInst::CmpMemImm { sz: nat_sz(field), mem, imm: imm as i32 });
+        Some(int_cc(cc))
+    }
+
+    /// Limit both the additional pool space and the number of linear
+    /// lookups. A literal can be larger than the instruction bytes saved.
+    fn can_compare_literal(&self) -> bool {
+        !self.c.fast && !self.c.go && !self.c.opt_size && self.c.pool_compares < 64
+    }
+
     /// Emits a flag-setting comparison for `a cc b`; returns the condition.
     fn emit_icmp(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>, at: Inst) -> Cc {
         let same_color = |me: &Self, d: Inst| me.c.inst_color[d.index()] == me.c.inst_color[at.index()];
@@ -3268,6 +3581,15 @@ impl<'a> Lower<'a> {
                 {
                     return flags;
                 }
+            }
+            if matches!(cc, IntCC::Eq | IntCC::Ne)
+                && let Some(u) = user
+                && matches!(self.f.value_inst_data(self.f.resolve(a)), Some(InstData::VBitmask { .. }))
+                && let Some(expected) = self.iconst(b)
+                && let Some(zero) = self.ptest_bitmask(a, expected, u)
+            {
+                self.consume(b);
+                return if cc == IntCC::Eq { zero } else { zero.invert() };
             }
             // (x & y) ==/!= 0: test
             if matches!(cc, IntCC::Eq | IntCC::Ne) && self.iconst(b) == Some(0) {
@@ -3326,6 +3648,11 @@ impl<'a> Lower<'a> {
                 }
             }
             break;
+        }
+        if let Some(u) = user
+            && let Some(flags) = self.extended_load_cmp(a, b, cc, u, at)
+        {
+            return flags;
         }
         let ty = self.ty(a);
         let sz = nat_sz(ty);
@@ -3402,6 +3729,20 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // Keep the memory operand for a program load when possible.
+        // Otherwise a full-width bound needs a ten-byte movabs and a
+        // register, or one RIP-relative compare. Leave smaller constants
+        // to immediate forms and 32-bit register materialization.
+        if ty == Type::I64 && sz == Sz::Q && self.can_compare_literal()
+            && let Some(bits) = self.iconst(b)
+            && bits > u32::MAX as u64 && bits as i64 != bits as i32 as i64
+        {
+            self.consume(b);
+            let rn = self.reg(a);
+            self.c.pool_compares += 1;
+            self.emit(MInst::CmpPool64 { rn, bits });
+            return int_cc(cc);
+        }
         let rn = self.reg(a);
         let rm = self.reg(b);
         self.emit(MInst::Cmp { sz, rn, rm });
@@ -3410,6 +3751,45 @@ impl<'a> Lower<'a> {
 
     /// `ucomis` for `a cc b`; returns the condition.
     fn emit_fcmp(&mut self, cc: FloatCC, a: Value, b: Value, user: Option<Inst>, at: Inst) -> Cc {
+        // `abs(x) < +inf` is exactly the IEEE finiteness predicate. Dropping
+        // the sign bit (by doubling modulo 2^32) and comparing against
+        // the doubled first infinite encoding rejects both infinities and
+        // every NaN payload.
+        // This avoids materializing the absolute-value mask and infinity
+        // constant. PEXTRD is available with AVX2.
+        if self.c.avx2 && let Some(u) = user {
+            let pair = match cc {
+                FloatCC::Lt => Some((a, b)),
+                FloatCC::Gt => Some((b, a)),
+                _ => None,
+            };
+            if let Some((abs, inf)) = pair
+                && let Some(d) = self.fusable(abs, u)
+                && let InstData::Unary { op: UnaryOp::Fabs, ty, arg } = *self.f.inst(d)
+                // A computed floating result can have a long dependency
+                // chain ending here; keep it in the FP domain. The integer
+                // classification pays for itself on incoming/loaded data.
+                && (matches!(self.f.value_def(self.f.resolve(arg)), ValueDef::Param(_, _))
+                    || matches!(self.f.value_inst_data(arg), Some(InstData::Load { .. })))
+                && let Some((bits, _)) = self.fconst_bits(inf)
+                && matches!((ty, bits), (Type::F32, 0x7f80_0000) | (Type::F64, 0x7ff0_0000_0000_0000))
+            {
+                self.fuse(d);
+                self.consume(inf);
+                let x = self.reg(arg);
+                let hi = self.new_int();
+                if ty == Type::F64 {
+                    self.emit(MInst::VExtr { size: 2, rd: hi, rn: x, lane: 1 });
+                } else {
+                    self.emit(MInst::XmmToGpr { sz: Sz::L, rd: hi, rn: x });
+                }
+                let signless = self.new_int();
+                self.emit(MInst::Alu { op: AluOp::Add, sz: Sz::L, flags: false, rd: signless, rn: hi, rm: hi });
+                let bound = if ty == Type::F64 { 0xffe0_0000u32 } else { 0xff00_0000u32 };
+                self.emit(MInst::CmpImm { sz: Sz::L, rn: signless, imm: bound as i32 });
+                return Cc::B;
+            }
+        }
         // `x == x` / `x != x` only test for NaN (`PF`): one `jnp`/`jp` or
         // `setnp`/`setp` instead of the two-flag `FEq`/`FNe` sequences.
         let cc = if self.f.resolve(a) == self.f.resolve(b) {
@@ -3562,7 +3942,16 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        if let Some(d) = self.fusable(cond, user) {
+        if let Some(mut d) = self.fusable(cond, user) {
+            // Extension preserves a comparison's zero test. Leave a shared
+            // result or a comparison in another block where it was defined.
+            if let InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. } = *self.f.inst(d)
+                && let Some(cmp) = self.fusable(arg, d)
+                && matches!(self.f.inst(cmp), InstData::Icmp { .. } | InstData::Fcmp { .. })
+            {
+                self.fuse(d);
+                d = cmp;
+            }
             match *self.f.inst(d) {
                 InstData::Icmp { cc, args } => {
                     self.fuse(d);
@@ -3657,6 +4046,51 @@ impl<'a> Lower<'a> {
             }
             InstData::CallIndirect { .. } => before_unreachable && self.decls.unreachable_traps,
             _ => false,
+        }
+    }
+}
+
+/// Start cross-lane shuffles as soon as both inputs are ready. Then
+/// interleave their byte alignments with independent operations, keeping
+/// two instructions of latency between a permutation and its consumer
+/// when available. This avoids a run of dependent alignments immediately
+/// before the final reduction.
+fn schedule_lane_permutations(insts: &mut [MInst], locs: &mut [u64]) {
+    let mut has_perm = false;
+    for i in 1..insts.len() {
+        if let MInst::VexAluImm256 { op: sse::VPERM2I128 | sse::PERM2F128, rd, rn, rm, .. } = insts[i] {
+            advance_lane_op(insts, locs, i, [rd, rn, rm], 0);
+            has_perm = true;
+        }
+    }
+    if has_perm {
+        for i in 1..insts.len() {
+            if let MInst::VexAluImm256 { op: sse::PALIGNR, rd, rn, rm, .. } = insts[i] {
+                advance_lane_op(insts, locs, i, [rd, rn, rm], 2);
+            }
+        }
+    }
+}
+
+/// Only cross pure, three-register vector instructions. A write to any
+/// operand or an earlier read of the destination ends the search.
+fn advance_lane_op(insts: &mut [MInst], locs: &mut [u64], i: usize, [rd, rn, rm]: [Reg; 3], delay: usize) {
+    let mut to = i;
+    while to > i.saturating_sub(12) {
+        let (dst, a, b) = match insts[to - 1] {
+            MInst::VexAlu256 { rd, rn, rm, .. } | MInst::VexAluImm256 { rd, rn, rm, .. } => (rd, rn, rm),
+            _ => break,
+        };
+        if dst == rn || dst == rm || dst == rd || a == rd || b == rd {
+            break;
+        }
+        to -= 1;
+    }
+    to += delay;
+    if to < i {
+        insts[to..=i].rotate_right(1);
+        if !locs.is_empty() {
+            locs[to..=i].rotate_right(1);
         }
     }
 }
@@ -3780,7 +4214,8 @@ fn has_live_in_flags(insts: &[MInst]) -> bool {
 /// Moving such instructions past the branch avoids executing them on the other
 /// path, shrinks their live ranges in the branching block, and lets two-address
 /// operations (like pointer increments or shifts) update operands in place once
-/// those operands are dead along the target edge.
+/// those operands are dead along the target edge. An empty block of a warm
+/// edge takes two instructions or more: one does not pay for its jump.
 fn sink_edge_insts(c: &mut LowerCtx) {
     let nb = c.mblocks.len();
     if nb < 2 || c.insts.is_empty() {
@@ -3845,11 +4280,46 @@ fn sink_edge_insts(c: &mut LowerCtx) {
     if !has_candidate {
         return;
     }
+    // The branching blocks that hold an instruction to sink and a successor
+    // to sink it into. The rest needs every operand of the function.
+    let sinks_into = |c: &LowerCtx, p_li: usize, target: u32| -> Option<usize> {
+        let si = id_to_idx[target as usize];
+        let smb = c.mblocks.get(si as usize)?;
+        (si as usize != p_li
+            && pred_count[si as usize] == 1
+            && smb.params.0 == smb.params.1
+            && !has_live_in_flags(&c.insts[smb.start as usize..smb.end as usize]))
+        .then_some(si as usize)
+    };
+    let mut branches: Vec<(usize, [Option<usize>; 2])> = Vec::new();
+    for (li, mb) in c.mblocks.iter().enumerate() {
+        let Some((MInst::CondBr { taken, not_taken, .. }, body)) = c.insts[mb.start as usize..mb.end as usize].split_last() else {
+            continue;
+        };
+        if taken == not_taken || !body.iter().any(|mi| is_sinkable_pure(mi).is_some()) {
+            continue;
+        }
+        let succs = [sinks_into(c, li, *taken), sinks_into(c, li, *not_taken)];
+        if succs != [None, None] {
+            branches.push((li, succs));
+        }
+    }
+    if branches.is_empty() {
+        return;
+    }
 
     let nv = c.vreg_class.len();
     let mut total_uses = vec![0u32; nv];
     let mut def_count = vec![0u32; nv];
-    for mb in &c.mblocks {
+    // The one block that holds the uses of each register.
+    const MANY: u32 = NONE - 1;
+    let mut use_block = vec![NONE; nv];
+    for (li, mb) in c.mblocks.iter().enumerate() {
+        let mut count_use = |v: VReg| {
+            total_uses[v.index()] += 1;
+            let b = &mut use_block[v.index()];
+            *b = if *b == NONE || *b == li as u32 { li as u32 } else { MANY };
+        };
         for &p in &c.params_pool[mb.params.0 as usize..mb.params.1 as usize] {
             def_count[p.index()] += 1;
         }
@@ -3857,7 +4327,7 @@ fn sink_edge_insts(c: &mut LowerCtx) {
             c.insts[i].visit_operands(&c.call_infos, &mut |r, k| {
                 if let Some(v) = r.as_vreg() {
                     match k {
-                        forge_codegen::OperandKind::Use => total_uses[v.index()] += 1,
+                        forge_codegen::OperandKind::Use => count_use(v),
                         forge_codegen::OperandKind::Def | forge_codegen::OperandKind::EarlyDef => {
                             def_count[v.index()] += 1;
                         }
@@ -3866,8 +4336,19 @@ fn sink_edge_insts(c: &mut LowerCtx) {
             });
         }
         for &a in &c.args_pool[mb.args.0 as usize..mb.args.1 as usize] {
-            total_uses[a.index()] += 1;
+            count_use(a);
         }
+    }
+    // The first instruction to leave a block has all its uses in one of the
+    // successors: without one, the block keeps them all.
+    branches.retain(|&(li, succs)| {
+        let mb = &c.mblocks[li];
+        c.insts[mb.start as usize..mb.end as usize - 1].iter().filter_map(is_sinkable_pure).any(|rd| {
+            def_count[rd.index()] == 1 && succs.iter().flatten().any(|&s| use_block[rd.index()] == s as u32)
+        })
+    });
+    if branches.is_empty() {
+        return;
     }
 
     let mut uses_in_p = vec![0u32; nv];
@@ -3879,8 +4360,12 @@ fn sink_edge_insts(c: &mut LowerCtx) {
     let mut removed = vec![false; c.insts.len()];
     let mut prepend: Vec<Vec<usize>> = vec![Vec::new(); nb];
     let mut any_sunk = false;
+    // Each attempt to rebase a pointer can read every instruction in the
+    // function. Bound the queue as well as the number of such walks.
+    const MAX_STEPS: usize = 64;
+    let mut steps: Vec<(usize, VReg, usize)> = Vec::new();
 
-    for p_li in 0..nb {
+    for (p_li, succs) in branches {
         if !prepend[p_li].is_empty() {
             continue;
         }
@@ -3888,41 +4373,10 @@ fn sink_edge_insts(c: &mut LowerCtx) {
             let p_mb = &c.mblocks[p_li];
             (p_mb.start as usize, p_mb.end as usize, p_mb.args)
         };
-        if p_end - p_start < 2 {
-            continue;
-        }
-        let MInst::CondBr { taken, not_taken, .. } = c.insts[p_end - 1] else {
-            continue;
-        };
-        if taken == not_taken {
-            continue;
-        }
-        let targets = [taken, not_taken];
-        let mut s_idx = [usize::MAX; 2];
-        let mut eligible = [false; 2];
-        let mut s_empty = [false; 2];
-        let mut s_cold = [false; 2];
-        for t in 0..2 {
-            let si = id_to_idx[targets[t] as usize];
-            if si == NONE {
-                continue;
-            }
-            let si = si as usize;
-            let smb = &c.mblocks[si];
-            if si != p_li
-                && pred_count[si] == 1
-                && smb.params.0 == smb.params.1
-                && !has_live_in_flags(&c.insts[smb.start as usize..smb.end as usize])
-            {
-                s_idx[t] = si;
-                eligible[t] = true;
-                s_empty[t] = smb.end - smb.start == 1;
-                s_cold[t] = smb.cold;
-            }
-        }
-        if !eligible[0] && !eligible[1] {
-            continue;
-        }
+        let s_idx = succs.map(|s| s.unwrap_or(usize::MAX));
+        let eligible = succs.map(|s| s.is_some());
+        let s_empty = succs.map(|s| s.is_some_and(|s| c.mblocks[s].end - c.mblocks[s].start == 1));
+        let s_cold = succs.map(|s| s.is_some_and(|s| c.mblocks[s].cold));
 
         touched.clear();
         let mark = |v: VReg, touched_mark: &mut [bool], touched: &mut Vec<u32>| {
@@ -4053,8 +4507,21 @@ fn sink_edge_insts(c: &mut LowerCtx) {
             }
         }
         for t in 0..2 {
+            // An empty edge block goes away when its parameter moves do. One
+            // instruction would make it a block with a jump of its own, taken
+            // on that path, to save as little on the other one. No other sunk
+            // instruction depends on it: its inputs' only uses would be here.
+            if s_empty[t] && !s_cold[t] && let [lone] = sunk_for[t][..] {
+                removed[lone] = false;
+                sunk_for[t].clear();
+                if steps.len() < MAX_STEPS && let Some(rd) = is_sinkable_pure(&c.insts[lone]) {
+                    steps.push((p_li, rd, s_idx[1 - t]));
+                }
+            }
             if !sunk_for[t].is_empty() {
-                prepend[s_idx[t]] = std::mem::take(&mut sunk_for[t]);
+                let mut sunk = std::mem::take(&mut sunk_for[t]);
+                compute_passed_last(c, s_idx[t], &mut sunk, &id_to_idx, &total_uses);
+                prepend[s_idx[t]] = sunk;
             }
         }
         for &v in &touched {
@@ -4068,10 +4535,62 @@ fn sink_edge_insts(c: &mut LowerCtx) {
         }
     }
 
-    if !any_sunk {
-        return;
+    if any_sunk {
+        rebuild_sunk(c, &removed, &prepend);
     }
+    // (Indices of the instructions change above, not the registers.)
+    for (p_li, next, other) in steps {
+        step_base(c, p_li, next, other, &id_to_idx, &pred_count);
+    }
+}
 
+#[test]
+fn pointer_steps_are_bounded_per_function() {
+    // Each loop passes next on an empty edge and reads [base + 1] on
+    // the other. The latter can use [next] until the budget runs out.
+    let mut c = LowerCtx::default();
+    for i in 0..65 {
+        let p = 3 * i;
+        let start = c.insts.len() as u32;
+        let base = VReg(4 * i);
+        let next = VReg(4 * i + 1);
+        let byte = VReg(4 * i + 2);
+        let other = VReg(4 * i + 3);
+        c.vreg_class.extend([RegClass::Int; 4]);
+        c.params_pool.push(base);
+        c.args_pool.extend([next, other]);
+        c.loop_of.push(i);
+        c.loop_parent.push(NONE);
+        let mem = |disp| AMode::Base { base: base.into(), disp };
+        c.insts.extend([
+            MInst::Lea { sz: Sz::Q, rd: next.into(), mem: mem(1) },
+            MInst::Load { op: LoadOp::U8, rd: byte.into(), mem: mem(0) },
+            MInst::CmpImm { sz: Sz::L, rn: byte.into(), imm: 128 },
+            MInst::CondBr { cc: Cc::B, taken: p + 1, not_taken: p + 2 },
+            MInst::Jump { target: p },
+            MInst::Load { op: LoadOp::Q64, rd: other.into(), mem: mem(1) },
+            MInst::Jump { target: p },
+        ]);
+        c.mblocks.extend([
+            MBlock { id: p, ir_block: i, start, end: start + 4, params: (i, i + 1), ..Default::default() },
+            MBlock { id: p + 1, ir_block: i, start: start + 4, end: start + 5, args: (2 * i, 2 * i + 1), ..Default::default() },
+            MBlock { id: p + 2, ir_block: i, start: start + 5, end: start + 7, args: (2 * i + 1, 2 * i + 2), ..Default::default() },
+        ]);
+    }
+    c.num_mblock_ids = c.mblocks.len() as u32;
+    sink_edge_insts(&mut c);
+    let (loops, rest) = c.insts.as_chunks::<7>();
+    assert!(rest.is_empty());
+    assert_eq!(loops.len(), 65);
+    for (i, insts) in loops.iter().enumerate() {
+        let MInst::Load { mem: AMode::Base { base, disp }, .. } = insts[5] else { panic!() };
+        let offset = u32::from(i < 64);
+        assert_eq!((base, disp), (VReg(4 * i as u32 + offset).into(), 1 - offset as i32), "loop {i}");
+    }
+}
+
+/// Rewrites the block instructions after `sink_edge_insts`.
+fn rebuild_sunk(c: &mut LowerCtx, removed: &[bool], prepend: &[Vec<usize>]) {
     let dbg = !c.inst_locs.is_empty();
     let mut new_insts = Vec::with_capacity(c.insts.len());
     let mut new_locs = if dbg { Vec::with_capacity(c.inst_locs.len()) } else { Vec::new() };
@@ -4097,6 +4616,194 @@ fn sink_edge_insts(c: &mut LowerCtx) {
     c.insts = new_insts;
     if dbg {
         c.inst_locs = new_locs;
+    }
+}
+
+/// Lets a loop step its pointer in place: with `next = base + k` computed in
+/// block `p` for one edge only, the other edge (to block `other`) reads through
+/// `next` as well, `k` lower.
+///
+/// ```text
+///     lea  next, [base + 1]              movzx b, [base]
+///     movzx b, [base]                    lea  next, [base + 1]
+///     test b, b                          test b, b
+///     jns  next char          =>         jns  next char
+///     movzx c, [base + 1]                movzx c, [next]
+///     lea  next2, [base + 2]             lea  next2, [next + 1]
+/// ```
+///
+/// `base` then dies where `next` starts, and both take one register. Else the
+/// shortest way through the loop copies `next` to `base`, in a block of its own
+/// that it leaves by a jump. The same bytes are read, in the same order.
+fn step_base(c: &mut LowerCtx, p: usize, next: VReg, other: usize, id_to_idx: &[u32], pred_count: &[u32]) {
+    let l = c.loop_of.get(c.mblocks[p].ir_block as usize).copied().unwrap_or(NONE);
+    if c.opt_size || l == NONE || other == usize::MAX {
+        return;
+    }
+    let (start, end) = (c.mblocks[p].start as usize, c.mblocks[p].end as usize);
+    let Some(at) = (start..end).find(|&i| is_sinkable_pure(&c.insts[i]) == Some(next)) else { return };
+    let (base, k) = match c.insts[at] {
+        MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rn, imm, .. } => (rn, imm),
+        MInst::Lea { sz: Sz::Q, mem: AMode::Base { base, disp }, .. } => (base, disp),
+        _ => return,
+    };
+    let Some(b) = base.as_vreg() else { return };
+    // The place in `p` from which `next` is read: as late as the flags of the
+    // branch allow, so that the reads before it keep `base`.
+    let Some(from) = (at + 1..end).rev().find(|&i| !has_live_in_flags(&c.insts[i..end])) else { return };
+    // What only the other edge leads to.
+    let mut region: SmallVec<[usize; 16]> = SmallVec::new();
+    region.push(other);
+    let mut i = 0;
+    while i < region.len() {
+        let mb = &c.mblocks[region[i]];
+        i += 1;
+        let ts: [u32; 2] = match c.insts[mb.end as usize - 1] {
+            MInst::Jump { target } => [target; 2],
+            MInst::CondBr { taken, not_taken, .. } => [taken, not_taken],
+            _ => continue,
+        };
+        for t in ts {
+            let s = id_to_idx[t as usize];
+            if s != NONE && pred_count[s as usize] == 1 && s as usize != p && !region.contains(&(s as usize)) {
+                if region.len() == 16 {
+                    return;
+                }
+                region.push(s as usize);
+            }
+        }
+    }
+    // All other uses of `base` are in the block that defines it: they come
+    // before `p`, whatever the way back to them.
+    let next_reg = Reg::from(next);
+    let mut edits: SmallVec<[(usize, MInst); 8]> = SmallVec::new();
+    for li in 0..c.mblocks.len() {
+        let mb = &c.mblocks[li];
+        let (s, e) = (mb.start as usize, mb.end as usize);
+        let mut defines = c.params_pool[mb.params.0 as usize..mb.params.1 as usize].contains(&b);
+        let passed = c.args_pool[mb.args.0 as usize..mb.args.1 as usize].contains(&b);
+        let inside = li == p || region.contains(&li);
+        if passed && (inside || !defines) {
+            return;
+        }
+        let mut used = false;
+        for i in s..e {
+            let mut uses = 0;
+            c.insts[i].visit_operands(&c.call_infos, &mut |r, kind| {
+                if *r == base {
+                    if kind == forge_codegen::OperandKind::Use {
+                        uses += 1;
+                    } else {
+                        defines = true;
+                    }
+                }
+            });
+            if uses == 0 || li == p && i < from {
+                continue;
+            }
+            used = true;
+            if inside {
+                let Some(mi) = rebased(&c.insts[i], base, next_reg, k).filter(|_| uses == 1) else { return };
+                edits.push((i, mi));
+            }
+        }
+        if (used || passed) && !inside && !defines {
+            return;
+        }
+    }
+    if edits.is_empty() {
+        return;
+    }
+    for (i, mi) in edits {
+        c.insts[i] = mi;
+    }
+    c.insts[at..from].rotate_left(1);
+    if !c.inst_locs.is_empty() {
+        c.inst_locs[at..from].rotate_left(1);
+    }
+}
+
+/// `mi` with its one use of `base`, an address or the input of an add, made of
+/// `next = base + k`.
+fn rebased(mi: &MInst, base: Reg, next: Reg, k: i32) -> Option<MInst> {
+    let mut mi = *mi;
+    let through = |mem: &mut AMode| -> bool {
+        match mem {
+            AMode::Base { base: b, disp } | AMode::Index { base: b, disp, .. } if *b == base => {
+                *b = next;
+                disp.checked_sub(k).map(|d| *disp = d).is_some()
+            }
+            _ => false,
+        }
+    };
+    let ok = match &mut mi {
+        MInst::Load { mem, .. }
+        | MInst::Store { mem, .. }
+        | MInst::StoreImm { mem, .. }
+        | MInst::Lea { mem, .. }
+        | MInst::AluMem { mem, .. }
+        | MInst::CmpMem { mem, .. }
+        | MInst::CmpMemReg { mem, .. }
+        | MInst::CmpMemImm { mem, .. }
+        | MInst::TestMem { mem, .. }
+        | MInst::TestMemImm { mem, .. } => through(mem),
+        MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rn, imm, .. } if *rn == base => {
+            *rn = next;
+            imm.checked_sub(k).map(|d| *imm = d).is_some()
+        }
+        _ => false,
+    };
+    if let MInst::AluImm { rd, rn, imm: 0, .. } = mi {
+        mi = MInst::Mov { rd, rm: rn };
+    }
+    ok.then_some(mi)
+}
+
+/// Orders `sunk`, the instructions sunk into the edge block at `edge` (last one
+/// first).
+///
+/// A value that only the edge passes on, computed from one the next block still
+/// reads, needs a register of its own. Like the operands of a plain jump it
+/// comes after the rest: by then the values between are dead, and that register
+/// is free. Only in outermost loops, the ones whose edge blocks may move (see
+/// `edge_order` in the emitter): the order elsewhere stays.
+fn compute_passed_last(c: &mut LowerCtx, edge: usize, sunk: &mut Vec<usize>, id_to_idx: &[u32], total_uses: &[u32]) {
+    let smb = &c.mblocks[edge];
+    let l = c.loop_of.get(smb.ir_block as usize).copied().unwrap_or(NONE);
+    if c.opt_size || l == NONE {
+        return;
+    }
+    let MInst::Jump { target } = c.insts[smb.end as usize - 1] else { return };
+    let Some(next) = c.mblocks.get(id_to_idx[target as usize] as usize) else { return };
+    let params = next.params.0 as usize..next.params.1 as usize;
+    let next = next.start as usize..next.end as usize;
+    let passed: SmallVec<[usize; 4]> = c.args_pool[smb.args.0 as usize..smb.args.1 as usize]
+        .iter()
+        .filter(|a| total_uses[a.index()] == 1)
+        .filter_map(|&a| sunk.iter().copied().find(|&i| is_sinkable_pure(&c.insts[i]) == Some(a)))
+        .collect();
+    let mut inputs: SmallVec<[VReg; 4]> = SmallVec::new();
+    for i in passed {
+        inputs.clear();
+        c.insts[i].visit_operands(&c.call_infos, &mut |r, k| {
+            // (A parameter of the next block has its new value there.)
+            if k == forge_codegen::OperandKind::Use
+                && let Some(v) = r.as_vreg()
+                && !c.params_pool[params.clone()].contains(&v)
+            {
+                inputs.push(v);
+            }
+        });
+        let mut read = false;
+        for mi in c.insts[next.clone()].iter_mut().take(32) {
+            mi.visit_operands(&c.call_infos, &mut |r, k| {
+                read |= k == forge_codegen::OperandKind::Use && r.as_vreg().is_some_and(|v| inputs.contains(&v));
+            });
+        }
+        if read {
+            sunk.retain(|&j| j != i);
+            sunk.insert(0, i);
+        }
     }
 }
 

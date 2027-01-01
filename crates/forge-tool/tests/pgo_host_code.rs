@@ -107,8 +107,23 @@ impl Sandbox {
     }
 
     fn run_app(&self, profile: &str, env: &[(&str, &str)]) {
-        let status = Command::new(self.0.join("ws/target").join(profile).join("app")).envs(env.iter().copied()).status().unwrap();
-        assert!(status.success());
+        run_binary(Command::new(self.0.join("ws/target").join(profile).join("app")).envs(env.iter().copied()));
+    }
+}
+
+// A sibling thread can fork while the linker or fs::copy still has
+// the executable open for writing. Retry only a failed exec, never a run.
+fn run_binary(cmd: &mut Command) {
+    for attempt in 0.. {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            child => {
+                assert!(child.unwrap().wait().unwrap().success());
+                return;
+            }
+        }
     }
 }
 
@@ -228,7 +243,7 @@ fn a_new_profile_at_the_same_path_is_used() {
     sandbox.ok(&["build", "--release"], &[("FORGE_PGO_GEN", &dir)]);
     let trained = sandbox.path("trained");
     fs::copy(sandbox.0.join("ws/target/release/app"), &trained).unwrap();
-    let train = || assert!(Command::new(&trained).status().unwrap().success());
+    let train = || run_binary(&mut Command::new(&trained));
     train();
     // From the directory `forge` runs in.
     let use_env = [("FORGE_PGO_USE", "../prof"), ("FORGE_FAST_NOOP", "1")];

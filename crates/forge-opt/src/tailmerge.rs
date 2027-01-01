@@ -134,7 +134,7 @@ enum Dest {
 /// How an `invoke` ends its block.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 struct InvokeEnd {
-    catch: bool,
+    action: u32,
     normal: Dest,
     unwind: Dest,
 }
@@ -176,13 +176,17 @@ fn trap_only(f: &Function, b: Block) -> Option<TrapCode> {
 fn pad_jump(f: &Function, pad: Block) -> Option<(Value, BlockCall)> {
     let &[lp, j] = f.block_insts(pad) else { return None };
     let (InstData::LandingPad, InstData::Jump { dest }) = (*f.inst(lp), *f.inst(j)) else { return None };
+    // (A selector is a value the pad passes on: such pads stay apart.)
+    if f.num_results(lp) != 1 {
+        return None;
+    }
     let e = f.first_result(lp);
     (f.block_params(pad).is_empty() && dest.block != pad && dest.args.len <= 64 && f.resolve(e) == e).then_some((e, dest))
 }
 
 /// How the `invoke` `t` ends its block (`None`: `t` is not one).
 fn invoke_end(f: &Function, t: Inst) -> Option<InvokeEnd> {
-    let InstData::Invoke { normal, unwind, catch } = *f.inst(t) else { return None };
+    let InstData::Invoke { normal, unwind, action } = *f.inst(t) else { return None };
     let normal = match trap_only(f, normal.block) {
         Some(code) if normal.args.is_empty() => Dest::Trap(code),
         _ => Dest::Block(normal.block),
@@ -195,7 +199,7 @@ fn invoke_end(f: &Function, t: Inst) -> Option<InvokeEnd> {
         }
         None => Dest::Block(unwind.block),
     };
-    Some(InvokeEnd { catch, normal, unwind })
+    Some(InvokeEnd { action, normal, unwind })
 }
 
 /// The operands of `i` as tails compare them: those of an `invoke` whose
@@ -288,7 +292,7 @@ fn same_operand_types(f: &Function, x: Inst, y: Inst) -> bool {
 
 /// Matched non-constant instructions of `a` and `b` from the end (index 0:
 /// the terminators), compared by shape only (invokes by [`invoke_end`]).
-fn walk(f: &Function, decls: &ModuleDecls, a: Block, b: Block, ext: &[bool], out: &mut SmallVec<[(Inst, Inst); 16]>) {
+fn walk(f: &Function, decls: &ModuleDecls, a: Block, b: Block, ext: &[bool], preserve_extracts: bool, out: &mut SmallVec<[(Inst, Inst); 16]>) {
     out.clear();
     let (ia, ib) = (f.block_insts(a), f.block_insts(b));
     let (mut pa, mut pb) = (ia.len(), ib.len());
@@ -317,6 +321,31 @@ fn walk(f: &Function, decls: &ModuleDecls, a: Block, b: Block, ext: &[bool], out
             }
         };
         if !same {
+            return;
+        }
+        // Different byte-aligned immediate shifts selecting a narrow
+        // integer field should stay in their own arms. Factoring them
+        // into a parameterized shift creates a count register, a
+        // variable shift and often an extra move on every dispatch.
+        // Keep merging the already matched common suffix.
+        if preserve_extracts
+            && !(f.blocks[a.index()].cold && f.blocks[b.index()].cold)
+            && !(f.pgo_block_counts.get(a.index()) == Some(&0) && f.pgo_block_counts.get(b.index()) == Some(&0))
+            && let (InstData::Binary { op: BinaryOp::Ushr, args: [_, ax] },
+                    InstData::Binary { op: BinaryOp::Ushr, args: [_, ay] }) = (*dx, *dy)
+            && let (Some((_, cx)), Some((_, cy))) = (crate::util::iconst_of(f, ax), crate::util::iconst_of(f, ay))
+            && cx != cy && cx > 0 && cy > 0 && cx < 64 && cy < 64
+            && cx % 8 == 0 && cy % 8 == 0
+            && f.value_type(f.first_result(x)) == Type::I64
+            && f.value_type(f.first_result(y)) == Type::I64
+            && out.last().is_some_and(|&(tx, ty)| {
+                let field = |trunc, shift, amount| {
+                    matches!(*f.inst(trunc), InstData::Unary { op: UnaryOp::Trunc, ty: t @ (Type::I8 | Type::I16 | Type::I32), arg }
+                        if f.resolve(arg) == f.first_result(shift) && amount + u128::from(t.bits()) <= 64)
+                };
+                field(tx, x, cx) && field(ty, y, cy)
+            })
+        {
             return;
         }
         if f.inst_results(x).any(|v| ext[v.index()]) || f.inst_results(y).any(|v| ext[v.index()]) {
@@ -443,7 +472,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     for _ in 0..ROUNDS {
         let mut step = false;
-        if round(f, cx.decls) {
+        if round(f, cx.decls, cx.decls.x86_64 && cx.level == crate::OptLevel::O3 && f.opt_size.level() == 0) {
             step = true;
             if forward(f) {
                 step = true;
@@ -568,6 +597,7 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
                     | InstData::Trap { .. }
                     | InstData::LandingPad
                     | InstData::VariadicStart
+                    | InstData::ReturnAddress
                     | InstData::Fence { .. } => {}
                     InstData::Unary { arg, .. }
                     | InstData::Load { addr: arg, .. }
@@ -899,6 +929,7 @@ fn merge_const_blocks(f: &mut Function) -> bool {
                     | InstData::Trap { .. }
                     | InstData::LandingPad
                     | InstData::VariadicStart
+                    | InstData::ReturnAddress
                     | InstData::Fence { .. } => {}
                     InstData::Unary { arg, .. }
                     | InstData::Load { addr: arg, .. }
@@ -1328,6 +1359,7 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
     let mut dom_ana: Option<std::rc::Rc<crate::util::Analyses>> = None;
     let mut blocks_of = None;
     let mut changed = false;
+    let mut diamonds = None;
     for j in joins_in_layout {
         let preds = cfg_ana.cfg.preds(j);
         let jumps = |f: &Function, p: Block| p != j && matches!(f.terminator(p).map(|t| *f.inst(t)), Some(InstData::Jump { dest }) if dest.block == j);
@@ -1352,7 +1384,22 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
 
         // Step A: sink stores made by EVERY predecessor directly into `j`.
         if all_plain_jumps {
-            let tails: Vec<_> = preds.iter().map(|&p| tail_stores(f, p)).collect();
+            let mut tails: Vec<_> = preds.iter().map(|&p| tail_stores(f, p)).collect();
+            // Stores to the same fields can carry different path-local
+            // alignment and dereferenceability proofs. A common write may
+            // rely only on facts from both paths. Keep the original flags
+            // in the instructions until the legality checks succeed.
+            if let [a, b] = &mut tails[..] {
+                for ((_, x, _), (_, y, _)) in a.iter_mut().zip(b.iter_mut()) {
+                    let facts = MemFlags::ALIGNED.0 | MemFlags::ALIGN16.0 | MemFlags::NOTRAP.0;
+                    if x.base == y.base && x.offset == y.offset && x.ty == y.ty
+                        && (x.flags.0 ^ y.flags.0) & !facts == 0
+                    {
+                        x.flags.0 &= y.flags.0;
+                        y.flags = x.flags;
+                    }
+                }
+            }
             let tail_refs: Vec<&[(Inst, StoreKey, Value)]> = tails.iter().map(|t| t.as_slice()).collect();
             let keep: Vec<StoreKey> = tails[0]
                 .iter()
@@ -1361,7 +1408,29 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
                 .collect();
             if !keep.is_empty() {
                 let (keep, srcs, tuples) = plan_store_sink(f, &tail_refs, keep, &|v| above(f, v), &[], MAX_SINK_PARAMS);
-                if (preds.len() - 1) * keep.len() > tuples.len()
+                // Two adjacent field writes can pay for two new parameters
+                // when a short diamond can now select the tag and payload.
+                let pair_head = if let [a, b] = preds
+                    && let [head] = cfg_ana.cfg.preds(*a)
+                    && cfg_ana.cfg.preds(*b) == [*head]
+                    && keep.len() == 2
+                    && keep[0].base == keep[1].base
+                    && keep[0].ty == keep[1].ty
+                    && matches!(keep[0].ty, Type::I32 | Type::I64)
+                    && keep[0].offset.abs_diff(keep[1].offset) == keep[0].ty.bytes()
+                    && f.block_params(j).len() <= 1
+                    && preds.iter().all(|&b| {
+                        let insts = f.block_insts(b);
+                        insts.len() <= 9 && insts[..insts.len() - 1].iter().all(|&i| {
+                            matches!(f.inst(i), InstData::Store { .. }) || f.inst(i).is_pure()
+                        })
+                    })
+                {
+                    Some(*head)
+                } else {
+                    None
+                };
+                if (pair_head.is_some() || (preds.len() - 1) * keep.len() > tuples.len())
                     && f.block_params(j).len().saturating_add(tuples.len()) <= u16::MAX as usize
                 {
                     let preds_vec: SmallVec<[Block; 8]> = preds.iter().copied().collect();
@@ -1387,6 +1456,9 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
                         args.extend(tuples.iter().map(|tu| tu[m]));
                         let dest = f.block_call(j, &args);
                         *f.inst_mut(t) = InstData::Jump { dest };
+                    }
+                    if let Some(head) = pair_head {
+                        diamonds.get_or_insert_with(|| BitSet::new(f.blocks.len())).insert(head.index());
                     }
                     changed = true;
                 }
@@ -1420,6 +1492,12 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
             // Match each remaining candidate by count of common eligible store keys.
             let mut cands: Vec<(usize, usize)> = Vec::new();
             for &ci in avail.iter().take(MAX_CANDS) {
+                // Sharing an intermediate block between a back edge and a
+                // loop entry can give the cycle a second entry if another
+                // predecessor still jumps straight to the header.
+                if f.ptr_32 && dt.dominates(j, jp[lead_idx]) != dt.dominates(j, jp[ci]) {
+                    continue;
+                }
                 let common = jp_keys[lead_idx].iter().filter(|k| jp_keys[ci].contains(k)).count();
                 if common > 0 {
                     cands.push((common, ci));
@@ -1538,7 +1616,51 @@ pub(crate) fn sink_stores(f: &mut Function) -> bool {
             changed = true;
         }
     }
+    if let Some(heads) = diamonds {
+        crate::util::pipe_fast_mark_cfg_dirty();
+        if crate::ifconv::run_in(f, &heads) {
+            crate::cfg_simplify::simplify(f);
+        }
+    }
     changed
+}
+
+/// Merging two complete arms after if-conversion can leave a branch
+/// choosing only the input to the shared tail. Both operands are
+/// already available here. Keep the memory operations in the tail.
+fn select_input(
+    f: &mut Function,
+    block: Block,
+    term: Inst,
+    cond: Value,
+    yes: BlockCall,
+    no: BlockCall,
+) {
+    let a = f.list(yes.args);
+    let b = f.list(no.args);
+    if a.len() > MAX_PARAMS {
+        return;
+    }
+    let mut differences = a
+        .iter()
+        .zip(b)
+        .enumerate()
+        .filter(|&(_, (&x, &y))| f.resolve(x) != f.resolve(y));
+    let Some((idx, (&x, &y))) = differences.next() else {
+        f.insts[term.index()] = InstData::Jump { dest: yes };
+        return;
+    };
+    let ty = f.value_type(x);
+    if differences.next().is_some() || !matches!(ty, Type::I32 | Type::I64) {
+        return;
+    }
+    let mut args = SmallVec::<[Value; MAX_PARAMS]>::from_slice(a);
+    let select = f.make_inst(InstData::Select { cond, args: [x, y] }, &[ty]);
+    args[idx] = f.first_result(select);
+    let dest = f.block_call(yes.block, &args);
+    let insts = &mut f.blocks[block.index()].insts;
+    insts.insert(insts.len() - 1, select);
+    f.insts[term.index()] = InstData::Jump { dest };
 }
 
 /// Bypass blocks left with a single jump. A parameterless block's
@@ -1615,6 +1737,12 @@ fn forward(f: &mut Function) -> bool {
             *bc = new[k];
             k += 1;
         });
+        if let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
+            && then_dest.block == else_dest.block
+            && dests[0].block != dests[1].block
+        {
+            select_input(f, b, t, cond, then_dest, else_dest);
+        }
     }
     if any {
         f.layout.retain(|b| !fwd.contains_key(b) || refs.get(b).copied().unwrap_or(0) > 0);
@@ -1697,7 +1825,7 @@ thread_local! {
 }
 
 /// One round of merges.
-fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
+fn round(f: &mut Function, decls: &ModuleDecls, preserve_extracts: bool) -> bool {
     // A tail includes at least one non-constant instruction before its
     // terminator. Use both shapes to keep unrelated arms from filling the
     // comparison window in large groups with the same exit.
@@ -1847,6 +1975,7 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
                 | InstData::Trap { .. }
                 | InstData::LandingPad
                 | InstData::VariadicStart
+                | InstData::ReturnAddress
                 | InstData::Fence { .. } => {}
                 InstData::Unary { arg, .. }
                 | InstData::Load { addr: arg, .. }
@@ -1908,7 +2037,7 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
             let mut lens: Vec<(usize, Block, Vec<Inst>)> = Vec::new();
             let mut lead_tail: Vec<Inst> = Vec::new();
             for &b in avail.iter().take(MAX_CANDS) {
-                walk(f, decls, leader, b, ext, &mut pair);
+                walk(f, decls, leader, b, ext, preserve_extracts, &mut pair);
                 if pair.len() >= 2 {
                     if pair.len() > lead_tail.len() {
                         lead_tail = pair.iter().map(|p| p.0).collect();
@@ -2212,6 +2341,72 @@ mod tests {
     }
 
     #[test]
+    fn tailmerge_keeps_distinct_immediate_packed_field_shifts() {
+        let src = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(x: i64, y: i64, tag: i64):
+  brif tag, block1, block2
+block1:
+  c1 = iconst.i64 32
+  s1 = ushr x, c1
+  f1 = trunc.i16 s1
+  a1 = uext.i64 f1
+  b1 = iadd a1, y
+  r1 = imul b1, y
+  return r1
+block2:
+  c2 = iconst.i64 16
+  s2 = ushr x, c2
+  f2 = trunc.i16 s2
+  a2 = uext.i64 f2
+  b2 = iadd a2, y
+  r2 = imul b2, y
+  return r2
+}
+"#;
+        for (x86, level, size, cold, second, expected) in [
+            (true, OptLevel::O3, OptSize::None, false, 16, 2),
+            (true, OptLevel::O3, OptSize::None, false, 32, 1),
+            (true, OptLevel::O3, OptSize::None, false, 17, 1),
+            (false, OptLevel::O3, OptSize::None, false, 16, 1),
+            (true, OptLevel::O2, OptSize::None, false, 16, 1),
+            (true, OptLevel::O3, OptSize::Size, false, 16, 1),
+            (true, OptLevel::O3, OptSize::None, true, 16, 1),
+        ] {
+            let src = src.replace("c2 = iconst.i64 16", &format!("c2 = iconst.i64 {second}"));
+            let orig = parse_module(&src).unwrap();
+            let mut opt = orig.clone();
+            opt.decls.x86_64 = x86;
+            let id = opt.decls.func_by_name("f").unwrap();
+            let f = opt.bodies[id.index()].as_mut().unwrap();
+            f.opt_size = size;
+            if cold {
+                for &b in &f.layout[1..] {
+                    f.blocks[b.index()].cold = true;
+                }
+            }
+            let cx = PassCtx { decls: &opt.decls, level, attrs: None };
+            assert!(crate::run_pass("merge_tails", f, &cx));
+            let shifts: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Binary { op: BinaryOp::Ushr, args: [_, count] } => Some(count),
+                _ => None,
+            }).collect();
+            assert_eq!(shifts.len(), expected, "{f}");
+            if expected == 2 {
+                assert!(shifts.iter().all(|&v| crate::util::iconst_of(f, v).is_some()), "{f}");
+            }
+            // The tail after the shifts must still be factored.
+            assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Imul, .. })).count(), 1, "{f}");
+            verify_module(&opt).unwrap();
+            for x in [0, u64::MAX, 0x12ab_3456_789a_0bcdu64] {
+                for tag in [0, 1] {
+                    check_run(&orig, &opt, id, &[x, 3, tag]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ptr32_store_canonicalization_folds_the_wrapping_address_add() {
         let m = parse_module(r#"
 ptr32
@@ -2481,7 +2676,7 @@ block9(a9: i64):
         assert!(!forge_ir::unwind::needs_unwind_split(orig.body(id).unwrap()));
         assert!(!forge_ir::unwind::needs_unwind_split(f), "{opt}");
         assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Switch { .. })).count(), 1, "{opt}");
-        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Invoke { catch: true, .. })).count(), 2, "{opt}");
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Invoke { action: forge_ir::ACTION_CATCH_ALL, .. })).count(), 2, "{opt}");
         for tag in [0, 1] {
             for mode in [0, 5, 8] {
                 for x in [2, 3] {
@@ -3247,6 +3442,51 @@ block2:
     }
 
     #[test]
+    fn ptr32_store_sinking_keeps_loop_entries_separate_from_latches() {
+        // The direct edge from block0 to block2 bypasses the stores. A
+        // common store block for block1 and the latches would give the
+        // cycle two entries. The two latches can still share their stores.
+        let src = r#"
+decl @next(i32) -> i32 import nounwind
+func @f(PTR, i32, i32) -> i32 export {
+block0(out: PTR, n: i32, flag: i32):
+  brif flag, block1, block2(n)
+block1:
+  store n, out
+  store n, out+16
+  jump block2(n)
+block2(x: i32):
+  y = call @next(x)
+  brif y, block3, block6
+block3:
+  brif flag, block4, block5
+block4:
+  store y, out
+  store y, out+16
+  jump block2(y)
+block5:
+  z = iadd y, n
+  store z, out
+  store z, out+16
+  jump block2(z)
+block6:
+  return x
+}
+"#;
+        let (mut orig, opt, id, changed) = merge(&format!("ptr32\n{}", src.replace("PTR", "i32")));
+        assert!(crate::util::analyses_dom(orig.body(id).unwrap()).dt().is_reducible());
+        assert!(changed && crate::util::analyses_dom(opt.body(id).unwrap()).dt().is_reducible(), "{opt}");
+        assert_eq!(stores(opt.body(id).unwrap()).len(), 4, "{opt}");
+        crate::optimize_module(&mut orig, OptLevel::O3);
+        verify_module(&orig).unwrap();
+        assert!(crate::util::analyses_dom(orig.body(id).unwrap()).dt().is_reducible(), "{orig}");
+
+        // Native targets can share all three store sequences.
+        let (_, native, id, _) = merge(&src.replace("PTR", "i64"));
+        assert_eq!(stores(native.body(id).unwrap()).len(), 2, "{native}");
+    }
+
+    #[test]
     fn ptr32_tailmerge_preserves_cfg_reducibility() {
         // `block1` (preheader outside loop) and `block3` (inside loop) have
         // identical tails jumping to `block2` (the loop header). Merging them
@@ -3279,21 +3519,6 @@ block5(res: i32):
 "#;
         let (_, opt, id, changed) = merge(src);
         assert!(!changed, "must not merge loop preheader with loop latch on ptr32:\n{opt}");
-        // Verify CFG stays reducible: every back-edge target dominates its source.
-        let f = opt.body(id).unwrap();
-        let ana = crate::util::analyses_loops(f);
-        let dom = ana.dt();
-        let mut rpo_pos = vec![u32::MAX; f.blocks.len()];
-        for (pos, &b) in ana.rpo().iter().enumerate() {
-            rpo_pos[b.index()] = pos as u32;
-        }
-        for &b in &f.layout {
-            let Some(term) = f.terminator(b) else { continue };
-            f.for_each_dest(term, |bc| {
-                if rpo_pos[bc.block.index()] <= rpo_pos[b.index()] {
-                    assert!(dom.dominates(bc.block, b), "irreducible back-edge {b} -> {}:\n{opt}", bc.block);
-                }
-            });
-        }
+        assert!(crate::util::analyses_dom(opt.body(id).unwrap()).dt().is_reducible(), "{opt}");
     }
 }

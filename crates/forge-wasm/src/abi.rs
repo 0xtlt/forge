@@ -43,7 +43,7 @@ pub fn abi_align(ty: Type) -> u32 {
         Type::I16 | Type::F16 => 2,
         Type::I32 | Type::F32 => 4,
         Type::I64 | Type::F64 => 8,
-        Type::I128 | Type::V128 => 16,
+        Type::I128 | Type::V128 | Type::F128 => 16,
         Type::V256 => 32,
         Type::V512 => 64,
     }
@@ -55,7 +55,7 @@ pub fn val_slots(ty: Type) -> usize {
     match ty {
         Type::I128 => 2,
         Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::F16 | Type::F32 | Type::F64 | Type::V128 => 1,
-        Type::V256 | Type::V512 => unreachable!("256-bit and 512-bit vectors (v256, v512) are not supported on wasm32"),
+        Type::F128 | Type::V256 | Type::V512 => unreachable!("{ty} is not supported on wasm32"),
     }
 }
 
@@ -69,7 +69,7 @@ pub fn ir_type_to_wasm(ty: Type) -> SmallVec<[ValType; 2]> {
         Type::F64 => smallvec![ValType::F64],
         Type::V128 => smallvec![ValType::V128],
         Type::F16 => smallvec![ValType::I32],
-        Type::V256 | Type::V512 => unreachable!("256-bit and 512-bit vectors (v256, v512) are not supported on wasm32"),
+        Type::F128 | Type::V256 | Type::V512 => unreachable!("{ty} is not supported on wasm32"),
     }
 }
 
@@ -183,7 +183,7 @@ pub fn varargs_layout(arg_tys: &[Type]) -> Option<(u32, u32, SmallVec<[u32; 8]>)
             Type::F32 => (4, 4),
             Type::I64 | Type::F64 => (8, 8),
             Type::I128 | Type::V128 => (16, 16),
-            Type::V256 | Type::V512 => return None,
+            Type::F128 | Type::V256 | Type::V512 => return None,
         };
         max_align = max_align.max(align);
         off = checked_align_up(off, align)?;
@@ -207,7 +207,8 @@ pub fn libcall_sig(lc: LibCall) -> Signature {
         LibCall::FloatTiSf | LibCall::FloatUnTiSf => Signature::new(&[Type::I128], &[Type::F32]),
         // Native-only helpers; wasm32 gets no stack protector
         // (`forge_codegen::stack_protect::needs_canary`).
-        LibCall::WinTlsIndex
+        LibCall::Quad(_)
+        | LibCall::WinTlsIndex
         | LibCall::WinChkstk
         | LibCall::WinChkstkMsvc
         | LibCall::TlsGetAddr

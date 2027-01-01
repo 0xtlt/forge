@@ -62,11 +62,25 @@ pub(crate) fn propagate_constant_args_marked(m: &mut Module, touched: &mut forge
             let d = &m.decls.funcs[i];
             let b = m.bodies[i].as_ref()?;
             let entry = b.entry_block()?;
-            (d.linkage == Linkage::Local && b.sig == d.sig && d.sig.variadic_from.is_none() && b.block_params(entry).len() == d.sig.params.len())
-                .then(|| d.sig.params.iter().map(|p| {
-                    // In particular, `byval` receives the address of a copy.
-                    if p.ty.is_int() && !matches!(p.purpose, ArgPurpose::ByVal { .. }) { Arg::Unseen } else { Arg::Varies }
-                }).collect())
+            (d.linkage == Linkage::Local
+                && !d.used
+                && b.sig == d.sig
+                && d.sig.variadic_from.is_none()
+                && b.block_params(entry).len() == d.sig.params.len())
+            .then(|| {
+                d.sig
+                    .params
+                    .iter()
+                    .map(|p| {
+                        // In particular, `byval` receives the address of a copy.
+                        if p.ty.is_int() && !matches!(p.purpose, ArgPurpose::ByVal { .. }) {
+                            Arg::Unseen
+                        } else {
+                            Arg::Varies
+                        }
+                    })
+                    .collect()
+            })
         })
         .collect();
     for d in &m.decls.datas {
@@ -327,7 +341,7 @@ fn use_symbols(body: &mut Function, decls: &ModuleDecls, known: &FxHashMap<Value
     let table = |sym: Symbol| match sym {
         Symbol::Data(d) => {
             let d = decls.data(d);
-            d.kind == DataKind::ReadOnly && d.linkage.is_definition() && d.linkage != Linkage::Weak
+            d.kind == DataKind::ReadOnly && d.linkage.has_known_body()
         }
         Symbol::Func(_) => false,
     };

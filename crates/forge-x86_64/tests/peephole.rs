@@ -73,6 +73,341 @@ enum Run {
     MemValues(Vec<(u64, u64, u64)>),
 }
 
+#[test]
+fn narrow_memory_comparisons_keep_wide_signed_and_unsigned_order() {
+    let mut funcs = Vec::new();
+    for bits in [8, 16, 32] {
+        let sign = 1u64 << (bits - 1);
+        let mask = sign * 2 - 1;
+        for (ext, limit) in [("uext", sign), ("sext", sign.wrapping_neg() + 1)] {
+            for (cc, store) in [("slt", ""), ("uge", ""), ("eq", ""), ("ne", "store b, p")] {
+                let f = compile(&format!("func @f(i64, i64) -> i64 export {{
+block0(p: i64, b: i64):
+  v = load.i{bits} p
+  x = {ext}.i64 v
+  k = iconst.i64 {}
+  {store}
+  c = icmp {cc} x, k
+  r = uext.i64 c
+  return r
+}}", limit as i64));
+                let mut cases = Vec::new();
+                for v in [0, 1, sign - 1, sign, sign + 1, mask - 1, mask] {
+                    let x = if ext == "sext" && v >= sign { v | !mask } else { v };
+                    let want = match cc {
+                        "slt" => (x as i64) < limit as i64,
+                        "uge" => x >= limit,
+                        "eq" => x == limit,
+                        _ => x != limit,
+                    };
+                    cases.push((v | !mask, limit, u64::from(want)));
+                }
+                funcs.push((f, Run::MemValues(cases)));
+            }
+        }
+    }
+    let runs: Vec<_> = funcs.iter().map(|(f, cases)| (f, cases.clone())).collect();
+    run("field-compare", &runs);
+}
+
+#[test]
+fn rotated_lane_masks_reach_both_edges_with_the_right_sign() {
+    let make = |ext| compile(&format!(r#"
+func @f(i64, i64) -> i64 export {{
+  ss0 = slot 16 align 8
+block0(a: i64, k: i64):
+  p = stack_addr ss0
+  store a, p
+  store k, p+8
+  lanes = load.v128 p
+  mask = vbitmask.i8x16 lanes
+  word = trunc.i16 mask
+  count = trunc.i16 k
+  rot = rotr word, count
+  value = {ext}.i64 rot
+  brif k, block1(value, a), block1(a, value)
+block1(x: i64, y: i64):
+  diff = isub x, y
+  return diff
+}}"#));
+    let (u, s) = (make("uext"), make("sext"));
+    let cases = |signed: bool| {
+        let mut cases = Vec::new();
+        for a in [0u64, 0x80, 1 << 63, 0x80ff_007f_a3b4_c5d6, u64::MAX] {
+            for k in [0u64, 1, 8, 15, 16, 63, 64, 1 << 63, u64::MAX] {
+                let bytes = u128::from(a) | (u128::from(k) << 64);
+                let signs = (0..16).fold(0u16, |m, i| m | ((((bytes >> (8 * i + 7)) & 1) as u16) << i));
+                let rotated = signs.rotate_right(k as u32);
+                let v = if signed { rotated as i16 as u64 } else { u64::from(rotated) };
+                cases.push((a, k, if k == 0 { a.wrapping_sub(v) } else { v.wrapping_sub(a) }));
+            }
+        }
+        Run::Values(cases)
+    };
+    run("mask-edges", &[(&u, cases(false)), (&s, cases(true))]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn commuted_decrements_keep_wrapping_counts_and_subtraction_order() {
+    if !std::is_x86_feature_detected!("bmi1") || !std::is_x86_feature_detected!("bmi2") {
+        return;
+    }
+    let mut funcs = Vec::new();
+    for bits in [32, 64] {
+        let (params, ret, mask) = if bits == 32 {
+            ("block0(a: i64, b: i64):\n  x = trunc.i32 a\n  y = trunc.i32 b", "z = uext.i64 r\n  return z", u64::from(u32::MAX))
+        } else {
+            ("block0(x: i64, y: i64):", "return r", u64::MAX)
+        };
+        for (src, shift) in [("t", true), ("x", false)] {
+            for (expr, reverse) in [("iadd k", false), ("isub one", true)] {
+                let f = compile(&format!(r#"
+func @f(i64, i64) -> i64 export target_features "bmi1,bmi2" {{
+{params}
+  one = iconst.i{bits} 1
+  k = iconst.i{bits} -1
+  t = ishl one, y
+  m = {expr}, {src}
+  r = band m, x
+  {ret}
+}}"#));
+                let mut cases = Vec::new();
+                for x in [0u64, 1, 2, 1 << 31, 1 << 63, 0x7fff_8001_f000_f00f, u64::MAX] {
+                    for y in [0u64, 1, 31, 32, 33, 63, 64, 65, 127, 255, 256, u64::MAX] {
+                        let v = if shift { 1u64 << (y % bits) } else { x };
+                        let m = if reverse { 1u64.wrapping_sub(v) } else { v.wrapping_sub(1) };
+                        cases.push((x, y, x & m & mask));
+                    }
+                }
+                funcs.push((f, Run::Values(cases)));
+            }
+        }
+    }
+    run("commuted-decrements", &funcs.iter().map(|(f, r)| (f, r.clone())).collect::<Vec<_>>());
+}
+
+#[test]
+fn shared_large_constants_survive_register_pressure_at_full_width() {
+    let mut ir = String::from("func @f(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n");
+    let constants: Vec<u64> = (0..24).map(|i| (i + 1u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
+    for (i, &k) in constants.iter().enumerate() {
+        writeln!(ir, "  k{i} = iconst.i64 {}", k as i64).unwrap();
+    }
+    ir.push_str("  r0 = iadd a, b\n");
+    for (i, j) in (0..constants.len()).chain((0..constants.len()).rev()).enumerate() {
+        writeln!(ir, "  v{i} = bxor r{i}, k{j}\n  r{} = iadd v{i}, a", i + 1).unwrap();
+    }
+    ir.push_str("  return r48\n}");
+    let f = compile(&ir);
+    let mut cases = Vec::new();
+    for a in [0u64, 1, u32::MAX as u64, 1 << 63, u64::MAX] {
+        for b in [0, 1, 0xffff_ffff, 1 << 63, u64::MAX] {
+            let mut r = a.wrapping_add(b);
+            for k in constants.iter().chain(constants.iter().rev()) {
+                r = (r ^ k).wrapping_add(a);
+            }
+            cases.push((a, b, r));
+        }
+    }
+    run("wide-constants", &[(&f, Run::Values(cases))]);
+}
+
+#[test]
+fn spilled_left_inputs_keep_signed_and_unsigned_order_at_every_width() {
+    for bits in [8, 16, 32, 64] {
+        let mut ir = String::from("func @f(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n");
+        for i in 0..28 {
+            writeln!(ir, "  k{i} = iconst.i64 {}\n  m{i} = imul a, k{i}\n  w{i} = bxor m{i}, b", 9 + 2 * i).unwrap();
+            if bits < 64 {
+                writeln!(ir, "  t{i} = trunc.i{bits} w{i}").unwrap();
+            }
+        }
+        ir.push_str("  r0 = isub a, b\n");
+        for i in 0..28 {
+            let cc = ["slt", "ugt", "sle", "uge"][i % 4];
+            let (left, right) = if bits < 64 {
+                writeln!(ir, "  z{i} = trunc.i{bits} r{i}").unwrap();
+                ("t", "z")
+            } else {
+                ("w", "r")
+            };
+            writeln!(ir, "  c{i} = icmp {cc} {left}{i}, {right}{i}\n  y{i} = iadd r{i}, k{i}\n  r{} = select c{i}, y{i}, r{i}", i + 1).unwrap();
+        }
+        ir.push_str("  return r28\n}");
+        let f = compile(&ir);
+        let mask = u64::MAX >> (64 - bits);
+        let sign = 1u64 << (bits - 1);
+        let mut cases = Vec::new();
+        for a in [0u64, 1, sign - 1, sign, mask, u64::MAX, 0xc234_8dbb_7fff_80ff] {
+            for b in [0, 1, sign - 1, sign, mask, u64::MAX, 0xffff_0001_0001_0023] {
+                let mut r = a.wrapping_sub(b);
+                for i in 0..28 {
+                    let k = 9 + 2 * i;
+                    let x = (a.wrapping_mul(k) ^ b) & mask;
+                    let y = r & mask;
+                    let take = match i % 4 {
+                        0 => (x ^ sign) < (y ^ sign),
+                        1 => x > y,
+                        2 => (x ^ sign) <= (y ^ sign),
+                        _ => x >= y,
+                    };
+                    if take { r = r.wrapping_add(k); }
+                }
+                cases.push((a, b, r));
+            }
+        }
+        run(&format!("left-reload-{bits}"), &[(&f, Run::Values(cases))]);
+    }
+}
+
+#[test]
+fn spilled_inputs_keep_their_bits_across_comparisons_and_subtractions() {
+    // Keep more distinct, nonconstant integers live than there are GPRs.
+    let mut ir = String::from("func @f(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n");
+    for i in 0..32 {
+        writeln!(ir, "  k{i} = iconst.i64 {}\n  m{i} = imul a, k{i}\n  v{i} = bxor m{i}, b", 13 + 2 * i).unwrap();
+    }
+    ir.push_str("  r0 = iadd a, b\n");
+    for i in 0..16 {
+        let n = i + 1;
+        let (cmp, sub) = (2 * i, 2 * i + 1);
+        let cc = if i % 2 == 0 { "slt" } else { "ugt" };
+        writeln!(ir, "  c{i} = icmp {cc} r{i}, v{cmp}\n  w{i} = isub r{i}, v{sub}\n  r{n} = select c{i}, w{i}, r{i}").unwrap();
+    }
+    ir.push_str("  return r16\n}");
+    let f = compile(&ir);
+    let mut cases = Vec::new();
+    for a in [0u64, 1, 0x7fff_ffff, 1 << 63, 0xd386_98db_46a2_ff9d, u64::MAX] {
+        for b in [0, 1, 0xffff_ffff, 1 << 63, u64::MAX] {
+            let mut r = a.wrapping_add(b);
+            for i in 0..16 {
+                let v = a.wrapping_mul(13 + 4 * i) ^ b;
+                let take = if i % 2 == 0 { (r as i64) < v as i64 } else { r > v };
+                if take { r = r.wrapping_sub(a.wrapping_mul(15 + 4 * i) ^ b); }
+            }
+            cases.push((a, b, r));
+        }
+    }
+    run("reload-alu", &[(&f, Run::Values(cases))]);
+}
+
+#[test]
+fn loop_shift_keeps_its_invariant_count_across_another_shift() {
+    let make = |extra| compile(&format!("func @f(i64, i64) -> i64 export {{
+block0(a: i64, k: i64):
+  n = iconst.i64 17
+  one = iconst.i64 1
+  jump block1(a, n)
+block1(x: i64, i: i64):
+  r = rotr x, k
+  y = {extra}
+  z = iadd y, i
+  j = isub i, one
+  brif j, block1(z, j), block2
+block2:
+  return z
+}}"));
+    let plain = make("bxor r, i");
+    let two = make("ushr r, i");
+    let cases = |shift| {
+        let mut values = Vec::new();
+        for a in [0u64, 1, 0x8000_ffff_0123_4567, u64::MAX] {
+            for k in [0, 1, 31, 32, 63, 64, 127, u64::MAX] {
+                let mut x = a;
+                for i in (1..=17).rev() {
+                    let r = x.rotate_right(k as u32);
+                    x = (if shift { r >> i } else { r ^ i }).wrapping_add(i);
+                }
+                values.push((a, k, x));
+            }
+        }
+        Run::Values(values)
+    };
+    run("loop-shift", &[(&plain, cases(false)), (&two, cases(true))]);
+}
+
+#[test]
+fn truncated_subtraction_preserves_wide_users_and_extension_sign() {
+    let make = |ext, other| compile(&format!("func @f(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  w = isub x, y
+  t = trunc.i32 w
+  z = {ext}.i64 t
+  r = iadd z, {other}
+  return r
+}}"));
+    let unsigned = make("uext", "x");
+    let signed = make("sext", "x");
+    let wide = make("uext", "w");
+    let mut u = Vec::new();
+    let mut s = Vec::new();
+    let mut w = Vec::new();
+    for x in [0u64, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 1 << 32, u64::MAX] {
+        for y in [0, 1, 0x8000_0000, 0xcccc_ffff_0123_4567, u64::MAX] {
+            let diff = x.wrapping_sub(y);
+            let lo = u64::from(diff as u32);
+            u.push((x, y, lo.wrapping_add(x)));
+            s.push((x, y, (lo as i32 as u64).wrapping_add(x)));
+            w.push((x, y, lo.wrapping_add(diff)));
+        }
+    }
+    let mem = compile("func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  x = load.i64 a
+  y = load.i64 b+8
+  w = isub x, y
+  t = trunc.i32 w
+  z = uext.i64 t
+  store z, b
+  v = load.i64 a
+  r = iadd z, v
+  return r
+}");
+    let z = u64::from(word(0).wrapping_sub(word(1)) as u32);
+    run("dword-trunc", &[
+        (&unsigned, Run::Values(u)), (&signed, Run::Values(s)), (&wide, Run::Values(w)),
+        (&mem, Run::Buffer(buffer(&[(0, z)]), Some(z + z))),
+    ]);
+}
+
+#[test]
+fn narrow_rotates_keep_dirty_input_bits_out_of_extended_results() {
+    let swap = |ext| compile(&format!(
+        "func @f(i64, i64) -> i64 export {{
+block0(p: i64, b: i64):
+  x = load.i16 p
+  t = bswap.i16 x
+  z = {ext}.i64 t
+  return z
+}}"
+    ));
+    let unsigned = swap("uext");
+    let signed = swap("sext");
+    // One zero-extending load, no second movzx after the word rotate.
+    assert_eq!(unsigned.code.windows(2).filter(|w| *w == [0x0f, 0xb7]).count(), 1, "{:02x?}", unsigned.code);
+    let dirty = compile("func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  x = trunc.i16 a
+  k = trunc.i16 b
+  t = rotr x, k
+  z = uext.i64 t
+  return z
+}");
+    let mut u = Vec::new();
+    let mut s = Vec::new();
+    let mut r = Vec::new();
+    for x in [0x80u64, 0x7f, 0xff00, 0x1234_5678, u64::MAX] {
+        let v = (x as u16).swap_bytes();
+        u.push((x, 0, u64::from(v)));
+        s.push((x, 0, v as i16 as u64));
+        for k in [0, 1, 15, 16, 17, u64::MAX] {
+            r.push((x, k, u64::from((x as u16).rotate_right(k as u32))));
+        }
+    }
+    run("rotate-extension", &[(&unsigned, Run::MemValues(u)), (&signed, Run::MemValues(s)), (&dirty, Run::Values(r))]);
+}
+
 /// Runs the functions (System V, two integer arguments, an integer result)
 /// in one program. Quietly skipped without a C compiler for the target or
 /// a way to run its programs.
@@ -2508,6 +2843,159 @@ fn scaled_mul_3_5_9_times_pow2_lowers_to_lea_without_imul() {
 }
 
 #[test]
+fn live_stride16_executes_lea_pair_for_plain_base_and_stack_slot() {
+    // Match the two linked address operations in the final machine code,
+    // not just the numerical result (the old shift sequence also computes
+    // that result). Decode the REX, ModRM and SIB register fields to allow
+    // register allocation to change without weakening the check.
+    fn assert_stride16(f: &CompiledFunction, opcodes: &[u8], stack_slot: bool) {
+        let doubled = f.code.windows(4).find_map(|b| {
+            let [rex, opcode, modrm, sib] = *b else { unreachable!() };
+            (rex & 0xf8 == 0x48 && opcode == 0x8d && modrm & 0xc7 == 4
+                && sib >> 6 == 0 && (sib >> 3) & 7 == sib & 7
+                && (rex >> 1) & 1 == rex & 1)
+                .then_some(((modrm >> 3) & 7) | ((rex & 4) << 1))
+        }).expect("non-destructive LEA doubling of the live index");
+        assert!(f.code.windows(4).any(|b| {
+            let [rex, opcode, modrm, sib] = *b else { unreachable!() };
+            rex & 0xf8 == 0x48 && opcodes.contains(&opcode)
+                && modrm & 7 == 4 && modrm >> 6 != 3 && sib >> 6 == 3
+                && (((sib >> 3) & 7) | ((rex & 2) << 2)) == doubled
+                && (!stack_slot || (rex & 1 == 0 && matches!(sib & 7, 4 | 5)))
+        }), "missing scale-eight consumer of doubled index: {:02x?}", f.code);
+    }
+
+    let edges = [0u64, 1, 3, 17, u64::MAX, 1 << 59, 1 << 60, 1 << 63];
+    let mut compiled = Vec::new();
+    for (op, k) in [("ishl", 4), ("imul", 16)] {
+        for reverse in [false, true] {
+            let operands = if reverse { "stride, base" } else { "base, stride" };
+            let plain = compile(&format!(
+                "func @f(i64, i64) -> i64 export {{
+block0(base: i64, idx: i64):
+  k = iconst.i64 {k}
+  stride = {op} idx, k
+  p = iadd {operands}
+  r = bxor p, idx
+  return r
+}}"
+            ));
+            assert_stride16(&plain, &[0x8d], false);
+            let mut values = Vec::new();
+            for base in edges {
+                for idx in edges {
+                    values.push((base, idx, base.wrapping_add(idx.wrapping_mul(16)) ^ idx));
+                }
+            }
+            compiled.push((plain, Run::Values(values)));
+
+            // Initialize distinct words in the stack slot so an incorrect
+            // address (including dropping either scale) is observable. The
+            // index remains live in the returned XOR, and no memory outside
+            // the initialized slot is needed for these valid indexes.
+            let mut stores = String::new();
+            for i in 0..8 {
+                writeln!(stores, "  store a, base+{}", i * 8).unwrap();
+            }
+            let slot = compile(&format!(
+                "func @f(i64, i64) -> i64 export {{
+  ss0 = slot 64 align 16
+block0(a: i64, idx: i64):
+  base = stack_addr ss0
+{stores}  m0 = iconst.i64 12345
+  m1 = iconst.i64 23456
+  m2 = iconst.i64 34567
+  m3 = iconst.i64 45678
+  store m0, base+3
+  store m1, base+19
+  store m2, base+35
+  store m3, base+51
+  k = iconst.i64 {k}
+  stride = {op} idx, k
+  p = iadd {operands}
+  v = load.i64 p+3
+  r = bxor v, idx
+  return r
+}}"
+            ));
+            assert_stride16(&slot, &[0x8b, 0x33], true);
+            compiled.push((slot, Run::Values([12345, 23456, 34567, 45678].into_iter()
+                .enumerate().map(|(idx, mark)| (u64::MAX, idx as u64, mark ^ idx as u64)).collect())));
+        }
+    }
+    let cases: Vec<_> = compiled.iter().map(|(f, run)| (f, run.clone())).collect();
+    run("stride16-plain-base-and-slot", &cases);
+}
+
+#[test]
+fn live_stride16_preserves_existing_scaled_base_in_both_orders() {
+    // A deferred scale such as a*24 is represented by a*3 until its SIB
+    // user supplies the final *8. The stride-16 arm must not consume that
+    // partial value as a plain base. Also prefer the existing SIB fold
+    // for a directly encodable scale on the other operand.
+    let edges = [0, 1, 2, 3, 7, 15, u64::MAX, u64::MAX - 1, 1 << 63, (1 << 63) - 1, (1 << 60) - 1, 1 << 60];
+    let mut compiled = Vec::new();
+    for k in [6u64, 10, 12, 18, 20, 24, 36, 40, 72, 2, 4, 8] {
+        for reverse in [false, true] {
+            let operands = if reverse { "stride, scaled" } else { "scaled, stride" };
+            for shift_stride in [false, true] {
+                let stride = if shift_stride { "s = iconst.i64 4\n  stride = ishl b, s" } else { "s = iconst.i64 16\n  stride = imul b, s" };
+                let base = if k.is_power_of_two() {
+                    format!("c = iconst.i64 {}\n  scaled = ishl a, c", k.trailing_zeros())
+                } else {
+                    format!("c = iconst.i64 {k}\n  scaled = imul a, c")
+                };
+                let f = compile(&format!(
+                    "func @f(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+  {base}
+  {stride}
+  sum = iadd {operands}
+  r = bxor sum, b
+  return r
+}}"
+                ));
+                let mut values = Vec::new();
+                for a in edges {
+                    for b in edges {
+                        values.push((a, b, a.wrapping_mul(k).wrapping_add(b.wrapping_mul(16)) ^ b));
+                    }
+                }
+                compiled.push((f, Run::Values(values)));
+
+                // The same sum can feed a real memory address. Initialize
+                // the entire private stack slot, then write a distinct
+                // marker at the expected unaligned address for a=b=1.
+                let mut stores = String::new();
+                for off in (0..128).step_by(8) {
+                    writeln!(stores, "  store zero, p+{off}").unwrap();
+                }
+                let mem = compile(&format!(
+                    "func @f(i64, i64) -> i64 export {{
+  ss0 = slot 128 align 16
+block0(a: i64, b: i64):
+  p = stack_addr ss0
+  zero = iconst.i64 0
+  mark = iconst.i64 81985529216486895
+{stores}  store mark, p+{}
+  {base}
+  {stride}
+  sum = iadd {operands}
+  q = iadd p, sum
+  v = load.i64 q+3
+  r = bxor v, b
+  return r
+}}", k + 16 + 3
+                ));
+                compiled.push((mem, Run::Values(vec![(1, 1, 0x0123_4567_89ab_cdef ^ 1)])));
+            }
+        }
+    }
+    let cases: Vec<_> = compiled.iter().map(|(f, run)| (f, run.clone())).collect();
+    run("stride16-scaled-base", &cases);
+}
+
+#[test]
 fn deferred_scale_mul_rmw_and_add_with_carry_preserve_shift() {
     // `*p += idx * 12` (both operand orders) and `*p += idx * 20` must not lose
     // the deferred shift when `store_update` checks read-modify-write folding.
@@ -2792,6 +3280,31 @@ fn long_chains_of_nonnull_markers_before_a_difference_with_zero_compile() {
 }
 
 #[test]
+fn branches_on_widened_comparisons_use_the_original_flags() {
+    for (ty, cmp) in [("i64", "icmp ult"), ("f64", "fcmp lt"), ("f64", "fcmp ne")] {
+        let compile_branch = |condition: &str| {
+            let src = format!("func @f({ty}, {ty}) -> i64 export {{
+block0(x: {ty}, y: {ty}):
+  c = {cmp} x, y
+  {condition}, block1, block2
+block1:
+  a = iconst.i64 101
+  return a
+block2:
+  b = iconst.i64 202
+  return b
+}}");
+            compile(&src).code
+        };
+        let direct = compile_branch("brif c");
+        for ext in ["uext.i64", "sext.i32"] {
+            let wide = compile_branch(&format!("d = {ext} c\n  brif d"));
+            assert_eq!(wide, direct, "{cmp} {ext}");
+        }
+    }
+}
+
+#[test]
 fn pair_copy_pairs_adjacent_loads_and_stores() {
     // LLSS: two distinct `stack_addr`s name one slot; the pair copies into it.
     let slot_dst = compile(
@@ -3005,6 +3518,81 @@ block0(x: i64, y: i64):
 }
 
 #[test]
+fn compiler_fence_emits_zero_bytes_and_blocks_store_merging() {
+    assert!(forge_x86_64::inst::MInst::CompilerBarrier.keeps_flags());
+    let lock_or_rsp = [0xF0, 0x48, 0x83, 0x0C, 0x24, 0x00];
+    let mfence = [0x0F, 0xAE, 0xF0];
+    let lfence = [0x0F, 0xAE, 0xE8];
+    let sfence = [0x0F, 0xAE, 0xF8];
+
+    // Compiler fences emit zero machine instructions for every ordering (bare `ret` only).
+    for order in ["relaxed", "acquire", "release", "acqrel", "seqcst"] {
+        let f = compile(&format!(
+            "func @f() export {{\nblock0:\n  fence singlethread {order}\n  return\n}}"
+        ));
+        assert_eq!(f.code, [0xC3], "fence singlethread {order}: expected bare ret, got {:02x?}", f.code);
+        assert_eq!(count(&f.code, &lock_or_rsp), 0);
+        assert_eq!(count(&f.code, &mfence), 0);
+        assert_eq!(count(&f.code, &lfence), 0);
+        assert_eq!(count(&f.code, &sfence), 0);
+    }
+
+    // Two adjacent 8-byte zero stores merge into a single 16-byte `movups` (`0F 11`)
+    // without a fence, but a compiler fence between them must block merging.
+    let without = compile(
+        "func @f(i64) export {
+block0(p: i64):
+  z = iconst.i64 0
+  store z, p
+  store z, p+8
+  return
+}",
+    );
+    let with_cf = compile(
+        "func @f(i64) export {
+block0(p: i64):
+  z = iconst.i64 0
+  store z, p
+  fence singlethread seqcst
+  store z, p+8
+  return
+}",
+    );
+    assert!(count(&without.code, &[0x0F, 0x11]) >= 1, "baseline expected movups merge: {:02x?}", without.code);
+    assert_eq!(count(&with_cf.code, &[0x0F, 0x11]), 0, "compiler fence must block zero-store merge: {:02x?}", with_cf.code);
+    assert_eq!(count(&with_cf.code, &lock_or_rsp), 0, "compiler fence must not emit SeqCstFence: {:02x?}", with_cf.code);
+    assert_eq!(count(&with_cf.code, &mfence), 0, "compiler fence must not emit mfence: {:02x?}", with_cf.code);
+
+    // Flags survive across a zero-byte compiler fence without emitting any hardware fence.
+    let cmp_across_cf = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  a = iconst.i64 11
+  b = iconst.i64 29
+  c = icmp eq x, y
+  s0 = select c, a, b
+  fence singlethread seqcst
+  brif c, block1, block2
+block1:
+  r1 = iadd s0, a
+  return r1
+block2:
+  r2 = iadd s0, b
+  return r2
+}",
+    );
+    assert_eq!(count(&cmp_across_cf.code, &lock_or_rsp), 0, "{:02x?}", cmp_across_cf.code);
+    assert_eq!(count(&cmp_across_cf.code, &mfence), 0, "{:02x?}", cmp_across_cf.code);
+    run(
+        "compiler-fence-flags",
+        &[(
+            &cmp_across_cf,
+            Run::Values(vec![(0, 0, 22), (7, 7, 22), (0, 1, 58), (u64::MAX, 0, 58)]),
+        )],
+    );
+}
+
+#[test]
 fn phase_pinned_multi_line_loop_aligns_to_cache_line() {
     // Find a call-free > 64 B loop body whose conditional backedge triggers
     // JCC-erratum phase pinning (`phase == 16`, `w == 32`) by sweeping the
@@ -3052,4 +3640,105 @@ fn phase_pinned_multi_line_loop_aligns_to_cache_line() {
     let (_, f) = m.defined_funcs().next().unwrap();
     let cf_oz = forge_codegen::TargetIsa::compile_function(&isa, &m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap();
     assert_eq!(cf_oz.align, 1, "-Oz function must stay 1-byte aligned");
+}
+
+#[test]
+fn compatible_nonzero_ctz_and_defined_zero_for_generic_and_bmi1() {
+    let guarded = r#"
+func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  brif x, block1, block2
+block1:
+  v = nonnull.i64 x
+  t = ctz.i64 v
+  z = iconst.i64 0
+  eq = icmp eq t, z
+  r = select eq, y, t
+  return r
+block2:
+  n = iconst.i64 64
+  return n
+}
+"#;
+    let arbitrary = r#"
+func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  t = ctz.i64 x
+  return t
+}
+"#;
+    let f = compile(guarded);
+    let g = compile(arbitrary);
+    let bmi = |ir: &str| compile(&ir.replace("export {", "export target_features \"bmi1\" {"));
+    let fb = bmi(guarded);
+    let gb = bmi(arbitrary);
+
+    // Known nonzero: generic and BMI1 both use F3 0F BC (with optional
+    // REX). Unknown zero: generic retains plain BSF + CMOVE, BMI1 may
+    // use TZCNT directly because its zero result is defined.
+    let prefixed = |cf: &CompiledFunction| {
+        cf.code.windows(4).any(|w| w[0] == 0xf3 && (0x40..=0x4f).contains(&w[1]) && w[2..] == [0x0f, 0xbc])
+            || count(&cf.code, &[0xf3, 0x0f, 0xbc]) != 0
+    };
+    assert!(prefixed(&f) && prefixed(&fb) && prefixed(&gb));
+    assert!(!prefixed(&g));
+    assert_eq!(count(&g.code, &[0x0f, 0x44]), 1);
+    assert_eq!(count(&gb.code, &[0x0f, 0x44]), 0);
+
+    let mut cases = vec![(0, 101, 64), (1, 101, 101), (3, 101, 101)];
+    cases.extend((1..64).map(|n| (1u64 << n, 101, n)));
+    let mut arbitrary_cases = vec![(0, 0, 64), (1, 0, 0), (3, 0, 0)];
+    arbitrary_cases.extend((1..64).map(|n| (1u64 << n, 0, n)));
+    // The generic encoding executes on either CPU class; on older x86
+    // the result-dependent select also checks that we did not use BSF's
+    // different condition flags. Only run forced-BMI code on BMI1 hosts.
+    let mut refs = vec![(&f, Run::Values(cases.clone())), (&g, Run::Values(arbitrary_cases.clone()))];
+    #[cfg(target_arch = "x86_64")]
+    let bmi1 = std::arch::is_x86_feature_detected!("bmi1");
+    #[cfg(not(target_arch = "x86_64"))]
+    let bmi1 = false;
+    if bmi1 {
+        refs.extend([(&fb, Run::Values(cases)), (&gb, Run::Values(arbitrary_cases))]);
+    }
+    run("compatible-ctz", &refs);
+}
+
+#[test]
+fn dynamic_bit_set_and_test_wrap_32_and_64_bit_counts() {
+    let mut functions = Vec::new();
+    for ty in ["i32", "i64"] {
+        let bits = if ty == "i32" { 32 } else { 64 };
+        let mask = if bits == 32 { u64::from(u32::MAX) } else { u64::MAX };
+        let inputs = [0, 1, 0xfeed_face_1234_5678, u64::MAX, 1 << 63];
+        let counts = (0..130).chain([255, 256, u64::MAX, 1 << 63]);
+        for operation in ["set", "test", "clear"] {
+            let combine = match operation {
+                "set" if bits == 32 => "  r = bor x, m\n  z = uext.i64 r",
+                "set" => "  z = bor x, m",
+                "test" => "  b = band x, m\n  c = icmp ne b, zval\n  z = uext.i64 c",
+                _ => "  b = band x, m\n  c = icmp eq b, zval\n  z = uext.i64 c",
+            };
+            let src = format!("func @f(i64, i64) -> i64 export {{\nblock0(a: i64, n: i64):\n  zero = iconst.i64 0\n  zval = iconst.{ty} 0\n  x = {}\n  k = {}\n  one = iconst.{ty} 1\n  m = ishl one, k\n{combine}\n  return z\n}}",
+                if bits == 32 { "trunc.i32 a" } else { "iadd a, zero" },
+                if bits == 32 { "trunc.i32 n" } else { "iadd n, zero" });
+            let f = compile(&src);
+            let opcode = if operation == "set" { 0xab } else { 0xa3 };
+            assert_eq!(count(&f.code, &[0x0f, opcode]), 1, "{ty} {operation}: {:02x?}", f.code);
+            let mut cases = Vec::new();
+            for a in inputs {
+                for n in counts.clone() {
+                    let bit = 1u64 << (n % bits);
+                    let want = match operation {
+                        "set" => (a | bit) & mask,
+                        "test" => u64::from((a & mask & bit) != 0),
+                        _ => u64::from((a & mask & bit) == 0),
+                    };
+                    cases.push((a, n, want));
+                }
+            }
+            functions.push((f, Run::Values(cases)));
+        }
+    }
+    let refs: Vec<_> = functions.iter().map(|(f, cases)| (f, cases.clone())).collect();
+    run("dynamic_bitops", &refs);
 }

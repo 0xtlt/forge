@@ -1,5 +1,6 @@
 //! `asm!` in place: the template, with its operands' registers, is assembled once by the system assembler, and its bytes and relocations travel to the x86-64 backend in the callee name of a call (`forge_x86_64::asm`).
 use super::*;
+use crate::driver::AssemblerTarget;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// `forge_x86_64::X86_ASM_PREFIX`.
@@ -39,14 +40,14 @@ struct Assembled {
 }
 
 /// The machine code of `text` alone, or why it cannot go in place.
-fn assemble(triple: &str, text: &str) -> Result<Arc<Assembled>, &'static str> {
-    type Cache = Mutex<rustc_hash::FxHashMap<(String, String), Result<Arc<Assembled>, &'static str>>>;
+fn assemble(target: AssemblerTarget<'_>, text: &str) -> Result<Arc<Assembled>, &'static str> {
+    type Cache = Mutex<rustc_hash::FxHashMap<(String, String, String), Result<Arc<Assembled>, &'static str>>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
-    let key = (triple.to_string(), text.to_string());
+    let key = (target.rust.to_owned(), target.llvm.to_owned(), text.to_owned());
     if let Some(r) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
         return r.clone();
     }
-    let r = run_assembler(triple, text).and_then(|o| extract(&o)).map(Arc::new);
+    let r = run_assembler(target, text).and_then(|o| extract(&o)).map(Arc::new);
     CACHE.get_or_init(Default::default).lock().unwrap().insert(key, r.clone());
     r
 }
@@ -95,12 +96,12 @@ impl Drop for TempDir {
     }
 }
 
-fn run_assembler(triple: &str, text: &str) -> Result<Vec<u8>, &'static str> {
+fn run_assembler(target: AssemblerTarget<'_>, text: &str) -> Result<Vec<u8>, &'static str> {
     let dir = TempDir::new()?;
     let src = dir.0.join("in.s");
     let out = dir.0.join("out.o");
-    crate::driver::write_assembly(triple, &src, text).map_err(|_| "cannot write temporary assembly file")?;
-    let ok = crate::driver::run_assembler(triple, &src, &out).map_err(|_| "no system assembler")?.status.success();
+    crate::driver::write_assembly(target, &src, text).map_err(|_| "cannot write temporary assembly file")?;
+    let ok = crate::driver::run_assembler(target, &src, &out).map_err(|_| "no system assembler")?.status.success();
     let bytes = std::fs::read(&out);
     match bytes {
         Ok(b) if ok => Ok(b),
@@ -224,15 +225,15 @@ fn aligns_code(body: &str) -> bool {
 const MAX_ALIGN: u64 = 64;
 
 /// Baseline `.text` alignment the system assembler assigns to an unaligned template.
-fn default_text_align(triple: &str) -> u64 {
-    assemble(triple, ".intel_syntax noprefix\nnop\n").map_or(1, |a| a.align)
+fn default_text_align(target: AssemblerTarget<'_>) -> u64 {
+    assemble(target, ".intel_syntax noprefix\nnop\n").map_or(1, |a| a.align)
 }
 
 /// Alignment required of the template's start offset (`1` when unaligned).
 /// Checks both explicit directives and the assembled section's alignment so
 /// directives hidden inside macros or `.bundle_align_mode` are never missed.
-fn required_align(triple: &str, body: &str, assembled_align: u64) -> u64 {
-    if aligns_code(body) || assembled_align > default_text_align(triple) { assembled_align } else { 1 }
+fn required_align(target: AssemblerTarget<'_>, body: &str, assembled_align: u64) -> u64 {
+    if aligns_code(body) || assembled_align > default_text_align(target) { assembled_align } else { 1 }
 }
 
 const FRAME_POINTER: [&str; 4] = ["rbp", "ebp", "bp", "bpl"];
@@ -326,7 +327,8 @@ pub(super) fn codegen<'tcx>(
     });
     let text = format!(".intel_syntax noprefix\n{}{body}\n{stubs}", if att { ".att_syntax prefix\n" } else { "" });
     let triple = rustc_codegen_ssa::back::versioned_llvm_target(fx.tcx.sess);
-    let asm = match assemble(&triple, &text) {
+    let target = AssemblerTarget { rust: fx.tcx.sess.opts.target_triple.tuple(), llvm: &triple };
+    let asm = match assemble(target, &text) {
         Ok(a) => a,
         Err(e) => return Outcome::OutOfLine(e),
     };
@@ -367,7 +369,7 @@ pub(super) fn codegen<'tcx>(
     }
     // The assembler padded as if the code started at a multiple of the section's alignment: the
     // backend starts it at such an offset of a function aligned at least as much.
-    let align = required_align(&triple, body, asm.align);
+    let align = required_align(target, body, asm.align);
     if align > MAX_ALIGN || !align.is_power_of_two() {
         return Outcome::OutOfLine("the template aligns its code to more than 64 bytes");
     }
@@ -469,7 +471,8 @@ mod tests {
     #[test]
     fn extracts_elf_local_exec_tls_with_its_absolute_addend() {
         let text = ".att_syntax prefix\nmovq %fs:forge_test_tls@tpoff+8, %rax\n";
-        let a = assemble("x86_64-unknown-linux-gnu", text).unwrap();
+        let triple = "x86_64-unknown-linux-gnu";
+        let a = assemble(AssemblerTarget { rust: triple, llvm: triple }, text).unwrap();
         assert_eq!(a.relocs, [(5, 't', "forge_test_tls".to_owned(), 8)]);
     }
 
@@ -522,8 +525,12 @@ mod tests {
     #[test]
     fn aligned_templates_record_their_alignment() {
         let triple = match () {
-            _ if cfg!(all(target_os = "linux", target_arch = "x86_64")) => "x86_64-unknown-linux-gnu",
-            _ if cfg!(target_vendor = "apple") => "x86_64-apple-macosx10.12.0",
+            _ if cfg!(all(target_os = "linux", target_arch = "x86_64")) => {
+                AssemblerTarget { rust: "x86_64-unknown-linux-gnu", llvm: "x86_64-unknown-linux-gnu" }
+            }
+            _ if cfg!(target_vendor = "apple") => {
+                AssemblerTarget { rust: "x86_64-apple-darwin", llvm: "x86_64-apple-macosx10.12.0" }
+            }
             _ => return,
         };
         let a = assemble(triple, ".intel_syntax noprefix\n.p2align 5\n2:\ndec rcx\njnz 2b\n").unwrap();
@@ -547,7 +554,7 @@ mod tests {
 
     #[test]
     fn assembled_templates_keep_code_and_symbol_relocations() {
-        let triple = "x86_64-unknown-linux-gnu";
+        let triple = AssemblerTarget { rust: "x86_64-unknown-linux-gnu", llvm: "x86_64-unknown-linux-gnu" };
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return;
         }
@@ -587,7 +594,7 @@ mod tests {
         };
         let native = if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS };
         for (triple, local) in [("x86_64-unknown-linux-gnu", ".L"), ("x86_64-apple-darwin", "L"), ("x86_64-pc-windows-msvc", ".L")] {
-            let a = match assemble(triple, &text(local)) {
+            let a = match assemble(AssemblerTarget { rust: triple, llvm: triple }, &text(local)) {
                 Err("no system assembler") => return,
                 // Elsewhere the system assembler may be for the host only.
                 Err(_) if !(cfg!(target_arch = "x86_64") && triple.contains(native)) => continue,
@@ -612,7 +619,7 @@ mod tests {
 
     #[test]
     fn coff_templates_keep_symbol_relocations_with_elf_addends() {
-        let triple = "x86_64-pc-windows-msvc";
+        let triple = AssemblerTarget { rust: "x86_64-pc-windows-msvc", llvm: "x86_64-pc-windows-msvc" };
         if !cfg!(all(windows, target_arch = "x86_64")) {
             return;
         }

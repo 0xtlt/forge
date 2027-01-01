@@ -40,9 +40,9 @@ as `std_detect` reports them.
 | ADX | `_addcarryx_u{32,64}`. |
 | ERMSB | No instruction of its own; it makes `rep movsb` fast. |
 | F16C | `_mm{,256}_cvtph_ps` and half-to-`f32` SIMD casts with `vcvtph2ps`; `_mm{,256}_cvtps_ph` and `f32`-to-half casts with `vcvtps2ph`, all in line. Without the feature, half-to-`f32` casts use an exact model that quiets a signaling NaN as `vcvtph2ps` does. |
-| GFNI | `gf2p8mul`, `gf2p8affine` and `gf2p8affineinv`, exact, at 128 and 256 bits. The 512-bit and masked forms need AVX-512 F, BW or VL as well. |
+| GFNI | `gf2p8mulb`, `gf2p8affineqb` and `gf2p8affineinvqb` natively: legacy SSE at 128 bits, VEX at 128 and 256 bits with AVX, and EVEX at 512 bits with AVX-512F (falling back to an exact model without the features, for non-constant immediates, or with `FORGE_NO_V256`/`FORGE_NO_V512`). The 512-bit and masked forms need AVX-512 F, BW or VL as well. |
 | VAES | `_mm256_aes{enc,enclast,dec,declast}_epi128` and the 512-bit forms: AES-NI on each 128-bit lane. |
-| AVX-VNNI | `_mm{,256}_dpbusd_avx_epi32` natively with VEX `vpdpbusd`; `_mm{,256}_dp{busds,wssd,wssds}_avx_epi32`, exact. |
+| AVX-VNNI | `_mm{,256}_dp{busd,busds,wssd,wssds}_avx_epi32` natively with VEX `vpdp{busd,busds,wssd,wssds}` (exact model without `avxvnni` or with `FORGE_NO_V256`). |
 
 `tests/run_x86_cpu_extensions.sh` runs each of these that the CPU has and
 compares the results of LLVM's and Forge's builds at `-O0` to `-O3`.

@@ -133,9 +133,9 @@ impl Entry {
         assembly_symbols: &[String],
     ) -> Option<Self> {
         let crate::backend::CompileOptions {
-            triple, opt_level, verify, threads, function_sections, private_statics, import_redirects, inline_policy, system_alloc, tls, frame_pointers, static_reloc, no_unique_section_names, fold_identical, pgo, fast_o0, relocatable_jump_tables,
+            triple, opt_level, verify, threads, function_sections, section_groups, private_statics, import_redirects, inline_policy, system_alloc, forge_alloc, tls, eager_binding, frame_pointers, static_reloc, no_unique_section_names, fold_identical, share_bodies, pgo, fast_o0, relocatable_jump_tables, ir_payload,
         } = opts;
-        if *verify || !cfg!(feature = "backend") {
+        if *verify || ir_payload.is_some() || !cfg!(feature = "backend") {
             return None;
         }
         let root = super::cache_root()?;
@@ -148,14 +148,15 @@ impl Entry {
         // One slot per crate, compiler and target. Its digest covers the
         // complete input even when different variants share that slot.
         let allocator = system_alloc.as_ref().map(|crate::backend::SystemAlloc { names, malloc_align }| (names, malloc_align));
+        let forge_allocator = forge_alloc.as_ref().map(|fa| (&fa.names, fa.layout_id, fa.allow_redirect, fa.allow_fast_path));
         // The frame-pointer policy changes the code as the TLS models do.
-        let tls = (tls.shared, tls.local_definitions, tls.model as u8, *frame_pointers as u8);
+        let target = (tls.shared, tls.local_definitions, tls.model as u8, *frame_pointers as u8, *eager_binding);
         let pgo_key: (u8, Vec<u8>, bool) = match pgo {
             crate::backend::PgoMode::Off => (0, Vec::new(), false),
             crate::backend::PgoMode::Gen { output_path, atomic } => (1, output_path.as_bytes().to_vec(), *atomic),
             crate::backend::PgoMode::Use(profile) => (2, profile.content_hash().to_vec(), false),
         };
-        let options = (triple, *opt_level as u8, threads, function_sections, private_statics, import_redirects, *inline_policy as u8, allocator, tls, static_reloc, no_unique_section_names, fold_identical, pgo_key, fast_o0, relocatable_jump_tables);
+        let options = (triple, *opt_level as u8, threads, (function_sections, section_groups), private_statics, import_redirects, *inline_policy as u8, allocator, forge_allocator, target, static_reloc, no_unique_section_names, (fold_identical, share_bodies), pgo_key, fast_o0, relocatable_jump_tables);
         let input = forge_ir::body_cache::module_digest(
             module,
             ("forge library outputs v4", compiler.as_encoded_bytes(), name, options, marker, private, assembly_symbols),
@@ -198,6 +199,7 @@ impl Entry {
             return None;
         }
         write_sidecar(sidecar, &ir)?;
+        super::record::written(sidecar, &ir, *digest);
         Some(object.to_vec())
     }
 
@@ -205,8 +207,9 @@ impl Entry {
     /// must all match what follows, to the byte.
     fn restore_local(&self, sidecar: &Path) -> Option<Vec<u8>> {
         let payload = self.local.read()?;
-        let (ir, object) = split_local(&payload)?;
+        let (ir, object, digest) = split_local(&payload)?;
         write_sidecar(sidecar, ir)?;
+        super::record::written(sidecar, ir, digest);
         Some(object.to_vec())
     }
 
@@ -240,7 +243,7 @@ impl Entry {
     /// Keeps the object and the sidecar now at `sidecar` in the local
     /// record. Too large, or a sidecar that cannot be read whole: nothing
     /// is written, and the next build compiles.
-    pub(crate) fn publish_local(&self, sidecar: &Path, object: &[u8]) {
+    pub(crate) fn publish_local(&self, sidecar: &Path, object: &[u8], digest: Option<[u8; 32]>) {
         let Ok(file) = File::open(sidecar) else { return };
         let Ok(metadata) = file.metadata() else { return };
         let Ok(size) = usize::try_from(metadata.len()) else { return };
@@ -255,7 +258,7 @@ impl Entry {
         prefix.extend_from_slice(LOCAL_MAGIC);
         prefix.extend_from_slice(&(ir.len() as u64).to_le_bytes());
         prefix.extend_from_slice(&(object.len() as u64).to_le_bytes());
-        prefix.extend_from_slice(blake3::hash(&ir).as_bytes());
+        prefix.extend_from_slice(&digest.unwrap_or_else(|| *blake3::hash(&ir).as_bytes()));
         prefix.extend_from_slice(&ir);
         self.local.write(&prefix, object);
     }
@@ -263,7 +266,7 @@ impl Entry {
 
 /// The sidecar and the object of a local record's payload, when its
 /// header is this format's and describes exactly what follows.
-fn split_local(payload: &[u8]) -> Option<(&[u8], &[u8])> {
+fn split_local(payload: &[u8]) -> Option<(&[u8], &[u8], [u8; 32])> {
     let (header, rest) = payload.split_at_checked(LOCAL_HEADER)?;
     let (magic, header) = header.split_first_chunk::<16>()?;
     if magic != LOCAL_MAGIC {
@@ -277,7 +280,8 @@ fn split_local(payload: &[u8]) -> Option<(&[u8], &[u8])> {
         return None;
     }
     let (ir, object) = rest.split_at(ir_len);
-    (blake3::hash(ir).as_bytes() == digest).then_some((ir, object))
+    let hash = blake3::hash(ir);
+    (hash.as_bytes() == digest).then_some((ir, object, *hash.as_bytes()))
 }
 
 /// Writes the sidecar under a temporary name, then renames it into place.
@@ -376,7 +380,7 @@ mod tests {
         let sidecar = dir.join("libdep.forge-lto");
         assert!(entry.restore(&sidecar).is_none());
         fs::write(&sidecar, b"lowered IR").unwrap();
-        entry.publish_local(&sidecar, b"optimized object");
+        entry.publish_local(&sidecar, b"optimized object", None);
         // No store record and no blob: only the local record can serve it.
         assert!(!entry.record.path.exists());
         fs::remove_file(&sidecar).unwrap();

@@ -27,6 +27,18 @@ use crate::PassCtx;
 use crate::fold;
 use crate::util::*;
 
+mod boolean_join;
+mod guarded_loads;
+mod lexicographic;
+
+/// Bypassing a loop header can give the cycle a second entry. On wasm32
+/// even a single such cycle forces a dispatcher for the whole function.
+/// Ignore unreachable predecessors, which every block dominates.
+fn is_loop_header(ana: &Analyses, b: Block) -> bool {
+    let dt = ana.dt();
+    ana.cfg.preds(b).iter().any(|&p| dt.is_reachable(p) && dt.dominates(b, p))
+}
+
 #[derive(Default)]
 struct ThreadScratch {
     use_block: Vec<u32>,
@@ -49,14 +61,21 @@ fn recycle_scratch(scratch: ThreadScratch) {
     }
 }
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Every rewrite needs a distinct source and destination block.
     if f.layout.len() < 2 {
         return false;
     }
+    if cx.level >= crate::OptLevel::O2 && (cx.decls.aarch64 || cx.decls.x86_64) && lexicographic::fold(f) {
+        return true;
+    }
     let entry = f.entry_block();
     let has_params = f.layout.iter().any(|&b| Some(b) != entry && !f.blocks[b.index()].params.is_empty());
-    let a = if has_params { branch_tail_dup(f) } else { false };
+    let inverted = has_params && boolean_join::invert(f);
+    let a = inverted | (has_params && branch_tail_dup(f));
+    if inverted && crate::cfg_simplify::remove_trivial_params(f) {
+        f.resolve_all_aliases();
+    }
     let b = eq_thread(f);
     let c = merge_range_checks(f) | bit_tests(f);
     let (d, e) = if has_params || a || b || c {
@@ -86,7 +105,105 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         fold_constants(f);
     }
     let g = ord_switch_dup(f);
-    a | b | c | d | e | f_dup | g
+    let h = redundant_join_bounds(f);
+    let loads = guarded_loads::run(f);
+    a | b | c | d | e | f_dup | g | h | loads
+}
+
+/// A readonly bound in a join often repeats checks already performed on each
+/// incoming index (e.g. linear and hash-table paths both checked their index).
+/// Match only loads from the same immutable entry argument, offset and width.
+/// A zero extension preserves unsigned ordering, so narrow guards can prove
+/// the widened join comparison too.
+fn readonly_bound(f: &Function, v: Value) -> Option<(Type, Value, i32)> {
+    let v = uext_source(f, f.resolve(v));
+    let InstData::Load { ty, flags, addr, offset } = *f.value_inst_data(v)? else { return None };
+    let addr = f.resolve(addr);
+    if !ty.is_int() || !flags.contains(MemFlags::READONLY) || !flags.contains(MemFlags::NOTRAP)
+        || flags.contains(MemFlags::VOLATILE)
+        || !matches!(f.value_def(addr), ValueDef::Param(b, _) if Some(b) == f.entry_block())
+    {
+        return None;
+    }
+    Some((ty, addr, offset))
+}
+
+/// The strict unsigned less-than fact represented by a taken branch.
+fn unsigned_bound_guard(f: &Function, term: Inst, truth: bool) -> Option<(Value, (Type, Value, i32))> {
+    let InstData::Brif { cond, .. } = *f.inst(term) else { return None };
+    let InstData::Icmp { cc, args: [x, y] } = *f.value_inst_data(f.resolve(cond))? else { return None };
+    let (idx, bound) = match if truth { cc } else { cc.inverse() } {
+        IntCC::Ult => (x, y),
+        IntCC::Ugt => (y, x),
+        _ => return None,
+    };
+    Some((uext_source(f, f.resolve(idx)), readonly_bound(f, bound)?))
+}
+
+pub(crate) fn redundant_join_bounds(f: &mut Function) -> bool {
+    // Fast reject without computing dominators on functions without a
+    // parameter-specific bound check.
+    let candidates: Vec<_> = f.layout.iter().filter_map(|&b| {
+        if Some(b) == f.entry_block() || f.block_params(b).is_empty() {
+            return None;
+        }
+        let term = f.terminator(b)?;
+        let InstData::Brif { then_dest, else_dest, .. } = *f.inst(term) else { return None };
+        if then_dest.block == else_dest.block { return None; }
+        let (idx, bound) = unsigned_bound_guard(f, term, true)?;
+        let ValueDef::Param(pb, k) = f.value_def(idx) else { return None };
+        if pb != b { return None; }
+        Some((b, term, k as usize, bound, then_dest))
+    }).collect();
+    if candidates.is_empty() { return false; }
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let mut edits = Vec::new();
+    for (b, term, k, bound, dest) in candidates {
+        if !dt.is_reachable(b) || cfg.preds(b).len() < 2 { continue; }
+        let mut checked = 0;
+        let mut seen = SmallVec::<[Block; 4]>::new();
+        let mut all = true;
+        'preds: for &p in cfg.preds(b) {
+            if seen.contains(&p) || !dt.is_reachable(p) { continue; }
+            seen.push(p);
+            // No proof from a backedge: the check may itself be the fact
+            // relied on to prove a later iteration.
+            if dt.dominates(b, p) { all = false; break; }
+            let Some(pt) = f.terminator(p) else { all = false; break; };
+            for e in 0..num_edges(f, pt) {
+                let bc = edge(f, pt, e);
+                if bc.block != b { continue; }
+                let idx = uext_source(f, f.resolve(f.list(bc.args)[k]));
+                let expected = Some((idx, bound));
+                // Compare on this exact edge, or a branch whose uniquely
+                // entered successor dominates the predecessor.
+                let mut proven = unsigned_bound_guard(f, pt, e == 0) == expected;
+                let mut cur = p;
+                for _ in 0..32 {
+                    if proven { break; }
+                    if let [gp] = cfg.preds(cur)
+                        && let Some(gt) = f.terminator(*gp)
+                        && let InstData::Brif { then_dest, else_dest, .. } = *f.inst(gt)
+                        && then_dest.block != else_dest.block
+                    {
+                        proven = unsigned_bound_guard(f, gt, then_dest.block == cur) == expected;
+                    }
+                    let Some(d) = dt.idom(cur) else { break };
+                    cur = d;
+                }
+                if !proven { all = false; break 'preds; }
+                checked += 1;
+            }
+        }
+        if all && checked >= 2 { edits.push((term, dest)); }
+    }
+    for &(term, dest) in &edits {
+        f.insts[term.index()] = InstData::Jump { dest };
+    }
+    if edits.is_empty() { return false; }
+    remove_unreachable_blocks(f);
+    true
 }
 
 /// A block that holds nothing but a `switch` on its only param is taken
@@ -117,6 +234,7 @@ pub fn ord_switch_dup(f: &mut Function) -> bool {
     let mut sc = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     let mut has_incoming = false;
     let mut home: Option<Vec<Block>> = None;
+    let mut dom = None;
     // Of the function as it was on entry: a param's own uses do not change.
     let mut has_uses = false;
     let mut changed = false;
@@ -188,6 +306,9 @@ pub fn ord_switch_dup(f: &mut Function) -> bool {
             }
             let a = f.resolve(f.list(here.args)[0]);
             let Some((x, y, signed, vals)) = crate::instcombine::ord3(f, a, 0) else { continue };
+            if f.ptr_32 && is_loop_header(dom.get_or_insert_with(|| analyses_dom(f)), j) {
+                break;
+            }
             if f.value_type(a) != f.value_type(p) {
                 continue;
             }
@@ -366,6 +487,9 @@ pub fn fact_thread(f: &mut Function) -> bool {
     // side of a `brif`.
     let mut fact: Vec<Option<(Value, bool)>> = vec![None; nb];
     for &p in &f.layout {
+        if f.ptr_32 && test[p.index()].is_some() && is_loop_header(&ana, p) {
+            test[p.index()] = None;
+        }
         let Some(t) = f.terminator(p) else { continue };
         let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { continue };
         if then_dest.block == else_dest.block {
@@ -1226,6 +1350,7 @@ fn sink_constants(f: &mut Function, use_block: &mut Vec<u32>) {
                 | InstData::Trap { .. }
                 | InstData::LandingPad
                 | InstData::VariadicStart
+                | InstData::ReturnAddress
                 | InstData::Fence { .. } => {}
                 InstData::Unary { arg, .. }
                 | InstData::Load { addr: arg, .. }
@@ -1377,6 +1502,10 @@ pub fn eq_thread(f: &mut Function) -> bool {
     // Branch or switch fact established on entry to each single-pred block.
     let mut fact: Vec<Option<DomFact>> = vec![None; nb];
     for &b in &f.layout {
+        // Exclude headers from the entire chain, including its interior.
+        if f.ptr_32 && q[b.index()].is_some() && is_loop_header(&ana, b) {
+            q[b.index()] = None;
+        }
         let [p] = cfg.preds(b) else { continue };
         let Some(t) = f.terminator(*p) else { continue };
         match *f.inst(t) {
@@ -1513,6 +1642,10 @@ pub fn branch_tail_dup(f: &mut Function) -> bool {
             cands.push(b);
         }
     }
+    if f.ptr_32 && !cands.is_empty() {
+        let ana = analyses_dom(f);
+        cands.retain(|&mut b| !is_loop_header(&ana, b));
+    }
     if cands.is_empty() {
         return false;
     }
@@ -1582,10 +1715,10 @@ pub fn jump_thread(f: &mut Function) -> bool {
     if !any {
         return false;
     }
-    let mut changed = false;
+    let mut incoming = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().incoming)).unwrap_or_default();
+    let mut changed = thread_closed(f, &mut incoming);
     let mut skip = BitSet::new(f.blocks.len());
     let mut analyses: Option<std::rc::Rc<crate::util::Analyses>> = None;
-    let mut incoming = THREAD_SCRATCH.try_with(|s| std::mem::take(&mut s.borrow_mut().incoming)).unwrap_or_default();
     let mut incoming_valid = false;
     for _ in 0..MAX_ROUNDS {
         match thread_one(f, &mut skip, &mut analyses, &mut incoming, &mut incoming_valid) {
@@ -1598,6 +1731,156 @@ pub fn jump_thread(f: &mut Function) -> bool {
         let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().incoming = incoming);
     }
     if changed {
+        remove_unreachable_blocks(f);
+    }
+    changed
+}
+
+/// Rounds of [`thread_closed`]: each one threads every block it can, so
+/// the count bounds how long a chain of such blocks gets, not how many
+/// there are.
+const MAX_CLOSED_ROUNDS: usize = 8;
+
+/// The easy case of [`jump_thread`], for every block of the function at
+/// once: blocks whose values nothing else uses.
+///
+/// ```text
+/// p1: jump b(7)                       p1: jump loop
+/// p2: jump b(0)               =>      p2: jump next
+/// p3: jump b(x)                       p3: jump b(x)
+/// b(d): switch d [0: next, 7: loop]   b(d): switch d [0: next, 7: loop]
+/// ```
+/// Clang leaves a scope that has cleanups through such a block, with the
+/// way out in `d` (`cleanup.dest.slot`): a `switch` for each `break`,
+/// `goto` and `return` there is. An interpreter loop in C has them by the
+/// dozen, far more than the rounds of `jump_thread`, which threads one
+/// block in each.
+///
+/// No successor needs new params. A value used below `b` is defined above
+/// it, in a block that dominates `b`'s predecessors too, so the uses stay
+/// dominated when an edge skips `b`.
+fn thread_closed(f: &mut Function, incoming: &mut IncomingEdges) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let mut changed = false;
+    for _ in 0..MAX_CLOSED_ROUNDS {
+        let candidate = |f: &Function, b: Block| {
+            let insts = f.block_insts(b);
+            b != entry
+                && !f.blocks[b.index()].params.is_empty()
+                && insts.len() <= MAX_BODY + 1
+                && insts.split_last().is_some_and(|(&t, body)| {
+                    matches!(f.inst(t), InstData::Brif { .. } | InstData::Switch { .. }) && body.iter().all(|&i| f.inst(i).is_pure())
+                })
+        };
+        let mut cands: SmallVec<[Block; 16]> = f.layout.iter().copied().filter(|&b| candidate(f, b)).collect();
+        if cands.is_empty() {
+            break;
+        }
+        // The edges of `b` whose way through it is known, with the way.
+        let threads = |f: &Function, incoming: &IncomingEdges, b: Block| {
+            let mut out: SmallVec<[(Inst, u32, usize); 4]> = SmallVec::new();
+            let (&term, body) = f.block_insts(b).split_last().unwrap();
+            let (InstData::Brif { cond, .. } | InstData::Switch { arg: cond, .. }) = *f.inst(term) else { return out };
+            for &(pt, e) in &incoming[b.index()] {
+                // Edge 1 of an `invoke` is its unwind edge, which keeps its landing block.
+                if e == 1 && matches!(f.inst(pt), InstData::Invoke { .. }) {
+                    continue;
+                }
+                let args = f.list(edge(f, pt, e as usize).args);
+                let Some(target) = thread_target(f, b, term, body, cond, args) else { continue };
+                // What the target takes must be known on this edge.
+                let ok = f.list(edge(f, term, target).args).iter().all(|&a| {
+                    let a = f.resolve(a);
+                    !matches!(f.values[a.index()].def, ValueDef::Result(i, _) if body.contains(&i))
+                        || eval(f, b, body, a, args, 0).is_some_and(|(t, c)| const_data(t, c).is_some())
+                });
+                if ok {
+                    out.push((pt, e, target));
+                }
+            }
+            out
+        };
+        incoming_edges_into(f, incoming);
+        cands.retain(|b| !threads(f, incoming, *b).is_empty());
+        if cands.is_empty() {
+            break;
+        }
+        // Drop those with a value used in another block.
+        let mut is_cand = BitSet::new(f.blocks.len());
+        for &b in &cands {
+            is_cand.insert(b.index());
+        }
+        let mut owner: Vec<Block> = Vec::new();
+        if cands.iter().any(|&b| f.block_insts(b).len() > 1) {
+            owner.resize(f.insts.len(), Block::INVALID);
+            for &b in &cands {
+                for &i in f.block_insts(b) {
+                    owner[i.index()] = b;
+                }
+            }
+        }
+        for &ub in &f.layout {
+            for &i in f.block_insts(ub) {
+                f.for_each_arg(i, |v| {
+                    let home = match f.values[f.resolve(v).index()].def {
+                        ValueDef::Param(b, _) => b,
+                        ValueDef::Result(d, _) => owner.get(d.index()).copied().unwrap_or(Block::INVALID),
+                        _ => Block::INVALID,
+                    };
+                    if home != ub && home != Block::INVALID && is_cand.contains(home.index()) {
+                        is_cand.remove(home.index());
+                    }
+                });
+            }
+        }
+        cands.retain(|b| is_cand.contains(b.index()));
+        if cands.is_empty() {
+            break;
+        }
+        // Skipping the header of a loop gives the loop a second way in.
+        let ana = crate::util::analyses_dom(f);
+        cands.retain(|&mut b| ana.dt().is_reachable(b) && !is_loop_header(&ana, b));
+        drop(ana);
+        let mut round = false;
+        for &b in &cands {
+            // Asked again: a candidate before this one may have changed
+            // what its block passes on, not the edges that enter it.
+            for (pt, e, target) in threads(f, incoming, b) {
+                let (&term, body) = f.block_insts(b).split_last().unwrap();
+                let body: SmallVec<[Inst; MAX_BODY]> = SmallVec::from_slice(body);
+                let args: SmallVec<[Value; 8]> = f.list(edge(f, pt, e as usize).args).iter().map(|&v| f.resolve(v)).collect();
+                let to = edge(f, term, target);
+                let passed: SmallVec<[Value; 8]> = f.list(to.args).iter().map(|&v| f.resolve(v)).collect();
+                let mut consts: SmallVec<[Inst; 2]> = SmallVec::new();
+                let mut vals: SmallVec<[Value; 8]> = SmallVec::new();
+                for a in passed {
+                    vals.push(match f.values[a.index()].def {
+                        ValueDef::Param(pb, i) if pb == b => args[i as usize],
+                        ValueDef::Result(i, _) if body.contains(&i) => {
+                            let Some((ci, cv)) = eval(f, b, &body, a, &args, 0).and_then(|(ty, c)| make_const(f, ty, c)) else {
+                                unreachable!("checked by `threads`")
+                            };
+                            consts.push(ci);
+                            cv
+                        }
+                        _ => a,
+                    });
+                }
+                let args = f.make_list(&vals);
+                *edge_mut(f, pt, e as usize) = BlockCall { block: to.block, args };
+                if !consts.is_empty() {
+                    let pb = f.layout.iter().copied().find(|&x| f.terminator(x) == Some(pt)).unwrap();
+                    let pos = f.end_insert_pos(pb);
+                    f.blocks[pb.index()].insts.splice(pos..pos, consts);
+                }
+                round = true;
+            }
+        }
+        if !round {
+            break;
+        }
+        changed = true;
+        // What is now unreachable may hold the last outside use of a value.
         remove_unreachable_blocks(f);
     }
     changed
@@ -1876,6 +2159,354 @@ impl EdgeTest {
     }
 }
 
+/// Decode a branch testing a masked word for zero/nonzero. The boolean records
+/// whether the branch's true outcome means at least one selected bit is set.
+fn mask_test(f: &Function, cond: Value) -> Option<(Value, u128, bool)> {
+    let mut cond = f.resolve(cond);
+    let mut nonzero = true;
+    if let Some(&InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a, b] }) = f.value_inst_data(cond) {
+        cond = if iconst_of(f, a).is_some_and(|(_, k)| k == 0) {
+            f.resolve(b)
+        } else if iconst_of(f, b).is_some_and(|(_, k)| k == 0) {
+            f.resolve(a)
+        } else {
+            return None;
+        };
+        nonzero = cc == IntCC::Ne;
+    }
+    let &InstData::Binary { op: BinaryOp::Band, args: [a, b] } = f.value_inst_data(cond)? else { return None };
+    let (x, k) = if let Some((_, k)) = iconst_of(f, b) { (f.resolve(a), k) }
+        else { (f.resolve(b), iconst_of(f, a)?.1) };
+    f.value_type(x).is_int().then_some((x, k, nonzero))
+}
+
+/// Combine two adjacent, mixed-polarity masked tests of the same word
+/// when the profile shows both tests have genuinely uncertain outcomes.
+pub fn hot_mask_pairs(f: &mut Function, cx: &PassCtx) -> bool {
+    if cx.level != crate::OptLevel::O3 || !cx.decls.x86_64
+        || f.opt_size.level() != 0 || !crate::pgo::has_hot_pgo(f)
+        || f.layout.len() < 4
+    {
+        return false;
+    }
+    let Some(head) = f.entry_block() else { return false };
+    if f.blocks[head.index()].cold {
+        return false;
+    }
+    let Some(term) = f.terminator(head) else { return false };
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { return false };
+    let Some((x, m1, nz1)) = mask_test(f, cond) else { return false };
+    // A load feeding AND then CMP adds a dependent instruction to the
+    // branch's critical path. With a strongly biased input this can lose
+    // to the two original tests, even if training predicted both branches
+    // poorly. Limit fusion to register-fed predicates in the entry block:
+    // the first four ordinary integer args are register-passed on both
+    // SysV and Win64. Check the cheap shape before building CFG/use data.
+    let ValueDef::Param(source, index) = f.value_def(x) else { return false };
+    let index = usize::from(index);
+    if source != head || index >= 4
+        || !f.sig.params.get(..=index).is_some_and(|params| params.iter().all(|p| {
+            p.purpose == ArgPurpose::Normal && matches!(p.ty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+        }))
+        || f.block_insts(head).iter().any(|&i| i != term && !matches!(f.inst(i),
+            InstData::Iconst { .. } | InstData::Binary { op: BinaryOp::Band, .. } | InstData::Icmp { .. }))
+    {
+        return false;
+    }
+    let count = |b: Block| {
+        f.pgo_block_counts.get(b.index()).copied().filter(|&n| n != crate::pgo::PGO_COUNT_UNKNOWN)
+    };
+    let Some(n) = count(head).filter(|&n| n > 0) else { return false };
+    // The word must die at its two tests, avoiding a destructive mask's
+    // extra register copy when the original value stays live.
+    if use_counts(f)[x.index()] != 2 {
+        return false;
+    }
+    let ana = analyses(f);
+    let cfg = &ana.cfg;
+    let mut plan = None;
+    for (mid, miss, truth1) in [(then_dest, else_dest, true), (else_dest, then_dest, false)] {
+        let b = mid.block;
+        if b == head || miss.block == head || b == miss.block
+            || !mid.args.is_empty() || !f.block_params(b).is_empty()
+            || cfg.preds(b) != [head] || f.blocks[b.index()].cold
+        {
+            continue;
+        }
+        let Some(k) = count(b) else { continue };
+        // Two predictable TEST/Jcc pairs can macro-fuse. The
+        // longer AND/CMP dependency only pays for itself when
+        // eliminating an uncertain branch. Require balanced outcomes
+        // on both tests, based on single-predecessor destinations.
+        let uncertain = |taken: u64, total: u64| total > 0
+            && u128::from(taken) * 4 >= u128::from(total)
+            && u128::from(taken) * 4 <= u128::from(total) * 3;
+        if !uncertain(k, n) {
+            continue;
+        }
+        let Some(t2) = f.terminator(b) else { continue };
+        let InstData::Brif { cond: c2, then_dest: a2, else_dest: b2 } = *f.inst(t2) else { continue };
+        let Some((y, m2, nz2)) = mask_test(f, c2) else { continue };
+        if x != y || m1 == 0 || m2 == 0 || m1 & m2 != 0
+            || (m1 | m2) > i32::MAX as u128
+        {
+            continue;
+        }
+        let same_miss = |edge: BlockCall| edge.block == miss.block
+            && f.list(edge.args) == f.list(miss.args);
+        let (hit, truth2) = if same_miss(b2) { (a2, true) }
+            else if same_miss(a2) { (b2, false) }
+            else { continue };
+        if hit.block == head || hit.block == b || hit.block == miss.block {
+            continue;
+        }
+        if cfg.preds(hit.block) != [b] || !count(hit.block).is_some_and(|h| uncertain(h, k)) {
+            continue;
+        }
+        let want1 = nz1 == truth1;
+        let want2 = nz2 == truth2;
+        if want1 == want2 || (want1 && !m1.is_power_of_two()) || (want2 && !m2.is_power_of_two()) {
+            continue;
+        }
+        // Nothing except the comparisons (and their constants) may
+        // execute in the skipped block. Reject all local live-outs.
+        let local = f.block_insts(b);
+        if local.iter().any(|&i| i != t2 && !matches!(f.inst(i),
+            InstData::Iconst { .. } | InstData::Binary { op: BinaryOp::Band, .. } | InstData::Icmp { .. }))
+        {
+            continue;
+        }
+        let is_local = |v: Value| f.value_inst(f.resolve(v)).is_some_and(|i| local.contains(&i));
+        if f.list(hit.args).iter().chain(f.list(miss.args)).any(|&v| is_local(v)) {
+            continue;
+        }
+        let mut external_nonconst = false;
+        for &other in &f.layout {
+            if other == b { continue; }
+            for &i in f.block_insts(other) {
+                f.for_each_arg(i, |v| {
+                    if let Some(def) = f.value_inst(f.resolve(v))
+                        && local.contains(&def) && !matches!(f.inst(def), InstData::Iconst { .. })
+                    {
+                        external_nonconst = true;
+                    }
+                });
+            }
+        }
+        if external_nonconst { continue; }
+        let expected = if want1 { m1 } else { m2 };
+        plan = Some((b, m1 | m2, expected, hit, miss));
+        break;
+    }
+    let Some((mid, mask, expected, hit, miss)) = plan else { return false };
+    lift_constants(f, mid, head);
+    let ty = f.value_type(x);
+    let (ki, kv) = make_const(f, ty, mask).unwrap();
+    let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [x, kv] }, ty);
+    let (ei, ev) = make_const(f, ty, expected).unwrap();
+    let (ci, cv) = make1(f, InstData::Icmp { cc: IntCC::Eq, args: [av, ev] }, Type::I8);
+    let pos = f.blocks[head.index()].insts.len() - 1;
+    f.blocks[head.index()].insts.splice(pos..pos, [ki, ai, ei, ci]);
+    f.insts[term.index()] = InstData::Brif { cond: cv, then_dest: hit, else_dest: miss };
+    pipe_fast_mark_cfg_dirty();
+    remove_unreachable_blocks(f);
+    if !f.emit_order.is_empty() {
+        let mut live = BitSet::new(f.blocks.len());
+        for &block in &f.layout {
+            live.insert(block.index());
+        }
+        // Placement already decided the relative order of the original
+        // hot and cold paths. Removing the intermediate test must not
+        // flip the original fallthrough or invalidate the block order.
+        f.emit_order.retain(|b| live.contains(b.index()));
+    }
+    crate::dce::dce(f);
+    true
+}
+
+/// The values through which another terminator can decide a test of `cond`:
+/// all that [`EdgeTest::under`], [`EdgeTest::under_eq_const`] and
+/// [`mask_test`] compare with the values of that terminator.
+fn tested_values(f: &Function, cond: Value) -> SmallVec<[Value; 4]> {
+    let cond = f.resolve(cond);
+    let mut out = SmallVec::new();
+    out.push(cond);
+    let test = match f.value_inst_data(cond) {
+        Some(&InstData::Icmp { cc, args: [x, y] }) => EdgeTest::compare(f, cc, f.resolve(x), f.resolve(y)),
+        _ => EdgeTest::Constant(IntCC::Ne, cond, 0),
+    };
+    match test {
+        // Both operands have to match, in either order.
+        EdgeTest::Pair(_, a, _) => out.push(a),
+        EdgeTest::Constant(_, v, _) => out.extend([v, uext_source(f, v)]),
+    }
+    out.extend(mask_test(f, cond).map(|(x, ..)| x));
+    out
+}
+
+/// Drops the queries no other block's terminator can decide: none of them
+/// reads a value the test depends on. Most functions keep no query, and
+/// need no dominator tree.
+fn keep_guarded<T>(f: &Function, queries: &mut Vec<T>, test: impl Fn(&T) -> (Block, Value)) {
+    const MANY: u32 = u32::MAX;
+    // The one block (plus one) whose terminator reads each value.
+    let mut guards = vec![0u32; f.values.len()];
+    for &b in &f.layout {
+        let Some(t) = f.terminator(b) else { continue };
+        let mut guard = |v: Value| {
+            let g = &mut guards[f.resolve(v).index()];
+            let id = b.index() as u32 + 1;
+            *g = if *g == 0 || *g == id { id } else { MANY };
+        };
+        match *f.inst(t) {
+            InstData::Brif { cond, .. } => {
+                guard(cond);
+                if let Some(&InstData::Icmp { args, .. }) = f.value_inst_data(f.resolve(cond)) {
+                    args.into_iter().for_each(&mut guard);
+                }
+                if let Some((x, ..)) = mask_test(f, cond) {
+                    guard(x);
+                }
+            }
+            InstData::Switch { arg, .. } => guard(arg),
+            _ => {}
+        }
+    }
+    // An edge into a dominator of a block never leaves that block.
+    queries.retain(|q| {
+        let (b, cond) = test(q);
+        tested_values(f, cond).iter().any(|v| ![0, b.index() as u32 + 1].contains(&guards[v.index()]))
+    });
+}
+
+/// Fold an in-place branch or select after late transforms have exposed a redundant
+/// path test. Unlike jump threading, the block may have side effects and
+/// local definitions: only the predicate user is replaced, so side effects still execute.
+/// Use facts established by a single-predecessor edge; SSA values are
+/// unchanged, and all original edge arguments are preserved.
+pub fn late_path_tests(f: &mut Function, cx: &PassCtx) -> bool {
+    if cx.level != crate::OptLevel::O3 || !cx.decls.x86_64
+        || f.opt_size.level() != 0 || !f.pgo_block_counts.is_empty()
+        || f.layout.len() < 2
+    {
+        return false;
+    }
+    #[derive(Clone, Copy)]
+    enum Site { Branch(BlockCall, BlockCall), Select([Value; 2]) }
+    let mut queries = Vec::new();
+    let mut has_guard = false;
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Brif { cond, then_dest, else_dest } => {
+                    has_guard = true;
+                    queries.push((b, i, cond, Site::Branch(then_dest, else_dest)));
+                }
+                InstData::Switch { .. } => has_guard = true,
+                InstData::Select { cond, args } => queries.push((b, i, cond, Site::Select(args))),
+                _ => {}
+            }
+        }
+    }
+    if !has_guard || queries.is_empty() { return false; }
+    keep_guarded(f, &mut queries, |&(b, _, cond, _)| (b, cond));
+    if queries.is_empty() { return false; }
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let mut edits = Vec::new();
+    for (b, t, cond, site) in queries {
+        if !dt.is_reachable(b) { continue; }
+        let cond = f.resolve(cond);
+        if iconst_of(f, cond).is_some() || !f.value_type(cond).is_int() { continue; }
+        let query = match f.value_inst_data(cond) {
+            Some(&InstData::Icmp { cc, args: [x, y] }) => EdgeTest::compare(f, cc, f.resolve(x), f.resolve(y)),
+            _ => EdgeTest::Constant(IntCC::Ne, cond, 0),
+        };
+        let masked = mask_test(f, cond);
+        let mut cur = Some(b);
+        for _ in 0..48 {
+            let Some(d) = cur else { break };
+            cur = dt.idom(d);
+            let [p] = cfg.preds(d) else { continue };
+            if !dt.is_reachable(*p) { continue; }
+            let Some(pt) = f.terminator(*p) else { continue };
+            let answer = match *f.inst(pt) {
+                InstData::Brif { cond: guard, then_dest: a, else_dest: z } if a.block != z.block => {
+                    let guard = f.resolve(guard);
+                    let truth = a.block == d;
+                    if guard == cond { Some(truth) }
+                    else if let Some(r) = query.under(f, guard, truth) { Some(r) }
+                    else if let (Some((x, q, qnz)), Some((y, k, knz))) = (masked, mask_test(f, guard)) {
+                        if x != y { None }
+                        // Every bit in the smaller mask is zero; or at least
+                        // one bit in the smaller mask is set.
+                        else if truth != knz && q & !k == 0 { Some(!qnz) }
+                        else if truth == knz && k & !q == 0 { Some(qnz) }
+                        else { None }
+                    } else { None }
+                }
+                InstData::Switch { arg, table } => {
+                    let sw = &f.switches[table.index()];
+                    let arg = f.resolve(arg);
+                    let ty = f.value_type(arg);
+                    if sw.cases.len() > 64 { continue; }
+                    if sw.default.block == d {
+                        // If every matching case for k avoids d, the default
+                        // edge proves arg != k. Out-of-width keys cannot match.
+                        if let EdgeTest::Constant(cc @ (IntCC::Eq | IntCC::Ne), x, k) = query
+                            && x == arg && k <= ty.mask() as u128
+                            && sw.cases.iter().any(|&(v, _)| v as u128 == k)
+                            && sw.cases.iter().all(|&(v, bc)| v as u128 != k || bc.block != d)
+                        { Some(cc == IntCC::Ne) } else { None }
+                    } else {
+                        // All reachable labels targeting d must imply the
+                        // same answer; ignore impossible out-of-width labels.
+                        let mut result = None;
+                        let mut ok = true;
+                        for &(k, bc) in &sw.cases {
+                            if bc.block != d || k > ty.mask() { continue; }
+                            let r = query.under_eq_const(f, arg, k as u128);
+                            if r.is_none() || result.is_some_and(|v| Some(v) != r) {
+                                ok = false;
+                                break;
+                            }
+                            result = r;
+                        }
+                        if ok { result } else { None }
+                    }
+                }
+                _ => None,
+            };
+            if let Some(truth) = answer {
+                edits.push((b, t, site, truth));
+                break;
+            }
+        }
+    }
+    if edits.is_empty() { return false; }
+    let mut cfg_changed = false;
+    for (b, t, site, truth) in edits {
+        match site {
+            Site::Branch(then_dest, else_dest) => {
+                f.insts[t.index()] = InstData::Jump { dest: if truth { then_dest } else { else_dest } };
+                cfg_changed = true;
+            }
+            Site::Select(args) => {
+                let value = f.first_result(t);
+                f.replace_uses(value, if truth { args[0] } else { args[1] });
+                f.blocks[b.index()].insts.retain(|&i| i != t);
+            }
+        }
+    }
+    f.resolve_all_aliases();
+    if cfg_changed {
+        crate::util::pipe_fast_mark_cfg_dirty();
+        remove_unreachable_blocks(f);
+    }
+    crate::dce::dce(f);
+    true
+}
+
 /// Substitute block parameters just once. A comparison passed in as an
 /// argument was already evaluated before entry, so its operands stay as is.
 fn incoming_test(f: &Function, b: Block, body: &[Inst], cond: Value, args: &[Value]) -> Option<(Value, EdgeTest)> {
@@ -2058,10 +2689,7 @@ fn thread_one(
             InstData::Switch { arg, .. } => arg,
             _ => continue,
         };
-        // Not a loop header, no self-successor. (A predecessor that an
-        // earlier round left unreachable is no back edge: `dominates` says
-        // yes for every unreachable block.)
-        if cfg.preds(b).iter().any(|&p| dt.is_reachable(p) && dt.dominates(b, p)) || cfg.succs(b).contains(&b) {
+        if is_loop_header(&ana, b) || cfg.succs(b).contains(&b) {
             continue;
         }
         let mut threads: SmallVec<[(Inst, u32, usize); 4]> = SmallVec::new();
@@ -2574,10 +3202,10 @@ fn clone_inst_with_fresh_lists(f: &mut Function, old_i: Inst, remap_blk: impl Fn
             let e = remap_bc(f, else_dest);
             InstData::Brif { cond, then_dest: t, else_dest: e }
         }
-        InstData::Invoke { normal, unwind, catch } => {
+        InstData::Invoke { normal, unwind, action } => {
             let n = remap_bc(f, normal);
             let u = remap_bc(f, unwind);
-            InstData::Invoke { normal: n, unwind: u, catch }
+            InstData::Invoke { normal: n, unwind: u, action }
         }
         InstData::Switch { arg, table } => {
             let cases: SmallVec<[(u64, BlockCall); 8]> = f.switches[table.index()].cases.iter().copied().collect();
@@ -2612,6 +3240,7 @@ fn dup_correlated_join_one(f: &mut Function) -> bool {
         merge_users: SmallVec<[(Block, Block); 8]>,
     }
 
+    let mut bypassed = false;
     let mut plan: Option<Plan> = None;
 
     'retest: for &retest in &dt.rpo {
@@ -2753,9 +3382,7 @@ fn dup_correlated_join_one(f: &mut Function) -> bool {
                 continue;
             }
             // Never duplicate a loop header or self-looping join.
-            if cfg.preds(join).iter().any(|&p| dt.is_reachable(p) && dt.dominates(join, p))
-                || cfg.succs(join).contains(&join)
-            {
+            if is_loop_header(&ana, join) || cfg.succs(join).contains(&join) {
                 continue;
             }
             // Check region size and side-effect restrictions.
@@ -2832,6 +3459,19 @@ fn dup_correlated_join_one(f: &mut Function) -> bool {
             let he_only = cfg.preds(he.block) == [head];
             let mut true_edges: SmallVec<[(Inst, u32); 4]> = SmallVec::new();
             let mut has_false = false;
+            // A plain retest can also be threaded when some predecessors
+            // arrive from both arms. Leave the test on the undecided paths.
+            let plain_retest = join == retest
+                && hcond == rcond
+                && incoming[join.index()].len() >= 3
+                && f.block_params(join).is_empty()
+                && rt.args.is_empty()
+                && re.args.is_empty()
+                && f.block_insts(join).len() <= 3
+                && f.block_insts(join).iter().all(|&i| i == rterm || matches!(f.inst(i), InstData::Iconst { .. }))
+                && incoming[join.index()].iter().all(|&(i, _)| matches!(f.inst(i), InstData::Jump { .. } | InstData::Brif { .. }));
+            let mut undecided = false;
+            let mut false_edges: SmallVec<[(Inst, u32); 4]> = SmallVec::new();
             let mut edges_ok = !incoming[join.index()].is_empty();
             for &(pt, e) in &incoming[join.index()] {
                 if e == 1 && matches!(f.inst(pt), InstData::Invoke { .. }) {
@@ -2854,7 +3494,13 @@ fn dup_correlated_join_one(f: &mut Function) -> bool {
                 };
                 match side {
                     Some(true) => true_edges.push((pt, e)),
-                    Some(false) => has_false = true,
+                    Some(false) => {
+                        has_false = true;
+                        if plain_retest {
+                            false_edges.push((pt, e));
+                        }
+                    }
+                    None if plain_retest => undecided = true,
                     None => {
                         edges_ok = false;
                         break;
@@ -2863,6 +3509,22 @@ fn dup_correlated_join_one(f: &mut Function) -> bool {
             }
             if !edges_ok || true_edges.is_empty() || !has_false {
                 continue;
+            }
+
+            if undecided {
+                // Both successors can use the immediates. Place their
+                // definitions once above the split, dominating every path.
+                let at = f.block_insts(head).len() - 1;
+                let n = f.block_insts(join).len() - 1;
+                let constants: SmallVec<[Inst; 2]> = f.blocks[join.index()].insts.drain(..n).collect();
+                f.blocks[head.index()].insts.splice(at..at, constants);
+                for (edges, target) in [(true_edges, rt.block), (false_edges, re.block)] {
+                    for (pt, e) in edges {
+                        edge_mut(f, pt, e as usize).block = target;
+                    }
+                }
+                bypassed = true;
+                break 'retest;
             }
 
             // Collect all values defined inside `R`.
@@ -2978,7 +3640,7 @@ fn dup_correlated_join_one(f: &mut Function) -> bool {
         if incoming.capacity() <= 1 << 16 {
             let _ = THREAD_SCRATCH.try_with(|s| s.borrow_mut().incoming = incoming);
         }
-        return false;
+        return bypassed;
     };
 
     let home_vec = home.unwrap();
@@ -3147,6 +3809,565 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn ptr32_threading_preserves_the_single_entry_to_loops() {
+        // Check the individual rewrites before one_entry has a chance to
+        // repair a small cycle. Larger versions exceed its cloning budget.
+        fn check(src: &str, rewrite: fn(&mut Function) -> bool) -> bool {
+            let mut m = parse_module(&format!("ptr32\n{src}")).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let mut f = m.body(id).unwrap().clone();
+            assert!(analyses_dom(&f).dt().is_reducible());
+            let changed = rewrite(&mut f);
+            assert!(analyses_dom(&f).dt().is_reducible(), "{f}");
+            // The very same edge is still eligible on native targets.
+            let mut native = m.body(id).unwrap().clone();
+            native.ptr_32 = false;
+            assert!(rewrite(&mut native), "{native}");
+
+            crate::optimize_module(&mut m, crate::OptLevel::O3);
+            verify_module(&m).unwrap();
+            assert!(analyses_dom(m.body(id).unwrap()).dt().is_reducible(), "{m}");
+            changed
+        }
+
+        let branch = r#"
+decl @next(i32) -> i32 import nounwind
+func @f(i32) -> i32 export {
+block0(start: i32):
+  jump block1(start)
+block1(c: i32):
+  brif c, block2, block3
+block2:
+  a = call @next(start)
+  jump block1(a)
+block3:
+  b = call @next(start)
+  brif b, block1(b), block4
+block4:
+  return b
+}
+"#;
+        assert!(!check(branch, branch_tail_dup));
+
+        // The known condition lets block5 bypass block7. Both threading
+        // passes must stop at block1 even in the middle of this chain.
+        let repeated_test = r#"
+decl @next(i32) -> i32 import nounwind
+decl @right(i32) -> i32 import nounwind
+func @f(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  brif a, block1, block5
+block5:
+  v = call @next(b)
+  jump block7
+block7:
+  brif a, block4, block1
+block1:
+  brif a, block2, block3
+block2:
+  x = call @next(a)
+  jump block6(x)
+block3:
+  y = call @right(b)
+  jump block6(y)
+block6(z: i32):
+  k = call @next(z)
+  brif k, block1, block4
+block4:
+  return b
+}
+"#;
+        assert!(check(repeated_test, eq_thread));
+        assert!(check(repeated_test, fact_thread));
+
+        let ordering = r#"
+decl @next(i32) -> i8 import nounwind
+decl @right(i32) -> i8 import nounwind
+func @f(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  gt = icmp ugt a, b
+  lt = icmp ult a, b
+  ord = isub gt, lt
+  jump block1(ord)
+block1(c: i8):
+  switch c, block2 [0: block3, 1: block4]
+block2:
+  x = call @next(a)
+  jump block1(x)
+block3:
+  y = call @right(b)
+  jump block1(y)
+block4:
+  return a
+}
+"#;
+        assert!(!check(ordering, ord_switch_dup));
+    }
+
+    #[test]
+    fn hot_mask_pairs_refines_all_bytes_and_respects_profile() {
+        for (m1, m2, want_first, want_second, reach, hit, folds) in [
+            (64, 1, true, false, 500, 250, true),
+            (64, 3, true, false, 250, 63, true),
+            (3, 64, false, true, 750, 562, true),
+            (3, 64, true, false, 500, 250, false), // nonzero multi-bit
+            (64, 65, true, false, 500, 250, false), // overlapping
+            (64, 1, true, false, 249, 125, false),
+            (64, 1, true, false, 751, 376, false),
+            (64, 1, true, false, 500, 124, false),
+            (64, 1, true, false, 500, 376, false),
+            (64, 1, true, false, 950, 475, false),
+            (64, 1, true, false, crate::pgo::PGO_COUNT_UNKNOWN, 250, false),
+            (64, 1, true, false, 500, crate::pgo::PGO_COUNT_UNKNOWN, false),
+            (64, 1, false, false, 500, 250, false),
+        ] {
+            let (a, b) = if want_first { ("block1", "block3") } else { ("block3", "block1") };
+            let (c, d) = if want_second { ("block2", "block3") } else { ("block3", "block2") };
+            let src = format!(r#"
+func @f(i8) -> i8 export {{
+block0(x: i8):
+  m0 = iconst.i8 {m1}
+  flag0 = band x, m0
+  brif flag0, {a}, {b}
+block1:
+  m1 = iconst.i8 {m2}
+  flag1 = band x, m1
+  brif flag1, {c}, {d}
+block2:
+  yes = iconst.i8 7
+  return yes
+block3:
+  no = iconst.i8 3
+  return no
+}}
+"#);
+            let before = parse_module(&src).unwrap();
+            let mut m = before.clone();
+            m.decls.x86_64 = true;
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(1000);
+            f.pgo_block_counts = vec![0; f.blocks.len()];
+            // Textual block order can differ from IDs assigned on forward
+            // references; counts are indexed by the actual Block::index().
+            for (&block, count) in f.layout.iter().zip([1000, reach, hit, 1000u64.saturating_sub(hit)]) {
+                f.pgo_block_counts[block.index()] = count;
+            }
+            // Preserve the original branch-chain order chosen by layout.
+            // Unknown-count negative cases retain their sentinels.
+            if reach != crate::pgo::PGO_COUNT_UNKNOWN && hit != crate::pgo::PGO_COUNT_UNKNOWN {
+                crate::layout::layout(f, Some(cx.decls));
+            }
+            let old_order = f.emit_order.clone();
+            assert_eq!(hot_mask_pairs(f, &cx), folds, "{f}");
+            if folds {
+                assert_eq!(f.emit_order, old_order.into_iter().filter(|b| f.layout.contains(b)).collect::<Vec<_>>());
+            }
+            verify_module(&m).unwrap();
+            for x in 0..=255u8 {
+                let args = [Val::i8(x as i8)];
+                check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn hot_mask_pairs_rejects_memory_fed_or_live_flags_and_stack_arguments() {
+        let body = r#"
+  k0 = iconst.i8 64
+  q0 = band x, k0
+  brif q0, block1, block3
+block1:
+  k1 = iconst.i8 1
+  q1 = band x, k1
+  brif q1, block3, block2
+block2:
+  HIT
+block3:
+  no = iconst.i8 3
+  return no
+}
+"#;
+        for (sig, entry, hit) in [
+            ("i64", "block0(p: i64):\n  x = load.i8 notrap p", "yes = iconst.i8 7\n  return yes"),
+            ("i8", "block0(x: i8):", "return x"),
+            ("i64, i64, i64, i64, i8", "block0(a: i64, b: i64, c: i64, d: i64, x: i8):", "yes = iconst.i8 7\n  return yes"),
+        ] {
+            let src = format!("func @f({sig}) -> i8 export {{\n{entry}{}", body.replace("HIT", hit));
+            let mut m = parse_module(&src).unwrap();
+            m.decls.x86_64 = true;
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(1000);
+            f.pgo_block_counts = vec![0; f.blocks.len()];
+            for (&block, count) in f.layout.iter().zip([1000, 500, 250, 750]) {
+                f.pgo_block_counts[block.index()] = count;
+            }
+            crate::layout::layout(f, Some(cx.decls));
+            assert!(!hot_mask_pairs(f, &cx), "{f}");
+            verify_module(&m).unwrap();
+        }
+    }
+
+    fn check_hot_mask_pairs_skipped_block(edit: impl FnOnce(&str) -> String, folds: bool) {
+        // The control case satisfies the ABI, use-count, profile, mask,
+        // dominance, and edge-argument requirements. Each variant changes
+        // only one of the skipped-block safety requirements.
+        let src = r#"
+func @f(i8, i8, i8, i64) -> i8 export {
+block0(x: i8, yes: i8, no: i8, p: i64):
+  k0 = iconst.i8 64
+  q0 = band x, k0
+  brif q0, block1, block3(no)
+block1:
+  k1 = iconst.i8 1
+  q1 = band x, k1
+  brif q1, block3(no), block2(yes)
+block2(result: i8):
+  return result
+block3(miss: i8):
+  return miss
+}
+"#;
+        let mut m = parse_module(&edit(src)).unwrap();
+        verify_module(&m).unwrap();
+        m.decls.x86_64 = true;
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        f.pgo_entry_count = Some(1000);
+        f.pgo_block_counts = vec![0; f.blocks.len()];
+        for (&block, count) in f.layout.iter().zip([1000, 500, 250, 750]) {
+            f.pgo_block_counts[block.index()] = count;
+        }
+        let old_layout = f.layout.clone();
+        assert_eq!(hot_mask_pairs(f, &cx), folds, "{f}");
+        if !folds {
+            assert_eq!(f.layout, old_layout, "{f}");
+        }
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn hot_mask_pairs_fuses_safe_skipped_block_with_args() {
+        check_hot_mask_pairs_skipped_block(str::to_string, true);
+    }
+
+    #[test]
+    fn hot_mask_pairs_rejects_side_effect_in_skipped_block() {
+        check_hot_mask_pairs_skipped_block(|src| src.replace("  brif q1,", "  store volatile q1, p\n  brif q1,"), false);
+    }
+
+    #[test]
+    fn hot_mask_pairs_rejects_different_miss_args() {
+        check_hot_mask_pairs_skipped_block(|src| src.replace("block3(no), block2(yes)", "block3(yes), block2(yes)"), false);
+    }
+
+    #[test]
+    fn hot_mask_pairs_rejects_nonconstant_live_out() {
+        check_hot_mask_pairs_skipped_block(|src| src.replace("return result", "return q1"), false);
+    }
+
+    #[test]
+    fn hot_mask_pairs_rejects_local_hit_arg() {
+        // A local constant would otherwise be movable, but the hit
+        // edge must not directly reference a value in the skipped block.
+        check_hot_mask_pairs_skipped_block(|src| src.replace("block2(yes)", "block2(k1)"), false);
+    }
+
+    #[test]
+    fn late_path_folds_mask_implications_without_dropping_computations() {
+        for (guard_mask, query_mask, invert, folds) in [
+            (7, 3, false, true), (3, 7, true, true),
+            (3, 4, false, false), (3, 7, false, false),
+        ] {
+            // False guard means all bits zero; true guard means one set.
+            let (yes, no) = if invert { ("block1", "block4") } else { ("block4", "block1") };
+            let src = format!(r#"
+func @f(i8, i8, i8) -> i8 export {{
+block0(x: i8, y: i8, z: i8):
+  gk = iconst.i8 {guard_mask}
+  g = band x, gk
+  brif g, {yes}, {no}
+block1:
+  sum = iadd y, z
+  qk = iconst.i8 {query_mask}
+  q = band x, qk
+  brif q, block2(sum), block3(sum)
+block2(n: i8):
+  k = iconst.i8 5
+  r = iadd n, k
+  return r
+block3(n3: i8):
+  return n3
+block4:
+  return x
+}}
+"#);
+            let before = parse_module(&src).unwrap();
+            let mut m = before.clone();
+            m.decls.x86_64 = true;
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(late_path_tests(f, &cx), folds, "{f}");
+            verify_module(&m).unwrap();
+            for x in 0..=255u8 {
+                let args = [Val::i8(x as i8), Val::i8(49), Val::i8(-19)];
+                check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn late_path_folds_if_converted_mask_test() {
+        let src = r#"
+func @f(i8, i8, i8) -> i8 export {
+block0(x: i8, y: i8, z: i8):
+  m = iconst.i8 3
+  g = band x, m
+  brif g, block1, block2
+block1:
+  m2 = iconst.i8 7
+  q = band x, m2
+  a = iadd y, z
+  b = isub y, z
+  r = select q, a, b
+  return r
+block2:
+  return x
+}
+"#;
+        let before = parse_module(src).unwrap();
+        let mut m = before.clone();
+        m.decls.x86_64 = true;
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(late_path_tests(f, &cx), "{f}");
+        verify_module(&m).unwrap();
+        for x in 0..=255u8 {
+            let args = [Val::i8(x as i8), Val::i8(49), Val::i8(-19)];
+            check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn late_path_switch_set_folds_only_uniform_outcomes() {
+        for (cc, k, folded) in [("ult", 10, true), ("eq", 3, false), ("eq", 11, true)] {
+            let src = format!(r#"
+func @f(i8, i8, i8) -> i8 export {{
+block0(x: i8, y: i8, z: i8):
+  switch x, block4 [3: block1, 7: block1, 260: block1]
+block1:
+  sum = iadd y, z
+  k = iconst.i8 {k}
+  q = icmp {cc} x, k
+  brif q, block2(sum), block3(sum)
+block2(n: i8):
+  return n
+block3(n3: i8):
+  k3 = iconst.i8 5
+  r = iadd n3, k3
+  return r
+block4:
+  return x
+}}
+"#);
+            let before = parse_module(&src).unwrap();
+            let mut m = before.clone();
+            m.decls.x86_64 = true;
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(late_path_tests(f, &cx), folded, "{f}");
+            verify_module(&m).unwrap();
+            for x in 0..=255u8 {
+                let args = [Val::i8(x as i8), Val::i8(49), Val::i8(-19)];
+                check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
+
+    /// Every way a terminator above can decide a test, with the test in a
+    /// block of its own branch: the queries with no such terminator are
+    /// dropped before the dominator tree is built.
+    #[test]
+    fn late_path_tests_follow_every_value_a_test_depends_on() {
+        let branch = |test: &str| format!("{test}\n  brif g, block1, block4");
+        for (guard, query, folds) in [
+            // The condition itself, and the operands in both orders.
+            (branch("g = icmp ult x, y"), "q = icmp ult x, y", true),
+            (branch("g = icmp ult x, y"), "q = icmp ugt y, x", true),
+            (branch("g = icmp ult x, y"), "q = icmp uge x, y", true),
+            (branch("g = icmp ult x, y"), "", true),
+            // A constant on either side, and the value as its own test.
+            (branch("k = iconst.i32 5\n  g = icmp ult x, k"), "k1 = iconst.i32 9\n  q = icmp ugt k1, x", true),
+            (branch("k = iconst.i32 5\n  g = icmp ugt k, x"), "k1 = iconst.i32 9\n  q = icmp ult x, k1", true),
+            (branch("g = bor x, y"), "k1 = iconst.i32 0\n  q = icmp eq g, k1", true),
+            // A narrow value known, its zero extension tested.
+            (branch("k = iconst.i32 5\n  g = icmp ult x, k"), "w = uext.i64 x\n  k1 = iconst.i64 9\n  q = icmp ult w, k1", true),
+            ("switch x, block4 [3: block1, 4: block1]".to_string(), "w = uext.i64 x\n  k1 = iconst.i64 9\n  q = icmp ult w, k1", true),
+            ("switch x, block4 [3: block1, 4: block1]".to_string(), "k1 = iconst.i32 9\n  q = icmp ult x, k1", true),
+            // Masks of the same word.
+            (branch("k = iconst.i32 7\n  g = band k, x"), "k1 = iconst.i32 15\n  q = band x, k1", true),
+            (branch("k = iconst.i32 7\n  m = band x, k\n  z = iconst.i32 0\n  g = icmp ne m, z"), "k1 = iconst.i32 15\n  q = band x, k1", true),
+            // Another value, or a test that says nothing.
+            (branch("g = icmp ult x, y"), "k1 = iconst.i32 9\n  q = icmp ult z0, k1", false),
+            (branch("k = iconst.i32 9\n  g = icmp ult x, k"), "k1 = iconst.i32 5\n  q = icmp ult x, k1", false),
+            (branch("k = iconst.i32 7\n  g = band x, k"), "k1 = iconst.i32 7\n  q = band y, k1", false),
+        ] {
+            let q = if query.is_empty() { "g" } else { "q" };
+            // The block that tests again may test the same value in its own
+            // branch, as another block does: neither is above the query.
+            for own in ["jump block2".to_string(), format!("brif {q}, block2, block4")] {
+                for other in ["jump block4", "brif q3, block3, block4"] {
+                    let src = format!(
+                        "func @f(i32, i32, i32) -> i32 export {{
+block0(x: i32, y: i32, z0: i32):
+  {guard}
+block1:
+  {query}
+  a = iadd y, z0
+  b = isub y, z0
+  r = select {q}, a, b
+  {own}
+block2:
+  return r
+block3:
+  return z0
+block4:
+  k3 = iconst.i32 77
+  q3 = icmp eq x, k3
+  jump block5
+block5:
+  c3 = iadd x, y
+  {}
+block6:
+  return c3
+}}
+",
+                        other.replace("block4", "block6")
+                    );
+                    let before = parse_module(&src).unwrap();
+                    verify_module(&before).unwrap();
+                    let mut m = before.clone();
+                    m.decls.x86_64 = true;
+                    let id = m.decls.func_by_name("f").unwrap();
+                    let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+                    let f = m.bodies[id.index()].as_mut().unwrap();
+                    late_path_tests(f, &cx);
+                    let left = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Select { .. })).count();
+                    assert_eq!(left, usize::from(!folds), "{src}\n{f}");
+                    verify_module(&m).unwrap();
+                    for x in [0u32, 1, 3, 4, 5, 8, 9, 16, 77, u32::MAX] {
+                        for y in [0u32, 4, 5, u32::MAX] {
+                            let args = [Val::i32(x as i32), Val::i32(y as i32), Val::i32(6)];
+                            check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queries_that_only_their_own_block_could_decide_are_dropped() {
+        let m = parse_module(
+            "func @f(i32, i32) -> i32 export {
+block0(x: i32, y: i32):
+  k = iconst.i32 5
+  g = icmp ult x, k
+  brif g, block1, block2
+block1:
+  q = icmp eq y, k
+  brif q, block2, block3
+block2:
+  r = icmp ugt x, k
+  brif r, block3, block4
+block3:
+  return x
+block4:
+  return y
+}
+",
+        )
+        .unwrap();
+        let f = m.bodies.iter().flatten().next().unwrap();
+        let cond = |b: usize| match *f.inst(f.terminator(f.layout[b]).unwrap()) {
+            InstData::Brif { cond, .. } => (f.layout[b], cond),
+            _ => unreachable!(),
+        };
+        // `y` is only tested in block1; `x` in block0 and block2.
+        let mut queries = vec![cond(0), cond(1), cond(2)];
+        keep_guarded(f, &mut queries, |&q| q);
+        assert_eq!(queries, [cond(0), cond(2)]);
+    }
+
+    #[test]
+    fn readonly_bounds_on_all_join_edges_eliminate_widened_recheck() {
+        let src = r#"
+data @bounds local rodata align 4 = "\08\00\00\00\0d\00\00\00"
+func @f(i64, i8, i32, i64) -> i64 export {
+block0(ptr: i64, route: i8, a: i32, b: i64):
+  brif route, block1, block2
+block1:
+  len1 = load.i32 readonly notrap ptr
+  g1 = icmp ult a, len1
+  aw = uext.i64 a
+  brif g1, block3(aw), block5
+block2:
+  len2 = load.i32 readonly notrap ptr
+  lw2 = uext.i64 len2
+  g2 = icmp ule lw2, b
+  brif g2, block5, block3(b)
+block3(idx: i64):
+  len3 = load.i32 readonly notrap ptr
+  lw3 = uext.i64 len3
+  g3 = icmp ult idx, lw3
+  brif g3, block4, block5
+block4:
+  return idx
+block5:
+  fail = iconst.i64 100
+  return fail
+}
+"#;
+        for (first, replacement, expected) in [
+            ("len3 = load.i32 readonly notrap ptr", "len3 = load.i32 readonly notrap ptr", true),
+            ("len3 = load.i32 readonly notrap ptr", "len3 = load.i32 readonly notrap ptr+4", false),
+            ("len3 = load.i32 readonly notrap ptr", "len3 = load.i32 notrap ptr", false),
+            ("len3 = load.i32 readonly notrap ptr", "len3 = load.i32 readonly ptr", false),
+            ("len3 = load.i32 readonly notrap ptr", "len3 = load.i32 readonly notrap volatile ptr", false),
+            ("g2 = icmp ule lw2, b", "g2 = icmp ult lw2, b", false),
+            ("g1 = icmp ult a, len1", "g1 = icmp slt a, len1", false),
+            ("brif g1, block3(aw), block5", "brif g1, block3(aw), block3(aw)", false),
+            ("brif g1, block3(aw), block5", "brif g1, block6, block5\nblock6:\n  jump block3(aw)", true),
+            ("brif g2, block5, block3(b)", "brif g2, block5, block7\nblock7:\n  jump block3(b)", true),
+        ] {
+            let before = parse_module(&src.replace(first, replacement)).unwrap();
+            verify_module(&before).unwrap();
+            let mut m = before.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            assert_eq!(redundant_join_bounds(m.bodies[id.index()].as_mut().unwrap()), expected, "{replacement}");
+            verify_module(&m).unwrap();
+            let data = before.decls.data_by_name("bounds").unwrap();
+            for route in [0, 1] {
+                for idx in [0, 7, 8, 12, 13, u32::MAX] {
+                    let mut a = forge_interp::Interpreter::new(&before);
+                    let mut b = forge_interp::Interpreter::new(&m);
+                    let input = [Val::u64(a.symbol_addr(Symbol::Data(data))), Val::i8(route), Val::i32(idx as i32), Val::u64(idx.into())];
+                    let other = [Val::u64(b.symbol_addr(Symbol::Data(data))), Val::i8(route), Val::i32(idx as i32), Val::u64(idx.into())];
+                    assert_eq!(a.call(id, &input).unwrap(), b.call(id, &other).unwrap());
+                }
+            }
+        }
+    }
 
     #[test]
     fn threads_only_the_edge_whose_comparison_proves_the_parameter_guard() {
@@ -3595,7 +4816,7 @@ block5:
 
     #[test]
     fn fold_param_compares_folds_dominated_option_char_none_check_and_respects_none_edge() {
-        // Positive: zip(a.chars(), b.chars()) — param `ch` of block3 is always <= 255,
+        // Positive: zip(a.chars(), b.chars()) - param `ch` of block3 is always <= 255,
         // tested against 0xffffffff in downstream block4.
         let pos = parse_module(r#"
 func @f(i8, i8, i8) -> i32 export {

@@ -152,8 +152,10 @@ fn linkage_flags(linkage: Linkage) -> u32 {
         Linkage::Export => 0,
         Linkage::Hidden => WASM_SYM_VISIBILITY_HIDDEN,
         Linkage::Local => WASM_SYM_BINDING_LOCAL,
-        Linkage::Weak => WASM_SYM_BINDING_WEAK,
-        Linkage::Import => WASM_SYM_UNDEFINED,
+        Linkage::Weak | Linkage::WeakOdr | Linkage::OnceOdr => WASM_SYM_BINDING_WEAK,
+        Linkage::WeakHidden | Linkage::WeakOdrHidden | Linkage::OnceOdrHidden => WASM_SYM_BINDING_WEAK | WASM_SYM_VISIBILITY_HIDDEN,
+        // (A copy of another object's body is gone before code generation.)
+        Linkage::Import | Linkage::AvailableExternally => WASM_SYM_UNDEFINED,
         Linkage::WeakImport => WASM_SYM_UNDEFINED | WASM_SYM_BINDING_WEAK,
     }
 }
@@ -335,6 +337,9 @@ pub fn write(
         if d.linkage.is_definition() && cdata(did) == did {
             defined_datas.push(did);
             for rel in &d.relocs {
+                if rel.rel32 {
+                    return Err(format!("a relative reference in `{}`: not supported for WebAssembly", d.name));
+                }
                 match rel.target {
                     Symbol::Func(fid) => {
                         uses_indirect_table = true;
@@ -535,6 +540,7 @@ pub fn write(
                 let prefix = match d.kind {
                     DataKind::ReadOnly => ".rodata.",
                     DataKind::Zeroed => ".bss.",
+                    DataKind::Common => return Err("common storage requires ELF or Mach-O".into()),
                     DataKind::ThreadLocal if tls && d.relocs.is_empty() && d.bytes.iter().all(|&b| b == 0) => ".tbss.",
                     DataKind::ThreadLocal if tls => ".tdata.",
                     DataKind::Writable | DataKind::ThreadLocal | DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => ".data.",
@@ -1315,6 +1321,7 @@ fn sret_thunk(decl: &forge_ir::FuncDecl) -> Result<(Vec<u8>, usize), String> {
                 store(&mut body, op::I64_STORE, false, 3, off + 8);
             }
             forge_ir::Type::V128 => store(&mut body, op::FD_V128_STORE as u8, true, 4, off),
+            forge_ir::Type::F128 => return Err("f128 is not supported on wasm32".into()),
             forge_ir::Type::V256 | forge_ir::Type::V512 => {
                 return Err("256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into());
             }

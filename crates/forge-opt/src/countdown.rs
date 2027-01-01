@@ -31,6 +31,8 @@
 //! it is placed after the other latch updates (just before the jump) to
 //! pair with the branch at the consumer's zero test.
 
+mod latch;
+
 use forge_ir::*;
 use crate::PassCtx;
 use crate::util::*;
@@ -85,7 +87,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let (dt, li) = (ana.dt(), ana.li());
     let iblock = inst_blocks(f);
     let uses = f.use_counts();
-    let edge_list = incoming_edges(f);
+    let edge_list = ana.incoming(f);
     let mut plans: Vec<Plan> = Vec::new();
     let mut in_loop = BitSet::new(f.blocks.len());
     for (li_idx, l) in li.loops.iter().enumerate() {
@@ -234,9 +236,19 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             stay_true,
         });
     }
+    let mut folded = false;
+    if cx.level >= crate::OptLevel::O2 && (cx.decls.aarch64 || cx.decls.x86_64) {
+        for l in &li.loops {
+            for &(term, _) in &edge_list[l.header.index()] {
+                if dt.dominates(l.header, iblock[term.index()]) {
+                    folded |= latch::fold(f, term, l.header, &uses);
+                }
+            }
+        }
+    }
     drop(ana);
     if plans.is_empty() {
-        return false;
+        return folded;
     }
     for p in plans {
         let InstData::Jump { dest } = *f.inst(p.preheader_jump) else { unreachable!() };

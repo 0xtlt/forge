@@ -8,11 +8,12 @@
 //!    self-contained local record instead of optimizing again; when it
 //!    expands differently, or the record is damaged or gone, the crate is
 //!    compiled from scratch and the program sees the new code.
-//! 2. A crate that can see such a macro (an unused dependency on it, direct
-//!    or through a library that re-exports it) but in which rustc loads no
-//!    host dylib is stored whole (the dylib guard), and taken from the store
-//!    by the next build. Once it uses the macro, or anything of the library
-//!    that re-exports it, it is compiled again every time.
+//! 2. A crate that can see such a macro (a dependency on it, direct or
+//!    through a library that re-exports it) but expands none of them is
+//!    stored whole (the dylib guard), and taken from the store by the next
+//!    build, whether or not rustc loads the macro's dylib: libraries,
+//!    programs and test harnesses. Once it expands the macro, in whatever
+//!    way, it is compiled again every time.
 #![cfg(unix)]
 
 use std::fs;
@@ -107,10 +108,10 @@ impl Sandbox {
         fs::read_to_string(self.dir.join("counter.txt")).map_or(0, |s| s.lines().count() as u64)
     }
 
-    /// `forge build --release` into the fresh target directory `target`,
-    /// with the macro expanding to `value`: its stderr, after checking that
-    /// it succeeded. `FORGE_VERBOSE` lists every unit (`forge:   hit app`).
-    fn build(&self, target: &str, value: u64, extra: &[&str]) -> String {
+    /// `forge <args...>` into the fresh target directory `target`, with the
+    /// macro expanding to `value`: its stderr, after checking that it
+    /// succeeded. `FORGE_VERBOSE` lists every unit (`forge:   hit app`).
+    fn run_with_env(&self, target: &str, value: u64, args: &[&str], env: &[(&str, &str)]) -> String {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
         for (name, _) in std::env::vars_os() {
             let name = name.to_string_lossy().into_owned();
@@ -120,7 +121,7 @@ impl Sandbox {
             }
         }
         cmd.env_remove("CI");
-        cmd.args(["build", "--release", "--offline"]).args(extra).current_dir(self.ws());
+        cmd.args(args).current_dir(self.ws());
         cmd.env("FORGE_BACKEND", &self.plugin)
             .env("FORGE_CARGO", env!("CARGO"))
             .env("FORGE_RUSTC", toolchain_rustc())
@@ -134,10 +135,32 @@ impl Sandbox {
             .env("CARGO_INCREMENTAL", "0")
             .env("TEST_COUNTER_FILE", self.dir.join("counter.txt"))
             .env("TEST_MACRO_VALUE", value.to_string());
+        cmd.envs(env.iter().copied());
         let out = cmd.output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(out.status.success(), "{stderr}");
         stderr
+    }
+
+    /// `forge build --release` into the fresh target directory `target`.
+    fn build(&self, target: &str, value: u64, extra: &[&str]) -> String {
+        let mut args = vec!["build", "--release", "--offline"];
+        args.extend_from_slice(extra);
+        self.run_with_env(target, value, &args, &[])
+    }
+
+    /// `forge check` into the fresh target directory `target`.
+    fn check(&self, target: &str, value: u64, extra: &[&str], env: &[(&str, &str)]) -> String {
+        let mut args = vec!["check", "--offline"];
+        args.extend_from_slice(extra);
+        self.run_with_env(target, value, &args, env)
+    }
+
+    /// `forge clippy` into the fresh target directory `target`.
+    fn clippy(&self, target: &str, value: u64, extra: &[&str], env: &[(&str, &str)]) -> String {
+        let mut args = vec!["clippy", "--offline"];
+        args.extend_from_slice(extra);
+        self.run_with_env(target, value, &args, env)
     }
 
     /// What the program built into `target` prints.
@@ -174,6 +197,9 @@ fn unit_lines<'a>(stderr: &'a str, kind: &str, krate: &str) -> Vec<&'a str> {
     let prefix = format!("forge:   {kind} {krate} ");
     stderr.lines().filter(|l| l.starts_with(&prefix)).collect()
 }
+
+/// Why a crate that expands an impure macro is not stored.
+const EXPANDED: &str = "loads impure proc-macro (rustc expanded one of its macros)";
 
 fn reused(stderr: &str, krate: &str) -> bool {
     !unit_lines(stderr, "backend-reuse", krate).is_empty()
@@ -254,7 +280,7 @@ fn impure_macro_crate_reuses_backend_code_from_a_local_record() {
 }
 
 #[test]
-fn crate_that_loads_no_dylib_is_stored_whole_under_the_guard() {
+fn crate_that_expands_no_impure_macro_is_stored_whole_under_the_guard() {
     let Some(plugin) = backend() else {
         eprintln!("skipped: FORGE_BACKEND is not set");
         return;
@@ -262,47 +288,52 @@ fn crate_that_loads_no_dylib_is_stored_whole_under_the_guard() {
     let s = Sandbox::new("guard", plugin);
 
     // `quiet` has an unused dependency on the impure macro, `quiet2` one on
-    // a library that re-exports it: rustc loads no dylib for either, and
-    // both are stored. `app` runs the macro; `wrapper_lib` loads it.
+    // a library that re-exports it: rustc loads no dylib for either.
+    // `wrapper_lib` loads it to re-export it, and `show` links `app`. None
+    // of them runs the macro, and all are stored. `app` runs it.
     let first = s.build("t1", 7, &[]);
-    for krate in ["quiet", "quiet2"] {
+    for krate in ["quiet", "quiet2", "wrapper_lib", "show"] {
         let miss = unit_lines(&first, "miss", krate);
         assert!(miss.len() == 1 && miss[0].ends_with(" stored"), "{krate} not stored: {first}");
     }
-    for krate in ["app", "wrapper_lib"] {
-        let miss = unit_lines(&first, "miss", krate);
-        assert!(miss.len() == 1 && miss[0].ends_with("loads impure proc-macro (rustc loaded a host dylib)"), "{krate}: {first}");
-    }
+    let miss = unit_lines(&first, "miss", "app");
+    assert!(miss.len() == 1 && miss[0].ends_with(EXPANDED), "{first}");
     assert_eq!(s.runs(), 1);
 
-    // A new target directory: both come from the store, rustc never runs
+    // A new target directory: they come from the store, rustc never runs
     // for them. `app` still runs its macro.
     let second = s.build("t2", 7, &[]);
-    for krate in ["quiet", "quiet2"] {
+    for krate in ["quiet", "quiet2", "wrapper_lib", "show"] {
         assert_eq!(unit_lines(&second, "hit", krate).len(), 1, "{krate} not taken from the store: {second}");
         assert!(unit_lines(&second, "miss", krate).is_empty(), "{second}");
     }
     assert!(unit_lines(&second, "hit", "app").is_empty(), "{second}");
     assert_eq!(s.runs(), 2);
 
-    // Now `quiet` uses the macro and `quiet2` a function of the library
-    // that re-exports it: rustc loads the dylib, the guard says so, and
-    // neither is stored. The backend still reuses their code next time.
+    // `app` expands to other code: what is built on it is another unit,
+    // however often its own source was seen before.
+    let changed = s.build("changed", 9, &[]);
+    assert!(unit_lines(&changed, "hit", "show").is_empty(), "{changed}");
+    assert_eq!(s.show("changed"), expected(9));
+    assert_eq!(s.runs(), 3);
+
+    // Now `quiet` uses the macro, and is not stored; the backend still
+    // reuses its code next time. `quiet2` uses a function of the library
+    // that re-exports the macro: rustc loads the dylib and expands nothing.
     fs::write(s.ws().join("quiet/src/lib.rs"), "writer_mac::emit!();\n#[inline(never)]\npub fn quiet() -> u64 {\n    VALUE + 1\n}\n").unwrap();
     fs::write(s.ws().join("quiet2/src/lib.rs"), "#[inline(never)]\npub fn quiet2() -> u64 {\n    wrapper_lib::runtime() + 2\n}\n").unwrap();
     let using = s.build("t3", 7, &[]);
-    for krate in ["quiet", "quiet2"] {
-        let miss = unit_lines(&using, "miss", krate);
-        assert!(miss.len() == 1 && miss[0].ends_with("loads impure proc-macro (rustc loaded a host dylib)"), "{krate}: {using}");
-        assert!(!reused(&using, krate), "{krate}: reused the code of its old source: {using}");
-    }
-    assert_eq!(s.runs(), 4, "app and quiet both run the macro: {using}");
+    let miss = unit_lines(&using, "miss", "quiet");
+    assert!(miss.len() == 1 && miss[0].ends_with(EXPANDED), "{using}");
+    assert!(!reused(&using, "quiet"), "reused the code of its old source: {using}");
+    let miss = unit_lines(&using, "miss", "quiet2");
+    assert!(miss.len() == 1 && miss[0].ends_with(" stored"), "{using}");
+    assert_eq!(s.runs(), 5, "app and quiet both run the macro: {using}");
     let next = s.build("t4", 7, &[]);
-    for krate in ["quiet", "quiet2"] {
-        assert!(unit_lines(&next, "hit", krate).is_empty(), "{krate} taken from the store: {next}");
-        assert!(reused(&next, krate), "{krate}: no backend reuse: {next}");
-    }
-    assert_eq!(s.runs(), 6);
+    assert!(unit_lines(&next, "hit", "quiet").is_empty(), "taken from the store: {next}");
+    assert!(reused(&next, "quiet"), "no backend reuse: {next}");
+    assert_eq!(unit_lines(&next, "hit", "quiet2").len(), 1, "{next}");
+    assert_eq!(s.runs(), 7);
 
     // Back to not using it: taken from the store again (the earlier entry).
     fs::write(s.ws().join("quiet/src/lib.rs"), QUIET).unwrap();
@@ -313,4 +344,217 @@ fn crate_that_loads_no_dylib_is_stored_whole_under_the_guard() {
     let llvm = s.build("t6", 7, &["--llvm"]);
     let miss = unit_lines(&llvm, "miss", "quiet");
     assert!(miss.len() == 1 && miss[0].ends_with("loads impure proc-macro"), "{llvm}");
+}
+
+/// More macros of `writer_mac`, each counted as `emit` is.
+const MORE_MACROS: &str = r#"
+#[proc_macro]
+pub fn number(input: TokenStream) -> TokenStream {
+    emit(input);
+    "7".parse().unwrap()
+}
+#[proc_macro_derive(Count)]
+pub fn count(input: TokenStream) -> TokenStream {
+    emit(input);
+    TokenStream::new()
+}
+#[proc_macro_attribute]
+pub fn counted(_: TokenStream, item: TokenStream) -> TokenStream {
+    emit(TokenStream::new());
+    item
+}
+#[proc_macro_attribute]
+pub fn erased(_: TokenStream, item: TokenStream) -> TokenStream {
+    emit(item);
+    TokenStream::new()
+}
+"#;
+
+/// Every way to expand an impure macro keeps a unit out of the store, and a
+/// unit next to them that only expands a pure one is stored, as a library, a
+/// program and a test harness.
+#[test]
+fn only_an_expansion_of_an_impure_macro_keeps_a_unit_out_of_the_store() {
+    let Some(plugin) = backend() else {
+        eprintln!("skipped: FORGE_BACKEND is not set");
+        return;
+    };
+    let s = Sandbox::new("expansions", plugin);
+    let write = |file: &str, text: &str| {
+        let path = s.ws().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("Cargo.toml", "[workspace]\nmembers = [\"writer_mac\", \"pure_mac\", \"wrapper_lib\", \"user\"]\nresolver = \"2\"\n");
+    write("writer_mac/src/lib.rs", &format!("{WRITER_MAC}{MORE_MACROS}"));
+    write("pure_mac/Cargo.toml", &package("pure_mac", "", "[lib]\nproc-macro = true\n"));
+    let pure = r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn one(_: TokenStream) -> TokenStream {
+    "1".parse().unwrap()
+}
+#[proc_macro]
+pub fn call(input: TokenStream) -> TokenStream {
+    format!("{input}!();").parse().unwrap()
+}
+"#;
+    write("pure_mac/src/lib.rs", pure);
+    write(
+        "wrapper_lib/src/lib.rs",
+        "pub use writer_mac::*;\n#[macro_export]\nmacro_rules! wrapped {\n    () => { $crate::emit!(); };\n}\npub fn runtime() -> u64 {\n    3\n}\n",
+    );
+    write("user/Cargo.toml", &package("user", "wrapper_lib = { path = \"../wrapper_lib\" }\npure_mac = { path = \"../pure_mac\" }\n", ""));
+    write("user/src/lib.rs", "pub fn four() -> u64 {\n    wrapper_lib::runtime() + pure_mac::one!()\n}\n#[test]\nfn adds() {\n    assert_eq!(four(), 4);\n}\n");
+    write("user/src/main.rs", "fn main() {\n    println!(\"{}\", user::four());\n}\n");
+    write("user/tests/calls.rs", "#[test]\nfn calls() {\n    assert_eq!(user::four() + wrapper_lib::runtime(), 7);\n}\n");
+    let expanding = [
+        ("reexport", "wrapper_lib::emit!();"),
+        ("rules", "wrapper_lib::wrapped!();"),
+        ("derive", "#[derive(wrapper_lib::Count)]\npub struct S;"),
+        ("attribute", "#[wrapper_lib::counted]\npub fn f() {}"),
+        ("erased", "#[wrapper_lib::erased]\npub fn f() {}"),
+        ("eager", "pub const TEXT: &str = concat!(wrapper_lib::number!());"),
+        ("nested", "pure_mac::call!(wrapper_lib::emit);"),
+    ];
+    for (name, source) in expanding {
+        write(&format!("user/tests/{name}.rs"), &format!("{source}\n#[test]\nfn runs() {{}}\n"));
+    }
+    let args = ["--workspace", "--lib", "--bins", "--tests"];
+
+    // `user`: the library, the program and the test harness of each.
+    let first = s.build("t1", 7, &args);
+    for (krate, units) in [("user", 4), ("calls", 1)] {
+        let miss = unit_lines(&first, "miss", krate);
+        assert!(miss.len() == units && miss.iter().all(|l| l.ends_with(" stored")), "{krate}: {first}");
+    }
+    assert_eq!(s.runs(), expanding.len() as u64);
+    let second = s.build("t2", 7, &args);
+    for (krate, units) in [("user", 4), ("calls", 1)] {
+        assert_eq!(unit_lines(&second, "hit", krate).len(), units, "{krate}: {second}");
+    }
+    for (krate, _) in expanding {
+        for build in [&first, &second] {
+            let miss = unit_lines(build, "miss", krate);
+            assert!(miss.len() == 1 && miss[0].ends_with(EXPANDED), "{krate}: {build}");
+        }
+    }
+    assert_eq!(s.runs(), 2 * expanding.len() as u64);
+
+    // The pure macro starts to write files: what expands it is not stored.
+    write("pure_mac/src/lib.rs", &pure.replace("    \"1\"", "    let _ = std::fs::create_dir_all(std::env::temp_dir());\n    \"1\""));
+    for target in ["t3", "t4"] {
+        let impure = s.build(target, 7, &args);
+        let miss = unit_lines(&impure, "miss", "user");
+        assert_eq!(miss.iter().filter(|l| l.ends_with(EXPANDED)).count(), 2, "the library and its test harness: {impure}");
+    }
+}
+
+fn has_clippy_driver() -> bool {
+    toolchain_rustc().with_file_name("clippy-driver").is_file()
+}
+
+/// On nightly the guard covers metadata-only checks, including parallel
+/// frontends. A crate that expands an impure macro still misses every time.
+#[test]
+fn check_and_clippy_store_crates_that_expand_no_impure_macro_under_the_guard() {
+    let Some(plugin) = backend() else {
+        eprintln!("skipped: FORGE_BACKEND is not set");
+        return;
+    };
+    let version = Command::new(toolchain_rustc()).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    let version = String::from_utf8_lossy(&version.stdout);
+    if !version.contains("nightly") && !version.contains("-dev") {
+        eprintln!("skipped on {version}");
+        return;
+    }
+    let s = Sandbox::new("check-clippy-guard", plugin);
+    // Trigger a default Clippy warning to check its replay on a cache hit.
+    fs::write(
+        s.ws().join("quiet2/src/lib.rs"),
+        "#[inline(never)]\npub fn quiet2() -> u64 {\n    let x = wrapper_lib::runtime() + 2;\n    x\n}\n",
+    )
+    .unwrap();
+    let targets = ["--workspace", "--lib", "--bins", "--tests"];
+
+    // Only app runs the impure macro. In a fresh target directory each
+    // other crate should hit the store, including its test when requested.
+    fn assert_guarded(cold: &str, warm: &str, units: usize) {
+        for krate in ["quiet", "quiet2", "wrapper_lib", "show"] {
+            let miss = unit_lines(cold, "miss", krate);
+            assert!(miss.len() == units && miss.iter().all(|l| l.ends_with(" stored")), "cold {krate}: {cold}");
+            assert_eq!(unit_lines(warm, "hit", krate).len(), units, "warm {krate}: {warm}");
+            assert!(unit_lines(warm, "miss", krate).is_empty(), "{warm}");
+        }
+        for log in [cold, warm] {
+            let miss = unit_lines(log, "miss", "app");
+            assert!(miss.len() == units && miss.iter().all(|l| l.ends_with(EXPANDED)), "{log}");
+            assert!(unit_lines(log, "hit", "app").is_empty(), "{log}");
+        }
+    }
+
+    let first = s.check("c1", 7, &targets, &[]);
+    assert_eq!(s.runs(), 2, "app library and tests: {first}");
+    let second = s.check("c2", 7, &targets, &[]);
+    assert_guarded(&first, &second, 2);
+    assert_eq!(s.runs(), 4);
+
+    // Check expansion ids only after parallel metadata encoding finishes.
+    let parallel = |target| s.check(target, 7, &["--workspace", "--lib", "--bins"], &[("FORGE_THREADS", "4")]);
+    assert_guarded(&parallel("c3"), &parallel("c4"), 1);
+
+    // Expanding the macro excludes quiet until we revert the change.
+    fs::write(s.ws().join("quiet/src/lib.rs"), "writer_mac::emit!();\npub fn quiet() -> u64 { VALUE + 1 }\n").unwrap();
+    let expanded = s.check("c5", 7, &targets, &[]);
+    let miss = unit_lines(&expanded, "miss", "quiet");
+    assert!(miss.len() == 2 && miss.iter().all(|l| l.ends_with(EXPANDED)), "{expanded}");
+    fs::write(s.ws().join("quiet/src/lib.rs"), QUIET).unwrap();
+    let reverted = s.check("c6", 7, &targets, &[]);
+    assert_eq!(unit_lines(&reverted, "hit", "quiet").len(), 2, "{reverted}");
+
+    // A profile can select LLVM explicitly. The guard delegates to LLVM.
+    let explicit_llvm_cold = s.check("c6b", 7, &["-p", "quiet"], &[("RUSTFLAGS", "-Zcodegen-backend=llvm")]);
+    let miss = unit_lines(&explicit_llvm_cold, "miss", "quiet");
+    assert!(miss.len() == 1 && miss[0].ends_with(" stored"), "explicit llvm cold: {explicit_llvm_cold}");
+    let explicit_llvm_warm = s.check("c6c", 7, &["-p", "quiet"], &[("RUSTFLAGS", "-Zcodegen-backend=llvm")]);
+    assert_eq!(unit_lines(&explicit_llvm_warm, "hit", "quiet").len(), 1, "explicit llvm warm: {explicit_llvm_warm}");
+
+    // `--llvm` opts out of the plugin guard, preserving LLVM-only behavior.
+    let check_llvm = s.check("c7", 7, &["--llvm", "-p", "quiet"], &[]);
+    let miss = unit_lines(&check_llvm, "miss", "quiet");
+    assert!(miss.len() == 1 && miss[0].ends_with("loads impure proc-macro"), "{check_llvm}");
+
+    let disabled = s.check("c7b", 7, &["-p", "quiet"], &[("RUSTC_BOOTSTRAP", "-1")]);
+    let miss = unit_lines(&disabled, "miss", "quiet");
+    assert!(miss.len() == 1 && miss[0].ends_with("loads impure proc-macro"), "{disabled}");
+
+    // The target path rules out storing this check before rustc runs.
+    // Avoid loading the plugin solely to report on an uncacheable unit.
+    fs::write(s.ws().join("quiet/src/lib.rs"), r#"const _: () = assert!(option_env!("__FORGE_LLVM_CODEGEN").is_none());"#).unwrap();
+    let uncacheable = s.check("c#8", 7, &["-p", "quiet"], &[]);
+    let miss = unit_lines(&uncacheable, "miss", "quiet");
+    assert!(miss.len() == 1 && miss[0].ends_with("special characters in the target path"), "{uncacheable}");
+    fs::write(s.ws().join("quiet/src/lib.rs"), QUIET).unwrap();
+
+    // Clippy also preserves diagnostics on a cache hit.
+    if !has_clippy_driver() {
+        eprintln!("skipped clippy assertions: clippy-driver not installed in toolchain");
+        return;
+    }
+    let clippy_cold = s.clippy("k1", 7, &targets, &[]);
+    let clippy_warm = s.clippy("k2", 7, &targets, &[]);
+    assert_guarded(&clippy_cold, &clippy_warm, 2);
+    assert!(clippy_cold.contains("clippy::let_and_return"), "cold clippy: {clippy_cold}");
+    assert!(clippy_warm.contains("clippy::let_and_return"), "warm clippy: {clippy_warm}");
+
+    // Only the consumer of app should miss when the expansion changes.
+    let changed = s.clippy("k3", 9, &targets, &[]);
+    assert_eq!(unit_lines(&changed, "miss", "show").len(), 2, "{changed}");
+    assert_eq!(unit_lines(&changed, "hit", "quiet").len(), 2, "{changed}");
+
+    // `--llvm` opts out for clippy as well.
+    let clippy_llvm = s.clippy("k4", 7, &["--llvm", "-p", "quiet"], &[]);
+    let miss = unit_lines(&clippy_llvm, "miss", "quiet");
+    assert!(miss.len() == 1 && miss[0].ends_with("loads impure proc-macro"), "{clippy_llvm}");
 }

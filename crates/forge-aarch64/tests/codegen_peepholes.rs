@@ -80,6 +80,174 @@ fn jit_call(w: &[u32], args: [u64; 4]) -> u64 {
     common::guards::Jit::new(w).call(args)
 }
 
+fn is_ccmp_zero(w: u32) -> bool {
+    w & 0x7fff_0c10 == 0x7a40_0800
+}
+
+#[test]
+fn two_selects_with_the_same_fallback_use_one_conditional_compare() {
+    for bits in [32, 64] {
+        for inner_true in [true, false] {
+            for outer_true in [true, false] {
+                let inside = if inner_true {
+                    "delta, fallback"
+                } else {
+                    "fallback, delta"
+                };
+                let outside = if outer_true {
+                    "choice, fallback"
+                } else {
+                    "fallback, choice"
+                };
+                let ir = format!(
+                    r#"
+func @guard(i64, i64, i{bits}, i64) -> i64 export {{
+block0(x: i64, y: i64, flag: i{bits}, fallback: i64):
+  ok = icmp ult x, y
+  delta = isub y, x
+  choice = select ok, {inside}
+  result = select flag, {outside}
+  return result
+}}
+"#
+                );
+                for target in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+                    let w = compile_triple(&ir, target);
+                    assert_eq!(
+                        count(&w, is_ccmp_zero),
+                        1,
+                        "{target} {inside} {outside} {w:08x?}"
+                    );
+                    assert_eq!(
+                        w.iter()
+                            .filter(|&&w| w & 0x7fe0_0c00 == 0x1a80_0000)
+                            .count(),
+                        1,
+                        "{w:08x?}"
+                    );
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    {
+                        let jit = common::guards::Jit::new(&w);
+                        for (x, y) in [(0u64, 1u64), (1, 0), (2, 2), (u64::MAX, 0), (0, u64::MAX)] {
+                            for flag in [0u64, 1, 2, 1 << 31, 1 << 32, 1 << 63, u64::MAX] {
+                                let active = if bits == 32 {
+                                    flag as u32 != 0
+                                } else {
+                                    flag != 0
+                                };
+                                let want = if (x < y) == inner_true && active == outer_true {
+                                    y.wrapping_sub(x)
+                                } else {
+                                    41
+                                };
+                                assert_eq!(
+                                    jit.call([x, y, flag, 41]),
+                                    want,
+                                    "{target} {inside} {outside} {flag:x}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_live_intermediate_or_a_distinct_fallback_keeps_the_inner_select() {
+    let ir = r#"
+func @guard(i64, i64, i32, i64) -> i64 export {
+block0(x: i64, y: i64, flag: i32, fallback: i64):
+  ok = icmp slt x, y
+  choice = select ok, x, fallback
+  result = select flag, choice, fallback
+  total = iadd result, choice
+  return total
+}
+"#;
+    let other = ir
+        .replace("choice, fallback", "choice, y")
+        .replace("result, choice", "result, x");
+    let barrier = ir
+        .replace("  result =", "  store x, y\n  result =")
+        .replace("result, choice", "result, x");
+    for program in [ir, &other, &barrier] {
+        let w = compile_triple(program, "aarch64-apple-darwin");
+        assert_eq!(count(&w, is_ccmp_zero), 0, "{w:x?}");
+    }
+}
+
+#[test]
+fn selects_test_the_sign_bit_without_materializing_the_shift() {
+    for bits in [8, 16, 32, 64] {
+        for op in ["ushr", "sshr"] {
+            let shift = bits - 1;
+            let ir = format!(
+                r#"
+func @guard(i{bits}, i64, i64, i64) -> i64 export {{
+block0(x: i{bits}, a: i64, b: i64, c: i64):
+  k = iconst.i{bits} {shift}
+  flag = {op} x, k
+  u = select flag, a, c
+  v = select flag, c, b
+  r = iadd u, v
+  return r
+}}
+"#
+            );
+            for target in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+                let w = compile_triple(&ir, target);
+                assert_eq!(count(&w, is_ubfx_1bit), 0, "{op} i{bits} {w:x?}");
+                assert_eq!(
+                    w.iter()
+                        .filter(|&&w| w & 0x7f80_001f == 0x7200_001f)
+                        .count(),
+                    1,
+                    "{op} i{bits} {w:x?}"
+                );
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                for x in [
+                    0,
+                    1,
+                    1u64 << shift,
+                    (1u64 << shift) - 1,
+                    u64::MAX,
+                    u64::MAX << shift,
+                ] {
+                    let want = if x & (1u64 << shift) != 0 { 14 } else { 23 };
+                    assert_eq!(jit_call(&w, [x, 3, 12, 11]), want, "{op} i{bits} {x:x}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_non_sign_shift_can_still_test_more_than_one_bit() {
+    let ir = r#"
+func @guard(i8, i64, i64) -> i64 export {
+block0(x: i8, a: i64, b: i64):
+  k = iconst.i8 6
+  flag = ushr x, k
+  u = select flag, a, b
+  v = uext.i64 flag
+  r = iadd u, v
+  return r
+}
+"#;
+    let w = compile(ir);
+    assert!(!w.is_empty());
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    for x in 0..=255 {
+        let shifted = x >> 6;
+        assert_eq!(
+            jit_call(&w, [x, 3, 12, 11]),
+            shifted + if shifted != 0 { 3 } else { 12 }
+        );
+    }
+}
+
 #[test]
 fn u16_from_le_bytes_needs_no_uxth() {
     let ir = r#"
@@ -626,6 +794,50 @@ block2:
 }
 
 #[test]
+fn countdown_exit_can_branch_on_the_decrements_zero_flag() {
+    let ir = r#"
+func @count(i64, i64) -> i64 export {
+block0(start: i64, stop: i64):
+  zero = iconst.i64 0
+  jump block1(start, zero)
+block1(rem: i64, acc: i64):
+  one = iconst.i64 1
+  next = isub rem, one
+  brif next, block2, block3
+block2:
+  na = iadd acc, one
+  more = icmp ult na, stop
+  brif more, block1(next, na), block4
+block3:
+  return acc
+block4:
+  return na
+}
+"#;
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        for code in [ir.to_owned(), ir.replace("i64", "i32")] {
+            let w = compile_triple(&code, triple);
+            assert!(
+                w.windows(2).any(|p| p[0] & 0x7fff_fc00 == 0x7100_0400
+                    && p[0] & 31 != 31
+                    && p[1] & 0xff00_001f == 0x5400_0000),
+                "expected subs and b.eq for the exit: {w:08x?}"
+            );
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            for n in [1u64, 2, 5, 65] {
+                for stop in [1u64, 4, 33, 99] {
+                    assert_eq!(
+                        jit_call(&w, [n, stop, 0, 0]),
+                        (n - 1).min(stop),
+                        "{n} {stop}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn countdown_loop_uses_flag_setting_decrement() {
     let ir = r#"
 func @count(i64) -> i64 export {
@@ -685,5 +897,129 @@ block0(acc: i64, a: i64, b: i64, x: i64):
             let want = acc.wrapping_add(a.wrapping_mul(b)).wrapping_add(x >> 11);
             assert_eq!(jit_call(&w, [acc, a, b, x]), want, "{acc} {a} {b} {x:#x}");
         }
+    }
+}
+
+#[test]
+fn symbol_addresses_live_across_a_call_take_no_slot() {
+    // More addresses than callee-saved registers, each read before and after
+    // the call.
+    use std::fmt::Write as _;
+    const N: usize = 16;
+    let mut ir = String::from("decl @g() import\n");
+    for k in 0..N {
+        writeln!(ir, "data @d{k} local data align 8 zero 32").unwrap();
+    }
+    ir += "func @f() -> i64 export {\nblock0:\n  s0 = iconst.i64 0\n";
+    for k in 0..N {
+        writeln!(ir, "  p{k} = symbol_addr @d{k}+8\n  a{k} = load.i64 notrap aligned p{k}\n  store notrap aligned a{k}, p{k}+16").unwrap();
+    }
+    ir += "  call @g()\n";
+    for k in 0..N {
+        writeln!(ir, "  b{k} = load.i64 notrap aligned p{k}+8\n  s{} = iadd s{k}, b{k}", k + 1).unwrap();
+    }
+    writeln!(ir, "  return s{N}\n}}").unwrap();
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        let w = compile_triple(&ir, triple);
+        // ldr x, [sp, #imm] and adrp.
+        let reloads = count(&w, |w| w & 0xffc0_03e0 == 0xf940_03e0);
+        let pages = count(&w, |w| w & 0x9f00_0000 == 0x9000_0000);
+        assert!(reloads <= 1, "{triple}: {reloads} reloads: {w:08x?}");
+        assert!(pages > N, "{triple}: {pages} addresses made: {w:08x?}");
+    }
+}
+
+#[test]
+fn a_select_of_a_difference_reads_its_flags() {
+    // `x >= c ? x - c : x`: `subs; csel; ret`.
+    for (test, arms) in [("uge x, c", "d, x"), ("ult x, c", "x, d")] {
+        for (ty, sf) in [("i64", 1 << 31), ("i32", 0)] {
+            let ir = format!(
+                "func @f({ty}, {ty}) -> {ty} export {{\nblock0(x: {ty}, c: {ty}):\n  d = isub x, c\n  ok = icmp {test}\n  r = select ok, {arms}\n  return r\n}}\n"
+            );
+            for triple in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+                let code = compile_triple(&ir, triple);
+                let [subs, csel, _ret] = code[..] else { panic!("{triple} {ir}{code:08x?}") };
+                assert_eq!(subs & 0xffe0_fc00, 0x6b00_0000 | sf, "{triple} {ir}{code:08x?}");
+                assert_eq!(csel & 0xffe0_0c00, 0x1a80_0000 | sf, "{triple} {ir}{code:08x?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn compiler_fence_emits_no_dmb_and_blocks_pairing() {
+    const DMB_ISH: u32 = 0xD503_3BBF;
+    const DMB_ISHLD: u32 = 0xD503_39BF;
+    const RET: u32 = 0xD65F_03C0;
+    let is_dmb = |w: u32| (w & 0xFFFF_F0FF) == 0xD503_30BF;
+
+    // Hardware fences still emit `dmb ish` / `dmb ishld`.
+    let hw_seqcst = compile("func @f() export {\nblock0:\n  fence seqcst\n  return\n}\n");
+    assert_eq!(hw_seqcst, [DMB_ISH, RET], "{hw_seqcst:08x?}");
+    let hw_acquire = compile("func @f() export {\nblock0:\n  fence acquire\n  return\n}\n");
+    assert_eq!(hw_acquire, [DMB_ISHLD, RET], "{hw_acquire:08x?}");
+
+    // Singlethread compiler fences emit zero barrier instructions for every ordering.
+    for order in ["relaxed", "acquire", "release", "acqrel", "seqcst"] {
+        let w = compile(&format!("func @f() export {{\nblock0:\n  fence singlethread {order}\n  return\n}}\n"));
+        assert_eq!(w, [RET], "fence singlethread {order}: expected bare ret, got {w:08x?}");
+        assert_eq!(count(&w, is_dmb), 0, "fence singlethread {order}: unexpected dmb: {w:08x?}");
+    }
+
+    // Adjacent stores merge into `stp` without a fence, but a compiler fence
+    // emits `MInst::CompilerBarrier` which blocks pairing and emits no `dmb`.
+    let without = compile(
+        "func @f(i64, i64, i64) export {
+block0(p: i64, a: i64, b: i64):
+  store a, p
+  store b, p+8
+  return
+}",
+    );
+    let with_cf = compile(
+        "func @f(i64, i64, i64) export {
+block0(p: i64, a: i64, b: i64):
+  store a, p
+  fence singlethread seqcst
+  store b, p+8
+  return
+}",
+    );
+    assert_eq!(count(&without, is_stp_int_or_fp), 1, "baseline expected stp pairing: {without:08x?}");
+    assert_eq!(count(&with_cf, is_stp_int_or_fp), 0, "compiler fence must block stp pairing: {with_cf:08x?}");
+    assert_eq!(count(&with_cf, is_dmb), 0, "compiler fence must not emit dmb: {with_cf:08x?}");
+}
+
+#[test]
+fn only_a_darwin_selector_stub_supplies_its_own_cmd() {
+    let dispatch = |target: &str, name: &str, selector: u64| {
+        let ir = format!(r#"
+decl @{name}(i64, i64) -> i64 import
+func @dispatch(i64) -> i64 export {{
+block0(obj: i64):
+  cmd = iconst.i64 {selector}
+  answer = call @{name}(obj, cmd)
+  return answer
+}}
+"#);
+        compile_triple(&ir, target)
+    };
+    let darwin = "aarch64-apple-darwin";
+    let stub = "objc_msgSend$length";
+    let direct = dispatch(darwin, stub, 0);
+    assert_eq!(direct.len(), 1, "{direct:08x?}");
+    assert_eq!(direct[0] & 0xfc00_0000, 0x1400_0000); // b, no frame or link
+    for (target, name, selector) in [
+        (darwin, "objc_msgSend", 0),
+        (darwin, "objc_msgSendSuper2", 0),
+        (darwin, "objc_msgSend$", 0),
+        (darwin, stub, 17),
+        ("aarch64-unknown-linux-gnu", stub, 0),
+        ("aarch64-pc-windows-msvc", stub, 0),
+    ] {
+        let code = dispatch(target, name, selector);
+        assert!(code.len() >= 2 && code[..code.len() - 1].iter().any(|w| w & 31 == 1),
+            "missing x1 for {name} on {target}: {code:08x?}");
     }
 }

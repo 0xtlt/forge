@@ -2,10 +2,93 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
+
+/// Checks whether `needle` appears in raw `object` bytes or inside any
+/// decompressed ELF `SHF_COMPRESSED` (zlib or zstd) section.
+fn object_contains_bytes(object: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    if object.windows(needle.len()).any(|w| w == needle) {
+        return true;
+    }
+    if !object.starts_with(b"\x7fELF") || object.len() < 0x34 {
+        return false;
+    }
+    let is64 = match object[4] {
+        1 => false,
+        2 => true,
+        _ => return false,
+    };
+    if is64 && object.len() < 0x40 {
+        return false;
+    }
+    let be = match object[5] {
+        1 => false,
+        2 => true,
+        _ => return false,
+    };
+    let u16_at = |buf: &[u8], off: usize| {
+        let b: [u8; 2] = buf[off..off + 2].try_into().unwrap();
+        if be { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) }
+    };
+    let u32_at = |buf: &[u8], off: usize| {
+        let b: [u8; 4] = buf[off..off + 4].try_into().unwrap();
+        if be { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+    };
+    let u64_at = |buf: &[u8], off: usize| {
+        let b: [u8; 8] = buf[off..off + 8].try_into().unwrap();
+        if be { u64::from_be_bytes(b) } else { u64::from_le_bytes(b) }
+    };
+    let (shoff, shentsize, mut shnum) = if is64 {
+        (u64_at(object, 0x28) as usize, u16_at(object, 0x3a) as usize, u16_at(object, 0x3c) as usize)
+    } else {
+        (u32_at(object, 0x20) as usize, u16_at(object, 0x2e) as usize, u16_at(object, 0x30) as usize)
+    };
+    if shoff == 0 || shentsize < if is64 { 0x40 } else { 0x28 } {
+        return false;
+    }
+    if shnum == 0 {
+        let sh0 = &object[shoff..shoff + shentsize];
+        shnum = if is64 { u64_at(sh0, 0x20) as usize } else { u32_at(sh0, 0x14) as usize };
+    }
+    for i in 0..shnum {
+        let h = &object[shoff + i * shentsize..shoff + (i + 1) * shentsize];
+        let (ty, flags, off, size) = if is64 {
+            (u32_at(h, 4), u64_at(h, 8), u64_at(h, 0x18) as usize, u64_at(h, 0x20) as usize)
+        } else {
+            (u32_at(h, 4), u64::from(u32_at(h, 8)), u32_at(h, 0x10) as usize, u32_at(h, 0x14) as usize)
+        };
+        if ty == 0 || ty == 8 || (flags & 0x800) == 0 {
+            continue;
+        }
+        let sec = &object[off..off + size];
+        let (ch_type, ch_size, payload) = if is64 {
+            (u32_at(sec, 0), u64_at(sec, 8) as usize, &sec[24..])
+        } else {
+            (u32_at(sec, 0), u32_at(sec, 4) as usize, &sec[12..])
+        };
+        let decoded = match ch_type {
+            1 => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(payload, ch_size).unwrap(),
+            2 => {
+                let mut dec = zstd::stream::read::Decoder::with_buffer(payload).unwrap();
+                let mut out = Vec::with_capacity(ch_size);
+                dec.read_to_end(&mut out).unwrap();
+                out
+            }
+            other => panic!("unexpected ELF compression type {other}"),
+        };
+        if decoded.windows(needle.len()).any(|w| w == needle) {
+            return true;
+        }
+    }
+    false
+}
 
 struct Fixture {
     dir: PathBuf,
@@ -22,14 +105,18 @@ impl Fixture {
     /// `cc` is an alias of forge, and the compiler behind it a program that
     /// notes each run and calls the system's.
     fn new(name: &str) -> Fixture {
-        Fixture::new_with_options(name, false)
+        Fixture::new_with_options(name, false, None)
     }
 
     fn new_without_prefix_map(name: &str) -> Fixture {
-        Fixture::new_with_options(name, true)
+        Fixture::new_with_options(name, true, None)
     }
 
-    fn new_with_options(name: &str, reject_prefix_map: bool) -> Fixture {
+    fn new_with_options(
+        name: &str,
+        reject_prefix_map: bool,
+        extra_compile_flag: Option<&str>,
+    ) -> Fixture {
         let dir = std::env::temp_dir().join(format!("forge-native-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (wrappers, tools) = (dir.join("cache/native-wrappers/x"), dir.join("tools"));
@@ -47,6 +134,18 @@ impl Fixture {
         } else {
             ""
         };
+        let extra = match extra_compile_flag {
+            Some(flag) => format!(
+                "char **call_argv = argv;\n\
+                 if (!strcmp(kind, \"compile\")) {{\n\
+                   call_argv = malloc((size_t)(argc + 2) * sizeof(char *));\n\
+                   for (int i = 0; i < argc; i++) call_argv[i] = argv[i];\n\
+                   call_argv[argc] = \"{flag}\";\n\
+                   call_argv[argc + 1] = NULL;\n\
+                 }}\n"
+            ),
+            None => "char **call_argv = argv;\n".to_string(),
+        };
         fs::write(
             &counter,
             format!(
@@ -61,15 +160,19 @@ impl Fixture {
                  FILE *a = fopen(\"{}\", \"a\");\n\
                  for (int i = 1; i < argc; i++) {{ fprintf(a, \"%s%s\", i > 1 ? \" \" : \"\", argv[i]); }}\n\
                  fprintf(a, \"\\n\"); fclose(a);\n\
-                 const char *hook = getenv(\"FORGE_TEST_AFTER_COMPILE\");\n\
-                 if (hook && !strcmp(kind, \"compile\")) {{\n\
+                 {extra}\
+                 const char *before = !strcmp(kind, \"compile\") ? getenv(\"FORGE_TEST_BEFORE_COMPILE\") : NULL;\n\
+                 if (before && system(before) != 0) return 1;\n\
+                 const char *hook = !strcmp(kind, \"compile\") ? getenv(\"FORGE_TEST_AFTER_COMPILE\") :\n\
+                     !strcmp(kind, \"preprocess\") && strcmp(argv[argc-1], \"/dev/null\") ? getenv(\"FORGE_TEST_AFTER_PREPROCESS\") : NULL;\n\
+                 if (hook) {{\n\
                    pid_t p = fork();\n\
-                   if (p == 0) {{ argv[0] = (char *)real; execv(argv[0], argv); _exit(127); }}\n\
+                   if (p == 0) {{ call_argv[0] = (char *)real; execv(call_argv[0], call_argv); _exit(127); }}\n\
                    int st = 0; waitpid(p, &st, 0);\n\
                    int rc = system(hook); (void)rc;\n\
                    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;\n\
                  }}\n\
-                 argv[0] = (char *)real; execv(argv[0], argv); return 127; }}\n",
+                 call_argv[0] = (char *)real; execv(call_argv[0], call_argv); return 127; }}\n",
                 dir.join("runs").display(),
                 dir.join("argvs").display(),
             ),
@@ -102,7 +205,13 @@ impl Fixture {
         self.driver_in_immediate("cc", cwd, args, envs)
     }
 
-    fn driver_in_immediate(&self, driver: &str, cwd: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
+    fn driver_in_immediate(
+        &self,
+        driver: &str,
+        cwd: &Path,
+        args: &[&str],
+        envs: &[(&str, &Path)],
+    ) -> Output {
         Command::new(self.dir.join("cache/native-wrappers/x").join(driver))
             .args(args)
             .current_dir(cwd)
@@ -115,7 +224,11 @@ impl Fixture {
             .env_remove("CPATH")
             .env_remove("C_INCLUDE_PATH")
             .env_remove("CPLUS_INCLUDE_PATH")
+            .env_remove("OBJC_INCLUDE_PATH")
+            .env_remove("OBJCPLUS_INCLUDE_PATH")
+            .env_remove("FORGE_TEST_BEFORE_COMPILE")
             .env_remove("FORGE_TEST_AFTER_COMPILE")
+            .env_remove("FORGE_TEST_AFTER_PREPROCESS")
             .envs(envs.iter().copied())
             .output()
             .unwrap()
@@ -222,9 +335,9 @@ fn target_dir_debug_paths_are_remapped_and_shared_across_worktrees() {
     for worktree in ["one", "two"] {
         let needle = f.dir.join(worktree);
         let needle = needle.to_str().unwrap().as_bytes();
-        assert!(!one.windows(needle.len()).any(|w| w == needle), "target_dir leaked for {worktree}");
+        assert!(!object_contains_bytes(&one, needle), "target_dir leaked for {worktree}");
     }
-    assert!(one.windows(b"/forge-target/".len()).any(|w| w == b"/forge-target/"));
+    assert!(object_contains_bytes(&one, b"/forge-target/"));
 
     // Sibling directories such as `<target_dir>-other` must NOT be remapped.
     let out = f.out("one");
@@ -236,9 +349,9 @@ fn target_dir_debug_paths_are_remapped_and_shared_across_worktrees() {
     let sib_inc = format!("-I{}", sibling.display());
     assert!(f.cc(&["-g", &sib_inc, "-c", "sib.c", "-o", sib_obj.to_str().unwrap()], &[("OUT_DIR", &out)]).status.success());
     let sib_bytes = fs::read(&sib_obj).unwrap();
-    assert!(!sib_bytes.windows(b"/forge-target-other".len()).any(|w| w == b"/forge-target-other"));
+    assert!(!object_contains_bytes(&sib_bytes, b"/forge-target-other"));
     let sib_needle = sibling.to_str().unwrap().as_bytes();
-    assert!(sib_bytes.windows(sib_needle.len()).any(|w| w == sib_needle));
+    assert!(object_contains_bytes(&sib_bytes, sib_needle));
 }
 
 #[test]
@@ -269,10 +382,10 @@ fn an_object_with_a_path_stays_where_the_path_is_right() {
     let one_needle = one_needle.to_str().unwrap().as_bytes();
     let two_needle = f.dir.join("two");
     let two_needle = two_needle.to_str().unwrap().as_bytes();
-    assert!(one.windows(one_needle.len()).any(|w| w == one_needle));
-    assert!(two.windows(two_needle.len()).any(|w| w == two_needle));
-    assert!(!one.windows(b"/forge-workspace".len()).any(|w| w == b"/forge-workspace"));
-    assert!(!two.windows(one_needle.len()).any(|w| w == one_needle));
+    assert!(object_contains_bytes(&one, one_needle));
+    assert!(object_contains_bytes(&two, two_needle));
+    assert!(!object_contains_bytes(&one, b"/forge-workspace"));
+    assert!(!object_contains_bytes(&two, one_needle));
     build("two", "-g");
     assert_eq!(f.compilations(), 2);
     build("one", "-g0");
@@ -300,12 +413,90 @@ fn compiler_without_file_prefix_map_falls_back_without_leaking_paths() {
     assert_eq!(f.compilations(), 2);
     let needle = f.dir.join("one");
     let needle = needle.to_str().unwrap().as_bytes();
-    assert!(!two.windows(needle.len()).any(|w| w == needle));
+    assert!(!object_contains_bytes(&two, needle));
     build("two", "-g");
     assert_eq!(f.compilations(), 2);
     build("one", "-g0");
     build("two", "-g0");
     assert_eq!(f.compilations(), 3);
+}
+
+#[test]
+fn compressed_elf_debug_sections_prevent_cross_worktree_path_leaks() {
+    let probe_dir = std::env::temp_dir().join(format!("forge-native-gz-probe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&probe_dir);
+    fs::create_dir_all(&probe_dir).unwrap();
+    let probe_c = probe_dir.join("probe.c");
+    fs::write(&probe_c, "int f(int x) { return x + 1; }\n").unwrap();
+    let supported_modes: Vec<(&str, &str)> = [("zlib", "-gz=zlib"), ("zstd", "-gz=zstd")]
+        .into_iter()
+        .filter(|(tag, flag)| {
+            let probe_o = probe_dir.join(format!("probe-{tag}.o"));
+            Command::new("/usr/bin/cc")
+                .args(["-g", flag, "-c", probe_c.to_str().unwrap(), "-o", probe_o.to_str().unwrap()])
+                .output()
+                .is_ok_and(|o| o.status.success())
+                && fs::read(&probe_o).is_ok_and(|b| b.starts_with(b"\x7fELF"))
+        })
+        .collect();
+    let _ = fs::remove_dir_all(&probe_dir);
+
+    let gen_h: String = (0..12)
+        .map(|i| format!("int fn_{i}(int x) {{ int y = x * {}; return y + {i}; }}\n", i + 2))
+        .collect();
+
+    for (tag, flag) in supported_modes {
+        // 1. Without `-ffile-prefix-map`, compressed DWARF embeds `one`'s path inside
+        //    `SHF_COMPRESSED` debug sections; forge must detect it and stay exact-keyed.
+        let f = Fixture::new_with_options(&format!("compressed-{tag}-no-remap"), true, Some(flag));
+        f.write("a.c", "#include \"gen.h\"\n");
+        let build = |worktree: &str| {
+            let out = f.out(worktree);
+            fs::write(out.join("gen.h"), &gen_h).unwrap();
+            let object = out.join("a.o");
+            let include = format!("-I{}", out.display());
+            let res = f.cc(&["-g", &include, "-c", "a.c", "-o", object.to_str().unwrap()], &[("OUT_DIR", &out)]);
+            assert!(res.status.success(), "{tag}: {}", String::from_utf8_lossy(&res.stderr));
+            fs::read(object).unwrap()
+        };
+        let one = build("one");
+        let two = build("two");
+        let one_needle = f.dir.join("one");
+        let one_needle = one_needle.to_str().unwrap().as_bytes();
+        let two_needle = f.dir.join("two");
+        let two_needle = two_needle.to_str().unwrap().as_bytes();
+        assert!(
+            !one.windows(one_needle.len()).any(|w| w == one_needle),
+            "{tag}: expected compiler to compress debug section containing path"
+        );
+        assert!(object_contains_bytes(&one, one_needle), "{tag}: expected path inside compressed DWARF");
+        assert_eq!(f.compilations(), 2, "{tag}: compressed DWARF path leak must not share across worktrees");
+        assert!(!object_contains_bytes(&two, one_needle), "{tag}: worktree one path leaked into worktree two");
+        assert!(object_contains_bytes(&two, two_needle), "{tag}: worktree two path missing from compressed DWARF");
+        build("two");
+        assert_eq!(f.compilations(), 2, "{tag}: exact-key cache hit must still work");
+
+        // 2. With `-ffile-prefix-map`, target paths are remapped to `/forge-target/`,
+        //    so compressed debug sections stay clean and share across worktrees.
+        let f_shared = Fixture::new_with_options(&format!("compressed-{tag}-remapped"), false, Some(flag));
+        f_shared.write("a.c", "#include \"gen.h\"\n");
+        let build_shared = |worktree: &str| {
+            let out = f_shared.out(worktree);
+            fs::write(out.join("gen.h"), &gen_h).unwrap();
+            let object = out.join("a.o");
+            let include = format!("-I{}", out.display());
+            let res = f_shared.cc(&["-g", &include, "-c", "a.c", "-o", object.to_str().unwrap()], &[("OUT_DIR", &out)]);
+            assert!(res.status.success(), "{tag} shared: {}", String::from_utf8_lossy(&res.stderr));
+            fs::read(object).unwrap()
+        };
+        let s1 = build_shared("one");
+        let s2 = build_shared("two");
+        assert_eq!(s1, s2, "{tag}: remapped compressed object should share across worktrees");
+        assert_eq!(f_shared.compilations(), 1, "{tag}: remapped compressed object should hit shared cache");
+        let s1_needle = f_shared.dir.join("one");
+        assert!(!object_contains_bytes(&s1, s1_needle.to_str().unwrap().as_bytes()));
+        assert!(object_contains_bytes(&s1, b"/forge-target/"));
+    }
 }
 
 #[test]
@@ -331,9 +522,9 @@ fn passthrough_and_coverage_compiles_are_not_remapped() {
     );
     assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
     let asan_bytes = fs::read(&asan_obj).unwrap();
-    assert!(asan_bytes.windows(needle.len()).any(|w| w == needle), "expected real path in asan object");
-    assert!(!asan_bytes.windows(b"/forge-target".len()).any(|w| w == b"/forge-target"));
-    assert!(!asan_bytes.windows(b"/forge-workspace".len()).any(|w| w == b"/forge-workspace"));
+    assert!(object_contains_bytes(&asan_bytes, needle), "expected real path in asan object");
+    assert!(!object_contains_bytes(&asan_bytes, b"/forge-target"));
+    assert!(!object_contains_bytes(&asan_bytes, b"/forge-workspace"));
 
     // Coverage compiles (`--coverage`, plus `-fprofile-instr-generate -fcoverage-mapping`
     // when supported by the system compiler): no prefix map.
@@ -354,9 +545,9 @@ fn passthrough_and_coverage_compiles_are_not_remapped() {
         let res = f.cc(&args, &[("OUT_DIR", &out), ("__FORGE_WORKSPACE_ROOT", &ws)]);
         assert!(res.status.success(), "{obj_name}: {}", String::from_utf8_lossy(&res.stderr));
         let cov_bytes = fs::read(&cov_obj).unwrap();
-        assert!(cov_bytes.windows(needle.len()).any(|w| w == needle), "expected real path in {obj_name}");
-        assert!(!cov_bytes.windows(b"/forge-target".len()).any(|w| w == b"/forge-target"));
-        assert!(!cov_bytes.windows(b"/forge-workspace".len()).any(|w| w == b"/forge-workspace"));
+        assert!(object_contains_bytes(&cov_bytes, needle), "expected real path in {obj_name}");
+        assert!(!object_contains_bytes(&cov_bytes, b"/forge-target"));
+        assert!(!object_contains_bytes(&cov_bytes, b"/forge-workspace"));
         expected_compiles += 1;
     }
 
@@ -633,6 +824,390 @@ fn direct_mode_depfiles_and_fresh_target_dir_relocation() {
 }
 
 #[test]
+fn unused_file_macros_do_not_pin_the_object_to_an_unrelated_target() {
+    let f = Fixture::new("unused-file-macro");
+    f.write("where.h", "#define LOCATION __FILE__\n");
+    f.write(
+        "caller.c",
+        "#include \"where.h\"\nint value(void) { return 7; }\n",
+    );
+    let build = |name| {
+        let out = f.out(name);
+        let obj = out.join("caller.o");
+        let result = f.cc(
+            &[
+                "-O2",
+                &format!("-I{}", out.display()),
+                "-c",
+                "caller.c",
+                "-o",
+                obj.to_str().unwrap(),
+            ],
+            &[("OUT_DIR", &out)],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        fs::read(obj).unwrap()
+    };
+    let first = build("first");
+    let second = build("another");
+    assert_eq!(first, second);
+    assert_eq!(f.compilations(), 1);
+}
+
+#[test]
+fn multiline_macro_in_a_mapped_header_observes_the_caller() {
+    mapped_location(
+        "mapped-location",
+        "#define LOCATION /* comment\n*/ __FILE__\n",
+        "sizeof(LOCATION) + sizeof(R\"(x)\")",
+    );
+}
+
+#[test]
+fn digit_separator_in_a_mapped_header_observes_the_caller() {
+    mapped_location(
+        "mapped-separator",
+        "static_assert(sizeof(__FILE__) > 0);\n#define LOCATION (1'000 + sizeof(__FILE__))\n",
+        "LOCATION",
+    );
+}
+
+fn mapped_location(fixture: &str, header: &str, expression: &str) {
+    if !Path::new("/usr/bin/c++").exists() {
+        return;
+    }
+    let f = Fixture::new(fixture);
+    let out = f.out("generated");
+    fs::write(out.join("where.h"), header).unwrap();
+    let build = |name| {
+        let cwd = f.dir.join(name);
+        fs::create_dir(&cwd).unwrap();
+        let src = cwd.join("caller.cpp");
+        fs::write(
+            &src,
+            format!("#include <where.h>\nextern \"C\" int value() {{ return {expression}; }}\n"),
+        )
+        .unwrap();
+        let result = f.driver_in_immediate(
+            "c++",
+            &cwd,
+            &[
+                "-std=c++17",
+                "-O2",
+                &format!("-I{}", out.display()),
+                "-c",
+                src.to_str().unwrap(),
+                "-o",
+                "caller.o",
+            ],
+            &[("OUT_DIR", &out)],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        fs::read(cwd.join("caller.o")).unwrap()
+    };
+    assert_ne!(build("short"), build("much-longer"), "stale caller length");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn concatenated_assembly_reads_the_current_payload() {
+    let f = Fixture::new("asm-payload");
+    for (directive, payload) in [("lude", "payload.s"), ("bin", "payload.bin")] {
+        f.write(
+            "x.c",
+            &format!(
+                "struct S {{ int included_ranges; }};\nint read_s(struct S s) {{ return s.included_ranges; }}\n__asm__(\".inc\" \"{directive} \\\"{payload}\\\"\");\n"
+            ),
+        );
+        let build = |value| {
+            f.write(payload, &format!(".byte {value}\n"));
+            let result = f.cc(&["-O2", "-c", "x.c", "-o", "x.o"], &[]);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            fs::read(f.dir.join("src/x.o")).unwrap()
+        };
+        assert_ne!(build(1), build(2), "{payload}");
+    }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
+#[test]
+fn assembly_dialects_read_the_current_payload() {
+    let f = Fixture::new("asm-dialect");
+    for (directive, payload) in [("lude", "payload.s"), ("bin", "payload.bin")] {
+        f.write(
+            "x.c",
+            &format!(
+                r#"int value(void) {{
+    __asm__ volatile (".inc" "{{{directive}|{directive}}} \"{payload}\"" : : : "memory");
+    return 0;
+}}"#
+            ),
+        );
+        let build = |value| {
+            f.write(payload, &format!(".byte {value}\n"));
+            let result = f.cc(&["-O2", "-c", "x.c", "-o", "x.o"], &[]);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            fs::read(f.dir.join("src/x.o")).unwrap()
+        };
+        assert_ne!(build(1), build(2), "{payload}");
+    }
+}
+
+#[test]
+fn assembly_name_in_a_string_reuses_the_object() {
+    let f = Fixture::new("asm-string");
+    f.write("x.c", "const char *s = \"asm\";\n");
+    for _ in 0..2 {
+        assert!(f.cc(&["-c", "x.c", "-o", "x.o"], &[]).status.success());
+    }
+    assert_eq!(f.compilations(), 1);
+}
+
+#[test]
+fn a_header_created_in_the_working_directory_cannot_poison_an_object() {
+    let f = Fixture::new("created-header");
+    let src = f.dir.join("src");
+    fs::create_dir(src.join("defaults")).unwrap();
+    // Outside cwd so that only checking the explicit search path detects it.
+    fs::create_dir(f.dir.join("early")).unwrap();
+    f.write("defaults/config.h", "#define VALUE 1\n");
+    f.write("caller.c", "#include \"config.h\"\nint value(void) { return VALUE; }\n");
+    for (header, search) in [
+        ("config.h", &["-Idefaults"][..]),
+        ("../early/config.h", &["-I../early", "-Idefaults"]),
+        ("../early/config.h", &["-iquote", "../early", "-Idefaults"]),
+        ("../early/config.h", &["-isystem", "../early", "-isystem", "defaults"]),
+    ] {
+        let args = [&["-O2"][..], search, &["-c", "caller.c", "-o", "caller.o"]].concat();
+        let create = format!("echo '#define VALUE 2' > {header}");
+        let hook = [("FORGE_TEST_BEFORE_COMPILE", Path::new(&create))];
+        assert!(f.cc(&args, &hook).status.success());
+        let two = fs::read(src.join("caller.o")).unwrap();
+        fs::remove_file(src.join(header)).unwrap();
+        assert!(f.cc(&args, &[]).status.success());
+        let one = fs::read(src.join("caller.o")).unwrap();
+        assert_ne!(one, two, "{search:?}: the cold build cached VALUE 2 under the key of VALUE 1");
+    }
+}
+
+#[test]
+fn a_header_removed_during_compile_cannot_poison_an_object() {
+    let f = Fixture::new("removed-header");
+    f.write("present.h", "");
+    f.write("caller.c", "#if __has_include(\"present.h\")\nint value(void) { return 1; }\n#else\nint value(void) { return 2; }\n#endif\n");
+    let args = ["-O2", "-c", "caller.c", "-o", "caller.o"];
+    assert!(f.cc(&args, &[("FORGE_TEST_BEFORE_COMPILE", Path::new("rm present.h"))]).status.success());
+    let two = fs::read(f.dir.join("src/caller.o")).unwrap();
+    f.write("present.h", "");
+    assert!(f.cc(&args, &[]).status.success());
+    assert_ne!(fs::read(f.dir.join("src/caller.o")).unwrap(), two);
+}
+
+#[test]
+fn a_header_directory_moved_into_place_cannot_poison_an_object() {
+    let f = Fixture::new("moved-directory");
+    fs::create_dir(f.dir.join("src/defaults")).unwrap();
+    fs::create_dir(f.dir.join("early.new")).unwrap();
+    f.write("defaults/config.h", "#define VALUE 1\n");
+    f.write("../early.new/config.h", "#define VALUE 2\n");
+    f.write("caller.c", "#include \"config.h\"\nint value(void) { return VALUE; }\n");
+    let args = ["-O2", "-I../early", "-Idefaults", "-c", "caller.c", "-o", "caller.o"];
+    let hook = [("FORGE_TEST_BEFORE_COMPILE", Path::new("mv ../early.new ../early"))];
+    assert!(f.cc(&args, &hook).status.success());
+    let two = fs::read(f.dir.join("src/caller.o")).unwrap();
+    fs::remove_dir_all(f.dir.join("early")).unwrap();
+    assert!(f.cc(&args, &[]).status.success());
+    assert_ne!(fs::read(f.dir.join("src/caller.o")).unwrap(), two);
+}
+
+#[test]
+fn a_replaced_header_directory_cannot_poison_an_object() {
+    let f = Fixture::new("replaced-directory");
+    for dir in ["src/defaults/sys", "early/sys", "early.new/sys"] {
+        fs::create_dir_all(f.dir.join(dir)).unwrap();
+    }
+    f.write("defaults/sys/config.h", "#define VALUE 1\n");
+    f.write("../early.new/sys/config.h", "#define VALUE 2\n");
+    f.write("caller.c", "#include <sys/config.h>\nint value(void) { return VALUE; }\n");
+    let args = ["-O2", "-I../early", "-Idefaults", "-c", "caller.c", "-o", "caller.o"];
+    let hook = [(
+        "FORGE_TEST_BEFORE_COMPILE",
+        Path::new("mv ../early ../early.old && mv ../early.new ../early"),
+    )];
+    assert!(f.cc(&args, &hook).status.success());
+    let two = fs::read(f.dir.join("src/caller.o")).unwrap();
+    fs::remove_dir_all(f.dir.join("early")).unwrap();
+    fs::rename(f.dir.join("early.old"), f.dir.join("early")).unwrap();
+    assert!(f.cc(&args, &[]).status.success());
+    assert_ne!(fs::read(f.dir.join("src/caller.o")).unwrap(), two);
+}
+
+#[test]
+fn linked_parent_round_trip_during_compile_cannot_cache_the_wrong_object() {
+    let f = Fixture::new("round-trip-parent");
+    let src = f.dir.join("src");
+    for (dir, value) in [("a", 1), ("b", 2)] {
+        fs::create_dir(src.join(dir)).unwrap();
+        f.write(
+            &format!("{dir}/value.h"),
+            &format!("#define VALUE {value}\n"),
+        );
+    }
+    f.write("caller.c", "#include \"selected/value.h\"\nint value(void) { return VALUE; }\nconst char *where(void) { return __builtin_FILE(); }\n");
+    symlink("a", src.join("selected")).unwrap();
+    let args = ["-O2", "-c", "caller.c", "-o", "caller.o"];
+    let hooks = [
+        ("FORGE_TEST_BEFORE_COMPILE", Path::new("ln -sfn b selected")),
+        ("FORGE_TEST_AFTER_COMPILE", Path::new("ln -sfn a selected")),
+    ];
+    assert!(f.cc(&args, &hooks).status.success());
+    assert_eq!(fs::read_link(src.join("selected")).unwrap(), Path::new("a"));
+    let b = fs::read(src.join("caller.o")).unwrap();
+    assert!(f.cc(&args, &[]).status.success());
+    let second = fs::read(src.join("caller.o")).unwrap();
+    assert!(
+        Command::new("/usr/bin/cc")
+            .current_dir(&src)
+            .args(args)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let a = fs::read(src.join("caller.o")).unwrap();
+    assert_ne!(b, a);
+    assert_eq!(second, a, "the cold build cached B under the key of A");
+}
+
+#[test]
+fn replacing_a_linked_parent_after_preprocessing_cannot_poison_or_replay_an_object() {
+    let f = Fixture::new("switch-parent");
+    let src = f.dir.join("src");
+    for (dir, value) in [("a", 1), ("b", 2)] {
+        fs::create_dir(src.join(dir)).unwrap();
+        f.write(
+            &format!("{dir}/value.h"),
+            &format!("#define VALUE {value}\n"),
+        );
+    }
+    f.write("caller.c", "#include \"selected/value.h\"\nint value(void) { return VALUE; }\nconst char *where(void) { return __builtin_FILE(); }\n");
+    let selected = src.join("selected");
+    let build = |switch| {
+        let hook = [(
+            "FORGE_TEST_AFTER_PREPROCESS",
+            Path::new("if test -L selected; then rm selected && mv b selected; fi"),
+        )];
+        let result = f.cc(
+            &["-O2", "-c", "caller.c", "-o", "caller.o"],
+            if switch { &hook } else { &[] },
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(selected.is_symlink(), !switch);
+        fs::read(src.join("caller.o")).unwrap()
+    };
+    symlink("a", &selected).unwrap();
+    let b = build(true);
+    fs::rename(&selected, src.join("b")).unwrap();
+    symlink("a", &selected).unwrap();
+    let a = build(false);
+    assert_ne!(a, b, "the cold build cached B under the key of A");
+    assert_eq!(build(true), b, "a warm hit ignored the changed parent");
+}
+
+#[test]
+fn switching_a_link_after_preprocessing_cannot_poison_or_replay_an_object() {
+    let f = Fixture::new("switch-header");
+    f.write("a.h", "#define VALUE 1\n");
+    f.write("b.h", "#define VALUE 2\n");
+    f.write("caller.c", "#include \"selected.h\"\nint value(void) { return VALUE; }\nconst char *where(void) { return __builtin_FILE(); }\n");
+    let link = f.dir.join("src/selected.h");
+    let select_a = || {
+        let _ = fs::remove_file(&link);
+        symlink("a.h", &link).unwrap();
+    };
+    let build = |switch| {
+        let hook = [(
+            "FORGE_TEST_AFTER_PREPROCESS",
+            Path::new("ln -sf b.h selected.h"),
+        )];
+        let result = f.cc(
+            &["-O2", "-c", "caller.c", "-o", "caller.o"],
+            if switch { &hook } else { &[] },
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        fs::read(f.dir.join("src/caller.o")).unwrap()
+    };
+    select_a();
+    let b = build(true);
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("b.h"));
+    select_a();
+    let a = build(false);
+    assert_ne!(a, b, "the cold build cached B under the key of A");
+    assert_eq!(build(true), b, "a warm hit ignored the changed link");
+}
+
+#[test]
+fn a_file_macro_defined_in_a_header_observes_its_call_site() {
+    let f = Fixture::new_without_prefix_map("header-call-site");
+    f.write("where.h", "#define LOCATION __FILE__\n");
+    let build = |name| {
+        let out = f.out(name);
+        let src = out.join("caller.c");
+        let obj = out.join("caller.o");
+        fs::write(
+            &src,
+            "#include \"where.h\"\nunsigned long size(void) { return sizeof(LOCATION); }\n",
+        )
+        .unwrap();
+        let result = f.cc(
+            &[
+                "-O2",
+                &format!("-I{}", f.dir.join("src").display()),
+                "-c",
+                src.to_str().unwrap(),
+                "-o",
+                obj.to_str().unwrap(),
+            ],
+            &[("OUT_DIR", &out)],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        fs::read(obj).unwrap()
+    };
+    let first = build("first");
+    assert_eq!(first, build("first"));
+    assert_eq!(f.compilations(), 1);
+    assert_ne!(first, build("another-longer-name"));
+    assert_eq!(f.compilations(), 2);
+}
+
+#[test]
 fn direct_mode_respects_timestamp_and_unremapped_file_macro() {
     // `__TIMESTAMP__` must never hit direct mode (always falls back to `-E`).
     let f = Fixture::new("direct-timestamp");
@@ -726,6 +1301,56 @@ fn direct_mode_concurrent_reads_and_writes_stay_consistent() {
     assert!(wave2.iter().all(|b| b == &wave1[0]));
     assert_eq!(f.compilations(), comp_after_wave1);
     assert_eq!(f.preprocesses(), pre_after_wave1, "concurrent warm wave must hit direct mode");
+}
+
+/// For Objective-C++, Clang looks in the directories of two variables: those of
+/// `CPLUS_INCLUDE_PATH`, then those of `OBJCPLUS_INCLUDE_PATH`.
+#[cfg(target_os = "macos")]
+#[test]
+fn direct_mode_knows_the_search_variables_of_objective_c() {
+    for (n, (driver, source, variables)) in [
+        ("cc", "x.m", &["OBJC_INCLUDE_PATH"][..]),
+        ("c++", "x.mm", &["CPLUS_INCLUDE_PATH"]),
+        ("cc", "x.mm", &["OBJCPLUS_INCLUDE_PATH"]),
+        ("c++", "x.mm", &["OBJCPLUS_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let f = Fixture::new(&format!("objc-search-{n}"));
+        let dirs: Vec<PathBuf> = variables.iter().map(|v| f.dir.join(v)).collect();
+        let envs: Vec<(&str, &Path)> = variables.iter().copied().zip(dirs.iter().map(PathBuf::as_path)).collect();
+        for dir in dirs.iter().chain([&f.dir.join("last")]) {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let last = f.dir.join("last");
+        f.write(source, "#import <v.h>\nint v = V;\n");
+        let args = ["-idirafter", last.to_str().unwrap(), "-c", source, "-o"];
+        let mut seen = Vec::new();
+        // The header appears in one directory after the other, each time in
+        // front of the one that had it.
+        for (value, dir) in [&last].into_iter().chain(&dirs).enumerate() {
+            fs::write(dir.join("v.h"), format!("#define V {}\n", value + 1)).unwrap();
+            let build = || {
+                std::thread::sleep(Duration::from_millis(60));
+                let out = f.driver_in_immediate(driver, &f.dir.join("src"), &[&args[..], &["x.o"]].concat(), &envs);
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                fs::read(f.dir.join("src/x.o")).unwrap()
+            };
+            let object = build();
+            let mut clang = Command::new(Path::new("/usr/bin").join(driver));
+            for name in ["CPATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH"] {
+                clang.env_remove(name);
+            }
+            assert!(clang.args(args).arg("ref.o").envs(envs.iter().copied()).current_dir(f.dir.join("src")).status().unwrap().success());
+            assert!(object == fs::read(f.dir.join("src/ref.o")).unwrap(), "{source} {variables:?}: not the object with V={}", value + 1);
+            assert!(!seen.contains(&object), "{source} {variables:?}");
+            let preprocessed = f.preprocesses();
+            assert!(build() == object);
+            assert_eq!(f.preprocesses(), preprocessed, "{source} {variables:?}: not a direct hit");
+            seen.push(object);
+        }
+    }
 }
 
 #[test]
@@ -1772,6 +2397,26 @@ fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
 }
 
 #[test]
+fn direct_mode_rechecks_a_symlink_skipped_by_pragma_once() {
+    let f = Fixture::new("once-symlink");
+    f.write("original.h", "#pragma once\n#define VALUE 1\n");
+    let alias = f.dir.join("src/alias.h");
+    symlink("original.h", &alias).unwrap();
+    f.write("a.c", "#include \"original.h\"\n#include \"alias.h\"\nint v(void) { return VALUE; }\n");
+    let args = ["-c", "a.c", "-o", "a.o"];
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(f.cc(&args, &[]).status.success());
+    let first = fs::read(f.dir.join("src/a.o")).unwrap();
+    let pre = f.preprocesses();
+    assert!(f.cc(&args, &[]).status.success());
+    assert_eq!(f.preprocesses(), pre);
+    fs::remove_file(alias).unwrap();
+    f.write("alias.h", "#undef VALUE\n#define VALUE 2\n");
+    assert!(f.cc(&args, &[]).status.success());
+    assert_ne!(fs::read(f.dir.join("src/a.o")).unwrap(), first);
+}
+
+#[test]
 fn direct_mode_catches_macro_pasted_clock_without_breaking_werror() {
     // R5 B2: token-pasted `__TIME__` / `__DATE__` / `__TIMESTAMP__` must be
     // caught via `-Wdate-time` on `-E` so it never serves a stale direct hit,
@@ -1870,7 +2515,9 @@ fn re_inoded_compiler_and_replaced_include_dirs_reuse_cache_and_detect_aliasing(
     let out1 = f.cc(&args, &[]);
     assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
     assert_eq!(f.compilations(), 1);
-    assert_eq!(source_preprocesses(), 1);
+    // Creating a.o beside a.c can trigger a second -E to verify the parent.
+    let cold = source_preprocesses();
+    assert!((1..=2).contains(&cold));
     let obj1 = fs::read(f.dir.join("src/a.o")).unwrap();
 
     // Simulate a fresh ephemeral container pod sharing the same native-cache:
@@ -1902,7 +2549,11 @@ fn re_inoded_compiler_and_replaced_include_dirs_reuse_cache_and_detect_aliasing(
     let out2 = f.cc(&args, &[("__FORGE_SESSION", &session2)]);
     assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
     assert_eq!(f.compilations(), 1, "identical re-inoded compiler must reuse cached object");
-    assert_eq!(source_preprocesses(), 1, "replaced include dirs with preserved grouping must hit direct mode");
+    assert_eq!(
+        source_preprocesses(),
+        cold,
+        "replaced include dirs with preserved grouping must hit direct mode"
+    );
     assert_eq!(fs::read(f.dir.join("src/a.o")).unwrap(), obj1);
 
     // Replacing a distinct include directory with a symlink aliasing another
@@ -1913,7 +2564,10 @@ fn re_inoded_compiler_and_replaced_include_dirs_reuse_cache_and_detect_aliasing(
     let session3 = f.dir.join("session-3");
     let out3 = f.cc(&args, &[("__FORGE_SESSION", &session3)]);
     assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
-    assert_eq!(source_preprocesses(), 2, "new symlink alias between distinct -I dirs must bypass direct mode");
+    assert!(
+        (1..=2).contains(&(source_preprocesses() - cold)),
+        "new symlink alias between distinct -I dirs must bypass direct mode"
+    );
 
     // Recompiling the wrapper binary with different bytes must change the
     // compiler identity and trigger a fresh compilation.

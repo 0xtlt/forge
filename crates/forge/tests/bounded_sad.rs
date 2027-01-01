@@ -37,15 +37,20 @@ block3:
 }
 "#;
 
-/// How many `uabd.16b` and `udot.4s` the code of [`SAD`] has.
-fn uabd_udot(triple: &str, opt_level: forge::OptLevel) -> (usize, usize) {
-    let m = forge::ir::parse::parse_module(SAD).unwrap();
+/// How many `uabd.16b` and `udot.4s` the code of `src` has.
+fn uabd_udot_src(src: &str, triple: &str, opt_level: forge::OptLevel) -> (usize, usize) {
+    let m = forge::ir::parse::parse_module(src).unwrap();
     let opts = forge::CompileOptions { triple: triple.into(), opt_level, verify: true, threads: 1, ..Default::default() };
     let obj = forge::compile_module(m, &opts).unwrap_or_else(|e| panic!("{triple}: {e}"));
     let file = object::File::parse(&*obj).unwrap();
     let text: Vec<u8> = file.sections().filter(|s| s.kind() == SectionKind::Text).flat_map(|s| s.data().unwrap().to_vec()).collect();
     let count = |op: u32| text.as_chunks::<4>().0.iter().filter(|&&w| u32::from_le_bytes(w) & 0xffe0_fc00 == op).count();
     (count(0x6e20_7400), count(0x6e80_9400))
+}
+
+/// How many `uabd.16b` and `udot.4s` the code of [`SAD`] has.
+fn uabd_udot(triple: &str, opt_level: forge::OptLevel) -> (usize, usize) {
+    uabd_udot_src(SAD, triple, opt_level)
 }
 
 #[test]
@@ -63,6 +68,62 @@ fn only_dot_product_targets_get_the_udot_loops() {
     // O2 does not interleave by four, and keeps the one vector loop.
     let (uabd, udot) = uabd_udot("aarch64-apple-darwin", O2);
     assert!(uabd > 0 && udot == 0, "{uabd} {udot}");
+}
+
+#[test]
+fn linux_per_function_dotprod_and_crc_compile_end_to_end() {
+    use forge::OptLevel::{O2, O3};
+    let sad_dotprod = SAD.replace(
+        "func @kernel(i64, i64, i64, i64) -> i64 export {",
+        "func @kernel(i64, i64, i64, i64) -> i64 export target_features \"dotprod\" {",
+    );
+    let (uabd, udot) = uabd_udot_src(&sad_dotprod, "aarch64-unknown-linux-gnu", O3);
+    assert_eq!(udot, 5, "Linux function with dotprod should emit 5 udot instructions (uabd={uabd})");
+
+    // Reflected byte CRC on Linux AArch64 at O2: software nibble table without
+    // `crc`, hardware `crc32b` when the function has `target_features "crc"`.
+    use std::fmt::Write;
+    let crc_src = |attrs: &str| {
+        let mut s = format!(
+            "func @crc(i32, i8) -> i32 export{attrs} {{\nblock0(v0: i32, v1: i8):\n  v2 = uext.i32 v1\n  v3 = bxor v0, v2\n  v4 = iconst.i32 1\n  v5 = iconst.i32 3988292384\n"
+        );
+        let mut state = 3;
+        for i in 0..8 {
+            let shift = 6 + i * 5;
+            writeln!(s, "  v{shift} = ushr v{state}, v4").unwrap();
+            writeln!(s, "  v{} = band v{state}, v4", shift + 1).unwrap();
+            writeln!(s, "  v{} = ineg.i32 v{}", shift + 2, shift + 1).unwrap();
+            writeln!(s, "  v{} = band v5, v{}", shift + 3, shift + 2).unwrap();
+            state = shift + 4;
+            writeln!(s, "  v{state} = bxor v{shift}, v{}", shift + 3).unwrap();
+        }
+        writeln!(s, "  return v{state}\n}}").unwrap();
+        s
+    };
+    let count_crc32b = |attrs: &str| {
+        let m = forge::ir::parse::parse_module(&crc_src(attrs)).unwrap();
+        let opts = forge::CompileOptions {
+            triple: "aarch64-unknown-linux-gnu".into(),
+            opt_level: O2,
+            verify: true,
+            threads: 1,
+            ..Default::default()
+        };
+        let obj = forge::compile_module(m, &opts).unwrap();
+        let file = object::File::parse(&*obj).unwrap();
+        let text: Vec<u8> = file
+            .sections()
+            .filter(|s| s.kind() == SectionKind::Text)
+            .flat_map(|s| s.data().unwrap().to_vec())
+            .collect();
+        text.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|&&w| u32::from_le_bytes(w) & 0xffe0_fc00 == 0x1ac0_4000)
+            .count()
+    };
+    assert_eq!(count_crc32b(""), 0, "Linux without crc should use nibble table");
+    assert_eq!(count_crc32b(" target_features \"crc\""), 1, "Linux with crc should emit crc32b");
 }
 
 const DRIVER: &str = r#"

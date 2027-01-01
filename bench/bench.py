@@ -20,7 +20,7 @@ Suites:
 
 Key modes:
   - Local fast run : bench/bench.py --fast
-  - Prebuild stage : bench/bench.py --build-only-to <dir> --ref <ref> --extra-toolchains 1.100.1
+  - Prebuild stage : bench/bench.py --build-only-to <dir> --ref <ref> --extra-toolchains 1.101.0
   - Sharded CI run : bench/bench.py --only top500 --shard 1/10 --baseline-bin-dir ... --head-bin-dir ...
   - Merge & report : bench/bench.py --merge <glob_or_dir> --markdown summary.md --json combined.json
 """
@@ -32,6 +32,7 @@ import concurrent.futures
 import datetime
 import glob
 import gzip
+import hashlib
 import itertools
 import json
 import math
@@ -100,7 +101,7 @@ KERNELS_EXPECTED_NAMES = (
     "av_sum_u8_widen_u32",
 )
 ALL_COMPARE_COMPILERS = ("cranelift", "blaze")
-DEFAULT_STABLE_TOOLCHAIN = "1.100.1"
+DEFAULT_STABLE_TOOLCHAIN = "1.101.0"
 DEFAULT_MAX_REGRESSION_PCT = 5.0
 DEFAULT_MAX_IR_REGRESSION_PCT = 2.0
 DEFAULT_ABS_NOISE_FLOOR_MS = 2.0
@@ -382,6 +383,10 @@ def validate_suite_list(raw: str) -> list[str]:
     if not out:
         raise ValueError("empty suite selection")
     return out
+
+
+def needs_stable_toolchain(suites: list[str]) -> bool:
+    return any(s in suites for s in ("laravel", "laravel-rust", "freya", "ripgrep", "typst", "poquelin"))
 
 
 def validate_shopify_profiles(raw: str) -> list[str]:
@@ -1842,7 +1847,7 @@ def build_forge_artifacts(
         os.chmod(dst_plugin, 0o644)
         plugins_map[tc_primary] = str(Path("backend") / tc_primary / plugin_name)
 
-        # Build additional toolchain plugins (e.g. 1.100.1).
+        # Build additional toolchain plugins (e.g. 1.101.0).
         for tc in all_tcs[1:]:
             extra_target = target_root / f"extra-{tc}"
             extra_env = clean_base_env(
@@ -1952,6 +1957,37 @@ def load_prebuilt_bundle(bin_dir: Path) -> dict[str, Any]:
         "forge_bin": forge_path,
         "plugins": resolved_plugins,
     }
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_stage2_bundle(bundle: dict[str, Any], required: list[str]) -> dict[str, Any]:
+    """Fail before timing if any CLI or exact-toolchain backend is missing or changed."""
+    m = bundle["manifest"]
+    proof = m.get("stage2_pgo") or {}
+    target = host_target_triple()
+    tcs = m.get("toolchains") or []
+    plugins = {tc: f"backend/{validate_toolchain(tc)}/{plugin_filename(target)}" for tc in tcs}
+    if (
+        m.get("target") != target or m.get("primary_toolchain") != required[0]
+        or not set(required).issubset(plugins) or m.get("plugins") != plugins
+        or m.get("forge_bin") != "bin/forge" or m.get("git_sha") != proof.get("sha")
+        or not re.fullmatch(r"[a-f0-9]{40}", proof.get("sha", ""))
+        or not proof.get("source")
+        or not re.fullmatch(r"[a-f0-9]{64}", proof.get("archive_sha256") or proof.get("script_sha256", ""))
+        or ("script_sha256" in proof and set(proof.get("pgo_matches", {})) != set(plugins))
+    ):
+        raise ValueError(f"invalid Stage 2 PGO manifest for {target}, expected {required}")
+    paths = ["bin/forge", *plugins.values()]
+    if proof.get("sha256") != {p: sha256_file(bundle["dir"] / p) for p in paths}:
+        raise ValueError(f"Stage 2 PGO SHA-256 mismatch in {bundle['dir']}")
+    return proof
 
 
 def build_plugin_for_toolchain_on_demand(
@@ -7457,6 +7493,7 @@ def merge_reports(
     *,
     max_ir_regression_pct: float | None = None,
     abs_noise_floor_s: float | None = None,
+    expected_stage2: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge multiple JSON outputs from parallel CI shards/jobs into one unified report."""
     max_regression_pct = validate_max_regression_pct(max_regression_pct)
@@ -7581,6 +7618,16 @@ def merge_reports(
                 entry["suites"][sname] = sdata
 
     for rep in loaded:
+        if expected_stage2 is not None:
+            # CI merges raw, single-host reports. Check every shard against
+            # build-job outputs before coalescing hosts or taking the first refs.
+            host = rep.get("host") or {}
+            expected = expected_stage2.get(host.get("target"))
+            if (
+                not expected or rep.get("targets") or host.get("stage2_pgo") != expected
+                or any(rep["refs"][role]["sha"] != expected[role]["sha"] for role in ("baseline", "head"))
+            ):
+                raise ValueError("benchmark results disagree with Stage 2 PGO build provenance")
         if not refs.get("baseline") and rep.get("refs", {}).get("baseline"):
             refs["baseline"] = rep["refs"]["baseline"]
         if not refs.get("head") and rep.get("refs", {}).get("head"):
@@ -7922,7 +7969,7 @@ def _fmt_compare_tools_line(tools: dict[str, Any] | None) -> str | None:
         elif tc:
             detail += f" on `{escape_md_cell(tc, max_len=64)}`"
         if clif.get("available") is False:
-            detail += " — unavailable"
+            detail += " - unavailable"
         parts.append(f"Cranelift ({detail})")
     blz = tools.get("blaze")
     if isinstance(blz, dict):
@@ -7935,7 +7982,7 @@ def _fmt_compare_tools_line(tools: dict[str, Any] | None) -> str | None:
         else:
             detail = "unavailable"
         if blz.get("available") is False and ver:
-            detail += " — unavailable"
+            detail += " - unavailable"
         parts.append(f"Blaze ({detail})")
     return ", ".join(parts) if parts else None
 
@@ -8012,6 +8059,28 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
     else:
         lines.append(f"- **Status:** :white_check_mark: **No regressions above threshold**{noise_note}")
     lines.append("")
+
+    hosts = [t.get("host") or {} for t in (report.get("targets") or {}).values()] or [report.get("host") or {}]
+    for host in hosts:
+        if not host.get("stage2_pgo"):
+            continue
+        lines.extend([
+            f"## Stage 2 PGO · {fmt_md_code(host['target'])}", "",
+            "| Revision | Source | File | SHA-256 |", "|---|---|---|---|",
+        ])
+        for role in ("baseline", "head"):
+            proof = host["stage2_pgo"][role]
+            for filename, digest in proof["sha256"].items():
+                lines.append(
+                    f"| {role} {fmt_md_code(proof['sha'][:12])} | {fmt_md_code(proof['source'])} "
+                    f"| {fmt_md_code(filename)} | {fmt_md_code(digest)} |"
+                )
+        lines.append("")
+        for role, proof in host["stage2_pgo"].items():
+            for tc, matches in proof.get("pgo_matches", {}).items():
+                counts = ", ".join(fmt_md_code(match) for match in matches)
+                lines.append(f"- {fmt_md_code(role)} {fmt_md_code(tc)} PGO matches (functions) {counts}")
+        lines.append("")
 
     if real_regressions:
         lines.append("## Regressions & Failures")
@@ -9026,14 +9095,14 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                     lines.append("_Note: One or more shards reached their soft time budget; partial results are included below._")
                     lines.append("")
                 s = top.get("summary") or aggregate_top500_results(top.get("crates", []))
-                bs = s["baseline"]
+                baseline_stats = s["baseline"]
                 hs = s["head"]
                 lines.append(f"| Metric | `forge {base_label}` | `forge {head_label}` |")
                 lines.append("|---|---:|---:|")
                 lines.append(f"| Crates tested (host-compatible / skipped) | {s['total_tested']} ({s['host_compatible']} / {s['skipped_host']}) | {s['total_tested']} ({s['host_compatible']} / {s['skipped_host']}) |")
-                lines.append(f"| Pass rate | {bs['passed']}/{s['host_compatible']} ({bs['pass_rate_pct']:.2f}%) | {hs['passed']}/{s['host_compatible']} ({hs['pass_rate_pct']:.2f}%) |")
-                lines.append(f"| Zero-fallback passes | {bs['zero_fallback_passed']} | {hs['zero_fallback_passed']} |")
-                lines.append(f"| Total LLVM fallbacks | {bs['total_fallbacks']} | {hs['total_fallbacks']} |")
+                lines.append(f"| Pass rate | {baseline_stats['passed']}/{s['host_compatible']} ({baseline_stats['pass_rate_pct']:.2f}%) | {hs['passed']}/{s['host_compatible']} ({hs['pass_rate_pct']:.2f}%) |")
+                lines.append(f"| Zero-fallback passes | {baseline_stats['zero_fallback_passed']} | {hs['zero_fallback_passed']} |")
+                lines.append(f"| Total LLVM fallbacks | {baseline_stats['total_fallbacks']} | {hs['total_fallbacks']} |")
                 agg_cargo = f"{s['aggregate_speedup_vs_cargo']:.2f}x" if s.get("aggregate_speedup_vs_cargo") else "-"
                 agg_base = f"{s['aggregate_speedup_vs_baseline']:.2f}x" if s.get("aggregate_speedup_vs_baseline") else "-"
                 med_base = f"{s['median_speedup_vs_baseline']:.2f}x" if s.get("median_speedup_vs_baseline") else "-"
@@ -9101,8 +9170,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ref", default="", help="Git ref to build when using --build-only-to (defaults to --head / HEAD)")
     ap.add_argument("--baseline-bin-dir", default="", help="Prebuilt baseline Forge artifacts directory")
     ap.add_argument("--head-bin-dir", default="", help="Prebuilt head Forge artifacts directory")
+    ap.add_argument("--require-stage2-pgo", action="store_true", help="Verify CI builds before measuring or merging")
     ap.add_argument("--build-only-to", default="", help="Build forge CLI + plugins into directory and write manifest.json, then exit")
-    ap.add_argument("--extra-toolchains", default="", help="Comma-separated extra toolchains to build plugins for (e.g. 1.100.1)")
+    ap.add_argument("--extra-toolchains", default="", help="Comma-separated extra toolchains to build plugins for (e.g. 1.101.0)")
     ap.add_argument("--toolchain", default="", help="Primary toolchain (default: parsed from rust-toolchain.toml)")
     ap.add_argument("--stable-toolchain", default=DEFAULT_STABLE_TOOLCHAIN, help=f"Stable toolchain for laravel/laravel-rust/freya/ripgrep/typst/poquelin (default: {DEFAULT_STABLE_TOOLCHAIN})")
     ap.add_argument("--compare", default="", help="Optional comma-separated informational comparison compilers: cranelift,blaze")
@@ -9161,8 +9231,15 @@ def main(argv: list[str] | None = None) -> int:
     # Mode 1: Merge existing JSON outputs into unified JSON + Markdown.
     if args.merge:
         files = discover_merge_files(args.merge)
+        expected = None
+        if args.require_stage2_pgo:
+            expected = {}
+            for name in ("STAGE2_LINUX", "STAGE2_MACOS"):
+                if os.environ.get(name):
+                    expected.update(json.loads(os.environ[name]))
         combined = merge_reports(
             files,
+            expected_stage2=expected,
             max_regression_pct=max_regression_pct,
             max_ir_regression_pct=max_ir_regression_pct,
             abs_noise_floor_s=noise_floor_s,
@@ -9188,7 +9265,10 @@ def main(argv: list[str] | None = None) -> int:
         primary_tc = explicit_tc or parse_rust_toolchain_toml(ROOT)
         stable_tc = validate_toolchain(args.stable_toolchain)
 
-        # Mode 2: Build-only stage (CI Stage 1).
+        if args.require_stage2_pgo and (args.build_only_to or not args.baseline_bin_dir or not args.head_bin_dir):
+            raise ValueError("--require-stage2-pgo requires both prebuilt directories")
+
+        # Mode 2: Local build-only stage.
         if args.build_only_to:
             target_ref = validate_git_ref(args.ref or args.head or "HEAD")
             extra_tcs = [t.strip() for t in args.extra_toolchains.split(",") if t.strip()]
@@ -9274,7 +9354,7 @@ def main(argv: list[str] | None = None) -> int:
                         **({"error": blaze_error} if blaze_error else {}),
                     }
 
-        needs_stable = any(s in suites for s in ("laravel", "laravel-rust", "freya", "ripgrep", "typst", "poquelin"))
+        needs_stable = needs_stable_toolchain(suites)
         extra_tcs = [t.strip() for t in args.extra_toolchains.split(",") if t.strip()]
         if needs_stable and stable_tc not in extra_tcs and stable_tc != primary_tc:
             extra_tcs.append(stable_tc)
@@ -9321,6 +9401,14 @@ def main(argv: list[str] | None = None) -> int:
                 extra_toolchains=extra_tcs,
             )
             head_bundle = load_prebuilt_bundle(h_dir)
+
+        stage2 = None
+        if args.require_stage2_pgo:
+            required = [primary_tc, stable_tc] if needs_stable else [primary_tc]
+            stage2 = {
+                "baseline": verify_stage2_bundle(baseline_bundle, required),
+                "head": verify_stage2_bundle(head_bundle, required),
+            }
 
         suite_results: dict[str, Any] = {}
 
@@ -9655,6 +9743,7 @@ def main(argv: list[str] | None = None) -> int:
                 "target": host_target_triple(),
                 "cpu_count": os.cpu_count(),
                 "python": platform.python_version(),
+                **({"stage2_pgo": stage2} if stage2 else {}),
             },
             "refs": {
                 "baseline": {

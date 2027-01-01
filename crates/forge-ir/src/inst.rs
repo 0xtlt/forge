@@ -173,6 +173,17 @@ pub enum BinaryOp {
     /// Vector only (`i8x16`): table lookup with dynamic indices:
     /// `r[i] = b[i] < 16 ? a[b[i]] : 0` (NEON `tbl`, wasm `swizzle`).
     Swizzle,
+    /// Algebraic/fast float addition (Rust `fadd_algebraic` / `fadd_fast`):
+    /// permits reassociation, commutation, and contraction with `FmulFast`
+    /// into FMA.
+    FaddFast,
+    /// Algebraic/fast float subtraction (Rust `fsub_algebraic` / `fsub_fast`):
+    /// permits reassociation and contraction with `FmulFast` into FMA.
+    FsubFast,
+    /// Algebraic/fast float multiplication (Rust `fmul_algebraic` / `fmul_fast`):
+    /// permits reassociation, commutation, and contraction with
+    /// `FaddFast`/`FsubFast` into FMA.
+    FmulFast,
 }
 
 impl BinaryOp {
@@ -183,7 +194,7 @@ impl BinaryOp {
         BinaryOp::Rotl, BinaryOp::Rotr, BinaryOp::Smin, BinaryOp::Smax, BinaryOp::Umin,
         BinaryOp::Umax, BinaryOp::Fadd, BinaryOp::Fsub, BinaryOp::Fmul, BinaryOp::Fdiv,
         BinaryOp::Fmin, BinaryOp::Fmax, BinaryOp::Fcopysign, BinaryOp::Sqdmulh, BinaryOp::Sqrdmulh,
-        BinaryOp::Swizzle,
+        BinaryOp::Swizzle, BinaryOp::FaddFast, BinaryOp::FsubFast, BinaryOp::FmulFast,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -218,6 +229,9 @@ impl BinaryOp {
             BinaryOp::Sqdmulh => "sqdmulh",
             BinaryOp::Sqrdmulh => "sqrdmulh",
             BinaryOp::Swizzle => "swizzle",
+            BinaryOp::FaddFast => "fadd_fast",
+            BinaryOp::FsubFast => "fsub_fast",
+            BinaryOp::FmulFast => "fmul_fast",
         }
     }
     pub fn is_commutative(self) -> bool {
@@ -236,6 +250,8 @@ impl BinaryOp {
                 | BinaryOp::Umax
                 | BinaryOp::Fadd
                 | BinaryOp::Fmul
+                | BinaryOp::FaddFast
+                | BinaryOp::FmulFast
         )
     }
     pub fn is_float(self) -> bool {
@@ -248,6 +264,9 @@ impl BinaryOp {
                 | BinaryOp::Fmin
                 | BinaryOp::Fmax
                 | BinaryOp::Fcopysign
+                | BinaryOp::FaddFast
+                | BinaryOp::FsubFast
+                | BinaryOp::FmulFast
         )
     }
     /// Ops that only exist as lane-wise vector instructions (`VBinary`).
@@ -391,10 +410,12 @@ impl FloatCC {
 ///
 /// Ops allowed per shape (checked by the verifier):
 /// * `VBinary`, integer shapes: `iadd isub imul band bor bxor ishl ushr sshr
-///   smin smax umin umax`. Shift amounts are per lane, modulo the lane width.
-///   `sqdmulh sqrdmulh` on `i16x8`/`i32x4`, `swizzle` on `i8x16`.
-/// * `VBinary`, float shapes: `fadd fsub fmul fdiv fmin fmax fcopysign`
-///   (`fmin`/`fmax` are IEEE minNum/maxNum like the scalar ops).
+///   rotl rotr smin smax umin umax`. Shift and rotate amounts are per lane,
+///   modulo the lane width. `sqdmulh sqrdmulh` on `i16x8`/`i32x4`, `swizzle`
+///   on `i8x16`.
+/// * `VBinary`, float shapes: `fadd fsub fmul fdiv fmin fmax fcopysign
+///   fadd_fast fsub_fast fmul_fast` (`fmin`/`fmax` are IEEE minNum/maxNum like
+///   the scalar ops).
 /// * `VUnary`, integer shapes: `ineg bnot`, `popcnt` on `i8x16`, and `clz`
 ///   on `i8x16`/`i16x8`/`i32x4` (currently emitted by AArch64 only).
 /// * `VUnary`, float shapes: `fneg fabs sqrt floor ceil ftrunc nearest round`.
@@ -402,10 +423,9 @@ impl FloatCC {
 ///   `stof utof` (result `f32x4`/`f64x2`/`f32x8`/`f64x4`), `ftos_sat ftou_sat` (result
 ///   `i32x4`/`i64x2`/`i32x8`/`i64x4`, Rust `as` semantics: saturating, NaN -> 0).
 /// * `VReduce`: `iadd` (wrapping) `smin smax umin umax` on integer shapes;
-///   `fadd fmin fmax` on float shapes. Every reduction is a sequential left
-///   fold over the shape's lanes: `op(op(l0, l1), l2) ...`. Thus `fadd` is
-///   not reassociated, and `fmin`/`fmax` retain their operand-order NaN
-///   behavior.
+///   `fadd fadd_fast fmin fmax` on float shapes. Strict `fadd` and `fmin`/`fmax`
+///   are sequential left folds over the shape's lanes (`op(op(l0, l1), l2) ...`);
+///   `fadd_fast` permits tree / pairwise reassociation.
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum VecShape {
     I8x16,
@@ -834,6 +854,8 @@ pub enum InstData {
     Fconst { ty: Type, bits: u64 },
     Unary { op: UnaryOp, ty: Type, arg: Value },
     Binary { op: BinaryOp, args: [Value; 2] },
+    /// Fused multiply-add (`f32`/`f64`): `args[0] * args[1] + args[2]`, rounded once.
+    Fma { args: [Value; 3] },
     /// Two results: `(value, overflow flag: i8)`.
     Overflow { op: OverflowOp, args: [Value; 2] },
     /// Result is i8 0/1.
@@ -863,7 +885,18 @@ pub enum InstData {
     Lifetime { kind: LifetimeKind, slot: StackSlot },
     /// Initial cursor for the calling convention's pointer-based va_list.
     /// Its address is relative to this invocation's incoming argument area.
+    /// Where the list is a structure (System V x86-64 and AAPCS64 outside
+    /// Darwin and Windows), the address of the one the prologue fills in.
     VariadicStart,
+    /// The address this invocation of the function returns to: the one after
+    /// the call in its caller (`@returnAddress()`,
+    /// `__builtin_return_address(0)`). One result of pointer type.
+    ///
+    /// It names the frame it runs in, so it stays in its function: a
+    /// function that has one is `noinline` (the verifier asks for it), no
+    /// pass takes it into an outlined function, and two calls of such a
+    /// function give two values.
+    ReturnAddress,
     /// Address of a function or data object plus a constant offset.
     SymbolAddr { sym: Symbol, offset: i32 },
     /// Address of a thread-local data object for the current thread.
@@ -878,7 +911,11 @@ pub enum InstData {
     AtomicRmw { op: AtomicRmwOp, ty: Type, order: AtomicOrdering, addr: Value, value: Value },
     /// Returns the old value (success iff old == expected).
     AtomicCas { ty: Type, order: AtomicOrdering, addr: Value, expected: Value, replacement: Value },
-    Fence { order: AtomicOrdering },
+    /// Memory ordering fence. When `singlethread` is true (Rust's
+    /// `core::sync::atomic::compiler_fence`), it prevents compiler reordering
+    /// of memory operations across this point without emitting a hardware
+    /// fence instruction.
+    Fence { order: AtomicOrdering, singlethread: bool },
 
     // ---- 128-bit vectors: every vector value is `v128`; `shape` says how
     // ---- the instruction views its lanes (see [`VecShape`]).
@@ -894,6 +931,8 @@ pub enum InstData {
     VUnary { op: UnaryOp, shape: VecShape, arg: Value },
     /// Lane-wise binary op.
     VBinary { op: BinaryOp, shape: VecShape, args: [Value; 2] },
+    /// Lane-wise fused multiply-add (float shapes): `args[0] * args[1] + args[2]`, rounded once.
+    VFma { shape: VecShape, args: [Value; 3] },
     /// Lane-wise integer compare: each lane is all ones if true, zero if false.
     VIcmp { cc: IntCC, shape: VecShape, args: [Value; 2] },
     /// Lane-wise float compare (same `FloatCC` meaning as `fcmp`): all ones / zero.
@@ -918,9 +957,18 @@ pub enum InstData {
     /// of a `v256`, or a `v256` of a `v512`.
     VHalf { hi: bool, arg: Value },
     /// The exception pointer of the unwind edge the block was entered
-    /// through (see [`InstData::Invoke`]). Only valid in a block reached by
-    /// unwind edges; one result of pointer type.
+    /// through (see [`InstData::Invoke`]), and optionally the selector the
+    /// personality routine chose (`i32`: the type number of the catch clause
+    /// that matched, 0 for a cleanup, negative for a filter; see
+    /// [`InstData::EhTypeId`]). Only valid in a block reached by unwind
+    /// edges; one result of pointer type, or that and an `i32`. The selector
+    /// needs a function with an [`EhTable`](crate::EhTable).
     LandingPad,
+    /// The selector value of the catch clauses that name type `ty` of the
+    /// function's [`EhTable`](crate::EhTable) (`llvm.eh.typeid.for`): what
+    /// a landing pad's selector equals when such a clause matched. One
+    /// result of type `i32`.
+    EhTypeId { ty: u32 },
 
     // ---- terminators ----
     Jump { dest: BlockCall },
@@ -934,10 +982,14 @@ pub enum InstData {
     /// instruction sits between that call and the terminator, the call's
     /// results are not available on the unwind path, and every other call
     /// of the block does not unwind. Without a call in the block, this is
-    /// a jump to `normal`. `catch`: the unwind edge stops the unwinder's
-    /// search phase (`catch_unwind`); otherwise it is a cleanup, which must
-    /// end by resuming the unwind.
-    Invoke { normal: BlockCall, unwind: BlockCall, catch: bool },
+    /// a jump to `normal`. `action` says what the landing pad does with an
+    /// exception: [`ACTION_CLEANUP`](crate::ACTION_CLEANUP) (0), a cleanup,
+    /// which must end by resuming the unwind;
+    /// [`ACTION_CATCH_ALL`](crate::ACTION_CATCH_ALL) (1), it stops the
+    /// unwinder's search phase for every exception (`catch_unwind`,
+    /// `catch (...)`); `n >= 2`, the clauses of action `n - 2` of the
+    /// function's [`EhTable`](crate::EhTable).
+    Invoke { normal: BlockCall, unwind: BlockCall, action: u32 },
 }
 
 impl InstData {
@@ -962,6 +1014,7 @@ impl InstData {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
             | InstData::Unary { .. }
+            | InstData::Fma { .. }
             | InstData::Overflow { .. }
             | InstData::Icmp { .. }
             | InstData::Fcmp { .. }
@@ -975,6 +1028,7 @@ impl InstData {
             | InstData::InsertLane { .. }
             | InstData::VUnary { .. }
             | InstData::VBinary { .. }
+            | InstData::VFma { .. }
             | InstData::VIcmp { .. }
             | InstData::VFcmp { .. }
             | InstData::VSelect { .. }
@@ -982,7 +1036,8 @@ impl InstData {
             | InstData::VReduce { .. }
             | InstData::VBitmask { .. }
             | InstData::VConcat { .. }
-            | InstData::VHalf { .. } => true,
+            | InstData::VHalf { .. }
+            | InstData::EhTypeId { .. } => true,
             InstData::TlsAddr { .. } => true,
             InstData::Binary { op, .. } => !op.can_trap(),
             _ => false,
@@ -994,7 +1049,7 @@ impl InstData {
     pub fn is_removable_if_unused(&self) -> bool {
         match self {
             InstData::Load { flags, .. } => !flags.contains(MemFlags::VOLATILE),
-            InstData::Binary { .. } | InstData::TlsAddr { .. } => true,
+            InstData::Binary { .. } | InstData::TlsAddr { .. } | InstData::ReturnAddress => true,
             _ => self.is_pure(),
         }
     }
@@ -1065,6 +1120,7 @@ impl InstData {
             InstData::Fconst { .. } => "fconst",
             InstData::Unary { op, .. } => op.name(),
             InstData::Binary { op, .. } => op.name(),
+            InstData::Fma { .. } => "fma",
             InstData::Overflow { op, .. } => op.name(),
             InstData::Icmp { .. } => "icmp",
             InstData::Fcmp { .. } => "fcmp",
@@ -1072,6 +1128,7 @@ impl InstData {
             InstData::Load { .. } => "load",
             InstData::Store { .. } => "store",
             InstData::VariadicStart => "variadic_start",
+            InstData::ReturnAddress => "return_address",
             InstData::StackAddr { .. } => "stack_addr",
             InstData::Lifetime { kind, .. } => kind.name(),
             InstData::SymbolAddr { .. } => "symbol_addr",
@@ -1090,6 +1147,7 @@ impl InstData {
             InstData::InsertLane { .. } => "insertlane",
             InstData::VUnary { .. } => "vunary",
             InstData::VBinary { .. } => "vbinary",
+            InstData::VFma { .. } => "vfma",
             InstData::VIcmp { .. } => "vicmp",
             InstData::VFcmp { .. } => "vfcmp",
             InstData::VSelect { .. } => "vselect",
@@ -1099,6 +1157,7 @@ impl InstData {
             InstData::VConcat { .. } => "vconcat",
             InstData::VHalf { .. } => "vhalf",
             InstData::LandingPad => "landingpad",
+            InstData::EhTypeId { .. } => "eh_typeid",
             InstData::Jump { .. } => "jump",
             InstData::Brif { .. } => "brif",
             InstData::Switch { .. } => "switch",
@@ -1148,6 +1207,68 @@ block0(p: i64):
             let s = a16.shifted(delta);
             assert!(!s.contains(MemFlags::ALIGN16), "delta={delta} must clear ALIGN16");
             assert!(s.contains(MemFlags::NOTRAP) && s.contains(MemFlags::ALIGNED));
+        }
+    }
+
+    #[test]
+    fn fma_and_vfma_roundtrip_wire_and_verify() {
+        assert!(std::mem::size_of::<crate::InstData>() <= 32);
+        let ir = r#"func @fma_all(f32, f32, f32, f64, f64, f64, v128, v128, v128, v256, v256, v256, v512, v512, v512) -> f32, f64, v128, v256, v512 export {
+block0(a32: f32, b32: f32, c32: f32, a64: f64, b64: f64, c64: f64, x128: v128, y128: v128, z128: v128, x256: v256, y256: v256, z256: v256, x512: v512, y512: v512, z512: v512):
+  fence singlethread seqcst
+  r32 = fma a32, b32, c32
+  r64 = fma a64, b64, c64
+  v1 = vfma.f32x4 x128, y128, z128
+  v2 = vfma.f64x2 v1, y128, z128
+  w1 = vfma.f32x8 x256, y256, z256
+  w2 = vfma.f64x4 w1, y256, z256
+  q1 = vfma.f32x16 x512, y512, z512
+  q2 = vfma.f64x8 q1, y512, z512
+  return r32, r64, v2, w2, q2
+}
+"#;
+        let m = crate::parse::parse_module(ir).unwrap();
+        crate::verify::verify_module(&m).unwrap();
+        let printed = m.to_string();
+        for pat in ["fma ", "vfma.f32x4 ", "vfma.f64x2 ", "vfma.f32x8 ", "vfma.f64x4 ", "vfma.f32x16 ", "vfma.f64x8 "] {
+            assert!(printed.contains(pat), "printed IR missing `{pat}`:\n{printed}");
+        }
+        let m2 = crate::parse::parse_module(&printed).unwrap();
+        crate::verify::verify_module(&m2).unwrap();
+
+        let f = m.bodies[0].as_ref().unwrap();
+        let mut bytes = Vec::new();
+        crate::wire::write_function(&mut crate::wire::Writer::new(&mut bytes), f, true);
+        // Keep the existing single-thread fence tag when adding scalar and vector FMA.
+        let ops = [45, 4, 46, 0, 1, 2, 46, 3, 4, 5, 47, 4, 6, 7, 8];
+        assert!(bytes.windows(ops.len()).any(|w| w == ops));
+        let (g, _) = crate::wire::read_function(&mut crate::wire::Reader::new(&bytes), None).unwrap();
+        crate::verify::verify_function(&g, Some(&m.decls)).unwrap();
+        assert_eq!(f.to_string(), g.to_string());
+
+        // `uses_v256` / `uses_v512` / `vector_widths` recognize `VFma`.
+        for (shape, vty, want256, want512) in
+            [("f32x4", "v128", false, false), ("f32x8", "v256", true, false), ("f64x8", "v512", false, true)]
+        {
+            let s = format!(
+                "func @w({vty}, {vty}, {vty}) -> {vty} export {{\nblock0(a: {vty}, b: {vty}, c: {vty}):\n  r = vfma.{shape} a, b, c\n  return r\n}}\n"
+            );
+            let mv = crate::parse::parse_module(&s).unwrap();
+            let fv = mv.bodies[0].as_ref().unwrap();
+            assert_eq!((fv.uses_v256(), fv.uses_v512()), (want256, want512), "{shape}");
+            assert_eq!(fv.vector_widths(), (want256, want512), "{shape}");
+        }
+
+        // Verifier rejects invalid operand types and integer vector shapes.
+        for bad in [
+            "func @b(i32, i32, i32) -> i32 export {\nblock0(a: i32, b: i32, c: i32):\n  r = fma a, b, c\n  return r\n}\n",
+            "func @b(f16, f16, f16) -> f16 export {\nblock0(a: f16, b: f16, c: f16):\n  r = fma a, b, c\n  return r\n}\n",
+            "func @b(f32, f64, f32) -> f32 export {\nblock0(a: f32, b: f64, c: f32):\n  r = fma a, b, c\n  return r\n}\n",
+            "func @b(v128, v128, v128) -> v128 export {\nblock0(a: v128, b: v128, c: v128):\n  r = vfma.i32x4 a, b, c\n  return r\n}\n",
+            "func @b(v128, v128, v256) -> v128 export {\nblock0(a: v128, b: v128, c: v256):\n  r = vfma.f32x4 a, b, c\n  return r\n}\n",
+        ] {
+            let mb = crate::parse::parse_module(bad).unwrap();
+            assert!(crate::verify::verify_module(&mb).is_err(), "expected verify error for:\n{bad}");
         }
     }
 }

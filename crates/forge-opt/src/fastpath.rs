@@ -780,6 +780,8 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
     g.ro_args.clear();
     g.noalias_args.clear();
     g.deref_args.clear();
+    g.entry_deref_args.clear();
+    g.entry_read_args.clear();
     let e = g.create_block();
     let ep: Vec<Value> = p.params.iter().map(|a| g.append_block_param(e, a.ty)).collect();
     let sel = (p.targets.len() > 1).then(|| g.append_block_param(e, Type::I32));
@@ -965,6 +967,7 @@ fn fast_half(f: &mut Function, p: &Plan, slow: FuncId) {
     if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. })) {
         crate::util::drop_lifetimes_where(f, |_| true);
         f.slots.clear();
+        f.debug_slot_map.fill(StackSlot::INVALID);
     }
     f.emit_order.clear();
 }
@@ -1031,7 +1034,9 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
             !d.noreturn
                 && !d.cold
                 && !d.name.starts_with("__forge_")
-                && m.bodies[k].as_ref().is_some_and(|f| f.opt_size == OptSize::None && f.layout.len() >= 3 && f.sig.variadic_from.is_none())
+                && m.bodies[k].as_ref().is_some_and(|f| f.opt_size == OptSize::None && f.layout.len() >= 3 && f.sig.variadic_from.is_none() && !f.sig.uses_swift_regs() && !f.sig.is_swift_tail())
+                // The slow half would return to the fast one.
+                && !crate::util::reads_return_address(m, FuncId::new(k))
         })
         .collect();
     if candidates.is_empty() {

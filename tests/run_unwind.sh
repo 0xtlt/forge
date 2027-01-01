@@ -60,8 +60,15 @@ for name in $names; do
         flags="--test"
         args="--test-threads=1"
     fi
+    if [ "$name" = two_promises ]; then
+        # Or rustc puts all of it in one, and the optimizer sees through it.
+        flags="-Ccodegen-units=16"
+    fi
     for o in $OPTS; do
-        if ! $RUSTC -Copt-level=$o $flags "$src" -o "$OUT/$name.llvm$o" 2>"$OUT/$name.llvm$o.err"; then
+        ref=$o
+        # From O1 on, LLVM drops the unwind entry of the call to the `extern "C"` function: the panic then aborts before any destructor runs.
+        [ "$name" = extern_c_abort ] && ref=0
+        if ! $RUSTC -Copt-level=$ref $flags "$src" -o "$OUT/$name.llvm$o" 2>"$OUT/$name.llvm$o.err"; then
             echo "$name O$o: LLVM build failed"
             tail -5 "$OUT/$name.llvm$o.err"
             fail=1

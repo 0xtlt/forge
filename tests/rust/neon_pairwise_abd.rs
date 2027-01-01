@@ -381,6 +381,25 @@ mod neon {
                 vpmaxnm_f32: vget_low_f32, vcombine_f32, vdup_n_f32;
                 vpminnm_f32: vget_low_f32, vcombine_f32, vdup_n_f32;
             }
+            // Compare scalar reciprocal estimates and steps bit for bit, including
+            // zero times infinity, subnormals, signed zeros and NaNs.
+            macro_rules! reciprocal {
+                ($ty:ty, $rec:ident, $rsqrt:ident, $rec_step:ident, $rsqrt_step:ident) => {{
+                    let mut rng = Rng(0x42ac_02a3_9f10_900d);
+                    let mut h = Hash(0xcbf2_9ce4_8422_2325);
+                    let edges = [0.0, -0.0, 1.0, -2.0, <$ty>::INFINITY, <$ty>::NEG_INFINITY, <$ty>::NAN, <$ty>::from_bits(1)];
+                    let pairs = edges.into_iter().flat_map(|x| edges.into_iter().map(move |y| (x, y)));
+                    for (a, b) in pairs.chain((0..4096).map(|_| (<$ty>::from_bits(rng.next() as _), <$ty>::from_bits(rng.next() as _)))) {
+                        let (a, b) = (black_box(a), black_box(b));
+                        for value in [$rec(a), $rsqrt(a), $rec_step(a, b), $rsqrt_step(a, b)] {
+                            h.bytes(&value.to_le_bytes());
+                        }
+                    }
+                    println!("scalar reciprocal {} {:016x}", stringify!($ty), h.0);
+                }};
+            }
+            reciprocal!(f32, vrecpes_f32, vrsqrtes_f32, vrecpss_f32, vrsqrtss_f32);
+            reciprocal!(f64, vrecped_f64, vrsqrted_f64, vrecpsd_f64, vrsqrtsd_f64);
             for (lanes, expected) in [
                 ([1e30, 1.0, -1e30, 1.0], 0.0_f32),
                 ([1e30, -1e30, 1.0, 1.0], 2.0),
@@ -395,6 +414,24 @@ mod neon {
             assert!(f32::from_bits(m[0]).is_nan() && f32::from_bits(m[2]).is_nan(), "{m:x?}");
             let m: [u32; 2] = transmute(vpmin_f32(black_box(vget_low_f32(nan)), black_box(vget_high_f32(nan))));
             assert!(f32::from_bits(m[0]).is_nan(), "{m:x?}");
+
+            // Across all lanes: `fmaxv` gives NaN if a lane is, `fmaxnmv`
+            // only for a signaling one.
+            let quiet = black_box(nan);
+            assert!(vmaxvq_f32(quiet).is_nan() && vminv_f32(vget_low_f32(quiet)).is_nan());
+            assert_eq!((vmaxnmvq_f32(quiet), vminnmvq_f32(quiet)), (1.0, -0.0));
+            let signaling = black_box(vld1q_f32([1.0, 2.0, 3.0, f32::from_bits(0x7fa0_0000)].as_ptr()));
+            assert_eq!((vmaxnmvq_f32(signaling), vminnmvq_f32(signaling)), (2.0, 1.0));
+            let x = black_box(vld1q_f32([1.5, -2.0, 3.25, -7.0].as_ptr()));
+            let y = black_box(vld1q_f32([-1.5, 2.5, 3.0, 7.0].as_ptr()));
+            assert_eq!((vmaxvq_f32(x), vminvq_f32(x)), (3.25, -7.0));
+            let m: [u32; 8] = transmute([vcageq_f32(x, y), vcagtq_f32(x, y)]);
+            assert_eq!(m, [!0, 0, !0, !0, 0, 0, !0, 0]);
+            // Fixed-point conversions.
+            let m: [i32; 4] = transmute(vcvtq_n_s32_f32::<2>(x));
+            assert_eq!(m, [6, -8, 13, -28]);
+            let m: [f32; 4] = transmute(vcvtq_n_f32_s32::<2>(black_box(vcvtq_n_s32_f32::<2>(x))));
+            assert_eq!(m, [1.5, -2.0, 3.25, -7.0]);
             println!("NaN propagation {m:x?}");
         }
     }

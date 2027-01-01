@@ -53,7 +53,7 @@ pub(crate) fn maybe_create_entry_wrapper(mcx: &mut ModuleCx<'_>, is_primary_cgu:
         );
         diag.emit();
     }
-    let cmain_id = mcx.module.declare_func(entry_name, cmain_sig.clone(), Linkage::Export);
+    let cmain_id = mcx.declare_shim_func(entry_name, cmain_sig.clone(), Linkage::Export);
 
     let main_instance = Instance::mono(tcx, main_def_id);
     let main_id = mcx.get_func(main_instance);
@@ -119,22 +119,40 @@ pub(crate) fn codegen_allocator(mcx: &mut ModuleCx<'_>, methods: &[AllocatorMeth
         };
         let sig = Signature::new(&params, &returns);
         let wrapper = mangle_internal_symbol(tcx, &global_fn_name(method.name));
-        let callee = mangle_internal_symbol(tcx, &default_fn_name(method.name));
-        // std's `System` is the C allocator for alignments up to 16: the
-        // shim tests the alignment itself and jumps to `malloc`, `free` or
-        // `realloc`, instead of to `__rdl_*`, which does the same after
-        // one more jump (every allocation of the libraries comes here).
-        if let Some(special) = method.special && crate::driver::windows_heap_shim(tcx) {
-            create_windows_heap_wrapper(mcx, sig, &wrapper, &callee, special);
-        } else {
-            let fast = if crate::driver::system_malloc_fast_path(tcx) { method.special } else { None };
-            match fast {
-                Some(SpecialAllocatorMethod::Alloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "malloc", Some(1), &[0]),
-                Some(SpecialAllocatorMethod::Dealloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "free", None, &[0]),
-                Some(SpecialAllocatorMethod::Realloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "realloc", Some(2), &[0, 3]),
-                _ => create_wrapper_function(mcx, sig, &wrapper, &callee),
+        let forge_target = match (crate::driver::resolved_allocator(tcx), method.special) {
+            (crate::driver::ResolvedAllocator::Forge { .. }, Some(SpecialAllocatorMethod::Alloc)) => Some("__forge_v1_alloc"),
+            (crate::driver::ResolvedAllocator::Forge { .. }, Some(SpecialAllocatorMethod::AllocZeroed)) => Some("__forge_v1_zalloc"),
+            (crate::driver::ResolvedAllocator::Forge { .. }, Some(SpecialAllocatorMethod::Dealloc)) => Some("__forge_v1_free_sized"),
+            (crate::driver::ResolvedAllocator::Forge { .. }, Some(SpecialAllocatorMethod::Realloc)) => Some("__forge_v1_realloc"),
+            _ => None,
+        };
+        let callee = if let Some(target) = forge_target {
+            create_wrapper_function(mcx, sig, &wrapper, target);
+            // Defer expansion under fat LTO so heapfwd/heap2stack/dse keep seeing
+            // canonical `__rust_*` calls before post-opt Forge allocator lowering.
+            if let Some(id) = mcx.module.decls.func_by_name(&wrapper) {
+                mcx.module.decls.funcs[id.index()].inline = forge_ir::InlineHint::Never;
             }
-        }
+            target.to_string()
+        } else {
+            let callee = mangle_internal_symbol(tcx, &default_fn_name(method.name));
+            // std's `System` is the C allocator for alignments up to 16: the
+            // shim tests the alignment itself and jumps to `malloc`, `free` or
+            // `realloc`, instead of to `__rdl_*`, which does the same after
+            // one more jump (every allocation of the libraries comes here).
+            if let Some(special) = method.special && crate::driver::windows_heap_shim(tcx) {
+                create_windows_heap_wrapper(mcx, sig, &wrapper, &callee, special);
+            } else {
+                let fast = if crate::driver::system_malloc_fast_path(tcx) { method.special } else { None };
+                match fast {
+                    Some(SpecialAllocatorMethod::Alloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "malloc", Some(1), &[0]),
+                    Some(SpecialAllocatorMethod::Dealloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "free", None, &[0]),
+                    Some(SpecialAllocatorMethod::Realloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "realloc", Some(2), &[0, 3]),
+                    _ => create_wrapper_function(mcx, sig, &wrapper, &callee),
+                }
+            }
+            callee
+        };
         // What `alloc` declares: the allocator does not unwind; the handler
         // of allocation errors does not return, but may panic. These are the
         // definitions, which settle it when modules are merged.
@@ -146,7 +164,7 @@ pub(crate) fn codegen_allocator(mcx: &mut ModuleCx<'_>, methods: &[AllocatorMeth
         }
     }
     // Marker symbol checked by liballoc.
-    let id = mcx.module.declare_func(&mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE), Signature::default(), Linkage::Export);
+    let id = mcx.declare_shim_func(&mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE), Signature::default(), Linkage::Export);
     mcx.module.decls.funcs[id.index()].nounwind = true;
     let mut func = Function::new_with_ptr(mcx.module.decls.func(id).name.clone(), Signature::default(), mcx.module.decls.ptr_32);
     let mut ssa = std::mem::take(&mut mcx.ssa);
@@ -160,6 +178,25 @@ pub(crate) fn codegen_allocator(mcx: &mut ModuleCx<'_>, methods: &[AllocatorMeth
     }
     mcx.ssa = ssa;
     mcx.module.define_func(id, func);
+
+    if let crate::driver::ResolvedAllocator::Forge { layout_id, .. } = crate::driver::resolved_allocator(tcx) {
+        let sentinel_name = format!("__forge_v1_layout_{layout_id:016x}");
+        let sentinel_id = mcx.module.declare_data(&sentinel_name, Linkage::Import, forge_ir::DataKind::ReadOnly);
+        let guard_id = mcx.module.declare_data("__forge_v1_layout_guard", Linkage::Local, forge_ir::DataKind::ReadOnly);
+        let ptr_bytes = if mcx.module.decls.ptr_32 { 4 } else { 8 };
+        mcx.module.decls.define_data(
+            guard_id,
+            ptr_bytes,
+            vec![0; ptr_bytes as usize],
+            vec![forge_ir::DataReloc {
+                offset: 0,
+                target: IrSym::Data(sentinel_id),
+                addend: 0,
+                rel32: false,
+            }],
+        );
+        mcx.module.decls.datas[guard_id.index()].used = true;
+    }
 }
 
 /// Fast path for the Windows system allocator and its native process heap.
@@ -179,12 +216,12 @@ fn create_windows_heap_wrapper(
     let get_heap = mcx.module.declare_func("GetProcessHeap", Signature::new(&[], &[p]), Linkage::Import);
     let api = mcx.module.declare_func(name, Signature::new(params, &[result]), Linkage::Import);
     let slow_id = mcx.module.declare_func(slow, sig.clone(), Linkage::Import);
-    let id = mcx.module.declare_func(wrapper, sig.clone(), Linkage::Export);
+    let id = mcx.declare_shim_func(wrapper, sig.clone(), Linkage::Export);
     let rets: Vec<_> = sig.returns.iter().map(|v| v.ty).collect();
     // Keep GetProcessHeap and its live arguments out of the hot wrapper's
     // frame. All three exits from the wrapper can now be sibling calls.
     let init_name = format!("{wrapper}.init");
-    let init_id = mcx.module.declare_func(&init_name, sig.clone(), Linkage::Local);
+    let init_id = mcx.declare_shim_func(&init_name, sig.clone(), Linkage::Local);
     mcx.module.decls.funcs[init_id.index()].cold = true;
     mcx.module.decls.funcs[init_id.index()].inline = forge_ir::InlineHint::Never;
     let mut init_fn = Function::new_with_ptr(init_name, sig.clone(), mcx.module.decls.ptr_32);
@@ -255,7 +292,7 @@ fn create_fast_wrapper(
 ) {
     let rets: Vec<Type> = sig.returns.iter().map(|r| r.ty).collect();
     let fast_params: Vec<Type> = fast_args.iter().map(|&k| sig.params[k].ty).collect();
-    let wrapper_id = mcx.module.declare_func(wrapper, sig.clone(), Linkage::Export);
+    let wrapper_id = mcx.declare_shim_func(wrapper, sig.clone(), Linkage::Export);
     let slow_id = mcx.module.declare_func(slow, sig.clone(), Linkage::Import);
     let fast_id = mcx.module.declare_func(fast, Signature::new(&fast_params, &rets), Linkage::Import);
     for id in [slow_id, fast_id] {
@@ -292,7 +329,7 @@ fn create_fast_wrapper(
 }
 
 fn create_wrapper_function(mcx: &mut ModuleCx<'_>, sig: Signature, wrapper: &str, callee: &str) {
-    let wrapper_id = mcx.module.declare_func(wrapper, sig.clone(), Linkage::Export);
+    let wrapper_id = mcx.declare_shim_func(wrapper, sig.clone(), Linkage::Export);
     let callee_id = mcx.module.declare_func(callee, sig.clone(), Linkage::Import);
     let rets: Vec<Type> = sig.returns.iter().map(|r| r.ty).collect();
     let mut func = Function::new_with_ptr(wrapper, sig.clone(), mcx.module.decls.ptr_32);

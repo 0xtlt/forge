@@ -9,7 +9,7 @@ fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf()
 }
 
-fn plugin() -> Option<PathBuf> {
+pub(crate) fn plugin() -> Option<PathBuf> {
     let lib_name = format!("librustc_codegen_forge.{}", if cfg!(target_os = "macos") { "dylib" } else { "so" });
     let found = std::env::var_os("FORGE_BACKEND")
         .map(PathBuf::from)
@@ -46,6 +46,476 @@ fn rosetta_target() -> bool {
         .and_then(|o| std::fs::read_dir(String::from_utf8_lossy(&o.stdout).trim()).ok())
         .is_some_and(|d| d.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("libstd-")));
     has_std && Command::new("arch").args(["-x86_64", "/usr/bin/true"]).status().is_ok_and(|s| s.success())
+}
+
+/// A byte length just over 512 MiB looks like a single byte if the bit
+/// count is truncated to u32. Inspect the IR without allocating the arrays.
+#[test]
+fn raw_eq_keeps_the_full_length_of_large_arrays() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("large-raw-eq");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+const N: usize = (1 << 29) + 1;
+
+#[unsafe(no_mangle)]
+pub fn eq_large(a: &[u8; N], b: &[u8; N]) -> bool {
+    a == b
+}
+"#).unwrap();
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "eq_large")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=3", "-Cpanic=abort", "--emit=obj", "-o"])
+        .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    assert!(ir.contains("iconst.i64 536870913") && ir.contains("call @memcmp("), "{ir}");
+}
+
+/// Exercise both target settings without requiring a wasm32 sysroot.
+#[test]
+fn wasm_raw_eq_respects_simd128() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("wasm-raw-eq");
+    let src = dir.join("eq.rs");
+    std::fs::write(&src, r#"
+#![feature(no_core, lang_items, intrinsics)]
+#![allow(internal_features)]
+#![no_core]
+
+#[lang = "pointee_sized"]
+pub trait PointeeSized {}
+#[lang = "meta_sized"]
+pub trait MetaSized: PointeeSized {}
+#[lang = "sized"]
+pub trait Sized: MetaSized {}
+#[lang = "copy"]
+pub trait Copy {}
+#[rustc_intrinsic]
+pub const unsafe fn raw_eq<T>(a: &T, b: &T) -> bool;
+
+#[unsafe(no_mangle)]
+pub fn eq48(a: &[u8; 48], b: &[u8; 48]) -> bool {
+    unsafe { raw_eq(a, b) }
+}
+"#).unwrap();
+    for (feature, simd) in [("-simd128", false), ("+simd128", true)] {
+        let out = rustc()
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_DUMP_IR", "1")
+            .env("FORGE_DUMP_FILTER", "eq48")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(format!("-Ctarget-feature={feature}"))
+            .args(["--edition=2024", "--target=wasm32-unknown-unknown", "--crate-type=lib", "-O", "--emit=obj", "-o"])
+            .arg(dir.join("eq.o")).arg(&src).output().unwrap();
+        let ir = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{feature}: {ir}");
+        assert_eq!(ir.contains("load.v128"), simd, "{feature}: {ir}");
+        assert_eq!(ir.contains("call @memcmp("), !simd, "{feature}: {ir}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A packed field has less alignment than its type. On SSE2 a spurious
+/// align16 can fold a load into a faulting memory operand of paddq.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn packed_aggregate_copy_uses_the_field_alignment() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("packed-aggregate-copy");
+    let src = dir.join("packed.rs");
+    let exe = dir.join("packed");
+    std::fs::write(&src, r#"
+#[repr(C, packed)]
+pub struct Packet {
+    header: u8,
+    body: [u128; 2],
+}
+
+#[repr(align(64))]
+struct Aligned(Packet);
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn add_body(dst: &mut [u64; 4], src: &Packet) {
+    // Both arrays are 32 initialized bytes and allow every bit pattern.
+    let v: [u64; 4] = unsafe { std::mem::transmute(src.body) };
+    dst[0] = dst[0].wrapping_add(v[0]);
+    dst[1] = dst[1].wrapping_add(v[1]);
+    dst[2] = dst[2].wrapping_add(v[2]);
+    dst[3] = dst[3].wrapping_add(v[3]);
+}
+fn main() {
+    let a = Aligned(Packet { header: 7, body: [4, 6] });
+    let mut b = [0; 4];
+    add_body(&mut b, &a.0);
+    assert_eq!(b, [4, 0, 6, 0]);
+}
+"#).unwrap();
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "add_body")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Ctarget-cpu=x86-64", "-Copt-level=3", "-Cpanic=abort", "-o"])
+        .arg(&exe).arg(&src).output().unwrap();
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    let run = Command::new(&exe).current_dir(&dir).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "{run:?}\n{ir}");
+    for line in ir.lines().filter(|l| l.contains("load.") && l.ends_with("+1")) {
+        assert!(!line.contains("aligned") && !line.contains("align16"), "{line}");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn raw_eq_compares_both_ends_of_short_arrays() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("short-raw-eq");
+    let src = dir.join("eq.rs");
+    let exe = dir.join("eq");
+    std::fs::write(&src, r#"
+#[inline(never)]
+fn equal<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
+    a == b
+}
+
+fn check<const N: usize>() {
+    let a = [0u8; N];
+    let mut b = a;
+    assert!(equal(&a, &b));
+    for i in 0..N {
+        b[i] = 1;
+        assert!(!equal(&a, &b));
+        b[i] = 0;
+    }
+}
+
+fn main() {
+    check::<24>();
+    check::<25>();
+    check::<31>();
+    check::<32>();
+    check::<33>();
+}
+"#).unwrap();
+    let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=3", "-Cpanic=abort", "-o"])
+        .arg(&exe).arg(&src).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "{run:?}");
+}
+
+/// Only a borrow of the local itself should force a stack slot at O0.
+#[test]
+fn reborrowing_a_field_keeps_the_pointer_in_ssa_at_o0() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("reborrow-ssa");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)]
+pub fn borrow_field(pair: &mut (u64, u64)) -> &mut u64 {
+    &mut pair.1
+}
+
+#[unsafe(no_mangle)]
+pub fn borrow_local(x: u64) -> u64 {
+    read(&x)
+}
+
+#[inline(never)]
+fn read(x: &u64) -> u64 {
+    *x
+}
+"#).unwrap();
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "borrow_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=0", "-Cpanic=abort", "--emit=obj", "-o"])
+        .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    let field = ir.split("func @borrow_field(").nth(1).unwrap().split("\n}").next().unwrap();
+    let local = ir.split("func @borrow_local(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(!field.contains("stack_addr"), "{field}");
+    assert!(local.contains("stack_addr"), "{local}");
+}
+
+/// A short native vector used as a whole value is one SSA component. A
+/// borrow still needs stable storage, and a constructor writes its fields.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn whole_simd_values_stay_in_ssa_at_o0() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("whole-simd-ssa");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#![feature(repr_simd, core_intrinsics)]
+#![allow(internal_features)]
+#[repr(simd)]
+#[derive(Clone, Copy)]
+pub struct V([u32; 4]);
+
+#[unsafe(no_mangle)]
+pub fn vector_xor(x: V, y: V) -> V {
+    unsafe { core::intrinsics::simd::simd_xor(x, y) }
+}
+
+#[inline(never)]
+fn read(x: &V) -> V { *x }
+
+#[unsafe(no_mangle)]
+pub fn vector_borrow(x: V, y: V) -> V {
+    let tmp = unsafe { core::intrinsics::simd::simd_xor(x, y) };
+    read(&tmp)
+}
+
+fn main() {
+    let a = V([std::hint::black_box(21), 3, 5, 7]);
+    let b = V([3, 7, 1, 23]);
+    for v in [vector_xor(a, b), vector_borrow(a, b)] {
+        assert_eq!(unsafe { std::mem::transmute::<V, [u32; 4]>(v) }, [22, 4, 4, 16]);
+    }
+}
+"#).unwrap();
+    let exe = dir.join(format!("probe{}", std::env::consts::EXE_SUFFIX));
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env_remove("FORGE_NO_VECTOR_SIMD")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "vector_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=0", "-Cpanic=abort", "-o"])
+        .arg(&exe).arg(&src).output().unwrap();
+    let run = out.status.success().then(|| Command::new(&exe).output());
+    let _ = std::fs::remove_dir_all(&dir);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    let run = run.unwrap().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let xor = ir.split("func @vector_xor(").nth(1).unwrap().split("\n}").next().unwrap();
+    let borrowed = ir.split("func @vector_borrow(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(xor.contains("vbxor") && !xor.contains("stack_addr"), "{xor}");
+    assert!(borrowed.contains("stack_addr"), "{borrowed}");
+}
+
+/// Byte-aligned aggregates on both sides of the expansion limit. The
+/// tail must stay inside the source and destination at every alignment.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn short_unaligned_aggregate_copy_at_o0() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("aggregate-unaligned-copy");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)]
+pub fn copy_23(dst: &mut [u8; 23], src: &[u8; 23]) {
+    *dst = *src;
+}
+
+#[unsafe(no_mangle)]
+pub fn copy_47(dst: &mut [u8; 47], src: &[u8; 47]) {
+    *dst = *src;
+}
+
+fn main() {
+    let bytes: [u8; 80] = std::array::from_fn(|i| (i * 3) as u8);
+    for a in 0..16 {
+        for b in 0..16 {
+            let mut to = [255; 80];
+            copy_23((&mut to[b..b + 23]).try_into().unwrap(), bytes[a..a + 23].try_into().unwrap());
+            assert_eq!(&to[b..b + 23], &bytes[a..a + 23]);
+            assert!(to[..b].iter().chain(&to[b + 23..]).all(|x| *x == 255));
+            to.fill(255);
+            copy_47((&mut to[b..b + 47]).try_into().unwrap(), bytes[a..a + 47].try_into().unwrap());
+            assert_eq!(&to[b..b + 47], &bytes[a..a + 47]);
+            assert!(to[..b].iter().chain(&to[b + 47..]).all(|x| *x == 255));
+        }
+    }
+}
+"#).unwrap();
+    let exe = dir.join(format!("probe{}", std::env::consts::EXE_SUFFIX));
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "copy_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=0", "-Cpanic=abort", "-o"])
+        .arg(&exe).arg(&src).output().unwrap();
+    let run = out.status.success().then(|| Command::new(&exe).output());
+    let _ = std::fs::remove_dir_all(&dir);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    let run = run.unwrap().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let short = ir.split("func @copy_23(").nth(1).unwrap().split("\n}").next().unwrap();
+    // Unoptimized MIR can materialize the right-hand side on the stack.
+    // Expect one vector and the exact 4 + 2 + 1 byte tail for each copy.
+    let copies = short.matches("load.v128").count();
+    assert!((1..=2).contains(&copies), "{short}");
+    for ty in ["load.i32", "load.i16", "load.i8"] {
+        assert_eq!(short.matches(ty).count(), copies, "{short}");
+    }
+    assert!(!short.contains("load.i64") && !short.contains("memcpy "), "{short}");
+    let body = ir.split("func @copy_47(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(body.contains("memcpy "), "{body}");
+    assert!(!body.contains("load.i8"), "{body}");
+}
+
+/// A null niche gives a two-valued discriminant. Two explicit switch
+/// cases on a general integer must still preserve the default path.
+#[test]
+fn boolean_discriminant_switch_only_drops_impossible_cases() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("boolean-discriminant");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)]
+pub fn test_option(x: Option<&u32>) -> u32 {
+    match x {
+        Some(p) => *p,
+        None => 42,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn test_integer(x: u8) -> u32 {
+    match x {
+        1 => 11,
+        0 => 10,
+        _ => 99,
+    }
+}
+
+fn main() {
+    let v = std::hint::black_box(123);
+    assert_eq!(test_option(Some(&v)), 123);
+    assert_eq!(test_option(None), 42);
+    for x in 0..=u8::MAX {
+        assert_eq!(test_integer(x), if x < 2 { 10 + u32::from(x) } else { 99 });
+    }
+}
+"#).unwrap();
+    let exe = dir.join(format!("probe{}", std::env::consts::EXE_SUFFIX));
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "test_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=0", "-Cpanic=abort", "-o"])
+        .arg(&exe).arg(&src).output().unwrap();
+    let run = out.status.success().then(|| Command::new(&exe).output());
+    let _ = std::fs::remove_dir_all(&dir);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    let run = run.unwrap().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let option = ir.split("func @test_option(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(option.contains("brif ") && !option.contains("switch "), "{option}");
+    let integer = ir.split("func @test_integer(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(integer.contains("switch "), "{integer}");
+}
+
+/// A niche-producing unsafe constructor promises a nonzero result using a
+/// MIR assume; its following switch must not need another null check. The
+/// checked constructor still has a real zero case.
+#[test]
+fn niche_constructor_assume_elides_only_redundant_switch() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("niche-assume");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::num::NonZeroU32;
+
+#[inline(always)]
+unsafe fn nth(first: NonZeroU32, index: u32) -> NonZeroU32 {
+    unsafe { NonZeroU32::new_unchecked(first.get().wrapping_add((index & 4095) * 2)) }
+}
+
+#[inline(always)]
+unsafe fn lookup(first: Option<NonZeroU32>, slot: u32) -> Option<NonZeroU32> {
+    Some(unsafe { nth(first?, slot) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn niche_unchecked(base: *const NonZeroU32, slot: u32, arena: *const u32) -> u32 {
+    let first = unsafe { base.add((slot >> 12) as usize).read() };
+    let Some(h) = (unsafe { lookup(Some(first), slot) }) else { return 0 };
+    unsafe { arena.add(h.get() as usize * 2 + 2).read() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn niche_checked(base: *const NonZeroU32, slot: u32, arena: *const u32) -> u32 {
+    let first = unsafe { base.add((slot >> 12) as usize).read() };
+    let Some(h) = NonZeroU32::new(first.get().wrapping_add((slot & 4095) * 2)) else { return 0 };
+    unsafe { arena.add(h.get() as usize * 2 + 2).read() }
+}
+"#).unwrap();
+    let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "niche_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=3", "-Cpanic=abort", "--emit=obj", "-o"])
+        .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = String::from_utf8_lossy(&out.stderr);
+    let unchecked = ir.split("func @niche_unchecked(").nth(1).unwrap().split("\n}").next().unwrap();
+    let checked = ir.split("func @niche_checked(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(!unchecked.contains("switch ") && !unchecked.contains("brif "), "{unchecked}");
+    assert!(checked.contains("switch ") || checked.contains("brif "), "{checked}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `str::chars()` reads the continuation bytes with `unwrap_unchecked`: the
+/// only end test left is the one of the loop, and no address is selected.
+#[test]
+fn chars_loop_tests_the_end_of_the_text_once() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("chars-end-test");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)]
+pub fn chars_forward(s: &str) -> u64 {
+    let mut t = 0u64;
+    for c in s.chars() { t += c as u64; }
+    t
+}
+
+#[unsafe(no_mangle)]
+pub fn chars_backward(s: &str) -> u64 {
+    let mut h = 7u64;
+    for c in s.chars().rev() { h = h.wrapping_mul(31).wrapping_add(c as u64); }
+    h
+}
+"#).unwrap();
+    for opt in ["2", "3", "s"] {
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_PRINT_AFTER", "layout")
+            .env("FORGE_PRINT_FUNC", "chars_")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "--crate-type=lib", "-Cpanic=abort", "--emit=obj", "-o"])
+            .arg(dir.join("probe.o")).arg(format!("-Copt-level={opt}")).arg(&src).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let ir = String::from_utf8_lossy(&out.stderr);
+        for name in ["chars_forward", "chars_backward"] {
+            let body = ir.rsplit(&format!("func @{name}(")).next().unwrap().split("\n}").next().unwrap();
+            assert!(!body.contains("select"), "O{opt} {name}\n{body}");
+            let end_tests = body.lines().filter_map(|l| l.trim().split_once(" = icmp eq ")).filter(|(v, _)| body.contains(&format!("brif {v},"))).count();
+            assert_eq!(end_tests, 1, "O{opt} {name}\n{body}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Check actual rustc target-cpu and function-feature propagation, not just
@@ -172,9 +642,54 @@ pub mod after {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Rust 1.101 stabilized the per-function hints. Inspect the optimized
+/// bodies: minimum size keeps a division that speed expands to a multiply.
+#[cfg(all(forge_rustc_1_101, any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[test]
+fn optimize_attributes_override_only_the_annotated_body() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("optimize-attr");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)]
+pub fn attr_plain(x: u64) -> u64 { x / 10 }
+#[unsafe(no_mangle)]
+#[optimize(size)]
+pub fn attr_small(x: u64) -> u64 { x / 11 }
+#[unsafe(no_mangle)]
+#[optimize(speed)]
+pub fn attr_fast(x: u64) -> u64 { x / 13 }
+"#).unwrap();
+    for level in ["3", "s", "z"] {
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "--crate-type=lib", "-Ccodegen-units=1", "-Cpanic=abort", "--emit=obj"])
+            .arg(format!("-Copt-level={level}"))
+            .arg("--out-dir").arg(&dir).arg(&src)
+            .env_remove("FORGE_OPT")
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_IR_ROUNDTRIP", "1")
+            .env("FORGE_PRINT_AFTER", "layout")
+            .env("FORGE_PRINT_FUNC", "attr_")
+            .output().unwrap();
+        let ir = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{level}: {ir}");
+        for (name, size, speed) in [("plain", level, false), ("small", "z", false), ("fast", "3", true)] {
+            let (_, rest) = ir.rsplit_once(&format!("func @attr_{name}(")).unwrap_or_else(|| panic!("{level}: {ir}"));
+            let body = rest.split_once("\n}").unwrap().0;
+            assert_eq!(body.contains("opt_speed"), speed, "{level} {name}: {body}");
+            assert_eq!(body.contains("opt_size s"), size == "s", "{level} {name}: {body}");
+            assert_eq!(body.contains("opt_size z"), size == "z", "{level} {name}: {body}");
+            assert_eq!(body.contains("udiv "), size == "z", "{level} {name}: {body}");
+            assert_eq!(body.contains("umulhi "), size != "z", "{level} {name}: {body}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn black_box_reloads_the_aggregate_even_when_unused() {
-    use forge_ir::{InstData, MemFlags};
+    use forge_ir::{InstData, MemFlags, MemOpKind};
 
     let Some(plugin) = plugin() else { return };
     let dir = scratch("black-box-aggregate");
@@ -190,6 +705,18 @@ pub fn used() -> u64 {
 #[unsafe(no_mangle)]
 pub fn unused(x: u8) {
     std::hint::black_box([x; 15]);
+}
+#[unsafe(no_mangle)]
+pub fn large() -> u8 {
+    std::hint::black_box([11u8; 65536])[1234]
+}
+#[unsafe(no_mangle)]
+pub fn large_equal(x: u8) -> bool {
+    std::hint::black_box([x; 65536])[1234] == x
+}
+#[unsafe(no_mangle)]
+pub fn large_unused(x: u8) {
+    std::hint::black_box([x; 65536]);
 }
 "#,
     )
@@ -227,6 +754,39 @@ pub fn unused(x: u8) {
             }
         }
         assert_eq!(bytes, size, "{name}");
+    }
+    for name in ["large", "large_equal", "large_unused"] {
+        let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+        let mut initialized = false;
+        let mut reloaded = false;
+        for (_, i) in f.layout_insts() {
+            match *f.inst(i) {
+                InstData::MemOp {
+                    kind: MemOpKind::Set,
+                    ..
+                } => initialized = true,
+                InstData::MemOp {
+                    kind: MemOpKind::Move,
+                    args: [_, src, _],
+                } => {
+                    reloaded = matches!(
+                        f.value_inst_data(src),
+                        Some(InstData::Load { flags, .. }) if flags.contains(MemFlags::VOLATILE)
+                    );
+                }
+                InstData::Return { args } if name != "large_unused" => {
+                    assert!(
+                        f.iconst_value(f.list(args)[0]).is_none(),
+                        "folded through black_box:\n{f}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            initialized && reloaded,
+            "{name}: lost the input or its opaque reload:\n{f}"
+        );
     }
 }
 
@@ -906,18 +1466,84 @@ pub fn tp_xyzw(x: f32, y: f32, z: f32, w: f32, n: u64) -> f32 {
             }
         }
 
-        // `tp_xyzw` must hoist the 4-lane scalar gather before the loop branch
-        // so zero `insertps` instructions appear after the loop guard `jbe`.
+        // `tp_xyzw` must gather the four scalars in front of the loop: no
+        // `insertps` between the target of the jump back and the jump.
         {
             let body = funcs.get("tp_xyzw").unwrap_or_else(|| panic!("{tag}: missing tp_xyzw"));
-            let after_guard = body.split("\tjbe\t").nth(1).or_else(|| body.split("\tje\t").nth(1)).unwrap_or_else(|| panic!("{tag} tp_xyzw: missing loop guard:\n{body}"));
+            let address = |text: &str| u64::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok();
+            let lines: Vec<(u64, &str)> = body.lines().filter_map(|l| Some((address(l.split_once(':')?.0)?, l))).collect();
+            let turns = lines.iter().filter_map(|&(at, l)| {
+                let target = l.rsplit_once("\tj").and_then(|(_, jump)| address(jump.split_whitespace().nth(1)?))?;
+                (target <= at).then_some(target..=at)
+            });
+            let turns: Vec<_> = turns.collect();
+            assert_eq!(turns.len(), 1, "{tag} tp_xyzw: expected one loop:\n{body}");
+            assert!(body.contains("insertps"), "{tag} tp_xyzw: expected a gather:\n{body}");
             assert!(
-                !after_guard.contains("insertps"),
+                !lines.iter().any(|(at, l)| turns[0].contains(at) && l.contains("insertps")),
                 "{tag} tp_xyzw: expected zero insertps inside loop body:\n{body}"
             );
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wasm32_overaligned_locals_are_promoted_unless_the_address_escapes() {
+    let Some(plugin) = plugin() else { return };
+    let target = "wasm32-unknown-unknown";
+    if !target_has_std(target) {
+        return;
+    }
+    let dir = scratch("wasm32-aligned-slots");
+    let src = dir.join("slots.rs");
+    std::fs::write(&src, r#"
+#![no_std]
+#[repr(C, align(32))]
+struct A(u32, u32);
+#[repr(C, align(64))]
+struct B(A, u32);
+
+#[unsafe(no_mangle)]
+pub fn private(a: u32, b: u32) -> u32 {
+    let v = A(a, b);
+    let w = B(A(v.1, v.0), a);
+    w.0.0.wrapping_add(w.0.1).wrapping_mul(w.1)
+}
+
+#[unsafe(no_mangle)]
+pub fn escaped(a: u32) -> usize {
+    let v = B(A(a, a), a);
+    core::hint::black_box(&v) as *const _ as usize
+}
+"#).unwrap();
+    // Leave the aggregates intact for the backend's own scalar replacement.
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=3", "-Zmir-opt-level=0", "-Cpanic=abort", "--target", target])
+        .args(["--emit=llvm-ir,obj", "--out-dir"])
+        .arg(&dir)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(dir.join("slots.ll")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut m = forge_ir::parse::parse_module(&ir).unwrap();
+    let private = m.decls.func_by_name("private").unwrap();
+    let escaped = m.decls.func_by_name("escaped").unwrap();
+    let f = m.body(private).unwrap();
+    for align in [32, 64] {
+        assert!(f.slots.iter().any(|s| s.size == align && s.align == align), "{f}");
+    }
+    forge::optimize_module(&mut m, forge::OptLevel::O3);
+    let f = m.body(private).unwrap();
+    assert!(f.slots.is_empty(), "{f}");
+    let code = forge_wasm::lower::compile_function(&m.decls, f).unwrap();
+    assert!(matches!(code.unwind, forge::codegen::UnwindInfo::Wasm { uses_stack_pointer: false, .. }));
+    let f = m.body(escaped).unwrap();
+    assert!(f.slots.iter().any(|s| s.size == 64 && s.align == 64), "{f}");
 }
 
 #[test]
@@ -1021,6 +1647,155 @@ pub fn vec3_array(a: [f32; 3]) -> f32 {
         assert!(!asm.contains("v128"), "default wasm32 object must not contain v128:\n{asm}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn darwin_global_asm(name: &str) -> Option<(PathBuf, Command)> {
+    let (dir, mut cmd) = no_core_global_asm(name, "aarch64-apple-darwin")?;
+    cmd.env("MACOSX_DEPLOYMENT_TARGET", "13.0")
+        .env_remove("CC_aarch64-apple-darwin")
+        .env_remove("CFLAGS_aarch64-apple-darwin")
+        .env("TARGET_CC", "missing-cc")
+        .env("CC", "missing-cc");
+    Some((dir, cmd))
+}
+
+/// Exercise the backend directly without a target libcore.
+fn no_core_global_asm(name: &str, target: &str) -> Option<(PathBuf, Command)> {
+    let plugin = plugin()?;
+    if !Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        eprintln!("skipped: clang unavailable");
+        return None;
+    }
+    let dir = scratch(name);
+    let src = dir.join("lib.rs");
+    std::fs::write(&src, r#"
+#![feature(no_core, rustc_attrs)]
+#![allow(internal_features)]
+#![no_core]
+#[rustc_builtin_macro]
+macro_rules! global_asm { () => {} }
+global_asm!("nop");
+"#).unwrap();
+    let mut cmd = rustc();
+    cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "--target", target])
+        .arg("--out-dir").arg(&dir)
+        .arg(&src);
+    Some((dir, cmd))
+}
+
+#[test]
+fn darwin_global_asm_uses_the_rust_targets_cc() {
+    let Some((dir, mut cmd)) = darwin_global_asm("darwin-global-asm-cc") else { return };
+    for (target_cc, cc) in [("clang", "missing-cc"), ("", "clang -v")] {
+        let out = cmd.env("CC_aarch64_apple_darwin", target_cc)
+            .env("CC", cc).env_remove("TARGET_CC").output().unwrap();
+        assert!(out.status.success(), "target CC={target_cc:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn darwin_wrapped_cc_assembles_and_combines_objects() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some((dir, mut cmd)) = darwin_global_asm("darwin-wrapped-cc") else { return };
+    let script = |path: &Path, body: &str| {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let compiler = dir.join("My Tools/clang");
+    std::fs::create_dir(compiler.parent().unwrap()).unwrap();
+    script(&compiler, r#"exec clang "$@""#);
+    let out = cmd.env("CC_aarch64_apple_darwin", &compiler).output().unwrap();
+    assert!(out.status.success(), "compiler path: {}", String::from_utf8_lossy(&out.stderr));
+
+    script(&dir.join("ccache"), "echo \"$@\" >> \"$CC_LOG\"\nexec \"$@\"");
+    let log = dir.join("cc.log");
+    cmd.env("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()))
+        .env("CC_LOG", &log)
+        .env("CC_aarch64_apple_darwin", format!("ccache \"{}\"", compiler.display()))
+        .env("CFLAGS_aarch64_apple_darwin", "--target=arm64-apple-macosx14.0.0")
+        .env("CFLAGS_arm64-apple-macosx13.0.0", "--target=invalid");
+    // Combining Mach-O objects also needs the Darwin linker.
+    if cfg!(target_os = "macos") {
+        cmd.arg("--emit=obj");
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "wrapped compiler: {}", String::from_utf8_lossy(&out.stderr));
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(calls.contains("-target arm64-apple-macosx14.0.0 -c "), "{calls}");
+    if cfg!(target_os = "macos") {
+        assert!(calls.contains("-target arm64-apple-macosx14.0.0 -nostdlib -Wl,-r,"), "{calls}");
+        assert!(dir.join("lib.o").is_file());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1809: `cl` ignores the options of a Clang command and succeeds without an object.
+#[test]
+fn msvc_global_asm_does_not_go_to_cl() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some((dir, mut cmd)) = no_core_global_asm("msvc-global-asm-cl", "x86_64-pc-windows-msvc") else { return };
+    std::fs::create_dir(dir.join("My Tools")).unwrap();
+    let log = dir.join("cc.log");
+    let silent = |name: &str| {
+        let path = dir.join("My Tools").join(name);
+        std::fs::write(&path, "#!/bin/sh\necho \"$@\" >> \"$CC_LOG\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    cmd.env("FORGE_EXPERIMENTAL_WINDOWS", "1").env("CC_LOG", &log);
+    cmd.env_remove("TARGET_CC").env_remove("CC").env_remove("CC_x86_64-pc-windows-msvc");
+    let out = cmd.env("CC_x86_64_pc_windows_msvc", silent("cl.exe")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!log.exists(), "cl ran: {}", std::fs::read_to_string(&log).unwrap());
+
+    // Another program that does the same is named, in a failure `forge` can give to LLVM.
+    let out = cmd.env("CC_x86_64_pc_windows_msvc", silent("other")).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && log.exists(), "{stderr}");
+    let error = stderr.lines().find(|l| l.starts_with("error: forge failed to compile ")).unwrap_or_else(|| panic!("{stderr}"));
+    assert!(error.contains("My Tools/other` succeeded without writing"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Unlike global_asm!, a naked function is assembled after the CGUs are linked.
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_merged_cgus_keep_the_rust_assembly_target() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("darwin-merged-asm");
+    let src = dir.join("lib.rs");
+    std::fs::write(&src, r#"
+pub mod first {
+    #[unsafe(naked)]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn entry() { core::arch::naked_asm!("ret"); }
+}
+pub mod second {
+    #[unsafe(no_mangle)]
+    pub fn value() -> u32 { 42 }
+}
+"#).unwrap();
+    let arch = std::env::consts::ARCH;
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-O", "-Ccodegen-units=2"])
+        .arg("--out-dir").arg(&dir)
+        .arg(&src)
+        .env_remove("FORGE_NO_CRATE_OPT")
+        .env("FORGE_TIME", "1")
+        .env_remove("__FORGE_TIME_LOG")
+        .env_remove(format!("CC_{arch}-apple-darwin"))
+        .env(format!("CC_{arch}_apple_darwin"), "clang")
+        .env("CC", "missing-cc")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && stderr.contains("linked 2 CGUs"), "{stderr}");
 }
 
 /// Each CGU owns both its local entry point and the data that points to
@@ -2535,6 +3310,119 @@ fn x86_avx2_gather_dd_is_native_and_preserves_masked_lanes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// All 16 AVX2 gather intrinsics (128- and 256-bit integer and floating-point)
+/// lower to native `__forge_x86_v*gather*` pseudo-ops across every legal scale.
+/// With `FORGE_NO_V256=1`, the 8 256-bit forms fall back to the lane-wise loop
+/// while the 8 128-bit forms stay native.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_avx2_gather_all_forms_are_native_and_exact() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("x86-avx2-gather-all");
+    let src = workspace_root().join("tests/interop/avx2_gather_all.rs");
+    let ops_128 = [
+        "vpgatherdd_128",
+        "vpgatherdq_128",
+        "vpgatherqd_128",
+        "vpgatherqq_128",
+        "vgatherdps_128",
+        "vgatherdpd_128",
+        "vgatherqps_128",
+        "vgatherqpd_128",
+    ];
+    let ops_256 = [
+        "vpgatherdd_256",
+        "vpgatherdq_256",
+        "vpgatherqd_256",
+        "vpgatherqq_256",
+        "vgatherdps_256",
+        "vgatherdpd_256",
+        "vgatherqps_256",
+        "vgatherqpd_256",
+    ];
+    for allow_v256 in [true, false] {
+        let compile = |emit: &str, out: &Path| {
+            let output = rustc()
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .env("FORGE_NO_V256", if allow_v256 { "0" } else { "1" })
+                .args(["--edition=2024", "-Copt-level=3", "-Ccodegen-units=1"])
+                .arg(format!("--emit={emit}"))
+                .arg(&src)
+                .arg("-o")
+                .arg(out)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "allow_v256={allow_v256}, {emit}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let ir_path = dir.join(format!("gather_all_{allow_v256}.ll"));
+        compile("llvm-ir", &ir_path);
+        let ir = std::fs::read_to_string(&ir_path).unwrap();
+        for name in ops_128 {
+            for shift in 0..4 {
+                assert!(
+                    ir.contains(&format!("call @__forge_x86_{name}_{shift}(")),
+                    "allow_v256={allow_v256}: missing 128-bit native gather {name}_{shift}"
+                );
+            }
+        }
+        for name in ops_256 {
+            for shift in 0..4 {
+                assert_eq!(
+                    ir.contains(&format!("call @__forge_x86_{name}_{shift}(")),
+                    allow_v256,
+                    "allow_v256={allow_v256}: 256-bit gather {name}_{shift}"
+                );
+            }
+        }
+
+        if allow_v256
+            && let Some(objdump) = find_llvm_objdump()
+        {
+            let obj = dir.join("gather_all.o");
+            compile("obj", &obj);
+            let args: &[&str] = if objdump.file_name().is_some_and(|n| n.to_string_lossy().contains("llvm-objdump")) {
+                &["-d", "--x86-asm-syntax=intel"]
+            } else {
+                &["-d", "-M", "intel"]
+            };
+            let dis = Command::new(&objdump).args(args).arg(&obj).output().unwrap();
+            assert!(dis.status.success(), "objdump failed: {}", String::from_utf8_lossy(&dis.stderr));
+            let text = String::from_utf8_lossy(&dis.stdout).to_ascii_lowercase();
+            for mnemonic in [
+                "vpgatherdd",
+                "vpgatherdq",
+                "vpgatherqd",
+                "vpgatherqq",
+                "vgatherdps",
+                "vgatherdpd",
+                "vgatherqps",
+                "vgatherqpd",
+            ] {
+                let has_128 = text.lines().any(|l| l.contains(mnemonic) && l.contains("xmm") && !l.contains("ymm"));
+                let has_256 = text.lines().any(|l| l.contains(mnemonic) && l.contains("ymm"));
+                assert!(has_128, "disassembly missing 128-bit `{mnemonic}`");
+                assert!(has_256, "disassembly missing 256-bit `{mnemonic}`");
+            }
+        }
+
+        let exe = dir.join(format!("gather_all_{allow_v256}{}", std::env::consts::EXE_SUFFIX));
+        compile("link", &exe);
+        let output = Command::new(&exe).output().unwrap();
+        assert!(output.status.success(), "allow_v256={allow_v256}: {}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if stdout.trim() == "no avx2" {
+            eprintln!("skipped gather execution: CPU does not advertise AVX2");
+        } else {
+            assert_eq!(stdout.trim(), "all 16 gather forms passed");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The F16C conversions (#1556) are one instruction each in a function with
 /// the feature, from `#[target_feature]` or from the target CPU: no helper
 /// call, no lane copies and no stack slot. Without the feature a cast keeps
@@ -2878,11 +3766,63 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+mod debuginfo;
+
+#[test]
+fn debuginfo_omits_reassigned_and_promoted_values() {
+    use object::{Object as _, ObjectSection as _};
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("debug-reassigned");
+    let src = dir.join("reassigned.rs");
+    std::fs::write(
+        &src,
+        r#"#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn probe(arg: u32) -> u32 {
+    let mut rewritten = arg;
+    std::hint::black_box(&rewritten);
+    rewritten = rewritten.wrapping_add(1);
+    std::hint::black_box(&rewritten);
+    let promoted = arg.wrapping_add(2);
+    rewritten.wrapping_add(promoted)
+}
+"#,
+    )
+    .unwrap();
+    let obj = dir.join("reassigned.o");
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args([
+            "--crate-type=lib",
+            "-Copt-level=2",
+            "-Cdebuginfo=2",
+            "-Csplit-debuginfo=off",
+            "--emit=obj",
+            "-o",
+        ])
+        .arg(&obj)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = std::fs::read(&obj).unwrap();
+    let file = object::File::parse(&*bytes).unwrap();
+    let strings = file.section_by_name(".debug_str").unwrap().data().unwrap();
+    for name in [b"rewritten".as_slice(), b"promoted"] {
+        assert!(!strings.split(|&b| b == 0).any(|s| s == name));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Regression test for debuginfo locals:
 /// - Functions with an uninhabited argument do not panic at `-Copt-level=0 -Cdebuginfo=2`.
 /// - Local functions keep bare DWARF names (no undocumented crate prefix), so
-///   `b small_leaf` resolves and `.debug_info` omits variable DIEs at non-full
-///   debuginfo or `-O1+`.
+///   `b small_leaf` resolves. Non-full debug levels omit variable DIEs.
 /// - `prologue_end` lands after prelude argument spills so breaking by function
 ///   name (`b small_leaf`) shows exact argument values in `lldb`.
 #[test]
@@ -2963,12 +3903,11 @@ fn main() {
         assert!(v.status.success(), "dwarfdump --verify failed:\n{}\n{}", String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&v.stderr));
     }
 
-    // 2. Non-full debuginfo (-Cdebuginfo=1, line-tables-only) and -O2 -Cdebuginfo=2:
-    //    bare name `small_leaf` and zero variable DIEs (abbrev only has tags 1 and 2).
+    // 2. Limited and line-table modes keep the bare name and omit variable DIEs.
     for (label, flags) in [
         ("g1-o0", vec!["-Copt-level=0", "-Cdebuginfo=1"]),
         ("lt-o0", vec!["-Copt-level=0", "-Cdebuginfo=line-tables-only"]),
-        ("g2-o2", vec!["-Copt-level=2", "-Cdebuginfo=2"]),
+        ("g1-o2", vec!["-Copt-level=2", "-Cdebuginfo=1"]),
     ] {
         let obj = dir.join(format!("vars-{label}.o"));
         let mut cmd = rustc();
@@ -4143,6 +5082,7 @@ fn per_cgu_parallel_codegen_is_deterministic_across_thread_counts() {
 /// Opt-in per-CGU function opt/codegen cache (`FORGE_CGU_CACHE=1` and
 /// `FORGE_CGU_CACHE=verify`) for incremental O1+ builds:
 /// - Build 1 populates `<cache>/cgu/<key>.{early,bodies,codegen}`.
+/// - A new function reuses every other one.
 /// - Editing one function body reuses unchanged functions from the cache and
 ///   produces byte-for-byte identical `.o` output to a fresh no-cache build.
 /// - `FORGE_CGU_CACHE=verify` validates cached output against fresh compile.
@@ -4160,8 +5100,8 @@ fn per_cgu_body_cache_reuses_unchanged_functions_and_matches_fresh_bytes() {
     // each exceeds the 32-instruction cache floor even after O1 optimization.
     // Editing only the last function keeps earlier functions' source lines
     // unchanged, allowing debuginfo=2 builds to hit unchanged functions too.
-    let write_source = |last_bias: u64| {
-        let mut s = String::from("#![allow(dead_code)]\n");
+    let write_source_with = |added: &str, last_bias: u64| {
+        let mut s = format!("#![allow(dead_code)]\n{added}");
         for idx in 0..20usize {
             let bias = if idx == 19 { last_bias } else { (idx as u64).wrapping_mul(17).wrapping_add(1) };
             s.push_str(&format!(
@@ -4187,6 +5127,7 @@ pub fn work_{idx}(mut x: u64, mut y: u64, n: usize) -> u64 {{
         }
         std::fs::write(&src, s).unwrap();
     };
+    let write_source = |last_bias: u64| write_source_with("", last_bias);
 
     let parse_cache_stats = |stderr: &str| -> Option<[(usize, usize); 3]> {
         for line in stderr.lines() {
@@ -4319,6 +5260,23 @@ pub fn work_{idx}(mut x: u64, mut y: u64, n: usize) -> u64 {{
     let (verify_fresh_objs, _) = compile("o1-verify-fresh", "1", None, &incr_verify_fresh, Some("0"), None);
     assert_eq!(verify_objs, verify_fresh_objs);
 
+    //    A new function, with a static and a callee of its own, changes no
+    //    other function: it is the only one to compile.
+    write_source_with(
+        "static ADDED: [u64; 4] = [3, 5, 7, 11];\nextern \"C\" { fn added_callee(x: u64) -> u64; }\n\
+         #[inline(never)]\npub fn added(x: u64, i: usize) -> u64 { unsafe { added_callee(x) ^ ADDED[i & 3] } }\n",
+        303,
+    );
+    let (added_objs, added_stderr) = compile("o1-added", "1", None, &incr_verify, Some("verify"), None);
+    let added_stats = parse_cache_stats(&added_stderr)
+        .unwrap_or_else(|| panic!("expected cgu-cache stats after a new function:\n{added_stderr}"));
+    for (phase, ((hits, total), (_, before))) in ["early", "bodies", "codegen"].into_iter().zip(added_stats.into_iter().zip(verify_stats)) {
+        assert!(hits == before && total <= before + 1, "{phase} after a new function: {hits}/{total}, {before} before:\n{added_stderr}");
+    }
+    let (added_fresh_objs, _) = compile("o1-added-fresh", "1", None, &dir.join("incr-added-fresh"), Some("0"), None);
+    assert_eq!(added_objs, added_fresh_objs);
+    write_source(303);
+
     // 4. Unknown `FORGE_*` knob (`FORGE_OPT`) disables `cache_root()` automatically.
     let incr_forge_opt = dir.join("incr-forge-opt");
     let (_, forge_opt_stderr) = compile("forge-opt", "1", None, &incr_forge_opt, Some("1"), Some("2"));
@@ -4327,13 +5285,33 @@ pub fn work_{idx}(mut x: u64, mut y: u64, n: usize) -> u64 {{
         "FORGE_OPT must disable per-CGU cache via cache_root():\n{forge_opt_stderr}"
     );
 
-    // 5. `-O0` skips the per-CGU cache.
+    // 5. `-O0` uses its own per-CGU cache scope (0 hits against O1), hits
+    //    unchanged functions on a warm edit, and matches fresh `-O0` output.
     let incr_o0 = dir.join("incr-o0");
-    let (_, o0_stderr) = compile("o0", "0", None, &incr_o0, Some("1"), None);
+    let (o0_cold_objs, o0_cold_stderr) = compile("o0-cold", "0", None, &incr_o0, Some("1"), None);
+    let o0_cold_stats = parse_cache_stats(&o0_cold_stderr)
+        .unwrap_or_else(|| panic!("expected cgu-cache stats on cold -O0 build:\n{o0_cold_stderr}"));
+    assert_eq!(o0_cold_stats[0], (0, 0), "-O0 has no early opt cache phase:\n{o0_cold_stderr}");
+    assert_eq!(o0_cold_stats[1], (0, 0), "-O0 has no late bodies cache phase:\n{o0_cold_stderr}");
+    assert_eq!(o0_cold_stats[2].0, 0, "-O0 cold run must not hit O1 cache:\n{o0_cold_stderr}");
     assert!(
-        parse_cache_stats(&o0_stderr).is_none(),
-        "-O0 must skip per-CGU cache:\n{o0_stderr}"
+        o0_cold_stats[2].1 >= 16,
+        "-O0 cold run expected >= 16 codegen entries, got {:?}:\n{o0_cold_stderr}",
+        o0_cold_stats[2]
     );
+    write_source(404);
+    let (o0_warm_objs, o0_warm_stderr) = compile("o0-warm", "0", None, &incr_o0, Some("verify"), None);
+    let o0_warm_stats = parse_cache_stats(&o0_warm_stderr)
+        .unwrap_or_else(|| panic!("expected cgu-cache stats on warm -O0 build:\n{o0_warm_stderr}"));
+    assert!(
+        o0_warm_stats[2].0 >= 15 && o0_warm_stats[2].0 < o0_warm_stats[2].1,
+        "warm -O0 codegen expected >= 15 hits and at least 1 miss for edited fn, got {:?}:\n{o0_warm_stderr}",
+        o0_warm_stats[2]
+    );
+    let (o0_fresh_objs, _) = compile("o0-fresh", "0", None, &dir.join("incr-o0-fresh"), Some("0"), None);
+    assert_eq!(o0_warm_objs, o0_fresh_objs, "cached -O0 .o output must match fresh -O0");
+    let _ = o0_cold_objs;
+    write_source(303);
 
     // 6. Changing opt-level (`-O2`) gets its own scope key (0 hits against O1)
     //    and matches a fresh O2 compile byte-for-byte.
@@ -5758,6 +6736,106 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `FORGE_CGU_CACHE=verify` and a whole-program object:
+/// - It compiles and compares even when the store has the object.
+/// - After a mismatch the store has nothing left of it: no object, no list of
+///   dropped symbols next to it, and none of the functions it came from.
+#[test]
+fn verify_checks_a_stored_whole_program_object_and_stores_no_mismatch() {
+    use std::fmt::Write as _;
+    const MAGIC: u32 = 0x2bd1_e995;
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("verify-whole-program");
+    let store = dir.join("lto-cache");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(dir.join("dep.rs"), "#[inline(never)]\npub fn dep(x: u64) -> u64 { std::hint::black_box(x) ^ 3 }\n").unwrap();
+    // Enough functions for the cache, and one large enough to be in it.
+    let mut plug = format!(
+        "extern crate dep;\n#[unsafe(no_mangle)]\npub extern \"C\" fn large(mut x: u64, n: u64) -> u64 {{\n    let mut a = dep::dep(x);\n    for i in 0..n {{\n        \
+         x = x.wrapping_mul(a | 1) ^ {MAGIC};\n        a = a.rotate_left((x & 31) as u32).wrapping_add(x ^ i);\n        \
+         if (x ^ a) & 4 != 0 {{ a ^= x.rotate_right(7) }} else {{ a = a.wrapping_sub(i.rotate_left(11)) }}\n        a ^= a >> 17;\n    }}\n    a ^ x\n}}\n"
+    );
+    for i in 0..520 {
+        writeln!(plug, "#[unsafe(no_mangle)]\npub extern \"C\" fn small_{i}(x: u64) -> u64 {{ x.wrapping_mul({}) }}", 2 * i + 3).unwrap();
+    }
+    std::fs::write(dir.join("plug.rs"), plug).unwrap();
+
+    let build = |source: &str, kind: &str, mode: Option<&str>| {
+        let mut cmd = rustc();
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-O", "-Cprefer-dynamic", "-Ccodegen-units=1", "--crate-type", kind, "-L"])
+            .arg(&dir)
+            .arg("--out-dir")
+            .arg(&dir)
+            .arg(dir.join(source))
+            .envs([("FORGE_LTO", "1"), ("FORGE_DYLIB_LTO", "1"), ("FORGE_TIME", "1")])
+            .env("__FORGE_LTO_CACHE", &store)
+            .env("__FORGE_LTO_CACHE_ID", "test-verify-whole-program-v1");
+        if let Some(mode) = mode {
+            cmd.env("FORGE_CGU_CACHE", mode);
+        }
+        let out = cmd.output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    // The files of the whole-program step in the store, by extension.
+    let stored = || {
+        let mut files = std::collections::BTreeMap::new();
+        for sub in std::fs::read_dir(&store).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()) {
+            for file in std::fs::read_dir(sub).unwrap().map(|e| e.unwrap().path()) {
+                if let Some(ext) = file.extension().and_then(|e| e.to_str()).filter(|e| ["o", "linked-drop", "early", "bodies", "codegen"].contains(e)) {
+                    assert!(files.insert(ext.to_string(), file.clone()).is_none(), "two .{ext} files");
+                }
+            }
+        }
+        files
+    };
+    const FROM_STORE: &str = "whole program from the store";
+
+    let (ok, text) = build("dep.rs", "rlib", None);
+    assert!(ok, "{text}");
+    let (ok, text) = build("plug.rs", "dylib", None);
+    assert!(ok && text.contains(": whole program of "), "{text}");
+    assert_eq!(stored().len(), 5, "{:?}\n{text}", stored());
+    let (ok, text) = build("plug.rs", "dylib", None);
+    assert!(ok && text.contains(FROM_STORE), "{text}");
+    let (ok, text) = build("plug.rs", "dylib", Some("verify"));
+    let hits = text.lines().find_map(|l| l.split_once("whole-program cache early ")).map(|(_, counts)| counts);
+    assert!(ok && !text.contains(FROM_STORE) && hits.is_some_and(|counts| !counts.contains("0/")), "{text}");
+
+    for object_stored in [true, false] {
+        // Another constant in the saved body of `large`.
+        let files = stored();
+        assert_eq!(files.len(), 5, "{files:?}");
+        let saved = std::fs::read(&files["bodies"]).unwrap();
+        let mut payload = saved[32..].to_vec();
+        let constant = (2 * MAGIC).to_le_bytes();
+        let at: Vec<usize> = (0..payload.len() - 4).filter(|&i| payload[i..i + 4] == constant).collect();
+        assert!(!at.is_empty(), "no constant in {} bytes", payload.len());
+        at.iter().for_each(|&i| payload[i] ^= 4);
+        std::fs::write(&files["bodies"], [blake3::hash(&payload).as_bytes().as_slice(), &payload].concat()).unwrap();
+        std::fs::remove_file(&files["codegen"]).unwrap();
+        if !object_stored {
+            std::fs::remove_file(&files["o"]).unwrap();
+            std::fs::remove_file(&files["linked-drop"]).unwrap();
+        }
+        let (ok, text) = build("plug.rs", "dylib", Some("verify"));
+        assert!(!ok && text.contains("FORGE_CGU_CACHE=verify mismatch for "), "{text}");
+        assert!(stored().is_empty(), "left after a mismatch: {:?}\n{text}", stored());
+
+        // `verify` stores what it found right.
+        let (ok, text) = build("plug.rs", "dylib", Some("verify"));
+        assert!(ok, "{text}");
+        let (ok, text) = build("plug.rs", "dylib", None);
+        assert!(ok && text.contains(FROM_STORE), "{text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn x86_fractional_power_of_two_remainder_vectorizes() {
     use object::{Object, ObjectSymbol};
@@ -6143,5 +7221,2208 @@ fn main() {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Builds `counting_alloc`, a global allocator that counts calls, and aborts
+/// on an invalid free and on a write next to a buffer.
+///
+/// A crate of its own, so `__rust_alloc`/`__rust_dealloc` stay canonical
+/// imports while the program that uses it is optimized.
+fn counting_alloc(plugin: &Path, dir: &Path, target: Option<&str>) -> PathBuf {
+    let src = dir.join("counting_alloc.rs");
+    let rlib = dir.join("libcounting_alloc.rlib");
+    std::fs::write(
+        &src,
+        r#"
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+pub static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+pub static FREES: AtomicUsize = AtomicUsize::new(0);
+
+const MARK: usize = 0x5eed_b10c_c0de_f00d_u64 as usize;
+
+const GUARD: usize = 16;
+
+fn padded(l: Layout) -> (Layout, usize) {
+    let front = l.align().max(16);
+    (Layout::from_size_align(l.size() + front + GUARD, front).unwrap(), front)
+}
+
+pub struct CheckingAlloc;
+
+unsafe impl GlobalAlloc for CheckingAlloc {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Relaxed);
+        let (full, front) = padded(l);
+        unsafe {
+            let p = System.alloc(full);
+            if p.is_null() {
+                return p;
+            }
+            p.write_bytes(0xa5, full.size());
+            p.cast::<usize>().write(l.size() ^ MARK);
+            p.add(front)
+        }
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        FREES.fetch_add(1, Relaxed);
+        let (full, front) = padded(l);
+        unsafe {
+            let base = p.sub(front);
+            if base.cast::<usize>().read() != l.size() ^ MARK {
+                eprintln!("invalid free of non-heap pointer for {} bytes", l.size());
+                std::process::abort();
+            }
+            let untouched = |at: *const u8, n: usize| (0..n).all(|k| at.add(k).read() == 0xa5);
+            if !untouched(base.add(8), front - 8) || !untouched(p.add(l.size()), GUARD) {
+                eprintln!("write outside a buffer of {} bytes", l.size());
+                std::process::abort();
+            }
+            base.cast::<usize>().write(0);
+            System.dealloc(base, full);
+        }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CheckingAlloc = CheckingAlloc;
+
+pub fn counts() -> (usize, usize) {
+    (ALLOCS.load(Relaxed), FREES.load(Relaxed))
+}
+"#,
+    )
+    .unwrap();
+    let build = rustc()
+        .args(["--edition=2021", "--crate-type=rlib", "--crate-name=counting_alloc", "-Copt-level=2", "-Cdebuginfo=0"])
+        .args(target.map(|t| format!("--target={t}")))
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .arg(&src)
+        .arg("-o")
+        .arg(&rlib)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "counting_alloc build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+    rlib
+}
+
+#[test]
+fn vec_from_elem_bounded_heap2stack_end_to_end() {
+    let Some(plugin) = plugin() else { return };
+    if cfg!(target_pointer_width = "32") {
+        return;
+    }
+    let dir = scratch("vec-from-elem-heap2stack");
+    let alloc_rlib = counting_alloc(&plugin, &dir, None);
+    let main_src = dir.join("main.rs");
+    let main_bin = dir.join("main");
+
+    std::fs::write(
+        &main_src,
+        r#"
+use std::collections::VecDeque;
+use std::hint::black_box;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+// Non-trivial Clone wrapper so `vec![Wrap(usize::MAX); n]` exercises the
+// general `Vec::from_elem` / `extend_with` -> `self.reserve(n)` path across
+// all rustc versions.
+#[derive(Copy, Eq, PartialEq)]
+pub struct Wrap(usize);
+impl Clone for Wrap {
+    #[inline]
+    fn clone(&self) -> Self {
+        Wrap(self.0)
+    }
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn fill_and_sum(n: usize, seed: usize) -> usize {
+    let mut parent = vec![usize::MAX; n];
+    if n > 0 {
+        parent[0] = seed;
+        for i in 1..n {
+            parent[i] = parent[i - 1].wrapping_add(i);
+        }
+    }
+    parent.iter().copied().fold(0usize, usize::wrapping_add)
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn fill_and_sum_custom_clone(n: usize, seed: usize) -> usize {
+    let mut parent = vec![Wrap(usize::MAX); n];
+    if n > 0 {
+        parent[0] = Wrap(seed);
+        for i in 1..n {
+            parent[i] = Wrap(parent[i - 1].0.wrapping_add(i));
+        }
+    }
+    parent.iter().fold(0usize, |s, x| s.wrapping_add(x.0))
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn traverse_graph(edges: &[&[usize]], start: usize, goal: usize) -> usize {
+    let mut parent = vec![usize::MAX; edges.len()];
+    let mut queue = VecDeque::new();
+    if start < edges.len() {
+        parent[start] = start;
+        queue.push_back(start);
+    }
+    while let Some(u) = queue.pop_front() {
+        if u == goal {
+            let mut steps = 0usize;
+            let mut cur = goal;
+            while cur != start {
+                cur = parent[cur];
+                steps += 1;
+            }
+            return steps;
+        }
+        for &v in edges[u] {
+            if parent[v] == usize::MAX {
+                parent[v] = u;
+                queue.push_back(v);
+            }
+        }
+    }
+    usize::MAX
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn vec_then_push(n: usize) -> usize {
+    let mut v = vec![usize::MAX; n];
+    v.push(1);
+    v.iter().copied().fold(0usize, usize::wrapping_add)
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn vec_custom_then_push(n: usize) -> usize {
+    let mut v = vec![Wrap(usize::MAX); n];
+    v.push(Wrap(1));
+    v.iter().fold(0usize, |s, x| s.wrapping_add(x.0))
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn oob_panic(n: usize, idx: usize) -> usize {
+    let mut v = vec![usize::MAX; n];
+    v[idx] = 42;
+    v.iter().copied().fold(0usize, usize::wrapping_add)
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn oob_panic_custom(n: usize, idx: usize) -> usize {
+    let mut v = vec![Wrap(usize::MAX); n];
+    v[idx] = Wrap(42);
+    v.iter().fold(0usize, |s, x| s.wrapping_add(x.0))
+}
+
+fn reference_sum(n: usize, seed: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let mut cur = seed;
+    let mut total = cur;
+    for i in 1..n {
+        cur = cur.wrapping_add(i);
+        total = total.wrapping_add(cur);
+    }
+    total
+}
+
+fn measure<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+    let (a0, f0) = counting_alloc::counts();
+    let r = f();
+    let (a1, f1) = counting_alloc::counts();
+    (r, a1 - a0, f1 - f0)
+}
+
+fn main() {
+    for &n in &[0usize, 1, 16, 99, 128, 129, 512] {
+        let want = reference_sum(n, 7);
+        let expect_allocs = usize::from(n > 128);
+
+        let (got, a, f) = measure(|| fill_and_sum(black_box(n), black_box(7)));
+        assert_eq!(got, want, "fill_and_sum({n})");
+        assert_eq!((a, f), (expect_allocs, expect_allocs), "fill_and_sum({n}) allocs");
+
+        let (got, a, f) = measure(|| fill_and_sum_custom_clone(black_box(n), black_box(7)));
+        assert_eq!(got, want, "fill_and_sum_custom_clone({n})");
+        assert_eq!((a, f), (expect_allocs, expect_allocs), "fill_and_sum_custom_clone({n}) allocs");
+
+        let want_push = usize::MAX.wrapping_mul(n).wrapping_add(1);
+        let (got, a, f) = measure(|| vec_then_push(black_box(n)));
+        assert_eq!(got, want_push, "vec_then_push({n})");
+        assert!(a >= 1 && a == f, "vec_then_push({n}) balanced heap allocs: {a}/{f}");
+
+        let (got, a, f) = measure(|| vec_custom_then_push(black_box(n)));
+        assert_eq!(got, want_push, "vec_custom_then_push({n})");
+        assert!(a >= 1 && a == f, "vec_custom_then_push({n}) balanced heap allocs: {a}/{f}");
+    }
+
+    // Graph traversal with VecDeque + `vec![usize::MAX; edges.len()]`:
+    // when start == edges.len() (no queue growth), `parent` is the only Vec.
+    let empty_adj: &[usize] = &[];
+    let small_graph = vec![empty_adj; 64];
+    let (got, a, f) = measure(|| traverse_graph(black_box(&small_graph), black_box(64), black_box(0)));
+    assert_eq!(got, usize::MAX);
+    assert_eq!((a, f), (0, 0), "traverse_graph small parent should use stack");
+
+    let large_graph = vec![empty_adj; 256];
+    let (got, a, f) = measure(|| traverse_graph(black_box(&large_graph), black_box(256), black_box(0)));
+    assert_eq!(got, usize::MAX);
+    assert_eq!((a, f), (1, 1), "traverse_graph large parent should use heap");
+
+    let g0: &[usize] = &[1, 2];
+    let g1: &[usize] = &[2, 3];
+    let g2: &[usize] = &[3];
+    let g3: &[usize] = &[];
+    let graph: [&[usize]; 4] = [g0, g1, g2, g3];
+    assert_eq!(traverse_graph(black_box(&graph), black_box(0), black_box(3)), 2);
+
+    // Unwind safety: out-of-bounds panic frees only heap allocations.
+    // Warm up one-time panic/stderr initialization, then drop the caught
+    // `Result` inside `measure` so panic payload allocations are balanced.
+    assert_eq!(oob_panic(black_box(32), black_box(0)), usize::MAX.wrapping_mul(31).wrapping_add(42));
+    assert_eq!(oob_panic_custom(black_box(32), black_box(0)), usize::MAX.wrapping_mul(31).wrapping_add(42));
+    let _ = catch_unwind(AssertUnwindSafe(|| oob_panic(black_box(1), black_box(1))));
+
+    let (ok32, a32, f32) = measure(|| catch_unwind(AssertUnwindSafe(|| oob_panic(black_box(32), black_box(32)))).is_err());
+    assert!(ok32, "oob_panic(32, 32) must panic");
+    assert_eq!(a32, f32, "oob_panic(32, 32) leaked or double-freed: {a32}/{f32}");
+    let (ok256, a256, f256) = measure(|| catch_unwind(AssertUnwindSafe(|| oob_panic(black_box(256), black_box(256)))).is_err());
+    assert!(ok256, "oob_panic(256, 256) must panic");
+    assert_eq!(a256, f256, "oob_panic(256, 256) leaked or double-freed: {a256}/{f256}");
+    assert_eq!(a256, a32 + 1, "expected 1 extra heap alloc on unwind for n=256 vs n=32 ({a256} vs {a32})");
+
+    let (okc32, ac32, fc32) = measure(|| catch_unwind(AssertUnwindSafe(|| oob_panic_custom(black_box(32), black_box(32)))).is_err());
+    assert!(okc32, "oob_panic_custom(32, 32) must panic");
+    assert_eq!(ac32, fc32, "oob_panic_custom(32, 32) leaked or double-freed: {ac32}/{fc32}");
+    let (okc256, ac256, fc256) = measure(|| catch_unwind(AssertUnwindSafe(|| oob_panic_custom(black_box(256), black_box(256)))).is_err());
+    assert!(okc256, "oob_panic_custom(256, 256) must panic");
+    assert_eq!(ac256, fc256, "oob_panic_custom(256, 256) leaked or double-freed: {ac256}/{fc256}");
+    assert_eq!(ac256, ac32 + 1, "expected 1 extra heap alloc on unwind for custom n=256 vs n=32 ({ac256} vs {ac32})");
+
+    // Capacity overflow still panics cleanly.
+    let r = catch_unwind(AssertUnwindSafe(|| fill_and_sum(black_box(usize::MAX), black_box(0))));
+    assert!(r.is_err(), "capacity overflow must panic");
+}
+"#,
+    )
+    .unwrap();
+
+    let build_main = rustc()
+        .args(["--edition=2021", "--crate-name=main", "-Copt-level=3", "-Cdebuginfo=0"])
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .arg("--extern")
+        .arg(format!("counting_alloc={}", alloc_rlib.display()))
+        .env("FORGE_VERIFY_EACH_PASS", "1")
+        .env("FORGE_PRINT_AFTER", "compact")
+        .arg(&main_src)
+        .arg("-o")
+        .arg(&main_bin)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&build_main.stderr);
+    assert!(build_main.status.success(), "main build failed under FORGE_VERIFY_EACH_PASS=1:\n{stderr}");
+
+    // Keep the final `compact` dump for each function (after `run_bounded_module`).
+    let mut ir_funcs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut cur: Option<String> = None;
+    for line in stderr.lines() {
+        if let Some(rest) = line.strip_prefix("func @") {
+            let name = rest.split('(').next().unwrap_or("").to_owned();
+            ir_funcs.insert(name.clone(), String::new());
+            cur = Some(name);
+        } else if line == "}" {
+            cur = None;
+        } else if let Some(ref name) = cur {
+            let entry = ir_funcs.entry(name.clone()).or_default();
+            entry.push_str(line);
+            entry.push('\n');
+        }
+    }
+    for name in ["fill_and_sum", "fill_and_sum_custom_clone", "traverse_graph", "oob_panic", "oob_panic_custom"] {
+        let body = ir_funcs.get(name).unwrap_or_else(|| panic!("missing {name} in Forge IR"));
+        assert!(!body.contains("do_reserve_and_handle"), "{name} kept dead reserve:\n{body}");
+        assert!(body.contains("slot 1024 align 16"), "{name} did not promote to bounded stack slot:\n{body}");
+    }
+    for name in ["vec_then_push", "vec_custom_then_push"] {
+        let body = ir_funcs.get(name).unwrap_or_else(|| panic!("missing {name} in Forge IR"));
+        assert!(!body.contains("slot 1024"), "{name} must stay on heap because it pushes:\n{body}");
+    }
+
+    let run = Command::new(&main_bin).env("RUST_BACKTRACE", "0").output().unwrap();
+    assert!(
+        run.status.success(),
+        "main run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How `name` fills its buffer after the pass `after` (the first or the last
+/// time it ran on it), read from the dumps of `FORGE_PRINT_AFTER=all`: the
+/// most vector stores of one repeated word to that buffer in one block of a
+/// loop. The buffer is what `__rust_alloc` returned or the bounded slot.
+fn vector_fill_stores<'a>(dumps: &'a str, name: &str, after: &str, last: bool) -> (usize, &'a str) {
+    let head = format!("func @{name}(");
+    let mut found = dumps
+        .split("; after ")
+        .filter(|d| d.split_once('\n').is_some_and(|(pass, rest)| pass.trim() == after && rest.trim_start().starts_with(&head)));
+    let body = if last { found.last() } else { found.next() };
+    let body = body.unwrap_or_else(|| panic!("{name} is not in the dumps after {after}"));
+    // Blocks by name, with their lines, and the params of all of them.
+    let mut blocks: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut params: Vec<(&str, &str, usize)> = Vec::new();
+    for line in body.lines() {
+        if line.starts_with("block") {
+            let block = line.split(['(', ':']).next().unwrap();
+            let list = line.split_once('(').and_then(|(_, l)| l.split_once(')')).map_or("", |(l, _)| l);
+            params.extend(list.split(", ").enumerate().map(|(k, p)| (p.split(':').next().unwrap(), block, k)));
+            blocks.push((block, Vec::new()));
+        } else if line == "}" {
+            break;
+        } else if let Some((_, lines)) = blocks.last_mut() {
+            lines.push(line.trim());
+        }
+    }
+    let successors = |b: &str| -> Vec<&str> {
+        let lines = blocks.iter().find(|x| x.0 == b).map_or(&[][..], |x| &x.1);
+        let end = lines.last().copied().unwrap_or_default();
+        end.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| blocks.iter().any(|x| x.0 == *w)).collect()
+    };
+    let in_loop = |b: &str| {
+        let (mut seen, mut work) = (Vec::new(), successors(b));
+        while let Some(x) = work.pop() {
+            if !seen.contains(&x) {
+                seen.push(x);
+                work.extend(successors(x));
+            }
+        }
+        seen.contains(&b)
+    };
+    let lines = || blocks.iter().flat_map(|(_, lines)| lines.iter().copied());
+    let def = |v: &str| lines().find_map(|l| l.strip_prefix(v)?.strip_prefix(" = "));
+    let repeated = |v: &str| {
+        let twice = |c: &str| c.split_once(", ").is_some_and(|(x, y)| x == y);
+        def(v).is_some_and(|d| d.starts_with("splat.i64x2 ") || d.strip_prefix("vconst ").is_some_and(twice))
+    };
+    // Follows an address through sums, `nonnull` and params to its origin.
+    let in_buffer = |addr: &'a str| {
+        let (mut seen, mut work) = (Vec::new(), vec![addr]);
+        while let Some(v) = work.pop() {
+            if seen.contains(&v) {
+                continue;
+            }
+            seen.push(v);
+            if let Some(d) = def(v) {
+                let slot = d.strip_prefix("stack_addr ").is_some_and(|s| body.contains(&format!("  {s} = slot 1024 align 16\n")));
+                if slot || d.starts_with("call @") && d.contains("__rust_alloc(") {
+                    return true;
+                }
+                let args = ["iadd ", "nonnull.i64 "].iter().find_map(|op| d.strip_prefix(op));
+                work.extend(args.into_iter().flat_map(|a| a.split(", ")));
+            } else if let Some(&(_, block, k)) = params.iter().find(|p| p.0 == v) {
+                let edge = format!("{block}(");
+                let edges = lines().flat_map(|l| l.match_indices(&edge).map(|(at, _)| &l[at + edge.len()..]));
+                work.extend(edges.filter_map(|args| args.split(')').next()?.split(", ").nth(k)));
+            }
+        }
+        false
+    };
+    let fills = |l: &&'a str| {
+        let Some((value, addr)) = l.strip_prefix("store ").and_then(|l| l.split_once(", ")) else { return false };
+        repeated(value.split(' ').next_back().unwrap()) && in_buffer(addr.split(['+', '-', ' ']).next().unwrap())
+    };
+    let stores = blocks.iter().filter(|(b, _)| in_loop(b)).map(|(_, lines)| lines.iter().filter(|l| fills(l)).count());
+    (stores.max().unwrap_or(0), body)
+}
+
+/// The loop that writes the elements of `vec![elem; n]` stores vectors, also
+/// where the buffer is a stack slot, and writes exactly those elements.
+#[test]
+fn vec_from_elem_fill_loops_are_vectorized_end_to_end() {
+    let Some(plugin) = plugin() else { return };
+    if cfg!(target_pointer_width = "32") {
+        return;
+    }
+    let source = r#"
+use std::hint::black_box;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+const PATTERN: usize = 0x0102_0304_0506_0708;
+const SIZES: [usize; 18] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 98, 99, 100, 127, 128, 129];
+
+// With a `Clone` of its own every version of std runs the general loop of
+// `Vec::from_elem`, which counts the clones and the length.
+#[derive(Copy, Debug, Eq, PartialEq)]
+pub struct Wrap(usize);
+impl Clone for Wrap {
+    #[inline]
+    fn clone(&self) -> Self {
+        Wrap(self.0)
+    }
+}
+impl From<Wrap> for usize {
+    #[inline(always)]
+    fn from(x: Wrap) -> usize {
+        x.0
+    }
+}
+
+/// Depends on the number of elements, on each of them and on its place.
+#[inline(always)]
+fn digest<T: Into<usize>>(v: impl ExactSizeIterator<Item = T>) -> usize {
+    let n = v.len();
+    v.fold(n, |s, x| s.rotate_left(7) ^ x.into())
+}
+
+fn measure<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+    let (a0, f0) = counting_alloc::counts();
+    let r = f();
+    let (a1, f1) = counting_alloc::counts();
+    (r, a1 - a0, f1 - f0)
+}
+
+macro_rules! fills {
+    ($($local:ident $keep:ident: $ty:ty = |$val:ident| $elem:expr;)*) => {
+        $(
+            #[inline(never)]
+            #[no_mangle]
+            pub fn $local(n: usize, $val: usize) -> usize {
+                digest::<$ty>(vec![$elem; n].iter().copied())
+            }
+
+            #[inline(never)]
+            #[no_mangle]
+            pub fn $keep(n: usize, $val: usize) -> Vec<$ty> {
+                vec![$elem; n]
+            }
+        )*
+
+        fn check_fills(n: usize, val: usize, slots: bool) {
+            $({
+                let $val = val;
+                let want: $ty = $elem;
+                let name = stringify!($local);
+                let (got, a, f) = measure(|| $local(black_box(n), black_box(val)));
+                assert_eq!(got, digest((0..n).map(|_| black_box(want))), "{name}({n}, {val:#x})");
+                let heap = usize::from(if slots { n > 128 } else { n > 0 });
+                assert_eq!((a, f), (heap, heap), "{name}({n}, {val:#x}) allocs");
+
+                let name = stringify!($keep);
+                let (v, a, f) = measure(|| $keep(black_box(n), black_box(val)));
+                let heap = usize::from(n > 0);
+                assert_eq!((a, f), (heap, 0), "{name}({n}, {val:#x}) allocs");
+                assert_eq!((v.len(), v.capacity()), (n, n), "{name}({n}, {val:#x})");
+                assert!(v.iter().all(|&x| black_box(x) == want), "{name}({n}, {val:#x}): {v:x?}");
+                // The guard bytes of the allocator are checked here.
+                let ((), a, f) = measure(|| drop(black_box(v)));
+                assert_eq!((a, f), (0, heap), "{name}({n}, {val:#x}) frees");
+            })*
+        }
+    };
+}
+
+fills! {
+    elem_local_zero elem_keep_zero: usize = |_val| 0;
+    elem_local_max elem_keep_max: usize = |_val| usize::MAX;
+    elem_local_pattern elem_keep_pattern: usize = |_val| PATTERN;
+    elem_local_any elem_keep_any: usize = |val| val;
+    elem_local_wrap_zero elem_keep_wrap_zero: Wrap = |_val| Wrap(0);
+    elem_local_wrap_max elem_keep_wrap_max: Wrap = |_val| Wrap(usize::MAX);
+    elem_local_wrap_pattern elem_keep_wrap_pattern: Wrap = |_val| Wrap(PATTERN);
+    elem_local_wrap_any elem_keep_wrap_any: Wrap = |val| Wrap(val);
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn elem_pick(n: usize, k: usize) -> usize {
+    vec![usize::MAX; n][k]
+}
+
+#[inline(never)]
+#[no_mangle]
+pub fn elem_pick_wrap(n: usize, k: usize) -> usize {
+    vec![Wrap(usize::MAX); n][k].0
+}
+
+// (Direct calls all along: a function whose address is taken may be entered
+// again while it runs, and gets no slot.)
+macro_rules! check_panics {
+    ($($call:expr, $want:expr;)*) => {$(
+        let (r, a, f) = measure(|| catch_unwind(AssertUnwindSafe(|| $call)).ok());
+        let want: Option<usize> = $want;
+        assert_eq!(r, want, "{}", stringify!($call));
+        assert_eq!(a, f, "{} allocs", stringify!($call));
+    )*};
+}
+
+static CLONES: AtomicUsize = AtomicUsize::new(0);
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+static FAIL_AT: AtomicUsize = AtomicUsize::new(0);
+
+pub struct Counted(usize);
+impl Clone for Counted {
+    #[inline]
+    fn clone(&self) -> Self {
+        if CLONES.fetch_add(1, Relaxed) + 1 == FAIL_AT.load(Relaxed) {
+            panic!("clone");
+        }
+        Counted(self.0)
+    }
+}
+impl Drop for Counted {
+    #[inline]
+    fn drop(&mut self) {
+        assert_eq!(self.0, PATTERN);
+        DROPS.fetch_add(1, Relaxed);
+    }
+}
+
+#[inline(never)]
+fn counted(n: usize) -> usize {
+    vec![Counted(PATTERN); n].iter().fold(0, |s, x| s ^ x.0)
+}
+
+fn main() {
+    let slots = std::env::args().nth(1).as_deref() == Some("slots");
+    // Prints failed checks only, not the panics the checks ask for.
+    std::panic::set_hook(Box::new(|info| {
+        if info.payload().downcast_ref::<String>().is_some_and(|s| s.starts_with("assertion")) {
+            eprintln!("{info}");
+        }
+    }));
+    // The first panic allocates what later ones reuse.
+    let _ = catch_unwind(|| elem_pick(black_box(1), black_box(1)));
+
+    for n in SIZES {
+        for val in [0, usize::MAX, PATTERN, black_box(0x1f2e_3d4c_5b6a_7988)] {
+            check_fills(n, val, slots);
+        }
+        for k in [0, n / 2, n.wrapping_sub(1), n, n + 1, usize::MAX] {
+            let want = (k < n).then_some(usize::MAX);
+            check_panics! {
+                elem_pick(black_box(n), black_box(k)), want;
+                elem_pick_wrap(black_box(n), black_box(k)), want;
+            }
+        }
+        // The k-th clone panics: the clones before it and the original go.
+        for k in [0, 1, 2, n / 2, n.saturating_sub(1), n] {
+            CLONES.store(0, Relaxed);
+            DROPS.store(0, Relaxed);
+            FAIL_AT.store(k, Relaxed);
+            let (r, a, f) = measure(|| catch_unwind(|| counted(black_box(n))).is_ok());
+            let fails = (1..n).contains(&k);
+            assert_eq!(r, !fails, "counted({n}), clone {k}");
+            assert_eq!(CLONES.load(Relaxed), if fails { k } else { n.saturating_sub(1) }, "counted({n}), clone {k}");
+            assert_eq!(DROPS.load(Relaxed), if fails { k } else { n.max(1) }, "counted({n}), clone {k}");
+            assert_eq!(a, f, "counted({n}), clone {k}");
+        }
+    }
+    for n in [usize::MAX, usize::MAX / 8, usize::MAX / 8 + 1, isize::MAX as usize / 8 + 1] {
+        check_panics! {
+            elem_local_max(black_box(n), black_box(1)), None;
+            elem_local_any(black_box(n), black_box(1)), None;
+            elem_local_wrap_max(black_box(n), black_box(1)), None;
+            elem_keep_max(black_box(n), black_box(1)).len(), None;
+        }
+    }
+}
+"#;
+    let build = |target: Option<&str>, level: u32, slots: bool| {
+        let what = format!("{}-O{level}-{}", target.unwrap_or("host"), if slots { "slots" } else { "heap" });
+        let dir = scratch(&format!("vec-from-elem-fill-{what}"));
+        let alloc = counting_alloc(&plugin, &dir, target);
+        let (src, bin) = (dir.join("main.rs"), dir.join("main"));
+        std::fs::write(&src, source).unwrap();
+        let mut cmd = rustc();
+        cmd.args(["--edition=2021", "--crate-name=main", "-Cdebuginfo=0"])
+            .arg(format!("-Copt-level={level}"))
+            .args(target.map(|t| format!("--target={t}")))
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("--extern")
+            .arg(format!("counting_alloc={}", alloc.display()))
+            .env("FORGE_VERIFY_EACH_PASS", "1")
+            .env("FORGE_PRINT_AFTER", "all")
+            .env("FORGE_PRINT_FUNC", "elem_")
+            .env_remove("FORGE_NO_BOUNDED_SLOTS");
+        if !slots {
+            cmd.env("FORGE_NO_BOUNDED_SLOTS", "1");
+        }
+        let output = cmd.arg(&src).arg("-o").arg(&bin).output().unwrap();
+        let dumps = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<&str> = dumps.lines().collect();
+        assert!(output.status.success(), "{what}: build failed:\n{}", lines[lines.len().saturating_sub(60)..].join("\n"));
+
+        for elem in ["max", "pattern", "any", "wrap_zero", "wrap_max", "wrap_pattern", "wrap_any"] {
+            for place in ["local", "keep"] {
+                let name = format!("elem_{place}_{elem}");
+                for (pass, last) in [("loop_vectorize", false), ("compact", true)] {
+                    let (stores, body) = vector_fill_stores(&dumps, &name, pass, last);
+                    // Newer versions of std fill with equal bytes themselves.
+                    let bytes = elem == "max" && body.contains("  memset ");
+                    assert!(stores >= 2 || bytes, "{what}: {name} is filled word by word after {pass}:\n{body}");
+                }
+                let (_, body) = vector_fill_stores(&dumps, &name, "compact", true);
+                assert_eq!(body.contains("slot 1024 align 16"), slots && place == "local", "{what}: {name}\n{body}");
+            }
+        }
+
+        let run = Command::new(&bin).arg(if slots { "slots" } else { "heap" }).output().unwrap();
+        assert!(run.status.success(), "{what}: {:?}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+    let mut targets = vec![None];
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) && rosetta_target() {
+        targets.push(Some("x86_64-apple-darwin"));
+    }
+    std::thread::scope(|s| {
+        for &target in &targets {
+            for level in [2, 3] {
+                for slots in [true, false] {
+                    let build = &build;
+                    s.spawn(move || build(target, level, slots));
+                }
+            }
+        }
+    });
+}
+
+/// A `Handle` read only when the option is `Some`: `raw` may hold zero when
+/// every option is `None`. `licm` moves the read and its `nonnull` out of
+/// the loop, which `unroll` then removes, so nothing around the comparison
+/// shows that the zero test is still needed.
+#[test]
+fn a_guarded_nonzero_read_in_an_unrolled_loop_keeps_its_zero_test() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("guarded-nonzero-read");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::hint::black_box as bb;
+use std::num::NonZeroU32;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Handle(NonZeroU32);
+
+#[inline(never)]
+fn looped_read_array(opts: &[Option<Handle>; 4], raw: &u32) -> u32 {
+    let mut n = 0u32;
+    for &opt in opts {
+        if let Some(o) = opt {
+            let p = unsafe { *(raw as *const u32 as *const Handle) };
+            if o == p {
+                n = n.wrapping_mul(3).wrapping_add(1);
+                continue;
+            }
+        }
+        n = n.wrapping_mul(5).wrapping_add(2);
+    }
+    n
+}
+
+fn main() {
+    let h = |x| NonZeroU32::new(x).map(Handle);
+    println!("{}", looped_read_array(bb(&[None; 4]), bb(&0)));
+    println!("{}", looped_read_array(bb(&[None, h(4), None, h(9)]), bb(&4)));
+}
+"#).unwrap();
+    for level in ["0", "1", "2", "3"] {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", &format!("-Copt-level={level}"), "-o"])
+            .arg(&exe).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).lines().collect::<Vec<_>>(), ["312", "187"], "O{level}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `opt == Some(p)` for a `NonZero` argument `p` is one comparison: `p` is
+/// nonzero for the whole call, so `opt == 0` already fails it.
+#[test]
+fn an_option_equality_with_a_nonzero_argument_is_one_comparison() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("option-equality");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::num::NonZeroU32;
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Handle(NonZeroU32);
+
+#[unsafe(no_mangle)]
+pub fn option_equality(opt: Option<Handle>, p: Handle, f: fn(u32) -> u32) -> u32 {
+    if opt == Some(p) { f(1) } else { f(2) }
+}
+"#).unwrap();
+    for level in ["2", "3"] {
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_PRINT_AFTER", "layout")
+            .env("FORGE_PRINT_FUNC", "option_equality")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "--crate-type=lib", &format!("-Copt-level={level}"), "--emit=obj", "-o"])
+            .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let ir = String::from_utf8_lossy(&out.stderr);
+        let ir = ir.split("func @option_equality(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert_eq!((ir.matches("brif ").count(), ir.matches("icmp ").count()), (1, 1), "O{level}: {ir}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two functions with the same code share one body, but not what rustc
+/// promises about the arguments of one of them: a copy between two `&mut`
+/// may move both words at once, a copy between `&Cell`s that overlap may
+/// not.
+#[test]
+fn a_copy_between_cells_does_not_inherit_noalias_from_a_merge() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("merged-copy");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#![forbid(unsafe_code)]
+use std::cell::Cell;
+use std::hint::black_box as bb;
+
+// (The merge keeps the body whose name comes first.)
+#[cold]
+fn copy_a_mut(dst: &mut [u64; 2], src: &mut [u64; 2]) {
+    dst[0] = src[0];
+    dst[1] = src[1];
+}
+
+#[cold]
+fn copy_b_ref(dst: &[Cell<u64>; 2], src: &[Cell<u64>; 2]) {
+    dst[0].set(src[0].get());
+    dst[1].set(src[1].get());
+}
+
+fn main() {
+    let (mut a, mut b) = ([0u64; 2], [5u64, 6]);
+    copy_a_mut(bb(&mut a), bb(&mut b));
+    let m = [Cell::new(1u64), Cell::new(2), Cell::new(3)];
+    copy_b_ref(bb(m[1..].try_into().unwrap()), bb(m[..2].try_into().unwrap()));
+    println!("{a:?} {:?}", m.map(Cell::into_inner));
+}
+"#).unwrap();
+    for level in ["0", "1", "2", "3", "s"] {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", &format!("-Copt-level={level}"), "-o"])
+            .arg(&exe).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "[5, 6] [1, 1, 1]", "O{level}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Wide `std::simd` (>16 B, including 32 B, 64 B, and 128 B `Simd<f32, 32>` /
+/// `Simd<u32, 32>`): Mandelbrot kernel, wide integer `simd_mul`,
+/// `simd_relaxed_fma`, unary float/int ops, and all `simd_reduce_*` intrinsics
+/// match LLVM bit-for-bit across SSE2, AVX, AVX2+FMA, `FORGE_NO_V256=1`, and
+/// `FORGE_NO_WIDE_SIMD=1`.
+#[test]
+fn wide_std_simd_ops_and_reductions_match_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("wide-std-simd-parity");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#![feature(portable_simd, core_intrinsics)]
+#![allow(internal_features)]
+use std::hint::black_box as bb;
+use std::intrinsics::simd::{
+    simd_reduce_add_ordered, simd_reduce_add_unordered, simd_reduce_all, simd_reduce_and,
+    simd_reduce_any, simd_reduce_max, simd_reduce_min, simd_reduce_mul_ordered,
+    simd_reduce_mul_unordered, simd_reduce_or, simd_reduce_xor, simd_relaxed_fma,
+    simd_round, simd_round_ties_even,
+};
+use std::simd::cmp::SimdPartialOrd;
+use std::simd::num::{SimdFloat, SimdUint};
+use std::simd::{Mask, Select, Simd, StdFloat};
+
+#[inline(never)]
+fn mandelbrot_32(cx: Simd<f32, 32>, cy: Simd<f32, 32>, max_iter: u32) -> Simd<u32, 32> {
+    let mut zx = cx;
+    let mut zy = cy;
+    let mut counts = Simd::<u32, 32>::splat(0);
+    let four = Simd::<f32, 32>::splat(4.0);
+    let two = Simd::<f32, 32>::splat(2.0);
+    let one = Simd::<u32, 32>::splat(1);
+    for _ in 0..max_iter {
+        let x2 = zx * zx;
+        let y2 = zy * zy;
+        let inside = (x2 + y2).simd_le(four);
+        if !inside.any() {
+            break;
+        }
+        counts = inside.select(counts + one, counts);
+        let xy = zx * zy;
+        zy = xy * two + cy;
+        zx = x2 - y2 + cx;
+    }
+    counts
+}
+
+#[inline(never)]
+fn mandelbrot_32_fma(cx: Simd<f32, 32>, cy: Simd<f32, 32>, max_iter: u32) -> Simd<u32, 32> {
+    let mut zx = cx;
+    let mut zy = cy;
+    let mut counts = Simd::<u32, 32>::splat(0);
+    let four = Simd::<f32, 32>::splat(4.0);
+    let two = Simd::<f32, 32>::splat(2.0);
+    let one = Simd::<u32, 32>::splat(1);
+    for _ in 0..max_iter {
+        let x2 = zx * zx;
+        let y2 = zy * zy;
+        let inside = (x2 + y2).simd_le(four);
+        if !inside.any() {
+            break;
+        }
+        counts = inside.select(counts + one, counts);
+        let xy = zx * zy;
+        zy = xy.mul_add(two, cy);
+        zx = x2 - y2 + cx;
+    }
+    counts
+}
+
+#[inline(never)]
+fn wide_mul_i8x32(a: Simd<i8, 32>, b: Simd<i8, 32>) -> Simd<i8, 32> { a * b }
+#[inline(never)]
+fn wide_mul_u16x16(a: Simd<u16, 16>, b: Simd<u16, 16>) -> Simd<u16, 16> { a * b }
+#[inline(never)]
+fn wide_mul_i32x8(a: Simd<i32, 8>, b: Simd<i32, 8>) -> Simd<i32, 8> { a * b }
+#[inline(never)]
+fn wide_mul_i32x16(a: Simd<i32, 16>, b: Simd<i32, 16>) -> Simd<i32, 16> { a * b }
+#[inline(never)]
+fn wide_mul_u32x32(a: Simd<u32, 32>, b: Simd<u32, 32>) -> Simd<u32, 32> { a * b }
+#[inline(never)]
+fn wide_mul_i64x4(a: Simd<i64, 4>, b: Simd<i64, 4>) -> Simd<i64, 4> { a * b }
+#[inline(never)]
+fn wide_mul_u64x16(a: Simd<u64, 16>, b: Simd<u64, 16>) -> Simd<u64, 16> { a * b }
+
+#[inline(never)]
+fn wide_relaxed_fma_f32x8(a: Simd<f32, 8>, b: Simd<f32, 8>, c: Simd<f32, 8>) -> Simd<f32, 8> {
+    unsafe { simd_relaxed_fma(a, b, c) }
+}
+#[inline(never)]
+fn wide_relaxed_fma_f32x32(a: Simd<f32, 32>, b: Simd<f32, 32>, c: Simd<f32, 32>) -> Simd<f32, 32> {
+    unsafe { simd_relaxed_fma(a, b, c) }
+}
+#[inline(never)]
+fn wide_relaxed_fma_f64x8(a: Simd<f64, 8>, b: Simd<f64, 8>, c: Simd<f64, 8>) -> Simd<f64, 8> {
+    unsafe { simd_relaxed_fma(a, b, c) }
+}
+
+#[inline(never)]
+fn wide_unary_f32x32(x: Simd<f32, 32>) -> [Simd<f32, 32>; 8] {
+    [
+        -x,
+        x.abs(),
+        x.abs().sqrt(),
+        x.ceil(),
+        x.floor(),
+        x.trunc(),
+        unsafe { simd_round_ties_even(x) },
+        unsafe { simd_round(x) },
+    ]
+}
+
+#[inline(never)]
+fn wide_unary_f64x8(x: Simd<f64, 8>) -> [Simd<f64, 8>; 7] {
+    [
+        -x,
+        x.abs(),
+        x.abs().sqrt(),
+        x.ceil(),
+        x.floor(),
+        x.trunc(),
+        unsafe { simd_round_ties_even(x) },
+    ]
+}
+
+#[inline(never)]
+fn wide_neg_i32x32(x: Simd<i32, 32>) -> Simd<i32, 32> { -x }
+
+fn f32_bits_slice<const N: usize>(v: Simd<f32, N>) -> Vec<u32> {
+    v.to_array().into_iter().map(|x| if x.is_nan() { 0x7fc0_0000 } else { x.to_bits() }).collect()
+}
+
+fn f64_bits_slice<const N: usize>(v: Simd<f64, N>) -> Vec<u64> {
+    v.to_array().into_iter().map(|x| if x.is_nan() { 0x7ff8_0000_0000_0000 } else { x.to_bits() }).collect()
+}
+
+fn main() {
+    // 1. Mandelbrot 32-lane (128 B Simd<f32, 32> + Simd<u32, 32>).
+    let cx = Simd::<f32, 32>::from_array(std::array::from_fn(|i| -2.0 + (i as f32) * 0.125));
+    let cy = Simd::<f32, 32>::from_array(std::array::from_fn(|i| -1.0 + ((i % 8) as f32) * 0.25));
+    let mc = mandelbrot_32(bb(cx), bb(cy), bb(64));
+    println!("mandelbrot32={:?} sum={}", mc.to_array(), mc.reduce_sum());
+    // Exact power-of-2 inputs where fused and unfused FMA are bit-identical.
+    let cx2 = Simd::<f32, 32>::from_array(std::array::from_fn(|i| ((i as i32 - 16) as f32) * 0.125));
+    let cy2 = Simd::<f32, 32>::from_array(std::array::from_fn(|i| ((i % 4) as f32 - 1.5) * 0.25));
+    let mf = mandelbrot_32_fma(bb(cx2), bb(cy2), bb(8));
+    println!("mandelbrot32_fma={:?}", mf.to_array());
+
+    // 2. Wide integer simd_mul across 32 B, 64 B, 128 B and all widths.
+    let a8 = Simd::<i8, 32>::from_array(std::array::from_fn(|i| (i as i8).wrapping_mul(11).wrapping_sub(50)));
+    let b8 = Simd::<i8, 32>::from_array(std::array::from_fn(|i| (i as i8).wrapping_mul(7).wrapping_add(3)));
+    println!("mul_i8x32={:?}", wide_mul_i8x32(bb(a8), bb(b8)).to_array());
+
+    let a16 = Simd::<u16, 16>::from_array(std::array::from_fn(|i| (i as u16).wrapping_mul(1001).wrapping_add(7)));
+    let b16 = Simd::<u16, 16>::from_array(std::array::from_fn(|i| (i as u16).wrapping_mul(313).wrapping_add(9)));
+    println!("mul_u16x16={:?}", wide_mul_u16x16(bb(a16), bb(b16)).to_array());
+
+    let a32_8 = Simd::<i32, 8>::from_array([-7, 13, i32::MAX, i32::MIN, 0, -1, 100_000, -999_999]);
+    let b32_8 = Simd::<i32, 8>::from_array([3, -5, 2, -1, 42, -1, 50_000, 17]);
+    println!("mul_i32x8={:?}", wide_mul_i32x8(bb(a32_8), bb(b32_8)).to_array());
+
+    let a32_16 = Simd::<i32, 16>::from_array(std::array::from_fn(|i| (i as i32 - 8) * 100_003));
+    let b32_16 = Simd::<i32, 16>::from_array(std::array::from_fn(|i| (i as i32) * 7919 - 30_000));
+    println!("mul_i32x16={:?}", wide_mul_i32x16(bb(a32_16), bb(b32_16)).to_array());
+
+    let a32_32 = Simd::<u32, 32>::from_array(std::array::from_fn(|i| (i as u32).wrapping_mul(0x9e37_79b1).wrapping_add(1)));
+    let b32_32 = Simd::<u32, 32>::from_array(std::array::from_fn(|i| (i as u32).wrapping_mul(0x85eb_ca6b).wrapping_add(3)));
+    println!("mul_u32x32={:?}", wide_mul_u32x32(bb(a32_32), bb(b32_32)).to_array());
+
+    let a64_4 = Simd::<i64, 4>::from_array([i64::MAX, i64::MIN, -123_456_789_012, 0x1_0000_0003]);
+    let b64_4 = Simd::<i64, 4>::from_array([3, -1, 987_654_321, 0x2_0000_0005]);
+    println!("mul_i64x4={:?}", wide_mul_i64x4(bb(a64_4), bb(b64_4)).to_array());
+
+    let a64_16 = Simd::<u64, 16>::from_array(std::array::from_fn(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(5)));
+    let b64_16 = Simd::<u64, 16>::from_array(std::array::from_fn(|i| (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(7)));
+    println!("mul_u64x16={:?}", wide_mul_u64x16(bb(a64_16), bb(b64_16)).to_array());
+
+    // 3. Wide simd_relaxed_fma (exact inputs for bit parity + rounding check).
+    let fa8 = Simd::<f32, 8>::from_array([1.5, -2.0, 0.25, -0.0, 4.0, f32::INFINITY, f32::NAN, 8.0]);
+    let fb8 = Simd::<f32, 8>::from_array([2.0, 3.5, -4.0, 1.0, -0.5, 2.0, 1.0, 0.125]);
+    let fc8 = Simd::<f32, 8>::from_array([0.5, 1.0, 2.0, -0.0, 3.0, 1.0, 2.0, -1.0]);
+    println!("rfma_f32x8={:?}", f32_bits_slice(wide_relaxed_fma_f32x8(bb(fa8), bb(fb8), bb(fc8))));
+
+    let fa32 = Simd::<f32, 32>::from_array(std::array::from_fn(|i| ((i as i32 - 16) as f32) * 0.5));
+    let fb32 = Simd::<f32, 32>::from_array(std::array::from_fn(|i| ((i % 7) as f32 - 3.0) * 0.25));
+    let fc32 = Simd::<f32, 32>::from_array(std::array::from_fn(|i| (i as f32) * 0.125 - 2.0));
+    println!("rfma_f32x32={:?}", f32_bits_slice(wide_relaxed_fma_f32x32(bb(fa32), bb(fb32), bb(fc32))));
+
+    let da8 = Simd::<f64, 8>::from_array([1.5, -2.0, 0.25, -0.0, 4.0, f64::NEG_INFINITY, f64::NAN, 16.0]);
+    let db8 = Simd::<f64, 8>::from_array([2.0, 3.5, -4.0, 1.0, -0.5, 2.0, 1.0, 0.0625]);
+    let dc8 = Simd::<f64, 8>::from_array([0.5, 1.0, 2.0, -0.0, 3.0, 1.0, 2.0, -1.0]);
+    println!("rfma_f64x8={:?}", f64_bits_slice(wide_relaxed_fma_f64x8(bb(da8), bb(db8), bb(dc8))));
+
+    // Rounding-sensitive check: each lane must equal either fused or unfused.
+    let rs_a = Simd::<f32, 32>::splat(1.0 + f32::EPSILON);
+    let rs_b = Simd::<f32, 32>::splat(1.0 - f32::EPSILON);
+    let rs_c = Simd::<f32, 32>::splat(-1.0);
+    let fused = (1.0f32 + f32::EPSILON).mul_add(1.0 - f32::EPSILON, -1.0).to_bits();
+    let unfused = ((1.0f32 + f32::EPSILON) * (1.0 - f32::EPSILON) + -1.0).to_bits();
+    for x in wide_relaxed_fma_f32x32(bb(rs_a), bb(rs_b), bb(rs_c)).to_array() {
+        let b = x.to_bits();
+        assert!(b == fused || b == unfused, "unexpected relaxed_fma bits {b:#x}");
+    }
+
+    // 4. Wide unary float & int ops (32 B, 64 B, 128 B) including edge cases.
+    let edge_f32: [f32; 32] = [
+        -0.0, 0.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5,
+        3.7, -3.7, 4.2, -4.2, 9.0, 16.25, 0.0625, 100.0,
+        f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -1.0, 1.0, 1e-6, -1e-6, 8388607.5,
+        -8388607.5, 8388608.0, -8388608.0, 0.25, -0.25, 0.75, -0.75, 42.0,
+    ];
+    for (k, v) in wide_unary_f32x32(bb(Simd::from_array(edge_f32))).into_iter().enumerate() {
+        println!("unary_f32x32[{k}]={:?}", f32_bits_slice(v));
+    }
+    let edge_f64: [f64; 8] = [-0.0, 0.5, -1.5, 2.5, -3.7, f64::INFINITY, f64::NAN, 9.0];
+    for (k, v) in wide_unary_f64x8(bb(Simd::from_array(edge_f64))).into_iter().enumerate() {
+        println!("unary_f64x8[{k}]={:?}", f64_bits_slice(v));
+    }
+    println!("neg_i32x32={:?}", wide_neg_i32x32(bb(Simd::from_array(std::array::from_fn(|i| if i == 0 { i32::MIN } else { i as i32 - 16 })))).to_array());
+
+    // 5. Wide simd_reduce_* across 32 B, 64 B, 128 B (int & float + masks).
+    unsafe {
+        // any / all for masks of width 32 B, 64 B, 128 B across lane widths i8/i16/i32/i64.
+        for pos in [None, Some(0usize), Some(7), Some(15), Some(16), Some(31)] {
+            let mut arr = [false; 32];
+            if let Some(p) = pos { arr[p] = true; }
+            let m32 = Mask::<i32, 32>::from_array(arr);
+            let m8 = Mask::<i8, 32>::from_array(arr);
+            let all_true_except = Mask::<i32, 32>::from_array(std::array::from_fn(|i| Some(i) != pos));
+            let all_true_i8_except = Mask::<i8, 32>::from_array(std::array::from_fn(|i| Some(i) != pos));
+            let all_true_i16_except = Mask::<i16, 32>::from_array(std::array::from_fn(|i| Some(i) != pos));
+            println!(
+                "mask32[{pos:?}]={:?}",
+                [
+                    simd_reduce_any(bb(m32.to_simd())),
+                    simd_reduce_all(bb(m32.to_simd())),
+                    simd_reduce_any(bb(m8.to_simd())),
+                    simd_reduce_all(bb(m8.to_simd())),
+                    simd_reduce_any(bb(all_true_except.to_simd())),
+                    simd_reduce_all(bb(all_true_except.to_simd())),
+                    simd_reduce_all(bb(all_true_i8_except.to_simd())),
+                    simd_reduce_all(bb(all_true_i16_except.to_simd())),
+                ]
+            );
+        }
+        for pos in [None, Some(0usize), Some(3), Some(7), Some(15)] {
+            let m64 = Mask::<i64, 16>::from_array(std::array::from_fn(|i| Some(i) == pos));
+            let m64_inv = Mask::<i64, 16>::from_array(std::array::from_fn(|i| Some(i) != pos));
+            println!(
+                "mask64[{pos:?}]={:?}",
+                [
+                    simd_reduce_any(bb(m64.to_simd())),
+                    simd_reduce_all(bb(m64.to_simd())),
+                    simd_reduce_any(bb(m64_inv.to_simd())),
+                    simd_reduce_all(bb(m64_inv.to_simd())),
+                ]
+            );
+        }
+
+        // Integer reductions (add/mul ordered+unordered, and/or/xor, min/max signed+unsigned).
+        let vi8 = bb(a8);
+        println!(
+            "red_i8x32={:?}",
+            (
+                simd_reduce_add_ordered::<_, i8>(vi8, 5),
+                simd_reduce_add_unordered::<_, i8>(vi8),
+                simd_reduce_mul_ordered::<_, i8>(vi8, 3),
+                simd_reduce_mul_unordered::<_, i8>(vi8),
+                simd_reduce_and::<_, i8>(vi8),
+                simd_reduce_or::<_, i8>(vi8),
+                simd_reduce_xor::<_, i8>(vi8),
+                simd_reduce_min::<_, i8>(vi8),
+                simd_reduce_max::<_, i8>(vi8),
+            )
+        );
+        let vu16 = bb(a16);
+        println!(
+            "red_u16x16={:?}",
+            (
+                simd_reduce_add_ordered::<_, u16>(vu16, 17),
+                simd_reduce_mul_ordered::<_, u16>(vu16, 5),
+                simd_reduce_and::<_, u16>(vu16),
+                simd_reduce_or::<_, u16>(vu16),
+                simd_reduce_xor::<_, u16>(vu16),
+                simd_reduce_min::<_, u16>(vu16),
+                simd_reduce_max::<_, u16>(vu16),
+            )
+        );
+        let vi32 = bb(a32_32.cast::<i32>());
+        let vu32 = bb(a32_32);
+        println!(
+            "red_i32x32={:?}",
+            (
+                simd_reduce_add_ordered::<_, i32>(vi32, -99),
+                simd_reduce_add_unordered::<_, i32>(vi32),
+                simd_reduce_mul_ordered::<_, i32>(vi32, 7),
+                simd_reduce_mul_unordered::<_, i32>(vi32),
+                simd_reduce_and::<_, i32>(vi32),
+                simd_reduce_or::<_, i32>(vi32),
+                simd_reduce_xor::<_, i32>(vi32),
+                simd_reduce_min::<_, i32>(vi32),
+                simd_reduce_max::<_, i32>(vi32),
+                simd_reduce_min::<_, u32>(vu32),
+                simd_reduce_max::<_, u32>(vu32),
+            )
+        );
+        let vi64 = bb(a64_16.cast::<i64>());
+        let vu64 = bb(a64_16);
+        println!(
+            "red_i64x16={:?}",
+            (
+                simd_reduce_add_ordered::<_, i64>(vi64, 12345),
+                simd_reduce_mul_ordered::<_, i64>(vi64, 9),
+                simd_reduce_mul_unordered::<_, i64>(vi64),
+                simd_reduce_and::<_, i64>(vi64),
+                simd_reduce_or::<_, i64>(vi64),
+                simd_reduce_xor::<_, i64>(vi64),
+                simd_reduce_min::<_, i64>(vi64),
+                simd_reduce_max::<_, i64>(vi64),
+                simd_reduce_min::<_, u64>(vu64),
+                simd_reduce_max::<_, u64>(vu64),
+            )
+        );
+
+        // Float reductions: strict left-to-right ordered + signed zero + NaN + unordered exact.
+        let non_assoc_f32_8 = bb(Simd::<f32, 8>::from_array([1e8, 1.0, -1e8, 1.0, 1e8, 2.0, -1e8, 3.0]));
+        let non_assoc_f32_32 = bb(Simd::<f32, 32>::from_array(std::array::from_fn(|i| match i % 4 {
+            0 => 1e8,
+            1 => (i as f32) + 1.0,
+            2 => -1e8,
+            _ => 0.5,
+        })));
+        let neg_zeros_32 = bb(Simd::<f32, 32>::splat(-0.0));
+        let mut one_pos_zero = [-0.0f32; 32];
+        one_pos_zero[19] = 0.0;
+        let one_pos_zero = bb(Simd::<f32, 32>::from_array(one_pos_zero));
+        let mul_f32_32 = bb(Simd::<f32, 32>::from_array(std::array::from_fn(|i| if i % 2 == 0 { 1.5 } else { 0.5 })));
+        let exact_f32_32 = bb(Simd::<f32, 32>::from_array(std::array::from_fn(|i| (i as f32) * 0.25)));
+        let exact_f64_16 = bb(Simd::<f64, 16>::from_array(std::array::from_fn(|i| (i as f64) * 0.125 - 0.5)));
+        let mut nan_f32_32 = [1.0f32; 32];
+        nan_f32_32[27] = f32::NAN;
+        let nan_f32_32 = bb(Simd::<f32, 32>::from_array(nan_f32_32));
+
+        println!(
+            "red_f32_ord={:#x} {:#x} {:#x} {:#x} {:#x} {:#x}",
+            simd_reduce_add_ordered::<_, f32>(non_assoc_f32_8, -0.0).to_bits(),
+            simd_reduce_add_ordered::<_, f32>(non_assoc_f32_32, -0.0).to_bits(),
+            simd_reduce_add_ordered::<_, f32>(neg_zeros_32, -0.0).to_bits(),
+            simd_reduce_add_ordered::<_, f32>(one_pos_zero, -0.0).to_bits(),
+            simd_reduce_mul_ordered::<_, f32>(mul_f32_32, 1.0).to_bits(),
+            simd_reduce_mul_ordered::<_, f32>(mul_f32_32, -2.0).to_bits(),
+        );
+        println!(
+            "red_f_unord={:#x} {:#x} {:#x} {:#x} nan={}",
+            simd_reduce_add_unordered::<_, f32>(exact_f32_32).to_bits(),
+            simd_reduce_mul_unordered::<_, f32>(mul_f32_32).to_bits(),
+            simd_reduce_add_unordered::<_, f64>(exact_f64_16).to_bits(),
+            simd_reduce_add_ordered::<_, f64>(exact_f64_16, -0.0).to_bits(),
+            simd_reduce_add_unordered::<_, f32>(nan_f32_32).is_nan()
+                && simd_reduce_mul_unordered::<_, f32>(nan_f32_32).is_nan()
+                && simd_reduce_add_ordered::<_, f32>(nan_f32_32, 0.0).is_nan()
+                && simd_reduce_mul_ordered::<_, f32>(nan_f32_32, 1.0).is_nan(),
+        );
+    }
+
+    // 6. Wide 128 B bitmask, cast, extract, insert.
+    let bm = Mask::<i32, 32>::from_array(std::array::from_fn(|i| i % 3 == 0 || i == 31));
+    let mut ins = bb(a32_32);
+    ins[19] = 0xdead_beef;
+    println!("bitmask32={:#x} extr={:#x} cast={:?}", bb(bm).to_bitmask(), bb(ins)[19], bb(a32_32).cast::<f32>()[13].to_bits());
+}
+"#).unwrap();
+
+    let run_build = |tag: &str, forge: bool, extra_args: &[&str], envs: &[(&str, &str)]| -> String {
+        let exe = dir.join(format!("probe-{tag}{}", std::env::consts::EXE_SUFFIX));
+        let mut cmd = rustc();
+        if forge {
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .env("FORGE_NO_LLVM_FALLBACK", "1");
+        }
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.args(["--edition=2024"]).args(extra_args).arg("-o").arg(&exe).arg(&src);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{tag} compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{tag} run failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        String::from_utf8(run.stdout).unwrap()
+    };
+
+    struct Config<'a> {
+        tag: &'a str,
+        args: &'a [&'a str],
+        envs: &'a [(&'a str, &'a str)],
+    }
+
+    let llvm = run_build("llvm", false, &["-Copt-level=2"], &[]);
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    let mut configs = vec![
+        Config { tag: "forge-o0", args: &["-Copt-level=0"], envs: &[] },
+        Config { tag: "forge-o2", args: &["-Copt-level=2"], envs: &[] },
+        Config { tag: "forge-no-v256", args: &["-Copt-level=2"], envs: &[("FORGE_NO_V256", "1")] },
+        Config { tag: "forge-no-wide", args: &["-Copt-level=2"], envs: &[("FORGE_NO_WIDE_SIMD", "1")] },
+    ];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx") {
+            configs.push(Config { tag: "forge-avx", args: &["-Copt-level=2", "-Ctarget-feature=+avx"], envs: &[] });
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            configs.push(Config {
+                tag: "forge-avx2-fma",
+                args: &["-Copt-level=2", "-Ctarget-feature=+avx2,+fma"],
+                envs: &[],
+            });
+            configs.push(Config {
+                tag: "forge-avx2-no-v256",
+                args: &["-Copt-level=2", "-Ctarget-feature=+avx2,+fma"],
+                envs: &[("FORGE_NO_V256", "1")],
+            });
+            configs.push(Config {
+                tag: "forge-avx2-no-wide",
+                args: &["-Copt-level=2", "-Ctarget-feature=+avx2,+fma"],
+                envs: &[("FORGE_NO_WIDE_SIMD", "1")],
+            });
+        }
+    }
+    for cfg in &configs {
+        let got = run_build(cfg.tag, true, cfg.args, cfg.envs);
+        assert_eq!(got, llvm, "output mismatch for {}", cfg.tag);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Verifies that wide `std::simd` kernels (including 128 B `Simd<f32, 32>` /
+/// `Simd<u32, 32>` Mandelbrot, wide integer `simd_mul`, `simd_relaxed_fma`,
+/// unary float ops, and wide reductions) emit vector IR at the target's widest
+/// chunk width (128-bit under SSE2, 256-bit under AVX2, 512-bit under AVX-512),
+/// with zero scalar SIMD emulation logs and zero libm `fmaf`/`fma` calls.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn wide_std_simd_emits_chunked_vector_ir_without_libm_or_scalar_fallbacks() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("wide-std-simd-ir");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#![feature(portable_simd, core_intrinsics)]
+#![allow(internal_features)]
+use std::intrinsics::simd::{
+    simd_reduce_add_ordered, simd_reduce_add_unordered, simd_reduce_all, simd_reduce_and,
+    simd_reduce_any, simd_reduce_max, simd_reduce_mul_unordered, simd_reduce_or,
+    simd_relaxed_fma, simd_round_ties_even,
+};
+use std::simd::cmp::SimdPartialOrd;
+use std::simd::num::SimdFloat;
+use std::simd::{Mask, Select, Simd, StdFloat};
+
+#[unsafe(no_mangle)]
+pub fn probe_mandelbrot_32(cx: &Simd<f32, 32>, cy: &Simd<f32, 32>, max_iter: u32, out: &mut Simd<u32, 32>) {
+    let mut zx = *cx;
+    let mut zy = *cy;
+    let mut counts = Simd::<u32, 32>::splat(0);
+    let four = Simd::<f32, 32>::splat(4.0);
+    let two = Simd::<f32, 32>::splat(2.0);
+    let one = Simd::<u32, 32>::splat(1);
+    for _ in 0..max_iter {
+        let x2 = zx * zx;
+        let y2 = zy * zy;
+        let inside = (x2 + y2).simd_le(four);
+        if !inside.any() {
+            break;
+        }
+        counts = inside.select(counts + one, counts);
+        let xy = zx * zy;
+        zy = unsafe { simd_relaxed_fma(xy, two, *cy) };
+        zx = x2 - y2 + *cx;
+    }
+    *out = counts;
+}
+
+#[unsafe(no_mangle)]
+pub fn probe_mul_i32x16(a: &Simd<i32, 16>, b: &Simd<i32, 16>, out: &mut Simd<i32, 16>) {
+    *out = *a * *b;
+}
+
+#[unsafe(no_mangle)]
+pub fn probe_mul_u16x64(a: &Simd<u16, 64>, b: &Simd<u16, 64>, out: &mut Simd<u16, 64>) {
+    *out = *a * *b;
+}
+
+#[unsafe(no_mangle)]
+pub fn probe_relaxed_fma_f32x32(a: &Simd<f32, 32>, b: &Simd<f32, 32>, c: &Simd<f32, 32>, out: &mut Simd<f32, 32>) {
+    *out = unsafe { simd_relaxed_fma(*a, *b, *c) };
+}
+
+#[unsafe(no_mangle)]
+pub fn probe_fma_f32x32(a: &Simd<f32, 32>, b: &Simd<f32, 32>, c: &Simd<f32, 32>, out: &mut Simd<f32, 32>) {
+    *out = a.mul_add(*b, *c);
+}
+
+#[unsafe(no_mangle)]
+pub fn probe_unary_f32x32(a: &Simd<f32, 32>, out: &mut Simd<f32, 32>) {
+    let x = a.abs().sqrt().floor().ceil().trunc();
+    *out = unsafe { simd_round_ties_even(-x) };
+}
+
+#[unsafe(no_mangle)]
+pub fn probe_reduces_32(a: &Simd<f32, 32>, b: &Simd<i32, 32>, m: &Mask<i32, 32>) -> (f32, f32, i32, bool, bool) {
+    unsafe {
+        let f_unord: f32 = simd_reduce_add_unordered(*a);
+        let f_ord: f32 = simd_reduce_add_ordered(*a, -0.0);
+        let i_comb: i32 = simd_reduce_and::<_, i32>(*b)
+            ^ simd_reduce_or::<_, i32>(*b)
+            ^ simd_reduce_max::<_, i32>(*b)
+            ^ simd_reduce_mul_unordered::<_, i32>(*b);
+        let any = simd_reduce_any(m.to_simd());
+        let all = simd_reduce_all(m.to_simd());
+        (f_unord, f_ord, i_comb, any, all)
+    }
+}
+"#).unwrap();
+
+    let compile_ir = |tag: &str, features: &str, envs: &[(&str, &str)]| -> String {
+        let mut cmd = rustc();
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_DUMP_IR", "1")
+            .env("FORGE_DUMP_FILTER", "probe_")
+            .env("FORGE_SIMD_LOG", "1")
+            .args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "-Copt-level=3",
+                "-Cpanic=abort",
+                "--emit=obj",
+                "-o",
+            ])
+            .arg(dir.join(format!("{tag}.o")))
+            .arg(&src);
+        if !features.is_empty() {
+            cmd.arg(format!("-Ctarget-feature={features}"));
+        }
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{tag} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    fn func_ir<'a>(ir: &'a str, name: &str) -> &'a str {
+        ir.split(&format!("func @{name}("))
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name} in IR:\n{ir}"))
+            .split("\n}")
+            .next()
+            .unwrap()
+    }
+
+    // 1. SSE2 baseline: 128-bit vector ops, zero emulated SIMD intrinsics except strict `simd_fma`, zero libm fmaf in relaxed FMA/Mandelbrot.
+    let sse2 = compile_ir("sse2", "", &[]);
+    for line in sse2.lines().filter(|l| l.contains("forge: emulated SIMD intrinsic")) {
+        assert!(line.contains("simd_fma("), "unexpected emulated SIMD on SSE2: {line}");
+    }
+    let m_sse2 = func_ir(&sse2, "probe_mandelbrot_32");
+    assert!(m_sse2.contains("vfmul.f32x4") && m_sse2.contains("vfcmp.f32x4"), "{m_sse2}");
+    assert!(!m_sse2.contains("@fmaf") && !m_sse2.contains("memop copy"), "{m_sse2}");
+    assert!(func_ir(&sse2, "probe_mul_i32x16").contains("vimul.i32x4"));
+    let rfma_sse2 = func_ir(&sse2, "probe_relaxed_fma_f32x32");
+    assert!(rfma_sse2.contains("vfmul.f32x4") && rfma_sse2.contains("vfadd.f32x4") && !rfma_sse2.contains("@fmaf"), "{rfma_sse2}");
+    let un_sse2 = func_ir(&sse2, "probe_unary_f32x32");
+    assert!(un_sse2.contains("vsqrt.f32x4") && un_sse2.contains("vfloor.f32x4") && un_sse2.contains("vnearest.f32x4"), "{un_sse2}");
+
+    // 2. AVX2 + FMA: 256-bit chunking for 64 B and 128 B vectors, native 256-bit FMA, zero libm fmaf.
+    let avx2 = compile_ir("avx2", "+avx2,+fma", &[]);
+    assert!(!avx2.contains("forge: emulated SIMD intrinsic"), "AVX2 had emulated SIMD:\n{avx2}");
+    let m_avx2 = func_ir(&avx2, "probe_mandelbrot_32");
+    assert!(
+        m_avx2.contains("vfmul.f32x8")
+            && m_avx2.contains("vfcmp.f32x8")
+            && m_avx2.contains("viadd.i32x8")
+            && m_avx2.contains("__forge_x86_vfmadd_ps_256"),
+        "{m_avx2}"
+    );
+    assert!(!m_avx2.contains("@fmaf") && !m_avx2.contains("memop copy"), "{m_avx2}");
+    assert!(func_ir(&avx2, "probe_mul_i32x16").contains("vimul.i32x8"));
+    let rfma_avx2 = func_ir(&avx2, "probe_relaxed_fma_f32x32");
+    assert_eq!(rfma_avx2.matches("__forge_x86_vfmadd_ps_256").count(), 4, "{rfma_avx2}");
+    assert_eq!(func_ir(&avx2, "probe_fma_f32x32").matches("__forge_x86_vfmadd_ps_256").count(), 4);
+    let un_avx2 = func_ir(&avx2, "probe_unary_f32x32");
+    assert!(un_avx2.contains("vsqrt.f32x8") && un_avx2.contains("vfloor.f32x8") && un_avx2.contains("vnearest.f32x8"), "{un_avx2}");
+
+    // 3. AVX-512 (F + BW): 512-bit chunking for 128 B vectors, including word mul with BW.
+    let avx512 = compile_ir("avx512", "+avx512f,+avx512bw", &[]);
+    assert!(!avx512.contains("forge: emulated SIMD intrinsic"), "AVX-512 had emulated SIMD:\n{avx512}");
+    let m_512 = func_ir(&avx512, "probe_mandelbrot_32");
+    assert!(
+        m_512.contains("vfmul.f32x16")
+            && m_512.contains("vfcmp.f32x16")
+            && m_512.contains("viadd.i32x16")
+            && m_512.contains("__forge_x86_vfmaddps_512"),
+        "{m_512}"
+    );
+    assert!(!m_512.contains("@fmaf") && !m_512.contains("memop copy"), "{m_512}");
+    assert!(func_ir(&avx512, "probe_mul_u16x64").contains("vimul.i16x32"));
+    assert_eq!(func_ir(&avx512, "probe_relaxed_fma_f32x32").matches("__forge_x86_vfmaddps_512").count(), 2);
+    assert_eq!(func_ir(&avx512, "probe_fma_f32x32").matches("__forge_x86_vfmaddps_512").count(), 2);
+
+    // Without AVX512BW, word ops drop cleanly to 256-bit chunks while 32-bit float stays 512-bit.
+    let avx512f_only = compile_ir("avx512f", "+avx512f,-avx512bw", &[]);
+    assert!(func_ir(&avx512f_only, "probe_mul_u16x64").contains("vimul.i16x16"));
+    assert!(func_ir(&avx512f_only, "probe_mandelbrot_32").contains("vfmul.f32x16"));
+
+    // 4. FORGE_NO_V256=1 on AVX2+FMA: no v256 ops, still vectorized with v128 FMA (no libm fmaf).
+    let no_v256 = compile_ir("no_v256", "+avx2,+fma", &[("FORGE_NO_V256", "1")]);
+    let m_no256 = func_ir(&no_v256, "probe_mandelbrot_32");
+    assert!(
+        !m_no256.contains(".v256")
+            && !m_no256.contains("f32x8")
+            && !m_no256.contains("i32x8")
+            && !m_no256.contains("_256")
+            && m_no256.contains("__forge_x86_vfmadd_ps_128")
+            && !m_no256.contains("@fmaf"),
+        "{m_no256}"
+    );
+
+    // 5. FORGE_NO_V512=1 on AVX-512: no v512 ops, cleanly falls back to v256 chunks.
+    let no_v512 = compile_ir("no_v512", "+avx512f,+avx512bw", &[("FORGE_NO_V512", "1")]);
+    let m_no512 = func_ir(&no_v512, "probe_mandelbrot_32");
+    assert!(
+        !m_no512.contains(".v512")
+            && !m_no512.contains("f32x16")
+            && !m_no512.contains("i32x16")
+            && !m_no512.contains("_512")
+            && m_no512.contains("vfmul.f32x8"),
+        "{m_no512}"
+    );
+
+    // 6. Post-opt IR on AVX2+FMA: SROA promotes every 128 B local in `probe_mandelbrot_32`
+    //    into live `v256` registers (zero surviving stack slots, zero memop copies).
+    let opt_out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_PRINT_AFTER", "layout")
+        .env("FORGE_PRINT_FUNC", "probe_mandelbrot_32")
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "-Copt-level=3",
+            "-Cpanic=abort",
+            "-Ctarget-feature=+avx2,+fma",
+            "--emit=obj",
+            "-o",
+        ])
+        .arg(dir.join("mandelbrot_opt.o"))
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(opt_out.status.success(), "{}", String::from_utf8_lossy(&opt_out.stderr));
+    let opt_ir = String::from_utf8(opt_out.stderr).unwrap();
+    let m_opt = func_ir(&opt_ir, "probe_mandelbrot_32");
+    assert!(
+        !m_opt.contains("slot ")
+            && !m_opt.contains("memop ")
+            && !m_opt.contains("@fmaf")
+            && m_opt.contains("vfmul.f32x8")
+            && m_opt.contains("__forge_x86_vfmadd_ps_256"),
+        "{m_opt}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compiler_fence_lowers_to_singlethread_fence_without_hardware_barrier() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("compiler-fence");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use core::sync::atomic::{compiler_fence, fence, Ordering};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cf_seqcst(p: *mut u64) -> u64 {
+    unsafe {
+        let a = p.read();
+        compiler_fence(Ordering::SeqCst);
+        let b = p.read();
+        a.wrapping_add(b)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cf_acquire() -> u64 {
+    compiler_fence(Ordering::Acquire);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cf_release() -> u64 {
+    compiler_fence(Ordering::Release);
+    2
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cf_acqrel() -> u64 {
+    compiler_fence(Ordering::AcqRel);
+    3
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cf_hw_seqcst() -> u64 {
+    fence(Ordering::SeqCst);
+    4
+}
+"#).unwrap();
+    let obj = dir.join("probe.o");
+    let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_PRINT_AFTER", "layout")
+        .env("FORGE_PRINT_FUNC", "cf_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=3", "-Cpanic=abort", "--emit=obj", "-o"])
+        .arg(&obj).arg(&src).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = String::from_utf8_lossy(&out.stderr);
+    let body_of = |name: &str| {
+        ir.split(&format!("func @{name}("))
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name} in IR:\n{ir}"))
+            .split("\n}")
+            .next()
+            .unwrap()
+    };
+    let cf_ir = body_of("cf_seqcst");
+    assert!(cf_ir.contains("fence singlethread seqcst"), "expected singlethread seqcst in IR:\n{cf_ir}");
+    assert_eq!(cf_ir.matches("load.i64").count(), 2, "compiler_fence must prevent CSE of loads:\n{cf_ir}");
+    for (name, order) in [
+        ("cf_acquire", "acquire"),
+        ("cf_release", "release"),
+        ("cf_acqrel", "acqrel"),
+    ] {
+        let b = body_of(name);
+        assert!(b.contains(&format!("fence singlethread {order}")), "{name}: expected singlethread {order} in IR:\n{b}");
+    }
+    let hw_ir = body_of("cf_hw_seqcst");
+    assert!(hw_ir.contains("fence seqcst") && !hw_ir.contains("fence singlethread"), "expected hardware fence in IR:\n{hw_ir}");
+
+    if let Some(objdump) = find_llvm_objdump() {
+        let dis = Command::new(&objdump).args(["-d"]).arg(&obj).output().unwrap();
+        assert!(dis.status.success(), "{}", String::from_utf8_lossy(&dis.stderr));
+        let asm = String::from_utf8_lossy(&dis.stdout).to_ascii_lowercase();
+        let mut funcs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut cur: Option<String> = None;
+        for line in asm.lines() {
+            if let Some(name) = line.trim_end().strip_suffix(">:").and_then(|l| l.split_once('<')).map(|(_, n)| n) {
+                cur = Some(name.trim_start_matches('_').to_owned());
+            } else if let Some(ref name) = cur {
+                let entry = funcs.entry(name.clone()).or_default();
+                entry.push_str(line);
+                entry.push('\n');
+            }
+        }
+        for name in ["cf_seqcst", "cf_acquire", "cf_release", "cf_acqrel"] {
+            let body = funcs.get(name).unwrap_or_else(|| panic!("missing {name} in disasm:\n{asm}"));
+            assert!(
+                !body.contains("mfence") && !body.contains("lock") && !body.contains("dmb"),
+                "{name} must not emit a hardware fence:\n{body}"
+            );
+        }
+        let hw_body = funcs.get("cf_hw_seqcst").unwrap_or_else(|| panic!("missing cf_hw_seqcst in disasm:\n{asm}"));
+        assert!(
+            hw_body.contains("lock") || hw_body.contains("mfence") || hw_body.contains("dmb"),
+            "cf_hw_seqcst must emit a hardware fence:\n{hw_body}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// All 14 SSE4.2 packed string-compare intrinsics lower directly to
+/// `__forge_x86_pcmp*` pseudo-ops (not the 16-iteration emulation loop), emit
+/// single hardware instructions (`pcmp{e,i}str{m,i}` / `vpcmp*` under AVX
+/// without `vzeroupper`), and produce exact hardware results.
+#[test]
+fn sse42_pcmpstr_intrinsics_lower_natively_and_emit_hardware_instructions() {
+    if !cfg!(target_arch = "x86_64") {
+        return;
+    }
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("sse42-pcmpstr");
+    let lib_src = dir.join("probe_lib.rs");
+    std::fs::write(&lib_src, r#"
+use core::arch::x86_64::*;
+
+#[unsafe(no_mangle)]
+#[target_feature(enable = "sse4.2")]
+pub unsafe fn pcmp_sse42_all(a: __m128i, la: i32, b: __m128i, lb: i32, out_m: *mut __m128i) -> i32 {
+    const IMM: i32 = _SIDD_UBYTE_OPS | _SIDD_CMP_EQUAL_ORDERED | _SIDD_UNIT_MASK;
+    unsafe {
+        out_m.write(_mm_cmpistrm::<IMM>(a, b));
+        out_m.add(1).write(_mm_cmpestrm::<IMM>(a, la, b, lb));
+    }
+    _mm_cmpistri::<IMM>(a, b)
+        + _mm_cmpistrz::<IMM>(a, b)
+        + _mm_cmpistrc::<IMM>(a, b)
+        + _mm_cmpistrs::<IMM>(a, b)
+        + _mm_cmpistro::<IMM>(a, b)
+        + _mm_cmpistra::<IMM>(a, b)
+        + _mm_cmpestri::<IMM>(a, la, b, lb)
+        + _mm_cmpestrz::<IMM>(a, la, b, lb)
+        + _mm_cmpestrc::<IMM>(a, la, b, lb)
+        + _mm_cmpestrs::<IMM>(a, la, b, lb)
+        + _mm_cmpestro::<IMM>(a, la, b, lb)
+        + _mm_cmpestra::<IMM>(a, la, b, lb)
+}
+
+#[unsafe(no_mangle)]
+#[target_feature(enable = "sse4.2,avx")]
+pub unsafe fn pcmp_avx_all(a: __m128i, la: i32, b: __m128i, lb: i32, out_m: *mut __m128i) -> i32 {
+    const IMM: i32 = _SIDD_UBYTE_OPS | _SIDD_CMP_RANGES;
+    unsafe {
+        out_m.write(_mm_cmpistrm::<IMM>(a, b));
+        out_m.add(1).write(_mm_cmpestrm::<IMM>(a, la, b, lb));
+    }
+    _mm_cmpistri::<IMM>(a, b) + _mm_cmpestri::<IMM>(a, la, b, lb)
+}
+"#).unwrap();
+    let obj = dir.join("probe_lib.o");
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_PRINT_AFTER", "layout")
+        .env("FORGE_PRINT_FUNC", "pcmp_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=2", "--emit=obj", "-o"])
+        .arg(&obj)
+        .arg(&lib_src)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = String::from_utf8_lossy(&out.stderr);
+    let sse_ir = ir.split("func @pcmp_sse42_all(").nth(1).unwrap().split("\n}").next().unwrap();
+    for sym in [
+        "@__forge_x86_pcmpistrm_76(",
+        "@__forge_x86_pcmpistri_76(",
+        "@__forge_x86_pcmpistrz_76(",
+        "@__forge_x86_pcmpistrc_76(",
+        "@__forge_x86_pcmpistrs_76(",
+        "@__forge_x86_pcmpistro_76(",
+        "@__forge_x86_pcmpistra_76(",
+        "@__forge_x86_pcmpestrm_76(",
+        "@__forge_x86_pcmpestri_76(",
+        "@__forge_x86_pcmpestrz_76(",
+        "@__forge_x86_pcmpestrc_76(",
+        "@__forge_x86_pcmpestrs_76(",
+        "@__forge_x86_pcmpestro_76(",
+        "@__forge_x86_pcmpestra_76(",
+    ] {
+        assert!(sse_ir.contains(sym), "missing {sym} in:\n{sse_ir}");
+    }
+    assert!(!sse_ir.contains("vbitmask") && !sse_ir.contains("extractlane"), "unexpected emulation loop:\n{sse_ir}");
+
+    if let Ok(dis) = Command::new("objdump").args(["-d", "-M", "intel"]).arg(&obj).output()
+        && dis.status.success()
+    {
+        let text = String::from_utf8_lossy(&dis.stdout);
+        let sse_asm = text.split("<pcmp_sse42_all>:").nth(1).unwrap().split("\n\n").next().unwrap();
+        for mn in ["pcmpistrm", "pcmpestrm", "pcmpistri", "pcmpestri"] {
+            assert!(sse_asm.contains(mn), "missing {mn} in:\n{sse_asm}");
+        }
+        let avx_asm = text.split("<pcmp_avx_all>:").nth(1).unwrap().split("\n\n").next().unwrap();
+        for mn in ["vpcmpistrm", "vpcmpestrm", "vpcmpistri", "vpcmpestri"] {
+            assert!(avx_asm.contains(mn), "missing {mn} in:\n{avx_asm}");
+        }
+        assert!(!avx_asm.contains("vzeroupper"), "unexpected vzeroupper in VEX.128 pcmpstr:\n{avx_asm}");
+    }
+
+    // Also compile and run the full SDM differential suite `tests/rust/sse42_strings_x86.rs`
+    // at O0 and O2 with FORGE_NO_LLVM_FALLBACK=1.
+    let strings_src = workspace_root().join("tests/rust/sse42_strings_x86.rs");
+    for level in ["0", "2"] {
+        let exe = dir.join(if cfg!(windows) { format!("strings_O{level}.exe") } else { format!("strings_O{level}") });
+        let out = rustc()
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", &format!("-Copt-level={level}"), "-o"])
+            .arg(&exe)
+            .arg(&strings_src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).arg("native").output().unwrap();
+        assert!(
+            run.status.success(),
+            "O{level} run failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(stdout.starts_with("sse42 strings: ") && !stdout.contains("0000000000000000"), "O{level}: {stdout}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Loops using scalar `f32::mul_add` / `f64::mul_add` lower to first-class IR
+/// `fma` and auto-vectorize to `vfma` (`vfmadd*` on x86-64 `+fma,+avx2`,
+/// NEON `fmla` on AArch64) with exact single-rounded IEEE-754 results.
+#[test]
+fn scalar_mul_add_loops_auto_vectorize_to_vfma() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("vectorize-scalar-fma");
+    let src = dir.join("probe.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box as bb;
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn fma3_f32(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
+    let n = a.len().min(b.len()).min(c.len()).min(out.len());
+    for i in 0..n {
+        out[i] = a[i].mul_add(b[i], c[i]);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn fma3_f64(a: &[f64], b: &[f64], c: &[f64], out: &mut [f64]) {
+    let n = a.len().min(b.len()).min(c.len()).min(out.len());
+    for i in 0..n {
+        out[i] = a[i].mul_add(b[i], c[i]);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn axpy_f32(alpha: f32, x: &[f32], y: &mut [f32]) {
+    let n = x.len().min(y.len());
+    for i in 0..n {
+        y[i] = alpha.mul_add(x[i], y[i]);
+    }
+}
+
+fn main() {
+    let eps32 = f32::from_bits(0x3580_0000); // 2^-20
+    let a32 = vec![1.0f32 + eps32; 41];
+    let b32 = vec![1.0f32 - eps32; 41];
+    let c32 = vec![-1.0f32; 41];
+    let mut o32 = vec![0.0f32; 41];
+    fma3_f32(bb(&a32), bb(&b32), bb(&c32), bb(&mut o32));
+    let want32 = -f32::from_bits(0x2b80_0000); // -2^-40
+    assert!(o32.iter().all(|&v| v.to_bits() == want32.to_bits()));
+
+    let mut y32 = vec![-1.0f32; 41];
+    axpy_f32(bb(1.0f32 + eps32), bb(&b32), bb(&mut y32));
+    assert!(y32.iter().all(|&v| v.to_bits() == want32.to_bits()));
+
+    let eps64 = 2.0f64.powi(-30);
+    let a64 = vec![1.0f64 + eps64; 41];
+    let b64 = vec![1.0f64 - eps64; 41];
+    let c64 = vec![-1.0f64; 41];
+    let mut o64 = vec![0.0f64; 41];
+    fma3_f64(bb(&a64), bb(&b64), bb(&c64), bb(&mut o64));
+    let want64 = -2.0f64.powi(-60);
+    assert!(o64.iter().all(|&v| v.to_bits() == want64.to_bits()));
+    println!("ok");
+}
+"#,
+    )
+    .unwrap();
+
+    let extra: &[&str] = if cfg!(target_arch = "x86_64") { &["-Ctarget-feature=+fma,+avx2"] } else { &[] };
+
+    // 1. Check post-opt Forge IR emits `vfma` for all three kernels.
+    for (func, want) in [
+        ("fma3_f32", if cfg!(target_arch = "x86_64") { "vfma.f32x8" } else { "vfma.f32x4" }),
+        ("fma3_f64", if cfg!(target_arch = "x86_64") { "vfma.f64x4" } else { "vfma.f64x2" }),
+        ("axpy_f32", if cfg!(target_arch = "x86_64") { "vfma.f32x8" } else { "vfma.f32x4" }),
+    ] {
+        let out = rustc()
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_PRINT_AFTER", "layout")
+            .env("FORGE_PRINT_FUNC", func)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=3", "--emit=obj", "-o"])
+            .arg(dir.join(format!("{func}.o")))
+            .args(extra)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{func}: {}", String::from_utf8_lossy(&out.stderr));
+        let ir = String::from_utf8_lossy(&out.stderr);
+        assert!(ir.contains(want), "{func}: expected `{want}` in IR:\n{ir}");
+    }
+
+    // 2. Link & run on hardware when the host supports the target features.
+    #[cfg(target_arch = "x86_64")]
+    let can_run = std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let can_run = true;
+    if can_run {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let out = rustc()
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=3", "-o"])
+            .arg(&exe)
+            .args(extra)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "link: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "run: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "ok");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stable `f32::algebraic_add` / `f32::algebraic_mul` (and `f64`) preserve
+/// reassociation/contraction semantics through Forge IR, vectorize with 4x
+/// multi-accumulator SIMD and FMA (`vfmadd231ps`/`vfmadd231pd` on x86-64
+/// `+avx2,+fma`), while strict IEEE `+` / `*` stay ordered.
+#[test]
+fn algebraic_fp_dot_product_vectorizes_with_multi_accumulators_and_fma() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("algebraic-fp-dot");
+    let src = dir.join("probe.rs");
+    std::fs::write(
+        &src,
+        r#"
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn dot_f32_alg(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).fold(0.0f32, |acc, (&x, &y)| acc.algebraic_add(x.algebraic_mul(y)))
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn dot_f64_alg(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).fold(0.0f64, |acc, (&x, &y)| acc.algebraic_add(x.algebraic_mul(y)))
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn sum_f32_alg(s: &[f32]) -> f32 {
+    s.iter().fold(0.0f32, |acc, &x| acc.algebraic_add(x))
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn dot_f32_strict(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).fold(0.0f32, |acc, (&x, &y)| acc + x * y)
+}
+
+fn main() {
+    let a32: Vec<f32> = (0..100).map(|i| ((i % 9) as f32) - 4.0).collect();
+    let b32: Vec<f32> = (0..100).map(|i| ((i % 7) as f32) - 3.0).collect();
+    let a64: Vec<f64> = (0..100).map(|i| ((i % 9) as f64) - 4.0).collect();
+    let b64: Vec<f64> = (0..100).map(|i| ((i % 7) as f64) - 3.0).collect();
+    for n in [0usize, 1, 7, 8, 15, 16, 31, 32, 33, 100] {
+        let expect_dot32: f32 = a32[..n].iter().zip(&b32[..n]).map(|(&x, &y)| x * y).sum();
+        let expect_dot64: f64 = a64[..n].iter().zip(&b64[..n]).map(|(&x, &y)| x * y).sum();
+        let expect_sum32: f32 = a32[..n].iter().copied().sum();
+        assert_eq!(dot_f32_alg(&a32[..n], &b32[..n]), expect_dot32, "dot_f32_alg n={n}");
+        assert_eq!(dot_f64_alg(&a64[..n], &b64[..n]), expect_dot64, "dot_f64_alg n={n}");
+        assert_eq!(sum_f32_alg(&a32[..n]), expect_sum32, "sum_f32_alg n={n}");
+        assert_eq!(dot_f32_strict(&a32[..n], &b32[..n]), expect_dot32, "dot_f32_strict n={n}");
+    }
+    println!("ok");
+}
+"#,
+    )
+    .unwrap();
+
+    let obj = dir.join("probe.o");
+    let mut cmd = rustc();
+    cmd.env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_PRINT_AFTER", "layout")
+        .env("FORGE_PRINT_FUNC", "dot_f32_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "-Copt-level=3",
+            "-Cpanic=abort",
+            "--emit=obj",
+            "-o",
+        ])
+        .arg(&obj);
+    #[cfg(target_arch = "x86_64")]
+    cmd.arg("-Ctarget-feature=+avx2,+fma");
+    let out = cmd.arg(&src).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ir = String::from_utf8_lossy(&out.stderr);
+    let alg_ir = ir
+        .split("func @dot_f32_alg(")
+        .nth(1)
+        .unwrap()
+        .split("\n}")
+        .next()
+        .unwrap();
+    let strict_ir = ir
+        .split("func @dot_f32_strict(")
+        .nth(1)
+        .unwrap()
+        .split("\n}")
+        .next()
+        .unwrap();
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(
+            alg_ir.contains("vfmul_fast.f32x8"),
+            "expected vfmul_fast.f32x8:\n{alg_ir}"
+        );
+        assert!(
+            alg_ir.contains("vfadd_fast.f32x8"),
+            "expected vfadd_fast.f32x8:\n{alg_ir}"
+        );
+        assert!(
+            alg_ir.contains("vreduce_fadd_fast.f32x8"),
+            "expected vreduce_fadd_fast.f32x8:\n{alg_ir}"
+        );
+        assert!(
+            !alg_ir.contains("extractlane"),
+            "algebraic dot must not extract lanes:\n{alg_ir}"
+        );
+        assert!(
+            strict_ir.contains("extractlane"),
+            "strict dot must stay ordered:\n{strict_ir}"
+        );
+        assert!(
+            !strict_ir.contains("vreduce_fadd_fast"),
+            "strict dot must not emit vreduce_fadd_fast:\n{strict_ir}"
+        );
+
+        if let Ok(od) = Command::new("objdump")
+            .args(["-d", "-M", "intel"])
+            .arg(&obj)
+            .output()
+            && od.status.success()
+        {
+            let asm = String::from_utf8_lossy(&od.stdout).to_ascii_lowercase();
+            let alg_asm = asm
+                .split("<dot_f32_alg>:")
+                .nth(1)
+                .or_else(|| asm.split("<_dot_f32_alg>:").nth(1))
+                .unwrap()
+                .split("\n\n")
+                .next()
+                .unwrap();
+            let fma_count = alg_asm.matches("vfmadd231ps").count();
+            assert!(
+                fma_count >= 4,
+                "expected >= 4 vfmadd231ps in dot_f32_alg:\n{alg_asm}"
+            );
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert!(
+            alg_ir.contains("vfmul_fast.f32x4"),
+            "expected vfmul_fast.f32x4:\n{alg_ir}"
+        );
+        assert!(
+            alg_ir.contains("vfadd_fast.f32x4"),
+            "expected vfadd_fast.f32x4:\n{alg_ir}"
+        );
+        assert!(
+            alg_ir.contains("vreduce_fadd_fast.f32x4"),
+            "expected vreduce_fadd_fast.f32x4:\n{alg_ir}"
+        );
+        assert!(
+            !alg_ir.contains("extractlane"),
+            "algebraic dot must not extract lanes:\n{alg_ir}"
+        );
+        assert!(
+            strict_ir.contains("extractlane"),
+            "strict dot must stay ordered:\n{strict_ir}"
+        );
+    }
+
+    // Build and run natively when the host supports the requested features.
+    let run_host = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            true
+        }
+    };
+    if run_host {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let mut run_cmd = rustc();
+        run_cmd
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=3", "-o"])
+            .arg(&exe);
+        #[cfg(target_arch = "x86_64")]
+        run_cmd.arg("-Ctarget-feature=+avx2,+fma");
+        let build = run_cmd.arg(&src).output().unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&exe).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "ok");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An arithmetic shift of an `i8` or an `i16` next to the left shift of the
+/// same bits in a `u32` is no rotation: it copies the sign.
+#[test]
+fn a_narrow_arithmetic_shift_is_no_rotation() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("narrow-sshr");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::hint::black_box as bb;
+
+#[inline(never)]
+fn sign8(x: u8) -> u8 {
+    (((x as i8 >> 3) as u8 as u32) | ((x as u32) << 5)) as u8
+}
+
+#[inline(never)]
+fn sign16(x: u16) -> u16 {
+    (((x as i16 >> 5) as u16 as u32) | ((x as u32) << 11)) as u16
+}
+
+#[inline(never)]
+fn zero8(x: u8) -> u8 {
+    (((x >> 3) as u32) | ((x as u32) << 5)) as u8
+}
+
+fn main() {
+    println!("{:02x} {:04x} {:02x}", sign8(bb(0x80)), sign16(bb(0x8000)), zero8(bb(0x80)));
+    // Against a division that rounds down, for every value.
+    for x in 0..=u16::MAX {
+        let b = x as u8;
+        assert_eq!(sign8(bb(b)), bb(i32::from(b as i8).div_euclid(8)) as u8 | bb(b).wrapping_mul(32), "{b:02x}");
+        assert_eq!(sign16(bb(x)), bb(i32::from(x as i16).div_euclid(32)) as u16 | bb(x).wrapping_mul(2048), "{x:04x}");
+        assert_eq!(zero8(bb(b)), b.rotate_right(bb(3)), "{b:02x}");
+    }
+}
+"#).unwrap();
+    for level in ["0", "1", "2", "3", "s"] {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", &format!("-Copt-level={level}"), "-o"])
+            .arg(&exe).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "f0 fc00 10", "O{level}: {}", String::from_utf8_lossy(&run.stderr));
+        assert!(run.status.success(), "O{level}: {}", String::from_utf8_lossy(&run.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An i128 division by a divisor that fits a sign-extended 64-bit `iconst`
+/// stays an IR operation for instcombine and legalization. Other constant
+/// divisors (`1 << 64`, `i128::MIN`) and variable ones are helper calls.
+#[test]
+fn i128_division_by_an_iconst_divisor_stays_an_ir_operation() {
+    let Some(plugin) = plugin() else { return };
+    let targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin"];
+    let dir = scratch("i128-const-div");
+    let src = dir.join("divs.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)] pub fn udiv10(a: u128) -> u128 { a / 10 }
+#[unsafe(no_mangle)] pub fn urem_max(a: u128) -> u128 { const K: u128 = u128::MAX - 1; a % K }
+#[unsafe(no_mangle)] pub fn sdiv_neg2(a: i128) -> i128 { a / -2 }
+#[unsafe(no_mangle)] pub fn srem_i64_min(a: i128) -> i128 { const K: i128 = i64::MIN as i128; a % K }
+#[unsafe(no_mangle)] pub fn udiv_2_64(a: u128) -> u128 { const K: u128 = 1 << 64; a / K }
+#[unsafe(no_mangle)] pub fn srem_i128_min(a: i128) -> i128 { a % i128::MIN }
+#[unsafe(no_mangle)] pub fn udiv_var(a: u128, b: u128) -> u128 { a / b }
+"#).unwrap();
+    let expect = [
+        ("udiv10", "= udiv "),
+        ("urem_max", "= urem "),
+        ("sdiv_neg2", "= sdiv "),
+        ("srem_i64_min", "= srem "),
+        ("udiv_2_64", "call @__udivti3("),
+        ("srem_i128_min", "call @__modti3("),
+        ("udiv_var", "call @__udivti3("),
+    ];
+    for target in targets.into_iter().filter(|t| target_has_std(t)) {
+        let ll = dir.join(format!("{target}.ll"));
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-type=lib", "-Copt-level=0", "--emit=llvm-ir", "--target", target, "-o"])
+            .arg(&ll)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{target}: {}", String::from_utf8_lossy(&out.stderr));
+        let text = std::fs::read_to_string(&ll).unwrap();
+        for (name, want) in expect {
+            let start = text.find(&format!("func @{name}(")).unwrap_or_else(|| panic!("{target}: no {name} in {text}"));
+            let body = &text[start..start + text[start..].find("\n}\n").unwrap()];
+            assert!(body.contains(want), "{target}: {name} lacks `{want}`:\n{body}");
+            let ops = ["= udiv ", "= sdiv ", "= urem ", "= srem "].iter().filter(|op| body.contains(**op)).count();
+            let calls = ["@__udivti3(", "@__divti3(", "@__umodti3(", "@__modti3("].iter().filter(|c| body.contains(**c)).count();
+            assert_eq!(ops + calls, 1, "{target}: {name}:\n{body}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A full-width reciprocal costs much more code than a tail call on x86-64.
+#[test]
+fn x86_i128_div_rem_by_ten_use_helpers_for_size() {
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
+    let Some(plugin) = plugin() else { return };
+    let target = "x86_64-unknown-linux-gnu";
+    if !target_has_std(target) {
+        return;
+    }
+    let dir = scratch("i128-div-size");
+    let src = dir.join("divs.rs");
+    let obj = dir.join("divs.o");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)] pub fn udiv10(x: u128) -> u128 { x / 10 }
+#[unsafe(no_mangle)] pub fn urem10(x: u128) -> u128 { x % 10 }
+#[unsafe(no_mangle)] pub fn sdiv10(x: i128) -> i128 { x / 10 }
+#[unsafe(no_mangle)] pub fn srem10(x: i128) -> i128 { x % 10 }
+#[unsafe(no_mangle)] pub fn sdiv_nonneg(x: u128) -> i128 { ((x >> 1) as i128) / 10 }
+#[unsafe(no_mangle)] pub fn srem_nonneg(x: u128) -> i128 { ((x >> 1) as i128) % 10 }
+"#).unwrap();
+    for level in ["s", "z", "2", "3"] {
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "--crate-type=lib", "--emit=obj", "-Cpanic=abort", "--target", target])
+            .arg(format!("-Copt-level={level}"))
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let bytes = std::fs::read(&obj).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        for (name, helper) in [
+            ("udiv10", "__udivti3"),
+            ("urem10", "__umodti3"),
+            ("sdiv10", "__divti3"),
+            ("srem10", "__modti3"),
+            // A nonnegative signed dividend can use the unsigned expansion.
+            ("sdiv_nonneg", "__udivti3"),
+            ("srem_nonneg", "__umodti3"),
+        ] {
+            let sym = file.symbol_by_name(name).unwrap();
+            let text = file.section_by_index(sym.section_index().unwrap()).unwrap();
+            let range = sym.address()..sym.address() + sym.size();
+            let call = text.relocations().find_map(|(offset, r)| {
+                let RelocationTarget::Symbol(id) = r.target() else { return None };
+                if !range.contains(&(text.address() + offset)) {
+                    return None;
+                }
+                let callee = file.symbol_by_index(id).unwrap();
+                callee.is_undefined().then(|| callee.name().unwrap())
+            });
+            if matches!(level, "s" | "z") {
+                assert_eq!(call, Some(helper), "O{level}: {name}");
+                assert!((1..=32).contains(&sym.size()), "O{level}: {name} grew to {} bytes", sym.size());
+            } else if matches!(helper, "__udivti3" | "__umodti3") {
+                assert_eq!(call, None, "O{level}: expected inline arithmetic in {name}");
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

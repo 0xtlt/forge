@@ -482,8 +482,8 @@ fn i128_floats_stack_atomics_memops_switches_and_relocs() {
         4,
         vec![0u8; 8],
         vec![
-            DataReloc { offset: 0, target: Symbol::Data(d_target), addend: 0 },
-            DataReloc { offset: 4, target: Symbol::Func(helper_id), addend: 0 },
+            DataReloc { offset: 0, target: Symbol::Data(d_target), addend: 0, rel32: false },
+            DataReloc { offset: 4, target: Symbol::Func(helper_id), addend: 0, rel32: false },
         ],
     );
 
@@ -1210,7 +1210,12 @@ fn wasm_checks_stack_frame_size_and_alignment() {
     let ir = "ptr32\nfunc @f() -> i32 export {\n  ss0 = slot SIZE align ALIGN\nblock0:\n  p = stack_addr ss0\n  return p\n}\n";
     for (size, align, error) in [
         ("0", "16", None),
-        ("0", "32", Some("alignment 32")),
+        ("0", "32", None),
+        ("64", "64", None),
+        ("16", "536870912", None),
+        ("16", "1073741824", Some("invalid wasm32 stack slot alignment")),
+        // The fixed size fits, but the worst-case realignment does not.
+        ("4294967280", "32", Some("stack frame exceeds")),
         ("4294967295", "16", Some("stack frame exceeds")),
     ] {
         let m = forge_ir::parse::parse_module(&ir.replace("SIZE", size).replace("ALIGN", align)).unwrap();
@@ -1221,6 +1226,93 @@ fn wasm_checks_stack_frame_size_and_alignment() {
         } else {
             assert!(matches!(result.unwrap().unwind, forge_codegen::UnwindInfo::Wasm { uses_stack_pointer: true, .. }));
         }
+    }
+}
+
+#[test]
+fn unused_overaligned_slots_do_not_change_the_frame() {
+    let ir = r#"
+func @f() -> i32 export {
+  ss0 = slot 4 align 4
+  ss1 = slot 64 align 64
+block0:
+  p = stack_addr ss0
+  return p
+}
+"#;
+    let ordinary = lowered(&ir.replace("ss1 = slot 64 align 64", ""));
+    assert!(uses_stack_pointer(&ordinary));
+    assert_eq!(lowered(ir).code, ordinary.code);
+    assert!(!uses_stack_pointer(&lowered(&ir.replace("stack_addr ss0", "iconst.i32 0"))));
+}
+
+#[test]
+fn runtime_realigned_frames_restore_the_incoming_stack_pointer() {
+    let ir = r#"
+func @mixed(i32) -> i32 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 32 align 32
+  ss2 = slot 64 align 64
+block0(which: i32):
+  base = stack_addr ss0
+  a = stack_addr ss1
+  b = stack_addr ss2
+  store which, base
+  store a, a
+  store b, b
+  brif which, block1, block2
+block1:
+  x = load.i32 a
+  return x
+block2:
+  y = load.i32 b
+  return y
+}
+func @deferred(i32) -> i32 export {
+  ss0 = slot 32 align 32
+block0(take: i32):
+  brif take, block1, block2(take)
+block1:
+  a = stack_addr ss0
+  jump block2(a)
+block2(v: i32):
+  return v
+}
+"#;
+    // The three slots fit in 128 bytes, with a single mask for the frame.
+    let code = lowered(ir).code;
+    assert!(contains(&code, &[0x41, 0x80, 0x01, 0x6B, 0x41, 0x40, 0x71]), "{code:02x?}");
+    run_in_node("realigned-frame", ir, r#"
+        const sp = e.__stack_pointer;
+        const top = sp.value;
+        for (let offset = 0; offset < 64; offset += 16) {
+            const incoming = top - offset;
+            sp.value = incoming;
+            const frame = (incoming - 128) & -64;
+            assert.equal(e.mixed(1), frame + 32);
+            assert.equal(sp.value, incoming);
+            assert.equal(e.mixed(0), frame + 64);
+            assert.equal(sp.value, incoming);
+            assert.equal(e.deferred(0), 0);
+            assert.equal(sp.value, incoming);
+            assert.equal(e.deferred(1), (incoming - 32) & -32);
+            assert.equal(sp.value, incoming);
+        }
+        sp.value = top;
+    "#);
+}
+
+/// Swift's `self` and error registers, in a function and in a call.
+#[test]
+fn wasm_rejects_swift_registers() {
+    for src in [
+        "func @f(i32 swiftself) -> i32 export {\nblock0(v0: i32):\n  return v0\n}\n",
+        "decl @g(i32 swiftself) -> i32 import\nfunc @f(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = call @g(v0)\n  return v1\n}\n",
+    ] {
+        let m = forge_ir::parse::parse_module(&format!("ptr32\n{src}")).unwrap();
+        let body = m.bodies.iter().flatten().next().unwrap();
+        let error = crate::lower::compile_function(&m.decls, body).unwrap_err().to_string();
+        assert!(error.contains("no registers for Swift's self"), "{error}");
     }
 }
 
@@ -5289,6 +5381,62 @@ fn atomics_are_the_threads_instructions_with_natural_alignment() {
         assert_eq!(fence.code, [0x00, 0xFE, 0x03, 0x00, 0x0B], "fence {order}");
         assert_eq!(features_used(&fence), WasmFeatures::ATOMICS);
     }
+    // Compiler-only fences emit zero Wasm instructions and do not mark ATOMICS.
+    for order in ORDERINGS {
+        let cf = lowered_with("wasm_atomics\n", &format!("func @f() export {{\nblock0:\n  fence singlethread {order}\n  return\n}}\n")).unwrap();
+        assert_eq!(cf.code, [0x00, 0x0B], "fence singlethread {order}");
+        assert!(features_used(&cf).is_empty(), "fence singlethread {order}");
+    }
+}
+
+#[test]
+fn compiler_fence_blocks_load_deferral_without_emitting_atomic_fence() {
+    // `v` is loaded before `fence singlethread seqcst` and consumed as the RHS
+    // of `isub w, v` after `w = load.i32 q`. If `v` were deferred across the
+    // compiler fence, `load q` (`local.get 1; i32.load`) would execute before
+    // `load p` (`local.get 0; i32.load`). With `Fence` in `clobbers`, `load p`
+    // must be emitted first, and no `atomic.fence` (`0xFE 0x03 0x00`) is emitted.
+    let ir = r#"
+func @ordered_loads(i32, i32) -> i32 export {
+block0(p: i32, q: i32):
+  v = load.i32 aligned p
+  fence singlethread seqcst
+  w = load.i32 aligned q
+  r = isub w, v
+  return r
+}
+"#;
+    for hdr in ["", "wasm_atomics\n"] {
+        let cf = lowered_with(hdr, ir).unwrap();
+        assert!(!cf.code.contains(&0xFE), "unexpected atomic prefix ({hdr:?}): {:02x?}", cf.code);
+        assert!(features_used(&cf).is_empty(), "unexpected atomics feature ({hdr:?})");
+        let load_p = cf.code.windows(5).position(|w| w == [0x20, 0x00, 0x28, 0x02, 0x00])
+            .unwrap_or_else(|| panic!("missing load p: {:02x?}", cf.code));
+        let load_q = cf.code.windows(5).position(|w| w == [0x20, 0x01, 0x28, 0x02, 0x00])
+            .unwrap_or_else(|| panic!("missing load q: {:02x?}", cf.code));
+        assert!(load_p < load_q, "load before compiler fence was deferred past load after it: {:02x?}", cf.code);
+    }
+
+    // Same for a split-pair `i64` load (`plan_pairs::LoadAtUse`): its halves
+    // must not be deferred across a compiler fence.
+    let pair_ir = r#"
+func @ordered_pair(i32, i32) -> i32 export {
+block0(p: i32, q: i32):
+  x = load.i64 aligned p
+  fence singlethread seqcst
+  w = load.i32 aligned q
+  lo = trunc.i32 x
+  r = isub w, lo
+  return r
+}
+"#;
+    let cf = lowered_with("wasm_atomics\n", pair_ir).unwrap();
+    assert!(!cf.code.contains(&0xFE), "unexpected atomic prefix: {:02x?}", cf.code);
+    let load_p = cf.code.windows(5).position(|w| w == [0x20, 0x00, 0x28, 0x02, 0x00])
+        .unwrap_or_else(|| panic!("missing split load p: {:02x?}", cf.code));
+    let load_q = cf.code.windows(5).position(|w| w == [0x20, 0x01, 0x28, 0x02, 0x00])
+        .unwrap_or_else(|| panic!("missing load q: {:02x?}", cf.code));
+    assert!(load_p < load_q, "split i64 load was deferred across compiler fence: {:02x?}", cf.code);
 }
 
 #[test]
@@ -6658,7 +6806,7 @@ block2:
 }
 func @odd(i32) -> i32 local {
   sig0 = (i32) -> i32
-  ss0 = slot 64 align 8
+  ss0 = slot 64 align 64
 block0(n: i32):
   brif n, block1, block2
 block1:
@@ -6730,6 +6878,8 @@ block0:
         "tail-calls",
         ir,
         r#"
+        // The incoming SP meets the ABI but needs realigning in odd.
+        e.__stack_pointer.value = (e.__stack_pointer.value & -64) - 16;
         const sp = e.__stack_pointer.value;
         assert.equal(e.even(10000000), 1);
         assert.equal(e.even(10000001), 0);
@@ -7017,7 +7167,7 @@ block2:
   return e
 }}
 func @framed(i32, i32) -> i32 export {{
-  ss0 = slot 64 align 8
+  ss0 = slot 64 align 64
 block0(x: i32, depth: i32):
   s = stack_addr ss0
   store x, s
@@ -7028,12 +7178,13 @@ block1(v: i32):
 block2:
   e = landingpad
   s2 = stack_addr ss0
+  call @host(s2)
   kept = load.i32 s2
   both = iadd e, kept
   return both
 }}
 func @cleans(i32, i32) -> i32 export {{
-  ss0 = slot 48 align 8
+  ss0 = slot 48 align 32
 block0(x: i32, depth: i32):
   s = stack_addr ss0
   store depth, s
@@ -7063,9 +7214,17 @@ block2:
         ),
         r#"
         const log = () => memory.getInt32(e.log.value, true);
+        e.__stack_pointer.value = (sp() & -64) - 16;
         const base = sp();
+        // The pad restores the aligned body SP. Only returning to the
+        // caller restores the original, less aligned SP.
+        host.host = frame => {
+            assert.equal(frame, (base - 64) & -64);
+            assert.equal(sp(), frame);
+        };
         assert.equal(e.frameless(0, 10), 55);
         assert.equal(e.framed(0, 10), 55);
+        assert.equal(sp(), base);
         for (let i = 0; i < 2000; i++) {
             assert.equal(e.frameless(7, 100), 7);
             assert.equal(sp(), base);
@@ -7965,7 +8124,7 @@ block0(base: i32):
     let m = forge_ir::parse::parse_module(ir).unwrap();
     let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
     let compiled = crate::lower::compile_function(&m.decls, f).unwrap();
-    // Only the two intermediate call results (`r1`, `r2`) need locals — none for `p1`/`p2`/`p3`.
+    // Only the two intermediate call results (`r1`, `r2`) need locals - none for `p1`/`p2`/`p3`.
     let non_param_locals = count_non_param_locals(&compiled.code);
     assert!(non_param_locals <= 2, "expected <= 2 locals for call results, got {non_param_locals}");
 
@@ -8079,4 +8238,18 @@ fn deep_reducible_merge_chain_does_not_stack_overflow() {
         .join()
         .unwrap();
     assert!(!compiled.code.is_empty());
+}
+
+#[test]
+fn fma_and_vfma_are_unsupported_on_wasm32() {
+    for ir in [
+        "ptr32\nfunc @f(f32, f32, f32) -> f32 export {\nblock0(a: f32, b: f32, c: f32):\n  r = fma a, b, c\n  return r\n}\n",
+        "ptr32\nwasm_simd\nfunc @f(v128, v128, v128) -> v128 export {\nblock0(a: v128, b: v128, c: v128):\n  r = vfma.f32x4 a, b, c\n  return r\n}\n",
+    ] {
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let err = crate::lower::compile_function(&m.decls, f).unwrap_err();
+        assert!(matches!(err, forge_codegen::CodegenError::Unsupported(_)), "got {err:?}");
+    }
 }

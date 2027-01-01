@@ -35,7 +35,7 @@ pub const NIGHTLY: &str = "nightly";
 /// The primary stable rustc toolchain Forge ships a prebuilt backend for.
 pub const STABLE_TOOLCHAIN: &str = STABLE_TOOLCHAINS[0];
 /// All stable rustc toolchains Forge ships prebuilt backends for (primary first).
-pub const STABLE_TOOLCHAINS: &[&str] = &["1.100.1", "1.99.1"];
+pub const STABLE_TOOLCHAINS: &[&str] = &["1.101.0", "1.100.1", "1.99.1"];
 /// The hosts a release archive is built for.
 pub const RELEASE_TARGETS: &[&str] =
     &["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"];
@@ -48,7 +48,7 @@ const RECOVERY_TAG: &str = "update-recovery";
 /// The file in the Forge home whose lock serializes updates.
 const LOCK_FILE: &str = ".self-update.lock";
 /// The keys stable releases are signed with, and how (SECURITY.md).
-const ALLOWED_SIGNERS: &str = include_str!("../../../keys/allowed_signers");
+const ALLOWED_SIGNERS: &str = bundled_str!("keys/allowed_signers");
 const SIGNER_IDENTITY: &str = "releases@forge.prismsdk.dev";
 const SIGNATURE_NAMESPACE: &str = "file";
 
@@ -270,7 +270,7 @@ impl BuildInfo {
             version: nonempty(option_env!("FORGE_BUILD_TAG")).unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION"))),
             git_sha: nonempty(option_env!("FORGE_BUILD_SHA")),
             channel: nonempty(option_env!("FORGE_BUILD_CHANNEL")).unwrap_or_else(|| "dev".into()),
-            toolchain: toolchain_channel(include_str!("../../../rust-toolchain.toml")),
+            toolchain: toolchain_channel(bundled_str!("rust-toolchain.toml")),
         }
     }
 
@@ -1573,7 +1573,8 @@ mod tests {
         assert_eq!(full.headline(), "forge v0.2.0 (0123456789ab, stable channel)");
         let dev = BuildInfo { git_sha: None, channel: "dev".into(), ..full };
         assert_eq!(dev.headline(), "forge v0.2.0 (dev channel)");
-        assert!(desc.contains("1.100.1") && desc.contains("1.99.1"), "{desc}");
+        assert_eq!(STABLE_TOOLCHAIN, "1.101.0");
+        assert!(desc.contains("1.101.0, 1.100.1, 1.99.1"), "{desc}");
         assert_eq!(manifest_sha(r#"{"version":"nightly","git_sha":"abc123"}"#).as_deref(), Some("abc123"));
     }
 

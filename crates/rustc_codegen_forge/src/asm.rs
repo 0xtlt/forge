@@ -1433,7 +1433,10 @@ pub(crate) fn aarch64_feature_directives(
     features.extend(cli_enabled_features(&tcx.sess.opts.cg.target_feature));
     let gnu_as = !tcx.sess.target.is_like_darwin
         && features.iter().any(|f| !baseline.contains(f) && gnu_as_min_arch(f).is_some())
-        && crate::driver::uses_gnu_as(&tcx.sess.target.llvm_target);
+        && crate::driver::uses_gnu_as(crate::driver::AssemblerTarget {
+            rust: tcx.sess.opts.target_triple.tuple(),
+            llvm: &tcx.sess.target.llvm_target,
+        });
     arch_extension_lines(features, &baseline, gnu_as)
 }
 

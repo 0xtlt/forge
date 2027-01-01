@@ -5,10 +5,13 @@
 //! <store>/v2/units/ab/<K1>/<K2>         manifest of one compiled unit
 //! <store>/v2/incr/ab/<K1>/<K2>          optional portable incremental session record (mtime = LRU)
 //! <store>/v2/incr-packs/ab/<pack>.zst   solid zstd-compressed workspace incremental session pack
+//! <store>/v2/incr-packs/ab/<id>.chunk   independently compressed incremental block
 //! <store>/v2/incr.lock                  dedicated lock for incremental packs and incremental LRU gc
+//! <store>/v2/incr-repair.lock           serializes replacement of damaged blocks under incr.lock
 //! <store>/v2/incr.gc                    when the last opportunistic incremental LRU sweep ran
 //! <store>/v2/inflight/ab/<K1>.lock      in-flight single-flight compilation lock
 //! <store>/v2/keys/<blake3(pkg)>/<K1>    opt-in: what went into K1 (see `explain.rs`)
+//! <store>/v2/test-verdicts/ab/<key>.verdict  opt-in passing test verdicts (and `.list` test discovery)
 //! <store>/v2/stats.log                  one line per hit / stored unit
 //! <store>/v2/gc.lock                    shared by writers, exclusive for gc
 //! <store>/v2/gc.auto                    when the last automatic collection started
@@ -20,7 +23,8 @@
 //! filesystems with reflink support and Windows ReFS volumes (Dev Drives):
 //! the project's `target/` and the store share the same disk blocks, so
 //! neither can corrupt the other. Where cloning is unsupported (or across
-//! volumes), Forge falls back to a copy.
+//! volumes), Forge falls back to a copy. The subvolumes of one btrfs
+//! filesystem are one volume here, although each has its own `st_dev`.
 //!
 //! Integrity: every blob is named by the BLAKE3 digest of its content and every
 //! manifest records the digest and size of each output, so all reads are
@@ -52,6 +56,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::hash;
+
+mod chunks;
 
 /// Active on-disk store layout version (`v2` = BLAKE3 content addressing).
 pub(crate) const STORE_VERSION: &str = "v2";
@@ -103,7 +109,7 @@ pub fn link_mode() -> LinkMode {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
 pub enum RestorePolicy {
-    /// Allow read-only (`0444`) hardlinking of non-empty `.rlib` and `.forge-lto`
+    /// Allow read-only (`0444`) hardlinking of non-empty `.rlib` and IR sidecar
     /// outputs, including sharing an already-linked (`nlink > 1`) blob when the
     /// unit also writes a fresh `.rmeta` for Cargo's freshness check.
     AllowSharedHardlink,
@@ -127,7 +133,7 @@ pub enum RestorePolicy {
 #[cfg_attr(not(unix), allow(dead_code))]
 pub enum IngestPolicy {
     /// Allow read-only (`0444`) hard-link-back on non-reflink filesystems for
-    /// non-empty, non-executable `.rlib` and `.forge-lto` outputs, including
+    /// non-empty, non-executable `.rlib` and IR sidecar outputs, including
     /// atomically replacing the worktree output with an existing shared store
     /// blob when the unit also writes a fresh `.rmeta`.
     AllowSharedHardlink,
@@ -148,20 +154,29 @@ pub enum IngestPolicy {
     NoHardlink,
 }
 
+/// The extensions of the modules the Forge plugin writes next to an rlib for
+/// whole-program LTO: the crate's own, and the C and C++ its build script
+/// compiled with `FORGE_CC=forge` and `FORGE_CXX=forge`.
+pub(crate) const IR_EXTENSIONS: [&str; 2] = ["forge-lto", "forge-c-ir"];
+
+/// Whether `path` is one of those modules ([`IR_EXTENSIONS`]).
+pub(crate) fn is_ir_sidecar(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| IR_EXTENSIONS.iter().any(|ir| ext.eq_ignore_ascii_case(ir)))
+}
+
 /// Strict allowlist of output extensions eligible for read-only (`0444`)
 /// hardlinking on non-reflink filesystems.
 ///
-/// Only `.rlib` archives and `.forge-lto` IR sidecars use `0444` hardlinking:
+/// Only `.rlib` archives and IR sidecars ([`IR_EXTENSIONS`]) use `0444`
+/// hardlinking:
 /// - Plain `cargo` always unlinks `.rlib` files before invoking `rustc`,
-///   `.forge-lto` sidecars are written via temp-file + atomic rename (and
+///   the sidecars are written via temp-file + atomic rename (and
 ///   proactively unlinked by Forge before recompiling), and post-processing
 ///   tools (`strip`, `objcopy`, `patchelf`) never mutate either format.
 /// - Every Cargo library unit writes a copied `.rmeta` (`0644`) beside the
 ///   `.rlib`, keeping downstream freshness checks accurate across worktrees.
 pub(crate) fn hardlink_eligible_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib") || ext.eq_ignore_ascii_case("forge-lto"))
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rlib")) || is_ir_sidecar(path)
 }
 
 /// Defense-in-depth allowlist of output paths eligible for opt-in read-only
@@ -232,13 +247,45 @@ mod reflink_cache {
     }
 }
 
+/// Whether a clone from the device `src_dev` to `dst_dev` is worth trying.
+/// Linux has to try even when they differ: btrfs gives each subvolume its
+/// own `st_dev`, and `FICLONE` works between those of one filesystem (often
+/// `/` and `/home`). Elsewhere a clone never leaves its device.
+#[cfg(unix)]
+fn may_clone_between(src_dev: u64, dst_dev: u64) -> bool {
+    (src_dev == dst_dev || cfg!(target_os = "linux")) && reflink_cache::get(src_dev, dst_dev) != Some(false)
+}
+
+/// Runs `clone`, which clones a file of the device `src_dev` to `dst_dev`,
+/// and remembers what that shows of the two. Once they turn out not to
+/// clone, it is not run again: it fails with `EXDEV` between devices, and
+/// as unsupported within one.
+#[cfg(unix)]
+fn clone_between(src_dev: u64, dst_dev: u64, clone: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    if may_clone_between(src_dev, dst_dev) {
+        match clone() {
+            Ok(()) => {
+                reflink_cache::set(src_dev, dst_dev, true);
+                return Ok(());
+            }
+            // `EXDEV` within one device says nothing about it: before
+            // Linux 5.18, two mounts of a filesystem did not clone.
+            Err(e) if reflink_cache::is_unsupported_error(&e) || (src_dev != dst_dev && is_exdev(&e)) => {
+                reflink_cache::set(src_dev, dst_dev, false);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(if src_dev == dst_dev { io::ErrorKind::Unsupported.into() } else { io::Error::from_raw_os_error(libc::EXDEV) })
+}
+
 /// Sets `file`'s modification time to the filesystem's own current clock.
 ///
 /// Using `futimens(fd, NULL)` (`UTIME_NOW`) on Unix avoids stamping files with
 /// high-resolution `CLOCK_REALTIME` ahead of Linux's `CLOCK_REALTIME_COARSE`
 /// filesystem clock (which can otherwise make a restored artifact appear up to
 /// 4 ms newer than Cargo's `.fingerprint` file created immediately afterward).
-fn touch_file_now(file: &fs::File) -> io::Result<()> {
+pub(crate) fn touch_file_now(file: &fs::File) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -260,8 +307,14 @@ fn path_dev(path: &Path) -> Option<u64> {
     if let Ok(md) = fs::symlink_metadata(path) {
         return Some(md.dev());
     }
+    nearest_existing(path).map(|(_, dev)| dev)
+}
+
+/// `path` or its nearest existing ancestor, and the device it is on.
+#[cfg(unix)]
+fn nearest_existing(path: &Path) -> Option<(PathBuf, u64)> {
     let abs = std::path::absolute(path).ok()?;
-    abs.ancestors().find_map(|p| fs::metadata(p).ok().map(|m| m.dev()))
+    abs.ancestors().find_map(|p| fs::metadata(p).ok().map(|m| (p.to_path_buf(), m.dev())))
 }
 
 #[cfg(target_os = "macos")]
@@ -282,9 +335,62 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     if unsafe { clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
+/// Makes the open file `to` a copy-on-write clone of `from`.
+#[cfg(target_os = "linux")]
+fn ficlone(from: &fs::File, to: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: both descriptors stay open for the duration of the call.
+    if unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Whether files of the directory `from` can be cloned into `to`. Either
+/// may be missing: its nearest existing parent answers for it. Only
+/// `FICLONE` knows, so it is tried on two empty files without a name, which
+/// show in no directory and leave nothing behind.
+///
+/// None when it could not be tried: a directory that takes no such file (it
+/// is someone else's, it is mounted read-only, or its filesystem has no
+/// `O_TMPFILE`) says nothing about what the filesystem does with a clone.
+#[cfg(target_os = "linux")]
+fn can_reflink(from: &Path, to: &Path) -> Option<bool> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let ((from, from_dev), (to, to_dev)) = nearest_existing(from).zip(nearest_existing(to))?;
+    if let Some(known) = reflink_cache::get(from_dev, to_dev) {
+        return Some(known);
+    }
+    let unnamed = |dir: &Path| fs::File::options().read(true).write(true).mode(0o600).custom_flags(libc::O_TMPFILE).open(dir).ok();
+    let (src, dst) = unnamed(&from).zip(unnamed(&to))?;
+    reflink_answer(&clone_between(from_dev, to_dev, || ficlone(&src, &dst)))
+}
+
+/// What a clone that was tried says of its two directories. Only the errors
+/// of a filesystem that has no reflinks, or of two filesystems, are a no.
+/// The others are about the attempt (no space left, `nodatacow` on one side).
+#[cfg(target_os = "linux")]
+fn reflink_answer(tried: &io::Result<()>) -> Option<bool> {
+    match tried {
+        Ok(()) => Some(true),
+        Err(e) if is_exdev(e) || reflink_cache::is_unsupported_error(e) => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// Whether `path`, or its nearest existing parent, is on btrfs: the one
+/// filesystem whose directories can have different `st_dev`s.
+#[cfg(target_os = "linux")]
+fn on_btrfs(path: &Path) -> bool {
+    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+    let Some((dir, _)) = nearest_existing(path) else { return false };
+    let Ok(dir) = CString::new(dir.as_os_str().as_bytes()) else { return false };
+    // SAFETY: a `statfs` holds only integers.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is NUL-terminated, and `st` is where the call writes.
+    let known = unsafe { libc::statfs(dir.as_ptr(), &mut st) } == 0;
+    known && st.f_type as i64 == BTRFS_SUPER_MAGIC
+}
+
 #[cfg(target_os = "linux")]
 fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     if link_mode() == LinkMode::Copy {
         return Err(io::ErrorKind::Unsupported.into());
     }
@@ -297,13 +403,10 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     options.write(true).create_new(true);
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, perms.mode() & 0o777);
     let to = options.open(dst)?;
-    // SAFETY: both descriptors stay open for the duration of the call.
-    let result = if unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } == 0 {
+    let result = ficlone(&from, &to)
         // Like `clonefile`, keep the modification time: callers rely on it.
-        to.set_permissions(perms).and_then(|()| to.set_modified(modified))
-    } else {
-        Err(io::Error::last_os_error())
-    };
+        .and_then(|()| to.set_permissions(perms))
+        .and_then(|()| to.set_modified(modified));
     if result.is_err() {
         // Callers fall back to creating `dst` themselves.
         drop(to);
@@ -643,7 +746,7 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {
 /// the read until some writer shows up. Blocking reads are restored once
 /// the descriptor is known to be a regular file. `no_follow`: a symbolic
 /// link at the last component is refused (`O_NOFOLLOW`).
-fn open_nonblocking(path: &Path, no_follow: bool) -> io::Result<fs::File> {
+pub(crate) fn open_nonblocking(path: &Path, no_follow: bool) -> io::Result<fs::File> {
     let mut options = fs::File::options();
     options.read(true);
     #[cfg(unix)]
@@ -707,15 +810,19 @@ pub fn verify_on_read() -> bool {
 /// another timestamp? Linux stamps files with a clock that ticks every few
 /// milliseconds, and some filesystems only keep whole seconds.
 pub fn settled(md: &fs::Metadata, at: SystemTime) -> bool {
+    changed(md).is_some_and(|changed| settled_time(changed, at))
+}
+
+/// When the file last changed, whatever its modification time says.
+pub(crate) fn changed(md: &fs::Metadata) -> Option<SystemTime> {
     #[cfg(unix)]
-    let changed = {
+    {
         use std::os::unix::fs::MetadataExt;
-        let Ok(secs) = u64::try_from(md.ctime()) else { return false };
-        UNIX_EPOCH + Duration::new(secs, md.ctime_nsec() as u32)
-    };
+        let secs = u64::try_from(md.ctime()).ok()?;
+        Some(UNIX_EPOCH + Duration::new(secs, md.ctime_nsec() as u32))
+    }
     #[cfg(not(unix))]
-    let Ok(changed) = md.modified() else { return false };
-    settled_time(changed, at)
+    md.modified().ok()
 }
 
 fn settled_time(changed: SystemTime, at: SystemTime) -> bool {
@@ -1268,9 +1375,9 @@ pub const COLD_BLOB_AGE: Duration = Duration::from_secs(24 * 3600);
 /// `FORGE_STORE_INCR_MAX_SIZE=0` to disable incremental pack caching.
 pub const DEFAULT_INCR_MAX_BYTES: u64 = 384 << 20;
 
-/// Maximum uncompressed raw file bytes of a single workspace incremental
-/// session accepted for caching or restore (256 MiB).
-pub const MAX_INCREMENTAL_SESSION_BYTES: u64 = 256 << 20;
+/// Solid V2 packs have a smaller decode limit than block-based V3 packs.
+const MAX_INCREMENTAL_SESSION_BYTES: u64 = 256 << 20;
+pub(crate) const MAX_INCREMENTAL_RAW_BYTES: u64 = chunks::RAW_LIMIT;
 
 /// Maximum number of files permitted inside one `FINCR002` incremental pack.
 pub const MAX_INCR_FILES: u32 = 4096;
@@ -1826,13 +1933,13 @@ pub struct IncrementalFile {
     pub size: u64,
 }
 
-/// A solid-zstd incremental session pack stored under
-/// `v2/incr-packs/<ab>/<sha>.zst`.
+/// Metadata shared by solid and chunked incremental session packs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncrementalPack {
     /// BLAKE3 hex digest of the deterministic uncompressed `FINCR002` stream.
     pub sha: String,
-    /// Compressed `.zst` pack file size in bytes.
+    /// Compressed bytes of this pack’s distinct objects when it was stored.
+    /// Repairing a V3 block can change its length. Collectors use the files.
     pub compressed_bytes: u64,
     /// Sum of uncompressed file payload bytes inside the pack.
     pub raw_bytes: u64,
@@ -1844,8 +1951,10 @@ pub struct IncrementalPack {
 pub enum IncrementalPayload {
     /// Legacy `forge-incr\t1`: individual per-file blobs in `v2/blobs/`.
     V1(Vec<IncrementalFile>),
-    /// Current `forge-incr\t2`: single solid-zstd pack in `v2/incr-packs/`.
+    /// Solid `forge-incr\t2`: single solid-zstd pack in `v2/incr-packs/`.
     V2(IncrementalPack),
+    /// Ordered BLAKE3 block IDs. Compressed bytes count distinct blocks.
+    V3(IncrementalPack, Vec<String>),
 }
 
 /// A portable finalized rustc incremental compilation session stored in
@@ -1856,7 +1965,7 @@ pub struct IncrementalSession {
     pub crate_dir: String,
     /// Finalized session directory name (e.g. `s-<ts>-<id>-<hash>`).
     pub session_dir: String,
-    /// Either legacy V1 per-file blobs or a V2 solid-zstd pack.
+    /// Legacy blobs, a solid pack or an ordered block list.
     pub payload: IncrementalPayload,
 }
 
@@ -1864,25 +1973,21 @@ pub struct IncrementalSession {
 /// ready to publish under non-blocking shared `v2/incr.lock`. Removed
 /// automatically on drop if not published.
 pub struct StagedIncrementalPack {
-    tmp_path: PathBuf,
+    data: StagedData,
     pub crate_dir: String,
     pub session_dir: String,
     pub pack: IncrementalPack,
-    armed: bool,
 }
 
-impl StagedIncrementalPack {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
+enum PackFormat<'a> {
+    Auto(&'a str),
+    #[cfg(test)]
+    Forced(bool),
 }
 
-impl Drop for StagedIncrementalPack {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.tmp_path);
-        }
-    }
+enum StagedData {
+    Solid(TempFileGuard),
+    Chunked(chunks::Staged),
 }
 
 /// Why [`Store::stage_incremental_pack`] makes no pack of a session.
@@ -1898,6 +2003,32 @@ pub enum PackRefusal {
 
 const INCR_RECORD_HEADER_V1: &str = "forge-incr\t1";
 const INCR_RECORD_HEADER_V2: &str = "forge-incr\t2";
+const INCR_RECORD_HEADER_V3: &str = "forge-incr\t3";
+
+// Even MAX_BLOCKS IDs and the two directory names fit comfortably. Legacy V1
+// records can contain many paths, so keep their existing manifest limit.
+const MAX_CHUNK_RECORD: u64 = 256 << 10;
+
+fn read_incremental_text(path: &Path) -> io::Result<String> {
+    let mut reader = io::BufReader::new(open_regular(path)?);
+    let limit = if reader
+        .fill_buf()?
+        .starts_with(INCR_RECORD_HEADER_V3.as_bytes())
+    {
+        MAX_CHUNK_RECORD
+    } else {
+        MAX_MANIFEST
+    };
+    let mut text = String::new();
+    reader.take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized incremental record",
+        ));
+    }
+    Ok(text)
+}
 
 fn valid_incr_rel_path(name: &str) -> bool {
     if name.len() > MAX_INCR_NAME_LEN || !valid_rel_subpath(name) {
@@ -1926,6 +2057,16 @@ impl IncrementalSession {
                         && seen.insert(f.name.as_str())
                 })
             }
+            IncrementalPayload::V3(pack, ids) => {
+                valid_blob_id(&pack.sha)
+                    && self.crate_dir.len() <= MAX_INCR_NAME_LEN
+                    && self.session_dir.len() <= MAX_INCR_NAME_LEN
+                    && (1..=chunks::MAX_COMPRESSED).contains(&pack.compressed_bytes)
+                    && pack.raw_bytes <= chunks::RAW_LIMIT
+                    && (1..=MAX_INCR_FILES).contains(&pack.file_count)
+                    && (1..=chunks::MAX_BLOCKS).contains(&ids.len())
+                    && ids.iter().all(|id| valid_blob_id(id))
+            }
             IncrementalPayload::V2(pack) => {
                 valid_blob_id(&pack.sha)
                     && pack.compressed_bytes > 0
@@ -1949,9 +2090,13 @@ impl IncrementalSession {
                 writeln!(s, "end").unwrap();
                 s
             }
-            IncrementalPayload::V2(pack) => {
+            IncrementalPayload::V2(pack) | IncrementalPayload::V3(pack, _) => {
                 let mut s = String::with_capacity(256);
-                writeln!(s, "{INCR_RECORD_HEADER_V2}").unwrap();
+                let header = match self.payload {
+                    IncrementalPayload::V3(..) => INCR_RECORD_HEADER_V3,
+                    _ => INCR_RECORD_HEADER_V2,
+                };
+                writeln!(s, "{header}").unwrap();
                 writeln!(s, "crate-dir\t{}", esc(&self.crate_dir)).unwrap();
                 writeln!(s, "session-dir\t{}", esc(&self.session_dir)).unwrap();
                 writeln!(
@@ -1960,6 +2105,11 @@ impl IncrementalSession {
                     pack.sha, pack.compressed_bytes, pack.raw_bytes, pack.file_count
                 )
                 .unwrap();
+                if let IncrementalPayload::V3(_, ids) = &self.payload {
+                    for id in ids {
+                        writeln!(s, "chunk\t{id}").unwrap();
+                    }
+                }
                 writeln!(s, "end").unwrap();
                 s
             }
@@ -1968,11 +2118,14 @@ impl IncrementalSession {
 
     pub fn parse(text: &str) -> Option<Self> {
         let mut lines = text.lines();
-        let is_v2 = match lines.next()? {
+        let header = lines.next()?;
+        let chunked = header == INCR_RECORD_HEADER_V3;
+        let packed = match header {
             INCR_RECORD_HEADER_V1 => false,
-            INCR_RECORD_HEADER_V2 => true,
+            INCR_RECORD_HEADER_V2 | INCR_RECORD_HEADER_V3 => true,
             _ => return None,
         };
+        let mut ids = Vec::new();
         let mut crate_dir: Option<String> = None;
         let mut session_dir: Option<String> = None;
         let mut files: Vec<IncrementalFile> = Vec::new();
@@ -2005,7 +2158,7 @@ impl IncrementalSession {
                     }
                     session_dir = Some(dir);
                 }
-                "file" if !is_v2 => {
+                "file" if !packed => {
                     let sha = fields.next()?.to_string();
                     let size = fields.next()?.parse().ok()?;
                     let name = unesc(fields.next()?);
@@ -2017,7 +2170,14 @@ impl IncrementalSession {
                     }
                     files.push(IncrementalFile { name, sha, size });
                 }
-                "pack" if is_v2 => {
+                "chunk" if chunked && pack.is_some() => {
+                    let id = fields.next()?;
+                    if ids.len() >= chunks::MAX_BLOCKS || !valid_blob_id(id) {
+                        return None;
+                    }
+                    ids.push(id.to_owned());
+                }
+                "pack" if packed => {
                     if pack.is_some() {
                         return None;
                     }
@@ -2025,14 +2185,6 @@ impl IncrementalSession {
                     let compressed_bytes: u64 = fields.next()?.parse().ok()?;
                     let raw_bytes: u64 = fields.next()?.parse().ok()?;
                     let file_count: u32 = fields.next()?.parse().ok()?;
-                    if !valid_blob_id(&sha)
-                        || compressed_bytes == 0
-                        || raw_bytes > MAX_INCREMENTAL_SESSION_BYTES
-                        || file_count == 0
-                        || file_count > MAX_INCR_FILES
-                    {
-                        return None;
-                    }
                     pack = Some(IncrementalPack {
                         sha,
                         compressed_bytes,
@@ -2050,35 +2202,95 @@ impl IncrementalSession {
         if !ended {
             return None;
         }
-        let payload = if is_v2 {
+        let payload = if chunked {
+            IncrementalPayload::V3(pack?, ids)
+        } else if packed {
             IncrementalPayload::V2(pack?)
         } else {
             if files.is_empty() {
                 return None;
             }
-            IncrementalPayload::V1(files)
+            return Some(Self {
+                crate_dir: crate_dir?,
+                session_dir: session_dir?,
+                payload: IncrementalPayload::V1(files),
+            });
         };
-        Some(Self {
+        let session = Self {
             crate_dir: crate_dir?,
             session_dir: session_dir?,
             payload,
-        })
+        };
+        session.is_valid().then_some(session)
     }
 
-    /// Returns `v2/blobs/` digests referenced by legacy V1 records (empty for V2 packs).
+    /// Returns `v2/blobs/` digests referenced by legacy V1 records (empty for packs).
     pub fn into_blob_ids(self) -> Vec<String> {
         match self.payload {
             IncrementalPayload::V1(files) => files.into_iter().map(|f| f.sha).collect(),
-            IncrementalPayload::V2(_) => Vec::new(),
+            IncrementalPayload::V2(_) | IncrementalPayload::V3(..) => Vec::new(),
         }
     }
 
-    /// Returns the `v2/incr-packs/` digest if this is a V2 solid-zstd pack record.
+    /// The digest of a single solid pack, when present.
     pub fn pack_sha(&self) -> Option<&str> {
         match &self.payload {
-            IncrementalPayload::V1(_) => None,
             IncrementalPayload::V2(pack) => Some(&pack.sha),
+            _ => None,
         }
+    }
+
+    /// Physical object names. A repeated block has one reference per session.
+    fn pack_names(&self) -> Vec<String> {
+        if let Some(sha) = self.pack_sha() {
+            return vec![format!("{sha}{COMPRESSED_BLOB_SUFFIX}")];
+        }
+        let IncrementalPayload::V3(_, ids) = &self.payload else {
+            return Vec::new();
+        };
+        let mut names: Vec<_> = ids
+            .iter()
+            .map(|id| format!("{id}{}", chunks::SUFFIX))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+}
+
+fn pack_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let id = name
+        .strip_suffix(COMPRESSED_BLOB_SUFFIX)
+        .or_else(|| name.strip_suffix(chunks::SUFFIX))?;
+    (valid_blob_id(id) && path.parent()?.file_name()? == &id[..2]).then(|| name.to_owned())
+}
+
+/// Reference counts are per record, and sizes come from the physical store.
+#[derive(Default)]
+struct PackRefs(HashMap<String, (usize, u64)>);
+
+impl PackRefs {
+    fn add(&mut self, names: &[String], disk: &HashMap<String, (PathBuf, u64)>) {
+        for name in names {
+            self.0.entry(name.clone()).or_insert((0, disk[name].1)).0 += 1;
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.0.values().map(|(_, size)| size).sum()
+    }
+
+    fn release(&mut self, names: &[String]) -> u64 {
+        let mut freed = 0;
+        for name in names {
+            let (count, size) = self.0.get_mut(name).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                freed += *size;
+            }
+        }
+        freed
     }
 }
 
@@ -2087,10 +2299,8 @@ enum PackSink<'a> {
     ExtractTo(&'a Path),
 }
 
-/// Hard upper bound on total uncompressed `FINCR002` stream framing + payload bytes.
-const MAX_INCR_PACK_STREAM_BYTES: u64 = MAX_INCREMENTAL_SESSION_BYTES
-    + (MAX_INCR_FILES as u64) * (MAX_INCR_NAME_LEN as u64 + 16)
-    + 64;
+/// Maximum framing in addition to the format-specific raw payload limit.
+const MAX_INCR_FRAMING: u64 = (MAX_INCR_FILES as u64) * (MAX_INCR_NAME_LEN as u64 + 16) + 64;
 
 struct HashingLimitedReader<R> {
     inner: R,
@@ -2169,29 +2379,49 @@ fn decode_incremental_pack_stream(
         .window_log_max(MAX_LOCAL_ZSTD_WINDOW_LOG)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid zstd window limit: {e}")))?;
 
-    let mut reader = HashingLimitedReader::new(decoder, MAX_INCR_PACK_STREAM_BYTES);
-    let map_read_err = |e: io::Error, reader: &mut HashingLimitedReader<zstd::stream::read::Decoder<'_, io::BufReader<TrackReadError<fs::File>>>>| -> io::Error {
-        if let Some(io_err) = reader.inner.get_mut().get_mut().io_err.take() {
-            return io_err;
-        }
-        if e.kind() == io::ErrorKind::InvalidData {
-            return e;
-        }
-        io::Error::new(io::ErrorKind::InvalidData, format!("corrupt incremental pack: {e}"))
-    };
+    struct SolidReader<'a>(
+        zstd::stream::read::Decoder<'a, io::BufReader<TrackReadError<fs::File>>>,
+    );
 
-    let mut magic = [0u8; 8];
-    if let Err(e) = reader.read_exact_checked(&mut magic) {
-        return Err(map_read_err(e, &mut reader));
+    impl Read for SolidReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf).map_err(|e| {
+                self.0.get_mut().get_mut().io_err.take().unwrap_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupt incremental pack: {e}"),
+                    )
+                })
+            })
+        }
     }
+    extract_incremental_stream(
+        SolidReader(decoder),
+        expected_sha,
+        expected_raw_bytes,
+        expected_file_count,
+        MAX_INCREMENTAL_SESSION_BYTES,
+        sink,
+    )
+}
+
+fn extract_incremental_stream(
+    input: impl Read,
+    expected_sha: &str,
+    expected_raw_bytes: Option<u64>,
+    expected_file_count: Option<u32>,
+    raw_limit: u64,
+    sink: PackSink<'_>,
+) -> io::Result<(u64, u32)> {
+    let mut reader = HashingLimitedReader::new(input, raw_limit + MAX_INCR_FRAMING);
+    let mut magic = [0u8; 8];
+    reader.read_exact_checked(&mut magic)?;
     if magic != INCR_PACK_MAGIC {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad incremental pack magic"));
     }
 
     let mut count_buf = [0u8; 4];
-    if let Err(e) = reader.read_exact_checked(&mut count_buf) {
-        return Err(map_read_err(e, &mut reader));
-    }
+    reader.read_exact_checked(&mut count_buf)?;
     let file_count = u32::from_le_bytes(count_buf);
     if file_count == 0 || file_count > MAX_INCR_FILES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid incremental pack file count"));
@@ -2206,17 +2436,13 @@ fn decode_incremental_pack_stream(
 
     for _ in 0..file_count {
         let mut name_len_buf = [0u8; 2];
-        if let Err(e) = reader.read_exact_checked(&mut name_len_buf) {
-            return Err(map_read_err(e, &mut reader));
-        }
+        reader.read_exact_checked(&mut name_len_buf)?;
         let name_len = u16::from_le_bytes(name_len_buf) as usize;
         if name_len == 0 || name_len > MAX_INCR_NAME_LEN {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid incremental pack filename length"));
         }
         let mut name_bytes = vec![0u8; name_len];
-        if let Err(e) = reader.read_exact_checked(&mut name_bytes) {
-            return Err(map_read_err(e, &mut reader));
-        }
+        reader.read_exact_checked(&mut name_bytes)?;
         let name = String::from_utf8(name_bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 incremental pack filename"))?;
         if !valid_incr_rel_path(&name) {
@@ -2232,14 +2458,12 @@ fn decode_incremental_pack_stream(
         }
 
         let mut data_len_buf = [0u8; 8];
-        if let Err(e) = reader.read_exact_checked(&mut data_len_buf) {
-            return Err(map_read_err(e, &mut reader));
-        }
+        reader.read_exact_checked(&mut data_len_buf)?;
         let data_len = u64::from_le_bytes(data_len_buf);
         total_raw = total_raw
             .checked_add(data_len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "incremental pack size overflow"))?;
-        if total_raw > MAX_INCREMENTAL_SESSION_BYTES
+        if total_raw > raw_limit
             || expected_raw_bytes.is_some_and(|r| total_raw > r)
         {
             return Err(io::Error::new(
@@ -2274,7 +2498,7 @@ fn decode_incremental_pack_stream(
                     ));
                 }
                 Ok(n) => n,
-                Err(e) => return Err(map_read_err(e, &mut reader)),
+                Err(e) => return Err(e),
             };
             if let Some(w) = out_file.as_mut() {
                 w.write_all(&buf[..n])?;
@@ -2297,7 +2521,7 @@ fn decode_incremental_pack_stream(
                 "trailing bytes after incremental pack entries",
             ));
         }
-        Err(e) => return Err(map_read_err(e, &mut reader)),
+        Err(e) => return Err(e),
     }
 
     if expected_raw_bytes.is_some_and(|r| total_raw != r) {
@@ -2836,8 +3060,8 @@ impl Drop for FileLock {
 ///
 /// Any process holding a read-only descriptor to a hardlink of the blob (or a
 /// suspended `forge` process) could otherwise stall restores indefinitely. On
-/// timeout — or on filesystems that reject `LOCK_EX` on `O_RDONLY` descriptors
-/// (such as Linux NFS or illumos/Solaris) — returns `None` so the caller
+/// timeout - or on filesystems that reject `LOCK_EX` on `O_RDONLY` descriptors
+/// (such as Linux NFS or illumos/Solaris) - returns `None` so the caller
 /// safely falls back to copying.
 #[cfg(unix)]
 fn try_lock_blob_bounded(file: fs::File, timeout: Duration) -> Option<FileLock> {
@@ -2845,7 +3069,7 @@ fn try_lock_blob_bounded(file: fs::File, timeout: Duration) -> Option<FileLock> 
 }
 
 /// Try once even for a zero timeout. Only contention is retryable.
-fn try_lock_bounded(file: fs::File, timeout: Duration) -> io::Result<Option<FileLock>> {
+pub(crate) fn try_lock_bounded(file: fs::File, timeout: Duration) -> io::Result<Option<FileLock>> {
     try_lock_bounded_with(file, timeout, std::thread::sleep)
 }
 
@@ -2874,6 +3098,12 @@ fn try_lock_bounded_with(file: fs::File, timeout: Duration, mut sleep: impl FnMu
 }
 
 impl StagedOutput {
+    /// The private file, before its publication.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn path(&self) -> &Path {
+        &self.tmp
+    }
+
     #[cfg(unix)]
     pub(crate) fn method(&self) -> Method {
         self.method
@@ -3158,6 +3388,17 @@ fn escape_toml_basic_string(s: &str) -> String {
     out
 }
 
+fn parse_max_size(item: &toml_edit::Item) -> Result<u64, String> {
+    let bytes = match (item.as_str(), item.as_integer()) {
+        (Some(text), _) => parse_size(text),
+        (_, Some(n)) => u64::try_from(n).ok(),
+        _ => None,
+    };
+    bytes.filter(|&bytes| bytes > 0).ok_or_else(|| {
+        "`store.max_size` must be a size above 0 such as \"8G\", \"500M\" or a number of bytes".to_string()
+    })
+}
+
 impl StoreConfig {
     pub fn parse(text: &str) -> Result<StoreConfig, String> {
         let doc = toml_edit::Document::parse(text).map_err(|e| format!("invalid TOML: {e}"))?;
@@ -3212,15 +3453,7 @@ impl StoreConfig {
             }
         }
         if let Some(item) = store_table.get("max_size") {
-            let bytes = match (item.as_str(), item.as_integer()) {
-                (Some(text), _) => parse_size(text),
-                (_, Some(n)) => u64::try_from(n).ok(),
-                _ => None,
-            };
-            match bytes {
-                Some(bytes) if bytes > 0 => cfg.max_size = Some(bytes),
-                _ => return Err("`store.max_size` must be a size above 0 such as \"8G\", \"500M\" or a number of bytes".to_string()),
-            }
+            cfg.max_size = Some(parse_max_size(item)?);
         }
         if let Some(item) = store_table.get("incr_max_size") {
             let bytes = match (item.as_str(), item.as_integer()) {
@@ -3404,6 +3637,31 @@ fn read_trusted_config_for(path: &Path, #[cfg(unix)] writers: &crate::trust::Wri
 /// Ignores `config.toml` when `home` is a relative path (e.g. `FORGE_HOME=.forge`)
 /// so a relative `FORGE_HOME` can never pick up a repo-local `./.forge/config.toml`.
 pub fn load_trusted_config_strict(home: &Path) -> Result<Option<(String, StoreConfig)>, String> {
+    let Some(text) = load_trusted_config_text(home)? else {
+        return Ok(None);
+    };
+    let cfg = StoreConfig::parse(&text).map_err(|e| format!("ignoring {}: {e}", config_path(home).display()))?;
+    Ok(Some((text, cfg)))
+}
+
+/// Loads only `store.max_size` from `$FORGE_HOME/config.toml`, even if
+/// unrelated `[store]` keys such as `incr_max_size` are invalid. Returns `Err`
+/// if the file may have one that cannot be known, and `Ok(None)` if it has none.
+#[cfg(unix)]
+pub fn load_trusted_max_size(home: &Path) -> Result<Option<u64>, String> {
+    let Some(text) = load_trusted_config_text(home)? else {
+        return Ok(None);
+    };
+    let ignoring = |e: String| format!("ignoring {}: {e}", config_path(home).display());
+    let doc = toml_edit::Document::parse(&text).map_err(|e| ignoring(format!("invalid TOML: {e}")))?;
+    let Some(store) = doc.get("store") else {
+        return Ok(None);
+    };
+    let store = store.as_table_like().ok_or_else(|| ignoring("`[store]` must be a table".to_string()))?;
+    store.get("max_size").map(parse_max_size).transpose().map_err(ignoring)
+}
+
+fn load_trusted_config_text(home: &Path) -> Result<Option<String>, String> {
     let path = config_path(home);
     if !home.is_absolute() {
         return match fs::symlink_metadata(&path) {
@@ -3415,11 +3673,7 @@ pub fn load_trusted_config_strict(home: &Path) -> Result<Option<(String, StoreCo
             )),
         };
     }
-    let Some(text) = read_trusted_config(&path)? else {
-        return Ok(None);
-    };
-    let cfg = StoreConfig::parse(&text).map_err(|e| format!("ignoring {}: {e}", path.display()))?;
-    Ok(Some((text, cfg)))
+    read_trusted_config(&path)
 }
 
 /// Loads only `[store.s3]` from `$FORGE_HOME/config.toml` when the file is
@@ -3723,13 +3977,17 @@ pub fn resolve_root_with_env(home: &Path, cwd: &Path, env_store: Option<&OsStr>)
 
 /// Returns `true` on Unix when `a` and `b` reside on different filesystems
 /// (`st_dev` mismatch), walking each path up to its nearest existing ancestor.
+/// On Linux, two that clone into each other count as one whatever their
+/// `st_dev`s: they are subvolumes of the same btrfs. So do two directories on
+/// btrfs where that cannot be tried, as nothing says they are apart. Not in
+/// `hardlink` mode, though: a hard link never leaves its subvolume.
 #[cfg(unix)]
 pub fn different_filesystems(a: &Path, b: &Path) -> bool {
-    let dev = |path: &Path| {
-        let abs = std::path::absolute(path).ok()?;
-        abs.ancestors().find_map(|p| fs::metadata(p).ok().map(|m| m.dev()))
-    };
-    matches!((dev(a), dev(b)), (Some(da), Some(db)) if da != db)
+    let dev = |path: &Path| nearest_existing(path).map(|(_, dev)| dev);
+    let differ = matches!((dev(a), dev(b)), (Some(da), Some(db)) if da != db);
+    #[cfg(target_os = "linux")]
+    let differ = differ && !(link_mode() == LinkMode::Auto && can_reflink(a, b).unwrap_or_else(|| on_btrfs(a) && on_btrfs(b)));
+    differ
 }
 
 /// Returns `true` on Windows when `a` and `b` are on different volumes and
@@ -3802,31 +4060,9 @@ impl Store {
         if link_mode() == LinkMode::Copy {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let devs = path_dev(src).zip(dst.parent().and_then(path_dev));
-        if let Some((src_dev, dst_dev)) = devs {
-            if src_dev != dst_dev {
-                return Err(io::Error::from_raw_os_error(libc::EXDEV));
-            }
-            if reflink_cache::get(src_dev, dst_dev) == Some(false) {
-                return Err(io::ErrorKind::Unsupported.into());
-            }
-        }
-        match clone_file(src, dst) {
-            Ok(()) => {
-                if let Some((src_dev, dst_dev)) = devs {
-                    reflink_cache::set(src_dev, dst_dev, true);
-                }
-                Ok(())
-            }
-            Err(e) => {
-                if let Some((src_dev, dst_dev)) = devs
-                    && src_dev == dst_dev
-                    && reflink_cache::is_unsupported_error(&e)
-                {
-                    reflink_cache::set(src_dev, dst_dev, false);
-                }
-                Err(e)
-            }
+        match path_dev(src).zip(dst.parent().and_then(path_dev)) {
+            Some((src_dev, dst_dev)) => clone_between(src_dev, dst_dev, || clone_file(src, dst)),
+            None => clone_file(src, dst),
         }
     }
 
@@ -3983,8 +4219,14 @@ impl Store {
     ///
     /// On clone-capable filesystems such as macOS APFS (same device),
     /// `ingest_hashed_file` clones the on-disk file instead of writing the
-    /// buffer, so holding large buffers in memory is unnecessary.
+    /// buffer, so holding large buffers in memory is unnecessary. Linux asks
+    /// the filesystems (`can_reflink`), which spares the ingest that follows
+    /// a first clone that cannot work.
     pub fn prefers_buffered_ingest(&self, out_dir: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        if link_mode() == LinkMode::Auto {
+            return can_reflink(out_dir, &self.root) != Some(true);
+        }
         if link_mode() == LinkMode::Copy || different_filesystems(&self.root, out_dir) {
             return true;
         }
@@ -4883,18 +5125,24 @@ impl Store {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let md = fs::symlink_metadata(file)?;
-        if !md.is_file() || md.len() != src.len() || md.dev() != src.dev()
+        if !md.is_file() || md.len() != src.len() || !may_clone_between(src.dev(), md.dev())
             || md.nlink() != 1 || md.uid() != src.uid() || md.gid() != src.gid()
             || !no_file_flags(&md) || !no_file_flags(src)
             || !can_replace_clone(file) || !can_replace_clone(blob)
         {
             return Err(io::Error::other("file cannot be safely replaced with a clone"));
         }
-        if reflink_cache::get(src.dev(), md.dev()) == Some(false) {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        let tmp = self.tmp_path();
-        self.with_store_parent(&tmp, || self.clone_into(blob, &tmp, file))?;
+        // The clone is renamed over `file`, and no rename leaves a btrfs
+        // subvolume: from the store's to another, start beside `file`.
+        let tmp = if md.dev() == src.dev() {
+            let tmp = self.tmp_path();
+            self.with_store_parent(&tmp, || self.clone_into(blob, &tmp, file))?;
+            tmp
+        } else {
+            let tmp = temp_sibling(file);
+            self.clone_into(blob, &tmp, file)?;
+            tmp
+        };
         let result = (|| {
             // A damaged store entry must never replace a successful compiler
             // output. Verify the temporary clone before publishing it.
@@ -5376,6 +5624,12 @@ impl Store {
                     }
                 }
             }
+            IncrementalPayload::V3(pack, ids) => {
+                let Some(_incr_lock) = self.try_incr_lock_shared_bounded(Duration::from_secs(2))? else {
+                    return Ok(false);
+                };
+                chunks::decode(self, pack, ids, PackSink::ExtractTo(&staging.path))?;
+            }
             IncrementalPayload::V2(pack) => {
                 // Hold shared `v2/incr.lock` across open + streaming decode so
                 // concurrent `gc_incremental` cannot unlink the pack on Windows
@@ -5421,6 +5675,8 @@ impl Store {
             }
         }
         let final_dir = crate_path.join(&session.session_dir);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        crate::cache_disk::record_install(&staging.path, &final_dir);
         match retry_denied(|| cfg!(windows) && !final_dir.exists(), || fs::rename(&staging.path, &final_dir)) {
             Ok(()) => {
                 staging.published = true;
@@ -5633,14 +5889,16 @@ impl Store {
                 Err(e) => return Err(e),
             };
             let same_fs = blob_dev == target_dev;
-            if !same_fs && mode != LinkMode::Copy {
+            let try_reflink = mode == LinkMode::Auto && may_clone_between(blob_dev, target_dev);
+            if !same_fs && !try_reflink && mode != LinkMode::Copy {
                 self.note_cross_device();
             }
 
-            // 1. In `auto` mode on the same filesystem, try copy-on-write reflink
-            //    first (cached per `(store_dev, target_dev)` so non-reflink mounts
-            //    such as ext4 skip failing `FICLONE` ioctls after the first probe).
-            if mode == LinkMode::Auto && same_fs && reflink_cache::get(blob_dev, target_dev) != Some(false) {
+            // 1. In `auto` mode, try copy-on-write reflink first (cached per
+            //    `(store_dev, target_dev)` so non-reflink mounts such as ext4, and
+            //    on Linux different filesystems, skip failing `FICLONE` ioctls
+            //    after the first one).
+            if try_reflink {
                 let cloned_tmp = loop {
                     let tmp = temp_sibling(&dest);
                     if tmp == dest { continue; }
@@ -5685,7 +5943,7 @@ impl Store {
             //    `FORGE_STORE_LINK_MODE=hardlink`).
             //    Strict allowlist:
             //    - `0444` (`auto` and `hardlink`): non-empty, non-executable
-            //      `.rlib` and `.forge-lto` files
+            //      `.rlib` and IR sidecar files
             //    - `0555` (`hardlink` ONLY): non-empty, executable build-script
             //      binaries and proc-macro shared libraries (`.so`/`.dylib`)
             //    In `auto` mode, skip hardlinking as root (`euid == 0`) because root
@@ -5981,12 +6239,38 @@ impl Store {
     /// Returns a [`PackRefusal`] (and deletes the temporary file) if any file
     /// leaks a forbidden path (`has_leak`), exceeds size/file-count caps,
     /// changes size concurrently, or compresses larger than `max_pack_bytes`.
+    /// A session projected to end far above that is refused before encoding.
+    #[allow(clippy::too_many_arguments)]
     pub fn stage_incremental_pack(
         &self,
+        k1: &str,
         crate_dir: &str,
         session_dir: &str,
         files: &[(String, PathBuf, u64)],
         max_pack_bytes: u64,
+        max_needle_len: usize,
+        has_leak: impl Fn(&[u8]) -> bool,
+    ) -> io::Result<Result<StagedIncrementalPack, PackRefusal>> {
+        let limits = (max_pack_bytes, PackFormat::Auto(k1));
+        match self.stage_pack(
+            crate_dir,
+            session_dir,
+            files,
+            limits,
+            max_needle_len,
+            has_leak,
+        ) {
+            Err(e) if e.kind() == io::ErrorKind::FileTooLarge => Ok(Err(PackRefusal::TooLarge)),
+            result => result,
+        }
+    }
+
+    fn stage_pack(
+        &self,
+        crate_dir: &str,
+        session_dir: &str,
+        files: &[(String, PathBuf, u64)],
+        (max_pack_bytes, format): (u64, PackFormat<'_>),
         max_needle_len: usize,
         has_leak: impl Fn(&[u8]) -> bool,
     ) -> io::Result<Result<StagedIncrementalPack, PackRefusal>> {
@@ -6012,7 +6296,7 @@ impl Store {
             let Some(next_raw) = raw_bytes.checked_add(*size) else {
                 return Ok(Err(PackRefusal::TooLarge));
             };
-            if next_raw > MAX_INCREMENTAL_SESSION_BYTES {
+            if next_raw > chunks::RAW_LIMIT {
                 return Ok(Err(PackRefusal::TooLarge));
             }
             raw_bytes = next_raw;
@@ -6033,39 +6317,70 @@ impl Store {
             return Ok(Err(PackRefusal::Unusable));
         }
 
-        let mut tmp_guard = TempFileGuard::new(self.tmp_path());
-        let tmp_file = self.with_store_parent(&tmp_guard.path, || create_private_file(&tmp_guard.path))?;
-        let mut encoder = zstd::stream::write::Encoder::new(io::BufWriter::new(tmp_file), INCR_ZSTD_LEVEL)?;
-        encoder.set_pledged_src_size(Some(stream_bytes))?;
-        let mut hasher = blake3::Hasher::new();
+        let chunked = match format {
+            PackFormat::Auto(_) if chunks::far_over_budget(&sorted, raw_bytes, max_pack_bytes) => {
+                return Ok(Err(PackRefusal::TooLarge));
+            }
+            PackFormat::Auto(k1) => chunks::select(self, k1, raw_bytes, &sorted),
+            #[cfg(test)]
+            PackFormat::Forced(chunked) => chunked,
+        };
+        if !chunked && raw_bytes > MAX_INCREMENTAL_SESSION_BYTES {
+            return Ok(Err(PackRefusal::TooLarge));
+        }
 
-        let write_both = |hasher: &mut blake3::Hasher,
-                          encoder: &mut zstd::stream::write::Encoder<'_, io::BufWriter<fs::File>>,
-                          bytes: &[u8]|
-         -> io::Result<()> {
+        enum Encoder<'a> {
+            Solid(
+                zstd::stream::write::Encoder<'static, io::BufWriter<fs::File>>,
+                TempFileGuard,
+            ),
+            Chunked(chunks::Encoder<'a>),
+        }
+        let mut encoder = if chunked {
+            Encoder::Chunked(chunks::Encoder::new(self, max_pack_bytes))
+        } else {
+            let tmp = self.tmp_path();
+            let file = self.with_store_parent(&tmp, || create_private_file(&tmp))?;
+            let guard = TempFileGuard::new(tmp);
+            let mut writer =
+                zstd::stream::write::Encoder::new(io::BufWriter::new(file), INCR_ZSTD_LEVEL)?;
+            writer.set_pledged_src_size(Some(stream_bytes))?;
+            Encoder::Solid(writer, guard)
+        };
+        let mut hasher = blake3::Hasher::new();
+        let mut write_both = |encoder: &mut Encoder<'_>, bytes: &[u8]| -> io::Result<()> {
             hasher.update(bytes);
-            encoder.write_all(bytes)
+            match encoder {
+                Encoder::Solid(writer, _) => writer.write_all(bytes),
+                Encoder::Chunked(writer) => writer.push(bytes),
+            }
         };
 
-        write_both(&mut hasher, &mut encoder, &INCR_PACK_MAGIC)?;
-        write_both(&mut hasher, &mut encoder, &(sorted.len() as u32).to_le_bytes())?;
+        write_both(&mut encoder, &INCR_PACK_MAGIC)?;
+        write_both(&mut encoder, &(sorted.len() as u32).to_le_bytes())?;
 
         const CHUNK: usize = 256 * 1024;
         let overlap = max_needle_len.saturating_sub(1);
-        let Some(buf_len) = overlap.checked_add(CHUNK) else {
+        let Some(buf_len) = overlap.checked_add(CHUNK).filter(|&n| n <= 2 * CHUNK) else {
             return Ok(Err(PackRefusal::Unusable));
         };
         let mut buf = vec![0u8; buf_len];
 
         for &(rel, path, expected_size) in &sorted {
-            write_both(&mut hasher, &mut encoder, &(rel.len() as u16).to_le_bytes())?;
-            write_both(&mut hasher, &mut encoder, rel.as_bytes())?;
-            write_both(&mut hasher, &mut encoder, &expected_size.to_le_bytes())?;
+            write_both(&mut encoder, &(rel.len() as u16).to_le_bytes())?;
+            write_both(&mut encoder, rel.as_bytes())?;
+            write_both(&mut encoder, &expected_size.to_le_bytes())?;
+            if let Encoder::Chunked(writer) = &mut encoder {
+                writer.start_payload(expected_size)?;
+            }
 
             let mut src = match open_regular(path) {
                 Ok(f) => f,
                 Err(_) => return Ok(Err(PackRefusal::Unusable)),
             };
+            // Large files take longer to scan. Refuse an in-place rewrite
+            // even when the file's length happens to stay the same.
+            let before = FileIdentity::from_file(&src);
             let mut read_total: u64 = 0;
             let mut carry: usize = 0;
             loop {
@@ -6081,29 +6396,35 @@ impl Store {
                 if read_total > expected_size {
                     return Ok(Err(PackRefusal::Unusable));
                 }
-                write_both(&mut hasher, &mut encoder, &buf[carry..filled])?;
+                write_both(&mut encoder, &buf[carry..filled])?;
                 let next_carry = filled.min(overlap);
                 buf.copy_within(filled - next_carry..filled, 0);
                 carry = next_carry;
             }
-            if read_total != expected_size {
+            if read_total != expected_size || (before.is_some() && FileIdentity::from_file(&src) != before) {
                 return Ok(Err(PackRefusal::Unusable));
             }
         }
 
-        let mut writer = encoder.finish()?;
-        writer.flush()?;
-        let tmp_file = writer.into_inner().map_err(io::IntoInnerError::into_error)?;
-        let compressed_bytes = tmp_file.metadata()?.len();
-        drop(tmp_file);
+        let (data, compressed_bytes) = match encoder {
+            Encoder::Solid(encoder, guard) => {
+                let mut writer = encoder.finish()?;
+                writer.flush()?;
+                (StagedData::Solid(guard), writer.get_ref().metadata()?.len())
+            }
+            Encoder::Chunked(encoder) => {
+                let staged = encoder.finish()?;
+                let bytes = staged.bytes;
+                (StagedData::Chunked(staged), bytes)
+            }
+        };
         if compressed_bytes == 0 || compressed_bytes > max_pack_bytes {
             return Ok(Err(PackRefusal::TooLarge));
         }
 
         let sha = hasher.finalize().to_hex().to_string();
-        tmp_guard.disarm();
         Ok(Ok(StagedIncrementalPack {
-            tmp_path: tmp_guard.path.clone(),
+            data,
             crate_dir: crate_dir.to_owned(),
             session_dir: session_dir.to_owned(),
             pack: IncrementalPack {
@@ -6112,12 +6433,11 @@ impl Store {
                 raw_bytes,
                 file_count: sorted.len() as u32,
             },
-            armed: true,
         }))
     }
 
     /// Publishes a pre-compressed [`StagedIncrementalPack`] into
-    /// `v2/incr-packs/<ab>/<sha>.zst` and `v2/incr/<ab>/<k1>/<k2>` under a
+    /// `v2/incr-packs/` and then `v2/incr/<ab>/<k1>/<k2>` under a
     /// non-blocking shared `v2/incr.lock`.
     ///
     /// Returns `Ok(false)` without stalling if incremental GC currently holds
@@ -6131,32 +6451,59 @@ impl Store {
         if !valid_blob_id(k1) || !valid_blob_id(k2) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad incremental store key"));
         }
-        let Some(_incr_lock) = self.incr_lock(false, false)? else {
+        let Some(mut lock) = self.incr_lock(false, false)? else {
             return Ok(false);
         };
-        let pack_dest = self.incr_pack_path(&staged.pack.sha);
-        match self.with_store_parent(&pack_dest, || fs::hard_link(&staged.tmp_path, &pack_dest)) {
+        // A successful probe is only a hint. A specific shard can reject
+        // links too, or hold a block we may neither read nor replace.
+        // Rebuild from the scanned bytes outside incr.lock.
+        let payload = match staged.data {
+            StagedData::Chunked(data) => match data.publish(self, &mut staged.pack)? {
+                Some(ids) => IncrementalPayload::V3(staged.pack, ids),
+                None => {
+                    drop(lock);
+                    let tmp = data.solid(self, &mut staged.pack)?;
+                    let Some(reacquired) = self.incr_lock(false, false)? else {
+                        return Ok(false);
+                    };
+                    lock = reacquired;
+                    self.publish_solid(tmp, staged.pack)?
+                }
+            },
+            StagedData::Solid(tmp) => self.publish_solid(tmp, staged.pack)?,
+        };
+        let session = IncrementalSession {
+            crate_dir: staged.crate_dir,
+            session_dir: staged.session_dir,
+            payload,
+        };
+        self.write_incremental(k1, k2, &session)?;
+        drop(lock);
+        Ok(true)
+    }
+
+    fn publish_solid(
+        &self,
+        mut tmp: TempFileGuard,
+        pack: IncrementalPack,
+    ) -> io::Result<IncrementalPayload> {
+        let pack_dest = self.incr_pack_path(&pack.sha);
+        match self.with_store_parent(&pack_dest, || fs::hard_link(&tmp.path, &pack_dest)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 // Content-addressed dedup: keep an existing non-empty regular
                 // pack without touching it (avoids Windows sharing conflicts).
                 if !fs::symlink_metadata(&pack_dest).is_ok_and(|md| md.is_file() && md.len() > 0) {
-                    self.with_store_parent(&pack_dest, || fs::rename(&staged.tmp_path, &pack_dest))?;
-                    staged.disarm();
+                    self.with_store_parent(&pack_dest, || fs::rename(&tmp.path, &pack_dest))?;
+                    tmp.disarm();
                 }
             }
             Err(_) => {
-                self.with_store_parent(&pack_dest, || fs::rename(&staged.tmp_path, &pack_dest))?;
-                staged.disarm();
+                self.with_store_parent(&pack_dest, || fs::rename(&tmp.path, &pack_dest))?;
+                tmp.disarm();
             }
         }
-        let session = IncrementalSession {
-            crate_dir: staged.crate_dir.clone(),
-            session_dir: staged.session_dir.clone(),
-            payload: IncrementalPayload::V2(staged.pack.clone()),
-        };
-        self.write_incremental(k1, k2, &session)?;
-        Ok(true)
+        Ok(IncrementalPayload::V2(pack))
     }
 
     pub fn write_incremental(&self, k1: &str, k2: &str, session: &IncrementalSession) -> io::Result<()> {
@@ -6172,12 +6519,12 @@ impl Store {
         }
         let dir = self.incr_dir(k1);
         self.check_dirs(&dir).ok()?;
-        let text = read_manifest_text(&dir.join(k2)).ok()?;
+        let text = read_incremental_text(&dir.join(k2)).ok()?;
         IncrementalSession::parse(&text)
     }
 
     /// Lightweight peek used on store hits: verifies a `v2/incr/<ab>/<k1>/<k2>`
-    /// record (`forge-incr\t1` or `forge-incr\t2`) exists safely (`O_NOFOLLOW`)
+    /// record (V1, V2 or V3) exists safely (`O_NOFOLLOW`)
     /// and reads its `crate-dir` name with zero pack or blob I/O.
     pub fn peek_incremental_crate_dir(&self, k1: &str, k2: &str) -> Option<String> {
         if !valid_blob_id(k1) || !valid_blob_id(k2) {
@@ -6190,7 +6537,10 @@ impl Store {
         let mut line1 = String::new();
         reader.read_line(&mut line1).ok()?;
         let header = line1.trim_end_matches(['\r', '\n']);
-        if header != INCR_RECORD_HEADER_V1 && header != INCR_RECORD_HEADER_V2 {
+        if !matches!(
+            header,
+            INCR_RECORD_HEADER_V1 | INCR_RECORD_HEADER_V2 | INCR_RECORD_HEADER_V3
+        ) {
             return None;
         }
         let mut line2 = String::new();
@@ -6470,14 +6820,42 @@ impl Store {
                 }
             }
         }
+        // A mutating audit must not quarantine a replacement installed
+        // between verification and rename. Read-only audits create no locks.
+        let _audit = if !dry_run && is_real_dir(&self.root.join("incr-packs")) {
+            match self.incr_lock(true, true) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    unreadable(&mut report, &self.root.join("incr.lock"), &e);
+                    return report;
+                }
+            }
+        } else {
+            None
+        };
         // Audit `v2/incr-packs/<ab>/<sha>.zst` via streaming zstd + BLAKE3
         // decode independently so damaged packs quarantine ONLY themselves and
         // their `v2/incr/` records, leaving compiled units intact.
         let mut good_packs: HashMap<String, (u64, u64, u32)> = HashMap::new();
+        let mut chunk_auditor = chunks::Auditor::default();
         for (shard, entries) in self.shards("incr-packs", &mut report, &mut flag, &unreadable) {
             for entry in entries {
                 let path = entry.path();
                 let name = entry.file_name().into_string().unwrap_or_default();
+                if let Some(id) = name.strip_suffix(chunks::SUFFIX) {
+                    if !valid_blob_id(id) || !id.starts_with(&shard) {
+                        flag(&mut report, &path, "invalid incremental chunk name");
+                        continue;
+                    }
+                    match chunk_auditor.audit_entry(&entry, id) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                            flag(&mut report, &path, "invalid incremental chunk");
+                        }
+                        Err(e) => unreadable(&mut report, &path, &e),
+                    }
+                    continue;
+                }
                 let Some(sha) = name.strip_suffix(COMPRESSED_BLOB_SUFFIX) else {
                     flag(&mut report, &path, "not an incremental pack name");
                     continue;
@@ -6527,7 +6905,7 @@ impl Store {
                         flag(&mut report, &path, "not an incremental record");
                         continue;
                     }
-                    let text = match read_manifest_text(&path) {
+                    let text = match read_incremental_text(&path) {
                         Ok(text) => text,
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                         Err(e) => {
@@ -6547,6 +6925,17 @@ impl Store {
                         IncrementalPayload::V1(files) => {
                             if let Some(f) = files.iter().find(|f| verified_blob_size(&f.sha) != Some(f.size)) {
                                 flag(&mut report, &path, &format!("incremental file {} is missing or damaged", f.name));
+                            }
+                        }
+                        IncrementalPayload::V3(pack, ids) => {
+                            if let Err(e) = chunks::decode(self, pack, ids, PackSink::VerifyOnly) {
+                                match e.kind() {
+                                    io::ErrorKind::NotFound if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
+                                    io::ErrorKind::InvalidData | io::ErrorKind::NotFound => {
+                                        flag(&mut report, &path, "missing or damaged incremental chunks");
+                                    }
+                                    _ => unreadable(&mut report, &path, &e),
+                                }
                             }
                         }
                         IncrementalPayload::V2(pack) => {
@@ -6652,6 +7041,17 @@ impl Store {
         }
         for len in self.incr_pack_entries().filter_map(|e| entry_size(&e)) {
             st.incr_bytes += len;
+        }
+        for entry in shard_entries(&self.root.join("test-verdicts")) {
+            let Some(len) = record_size(&entry) else { continue };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            if name_str.ends_with(".verdict") {
+                st.test_verdicts += 1;
+                st.test_verdict_bytes += len;
+            } else if name_str.ends_with(".list") {
+                st.test_verdict_bytes += len;
+            }
         }
         // Not followed: a quarantined entry may be a link.
         for entry in root_entries(&self.quarantine_dir()) {
@@ -6816,7 +7216,7 @@ impl Store {
     /// `v2/gc.lock`, `v2/units/`, or `v2/blobs/`). If total unique referenced
     /// pack bytes in `v2/incr-packs/` exceed `max_bytes`, evicts oldest
     /// `v2/incr/` records by mtime down to the 85% watermark
-    /// (`incr_gc_target(max_bytes)`), then deletes unreferenced `.zst` packs
+    /// (`incr_gc_target(max_bytes)`), then deletes unreferenced packs, chunks
     /// and empty shard directories.
     ///
     /// Returns `Ok(None)` immediately if another process holds `v2/incr.lock`.
@@ -6840,14 +7240,8 @@ impl Store {
         // Inventory packs currently on disk in `v2/incr-packs/`.
         let mut pack_disk: HashMap<String, (PathBuf, u64)> = HashMap::new();
         for (path, len, _) in self.incr_pack_entries().filter_map(cache_file) {
-            let parsed_sha = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(COMPRESSED_BLOB_SUFFIX))
-                .filter(|sha| valid_blob_id(sha))
-                .map(str::to_owned);
-            if let Some(sha) = parsed_sha {
-                pack_disk.insert(sha, (path, len));
+            if let Some(name) = pack_name(&path) {
+                pack_disk.insert(name, (path, len));
             }
         }
 
@@ -6856,26 +7250,27 @@ impl Store {
             path: PathBuf,
             len: u64,
             mtime: SystemTime,
-            pack_sha: String,
+            names: Vec<String>,
         }
-        let mut v2_records: Vec<Rec> = Vec::new();
+        let mut packed_records: Vec<Rec> = Vec::new();
         let mut v1_kept: u64 = 0;
         for (path, len, mtime) in self.incr_entries().filter_map(cache_file) {
-            let Some(inc) = read_manifest_text(&path).ok().and_then(|s| IncrementalSession::parse(&s)) else {
+            let Some(inc) = read_incremental_text(&path).ok().and_then(|s| IncrementalSession::parse(&s)) else {
                 if fs::remove_file(&path).is_ok() {
                     report.sessions_removed += 1;
                     report.bytes_freed += len;
                 }
                 continue;
             };
-            match inc.payload {
-                IncrementalPayload::V2(pack) => {
-                    if pack_disk.contains_key(&pack.sha) {
-                        v2_records.push(Rec {
+            match &inc.payload {
+                IncrementalPayload::V2(_) | IncrementalPayload::V3(..) => {
+                    let names = inc.pack_names();
+                    if names.iter().all(|id| pack_disk.contains_key(id)) {
+                        packed_records.push(Rec {
                             path,
                             len,
                             mtime,
-                            pack_sha: pack.sha,
+                            names,
                         });
                     } else if fs::remove_file(&path).is_ok() {
                         report.sessions_removed += 1;
@@ -6896,18 +7291,17 @@ impl Store {
         }
 
         // Compute unique referenced pack bytes.
-        let mut pack_refs: HashMap<String, (usize, u64)> = HashMap::new();
-        for rec in &v2_records {
-            let sz = pack_disk.get(&rec.pack_sha).map_or(0, |(_, sz)| *sz);
-            pack_refs.entry(rec.pack_sha.clone()).or_insert((0, sz)).0 += 1;
+        let mut pack_refs = PackRefs::default();
+        for rec in &packed_records {
+            pack_refs.add(&rec.names, &pack_disk);
         }
-        let mut total_pack_bytes: u64 = pack_refs.values().map(|(_, sz)| *sz).sum();
+        let mut total_pack_bytes = pack_refs.bytes();
 
         let kept_records = if total_pack_bytes > max_bytes {
             let target = incr_gc_target(max_bytes);
-            v2_records.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
-            let mut kept = Vec::with_capacity(v2_records.len());
-            let mut iter = v2_records.into_iter();
+            packed_records.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
+            let mut kept = Vec::with_capacity(packed_records.len());
+            let mut iter = packed_records.into_iter();
             for rec in iter.by_ref() {
                 if total_pack_bytes <= target {
                     kept.push(rec);
@@ -6916,12 +7310,7 @@ impl Store {
                 if fs::remove_file(&rec.path).is_ok() {
                     report.sessions_removed += 1;
                     report.bytes_freed += rec.len;
-                    if let Some((count, sz)) = pack_refs.get_mut(&rec.pack_sha) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            total_pack_bytes = total_pack_bytes.saturating_sub(*sz);
-                        }
-                    }
+                    total_pack_bytes = total_pack_bytes.saturating_sub(pack_refs.release(&rec.names));
                 } else {
                     kept.push(rec);
                 }
@@ -6929,13 +7318,15 @@ impl Store {
             kept.extend(iter);
             kept
         } else {
-            v2_records
+            packed_records
         };
 
-        let live_packs: std::collections::HashSet<&str> =
-            kept_records.iter().map(|r| r.pack_sha.as_str()).collect();
-        for (sha, (path, sz)) in pack_disk {
-            if live_packs.contains(sha.as_str()) {
+        let live_packs: std::collections::HashSet<&str> = kept_records
+            .iter()
+            .flat_map(|r| r.names.iter().map(String::as_str))
+            .collect();
+        for (name, (path, sz)) in pack_disk {
+            if live_packs.contains(name.as_str()) {
                 report.bytes_left += sz;
             } else if fs::remove_file(&path).is_ok() {
                 report.packs_removed += 1;
@@ -7267,7 +7658,7 @@ impl Store {
             if let Some(ip) = unit_incr_path(&path)
                 && let Ok(md) = fs::symlink_metadata(&ip)
                 && md.is_file()
-                && let Some(inc) = read_manifest_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s))
+                && let Some(inc) = read_incremental_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s))
             {
                 blobs.extend(inc.into_blob_ids());
                 if compress_stop_at_budget {
@@ -7296,7 +7687,7 @@ impl Store {
                     non_blob_bytes = non_blob_bytes.saturating_add(len);
                 }
             }
-            for entry in root_entries(&self.quarantine_dir()) {
+            for entry in root_entries(&self.quarantine_dir()).into_iter().chain(shard_entries(&self.root.join("test-verdicts"))) {
                 let Ok(md) = fs::symlink_metadata(entry.path()) else { continue };
                 if !md.is_file() {
                     continue;
@@ -7461,7 +7852,7 @@ impl Store {
             path: PathBuf,
             len: u64,
             mtime: SystemTime,
-            pack_sha: Option<String>,
+            names: Vec<String>,
         }
         struct KeptUnit {
             path: PathBuf,
@@ -7491,11 +7882,11 @@ impl Store {
                         Ok(md) if md.is_file() => {
                             let ilen = md.len();
                             let imtime = md.modified().unwrap_or(UNIX_EPOCH);
-                            if let Some(inc) = read_manifest_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s)) {
-                                let pack_sha = inc.pack_sha().map(str::to_owned);
+                            if let Some(inc) = read_incremental_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s)) {
+                                let names = inc.pack_names();
                                 blobs.extend(inc.into_blob_ids());
                                 report.bytes_left += ilen;
-                                incr = Some(KeptIncr { path: ip, len: ilen, mtime: imtime, pack_sha });
+                                incr = Some(KeptIncr { path: ip, len: ilen, mtime: imtime, names });
                             } else {
                                 match fs::remove_file(&ip) {
                                     Ok(()) => report.bytes_freed += ilen,
@@ -7576,23 +7967,36 @@ impl Store {
                 objects.push((path, len, mtime, false));
             }
         }
+        // Test verdict cache entries (`v2/test-verdicts/`): evicted by age,
+        // `--all`, and under `max_bytes` in LRU order alongside units.
+        for entry in shard_entries(&self.root.join("test-verdicts")) {
+            let path = entry.path();
+            let Ok(md) = fs::symlink_metadata(&path) else { continue };
+            if !md.is_file() {
+                continue;
+            }
+            let mtime = md.modified().unwrap_or(UNIX_EPOCH);
+            let len = md.len();
+            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+            if (opts.all || opts.older_than.is_some_and(|limit| age >= limit)) && fs::remove_file(&path).is_ok() {
+                report.bytes_freed += len;
+            } else {
+                report.bytes_left += len;
+                objects.push((path, len, mtime, false));
+            }
+        }
         // Inventory `v2/incr-packs/` on disk and drop packs already unreferenced
         // by any surviving unit's `v2/incr/` record.
         let referenced_packs: std::collections::HashSet<&str> = kept
             .iter()
-            .filter_map(|u| u.incr.as_ref().and_then(|i| i.pack_sha.as_deref()))
+            .filter_map(|u| u.incr.as_ref())
+            .flat_map(|i| i.names.iter().map(String::as_str))
             .collect();
         let mut incr_pack_map: HashMap<String, (PathBuf, u64)> = HashMap::new();
         for (path, len, _) in self.incr_pack_entries().filter_map(cache_file) {
-            let parsed_sha = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(COMPRESSED_BLOB_SUFFIX))
-                .filter(|sha| valid_blob_id(sha))
-                .map(str::to_owned);
-            match parsed_sha {
-                Some(sha) if referenced_packs.contains(sha.as_str()) => {
-                    incr_pack_map.insert(sha, (path, len));
+            match pack_name(&path) {
+                Some(name) if referenced_packs.contains(name.as_str()) => {
+                    incr_pack_map.insert(name, (path, len));
                 }
                 _ => {
                     if fs::remove_file(&path).is_ok() {
@@ -7604,11 +8008,10 @@ impl Store {
             }
         }
         drop(referenced_packs);
-        // Remove any surviving V2 `v2/incr/` record whose pack file is missing.
+        // Remove any surviving `v2/incr/` record with a missing pack or chunk.
         for unit in &mut kept {
             if let Some(inc) = &unit.incr
-                && let Some(sha) = inc.pack_sha.as_deref()
-                && !incr_pack_map.contains_key(sha)
+                && inc.names.iter().any(|id| !incr_pack_map.contains_key(id))
             {
                 if fs::remove_file(&inc.path).is_ok() {
                     report.bytes_left = report.bytes_left.saturating_sub(inc.len);
@@ -7617,16 +8020,13 @@ impl Store {
                 unit.incr = None;
             }
         }
-        // Enforce `incr_max_bytes` LRU eviction on V2 incremental packs BEFORE
+        // Enforce `incr_max_bytes` LRU eviction on incremental packs BEFORE
         // considering compiled unit eviction.
-        let mut pack_refs: HashMap<String, (usize, u64)> = HashMap::new();
-        for unit in &kept {
-            if let Some(sha) = unit.incr.as_ref().and_then(|i| i.pack_sha.as_deref()) {
-                let sz = incr_pack_map.get(sha).map_or(0, |(_, sz)| *sz);
-                pack_refs.entry(sha.to_owned()).or_insert((0, sz)).0 += 1;
-            }
+        let mut pack_refs = PackRefs::default();
+        for inc in kept.iter().filter_map(|u| u.incr.as_ref()) {
+            pack_refs.add(&inc.names, &incr_pack_map);
         }
-        let mut total_pack_bytes: u64 = pack_refs.values().map(|(_, sz)| *sz).sum();
+        let mut total_pack_bytes = pack_refs.bytes();
         let incr_cap = if opts.all || opts.max_bytes == Some(0) {
             0
         } else {
@@ -7634,17 +8034,16 @@ impl Store {
         };
         if total_pack_bytes > incr_cap {
             let target = incr_gc_target(incr_cap);
-            let mut v2_order: Vec<(usize, SystemTime, PathBuf)> = kept
+            let mut pack_order: Vec<(usize, SystemTime, PathBuf)> = kept
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, u)| {
                     let inc = u.incr.as_ref()?;
-                    inc.pack_sha.as_ref()?;
-                    Some((idx, inc.mtime, inc.path.clone()))
+                    (!inc.names.is_empty()).then(|| (idx, inc.mtime, inc.path.clone()))
                 })
                 .collect();
-            v2_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
-            for (idx, _, _) in v2_order {
+            pack_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+            for (idx, _, _) in pack_order {
                 if total_pack_bytes <= target {
                     break;
                 }
@@ -7652,14 +8051,7 @@ impl Store {
                     if fs::remove_file(&inc.path).is_ok() {
                         report.bytes_left = report.bytes_left.saturating_sub(inc.len);
                         report.bytes_freed += inc.len;
-                        if let Some(sha) = inc.pack_sha
-                            && let Some((cnt, sz)) = pack_refs.get_mut(&sha)
-                        {
-                            *cnt = cnt.saturating_sub(1);
-                            if *cnt == 0 {
-                                total_pack_bytes = total_pack_bytes.saturating_sub(*sz);
-                            }
-                        }
+                        total_pack_bytes = total_pack_bytes.saturating_sub(pack_refs.release(&inc.names));
                     } else {
                         kept[idx].incr = Some(inc);
                     }
@@ -7734,7 +8126,7 @@ impl Store {
             }
         }
         if let Some(max) = opts.max_bytes {
-            // Evict optional V2 incremental packs first when `store.max_size`
+            // Evict optional incremental packs first when `store.max_size`
             // is tight so compiled libraries and binaries stay cached as long
             // as possible, then evict final links, then other units and
             // whole-program objects in LRU order.
@@ -7753,17 +8145,16 @@ impl Store {
             }
             let mut total = refs.values().map(|r| r.1).sum::<u64>() + total_pack_bytes + report.bytes_left;
             if total > max {
-                let mut v2_order: Vec<(usize, SystemTime, PathBuf)> = kept
+                let mut pack_order: Vec<(usize, SystemTime, PathBuf)> = kept
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, u)| {
                         let inc = u.incr.as_ref()?;
-                        inc.pack_sha.as_ref()?;
-                        Some((idx, inc.mtime, inc.path.clone()))
+                        (!inc.names.is_empty()).then(|| (idx, inc.mtime, inc.path.clone()))
                     })
                     .collect();
-                v2_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
-                for (idx, _, _) in v2_order {
+                pack_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+                for (idx, _, _) in pack_order {
                     if total <= max {
                         break;
                     }
@@ -7772,22 +8163,13 @@ impl Store {
                             total = total.saturating_sub(inc.len);
                             report.bytes_left = report.bytes_left.saturating_sub(inc.len);
                             report.bytes_freed += inc.len;
-                            if let Some(sha) = inc.pack_sha
-                                && let Some((cnt, sz)) = pack_refs.get_mut(&sha)
-                            {
-                                *cnt = cnt.saturating_sub(1);
-                                if *cnt == 0 {
-                                    total = total.saturating_sub(*sz);
-                                    total_pack_bytes = total_pack_bytes.saturating_sub(*sz);
-                                }
-                            }
+                            total = total.saturating_sub(pack_refs.release(&inc.names));
                         } else {
                             kept[idx].incr = Some(inc);
                         }
                     }
                 }
             }
-            let _ = total_pack_bytes;
             objects.sort_by_key(|entry| entry.2);
             kept.sort_by_key(|entry| (!entry.final_link, entry.mtime));
             let mut objects = objects.into_iter().peekable();
@@ -7817,14 +8199,7 @@ impl Store {
                     total = total.saturating_sub(inc.len);
                     report.bytes_left = report.bytes_left.saturating_sub(inc.len);
                     report.bytes_freed += inc.len;
-                    if let Some(sha) = inc.pack_sha
-                        && let Some((cnt, sz)) = pack_refs.get_mut(&sha)
-                    {
-                        *cnt = cnt.saturating_sub(1);
-                        if *cnt == 0 {
-                            total = total.saturating_sub(*sz);
-                        }
-                    }
+                    total = total.saturating_sub(pack_refs.release(&inc.names));
                 }
                 let record = unit_key(&unit.path).map(|k1| record_ref(&k1)).filter(|id| refs.contains_key(id));
                 for sha in unit.blobs.into_iter().chain(record) {
@@ -7849,13 +8224,14 @@ impl Store {
                 report.bytes_freed += len;
             }
         }
-        // Sweep any orphan `v2/incr-packs/*.zst` files no longer referenced by a live record.
+        // Sweep any orphan pack or chunk files no longer referenced by a live record.
         let live_packs: std::collections::HashSet<&str> = kept
             .iter()
-            .filter_map(|u| u.incr.as_ref().and_then(|i| i.pack_sha.as_deref()))
+            .filter_map(|u| u.incr.as_ref())
+            .flat_map(|i| i.names.iter().map(String::as_str))
             .collect();
-        for (sha, (path, len)) in incr_pack_map {
-            if live_packs.contains(sha.as_str()) {
+        for (name, (path, len)) in incr_pack_map {
+            if live_packs.contains(name.as_str()) {
                 report.bytes_left += len;
             } else if fs::remove_file(&path).is_ok() {
                 report.bytes_freed += len;
@@ -7952,12 +8328,16 @@ impl Store {
             }
             let _ = fs::remove_dir(&dir);
         }
+        for shard in root_entries(&self.root.join("test-verdicts")).into_iter().filter(is_directory) {
+            let _ = fs::remove_dir(shard.path());
+        }
         self.sweep_inflight();
         if opts.all {
             let _ = fs::remove_dir(self.quarantine_dir());
             let _ = fs::remove_dir(self.root.join("direct"));
             let _ = fs::remove_dir(self.root.join("incr"));
             let _ = fs::remove_dir(self.root.join("incr-packs"));
+            let _ = fs::remove_dir(self.root.join("test-verdicts"));
             let _ = fs::remove_file(self.root.join("incr.gc"));
             let _ = fs::remove_dir_all(self.root.join("llvm-only"));
             let _ = fs::remove_file(self.root.join("stats.log"));
@@ -8276,10 +8656,13 @@ pub struct Status {
     /// in `blobs` and `blob_bytes`.
     pub compressed_blobs: u64,
     pub compressed_blob_bytes: u64,
-    /// Cached workspace incremental sessions (`v2/incr/`) and solid-zstd pack
+    /// Cached workspace incremental sessions (`v2/incr/`) and zstd pack
     /// bytes (`v2/incr-packs/`).
     pub incr_sessions: u64,
     pub incr_bytes: u64,
+    /// Cached passing test verdicts (`v2/test-verdicts/`).
+    pub test_verdicts: u64,
+    pub test_verdict_bytes: u64,
     /// What verification moved to `quarantine/` (see [`Store::quarantine`]).
     pub quarantine_bytes: u64,
     /// Files of an older Forge's `v1/` layout beside `v2/`, which `gc`
@@ -8306,7 +8689,7 @@ pub struct Status {
 impl Status {
     /// What `gc --max-size` (and `store.max_size`) holds to its budget.
     pub fn bytes(&self) -> u64 {
-        self.manifest_bytes + self.blob_bytes + self.incr_bytes + self.quarantine_bytes
+        self.manifest_bytes + self.blob_bytes + self.incr_bytes + self.quarantine_bytes + self.test_verdict_bytes
     }
 }
 
@@ -8431,6 +8814,58 @@ pub(crate) fn test_dir(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// A [`test_dir`] on another filesystem than those, or none if this
+/// system has no other to write to.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_dir_elsewhere(name: &str) -> Option<PathBuf> {
+    let shm = Path::new("/dev/shm");
+    if fs::metadata(shm).ok()?.dev() == fs::metadata(std::env::temp_dir()).ok()?.dev() {
+        return None;
+    }
+    let dir = shm.join(format!("forge-tool-test-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// Two new subvolumes of one btrfs filesystem, in a [`test_dir`]. None if
+/// those are on another one: set `TMPDIR` to a btrfs to run such a test.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_subvolumes(name: &str) -> Option<[PathBuf; 2]> {
+    use std::os::fd::AsRawFd;
+    /// `struct btrfs_ioctl_vol_args`.
+    #[repr(C)]
+    struct VolArgs {
+        fd: i64,
+        name: [u8; 4088],
+    }
+    const BTRFS_IOC_SUBVOL_CREATE: u32 = 0x5000_940E;
+    let dir = test_dir(name);
+    let parent = fs::File::open(&dir).unwrap();
+    let created = ["one", "two"].map(|name| {
+        let mut args = VolArgs { fd: 0, name: [0; 4088] };
+        args.name[..name.len()].copy_from_slice(name.as_bytes());
+        // SAFETY: `args` is what the request reads, and its name ends in a NUL.
+        let result = unsafe { libc::ioctl(parent.as_raw_fd(), BTRFS_IOC_SUBVOL_CREATE as libc::Ioctl, &raw const args) };
+        (result == 0).then(|| dir.join(name))
+    });
+    match created {
+        [Some(one), Some(two)] => Some([one, two]),
+        _ => {
+            let _ = fs::remove_dir_all(&dir);
+            None
+        }
+    }
+}
+
+/// From now on files of `from` clone into `to` for this process, or do not,
+/// whatever their filesystems say: `test_dir`s are rarely on a btrfs.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn assume_reflinks(from: &Path, to: &Path, supported: bool) {
+    let ((_, from), (_, to)) = nearest_existing(from).zip(nearest_existing(to)).unwrap();
+    reflink_cache::set(from, to, supported);
 }
 
 #[cfg(test)]
@@ -9452,7 +9887,7 @@ mod tests {
         let target = dir.join("target/debug/deps");
         fs::create_dir_all(&target).unwrap();
 
-        // 1. Non-exec `.rlib` and `.forge-lto` -> 0444 hardlink sharing blob inode.
+        // 1. Non-exec `.rlib` and IR sidecars -> 0444 hardlink sharing blob inode.
         let rlib_bytes = b"rlib payload bytes for hardlink test";
         let rlib_sha = store.ingest_bytes(rlib_bytes).unwrap();
         let rlib_dest = target.join("libfoo.rlib");
@@ -9464,16 +9899,18 @@ mod tests {
         assert_eq!(rlib_md.permissions().mode() & 0o777, 0o444);
         assert_eq!(blob_md.permissions().mode() & 0o777, 0o444);
 
-        let lto_bytes = b"forge-lto sidecar payload bytes for hardlink test";
-        let lto_sha = store.ingest_bytes(lto_bytes).unwrap();
-        let lto_dest = target.join("libfoo.forge-lto");
-        assert_eq!(materialize(&store, &lto_sha, &lto_dest, false).unwrap(), Method::Hardlink);
-        let lto_md = fs::symlink_metadata(&lto_dest).unwrap();
-        let lto_blob_md = fs::symlink_metadata(store.blob_path(&lto_sha)).unwrap();
-        assert_eq!(lto_md.ino(), lto_blob_md.ino());
-        assert_eq!(lto_md.nlink(), 2);
-        assert_eq!(lto_md.permissions().mode() & 0o777, 0o444);
-        assert_eq!(lto_blob_md.permissions().mode() & 0o777, 0o444);
+        let sidecar_bytes = |ext: &str| format!("{ext} sidecar payload bytes for hardlink test").into_bytes();
+        for ext in IR_EXTENSIONS {
+            let lto_sha = store.ingest_bytes(&sidecar_bytes(ext)).unwrap();
+            let lto_dest = target.join(format!("libfoo.{ext}"));
+            assert_eq!(materialize(&store, &lto_sha, &lto_dest, false).unwrap(), Method::Hardlink);
+            let lto_md = fs::symlink_metadata(&lto_dest).unwrap();
+            let lto_blob_md = fs::symlink_metadata(store.blob_path(&lto_sha)).unwrap();
+            assert_eq!(lto_md.ino(), lto_blob_md.ino());
+            assert_eq!(lto_md.nlink(), 2);
+            assert_eq!(lto_md.permissions().mode() & 0o777, 0o444);
+            assert_eq!(lto_blob_md.permissions().mode() & 0o777, 0o444);
+        }
 
         // 2. Shared-blob guard (`nlink > 1`): `AllowSharedHardlink` shares the
         //    `0444` inode across worktrees, while `ExclusiveHardlinkOnly` (used
@@ -9537,14 +9974,15 @@ mod tests {
         // 5. `store.verify`, `store.gc`, and `rm -rf target` all work cleanly on `0444` blobs.
         let report = store.verify(false);
         assert!(report.problems.is_empty(), "{:?}", report.problems);
-        assert_eq!(report.blobs_ok, 3);
+        assert_eq!(report.blobs_ok, 4);
         let gc = store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
-        assert_eq!(gc.blobs_removed, 3);
+        assert_eq!(gc.blobs_removed, 4);
         assert!(!store.blob_path(&rlib_sha).exists());
-        assert!(!store.blob_path(&lto_sha).exists());
         // Hardlinked targets remain intact after GC unlinks the store copy.
         assert_eq!(fs::read(&rlib_dest).unwrap(), rlib_bytes);
-        assert_eq!(fs::read(&lto_dest).unwrap(), lto_bytes);
+        for ext in IR_EXTENSIONS {
+            assert_eq!(fs::read(target.join(format!("libfoo.{ext}"))).unwrap(), sidecar_bytes(ext));
+        }
         assert_eq!(fs::read(&shared_dest).unwrap(), rlib_bytes);
         fs::remove_dir_all(&target).unwrap();
         assert!(!target.exists());
@@ -11180,7 +11618,7 @@ mod tests {
         fn first_sha(s: &IncrementalSession) -> &str {
             match &s.payload {
                 IncrementalPayload::V1(files) => files[0].sha.as_str(),
-                IncrementalPayload::V2(_) => unreachable!(),
+                IncrementalPayload::V2(_) | IncrementalPayload::V3(..) => unreachable!(),
             }
         }
         assert!(store.read_blob(first_sha(&bin_session)).is_err());
@@ -12140,6 +12578,264 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_clone_attempt_answers_for_its_two_devices() {
+        use io::ErrorKind::{CrossesDevices, InvalidInput, Unsupported};
+        // Whether the clone ran, and what came of it. No file is on these
+        // devices: no other test asks about them.
+        let clone = |src_dev: u64, dst_dev: u64, outcome: Result<(), i32>| {
+            let mut ran = false;
+            let result = clone_between(u64::MAX - src_dev, u64::MAX - dst_dev, || {
+                ran = true;
+                outcome.map_err(io::Error::from_raw_os_error)
+            });
+            (ran, result.map_err(|e| e.kind()))
+        };
+        // A filesystem without reflinks is asked once.
+        assert_eq!(clone(1, 1, Err(libc::EOPNOTSUPP)), (true, Err(Unsupported)));
+        assert_eq!(clone(1, 1, Ok(())), (false, Err(Unsupported)));
+        // One file that cannot be cloned (`nodatacow` on btrfs), or one
+        // mount that cannot (before Linux 5.18), says nothing of the others.
+        assert_eq!(clone(2, 2, Err(libc::EINVAL)), (true, Err(InvalidInput)));
+        assert_eq!(clone(2, 2, Err(libc::EXDEV)), (true, Err(CrossesDevices)));
+        assert_eq!(clone(2, 2, Ok(())), (true, Ok(())));
+
+        if !cfg!(target_os = "linux") {
+            assert_eq!(clone(3, 4, Ok(())), (false, Err(CrossesDevices)));
+            assert_eq!(reflink_cache::get(u64::MAX - 3, u64::MAX - 4), None);
+            return;
+        }
+        // Two subvolumes of one btrfs.
+        assert_eq!(clone(3, 4, Ok(())), (true, Ok(())));
+        assert_eq!(clone(3, 4, Err(libc::EINVAL)), (true, Err(InvalidInput)));
+        assert_eq!(clone(3, 4, Ok(())), (true, Ok(())));
+        // Two filesystems: asked once as well, and the first answer reads
+        // as the later ones do.
+        for (src_dev, dst_dev, errno) in [(5, 6, libc::EXDEV), (7, 8, libc::EOPNOTSUPP)] {
+            assert_eq!(clone(src_dev, dst_dev, Err(errno)), (true, Err(CrossesDevices)));
+            assert_eq!(clone(src_dev, dst_dev, Ok(())), (false, Err(CrossesDevices)));
+            // The way back has an answer of its own.
+            assert_eq!(clone(dst_dev, src_dev, Ok(())), (true, Ok(())));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_a_reflink_probe_agrees_with_a_clone_and_leaves_nothing() {
+        let dir = test_dir("linux-reflink-probe");
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        fs::write(&src, noise(4096, 4)).unwrap();
+        // A filesystem without O_TMPFILE cannot answer the probe.
+        if link_mode() != LinkMode::Copy
+            && let Some(supported) = can_reflink(&dir, &dir.join("missing/target"))
+        {
+            assert_eq!(supported, clone_file(&src, &dst).is_ok());
+        }
+        let _ = fs::remove_file(&dst);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Nothing can be created in `/proc`, and that is no answer.
+        let proc = Path::new("/proc");
+        if let (Ok(proc_md), Ok(md)) = (fs::metadata(proc), fs::metadata(&dir))
+            && proc_md.dev() != md.dev()
+        {
+            assert_eq!((can_reflink(proc, &dir), can_reflink(&dir, proc)), (None, None));
+            assert_eq!(reflink_cache::get(proc_md.dev(), md.dev()), None);
+            assert_eq!(reflink_cache::get(md.dev(), proc_md.dev()), None);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_only_a_refused_clone_means_no_reflinks() {
+        let answer = |errno: i32| reflink_answer(&Err(io::Error::from_raw_os_error(errno)));
+        assert_eq!(reflink_answer(&Ok(())), Some(true));
+        for errno in [libc::EXDEV, libc::EOPNOTSUPP, libc::ENOSYS, libc::ENOTTY] {
+            assert_eq!(answer(errno), Some(false), "{}", io::Error::from_raw_os_error(errno));
+        }
+        for errno in [libc::EACCES, libc::EPERM, libc::EROFS, libc::EINVAL, libc::ENOSPC, libc::EDQUOT, libc::EIO] {
+            assert_eq!(answer(errno), None, "{}", io::Error::from_raw_os_error(errno));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_a_directory_that_takes_no_file_does_not_deny_reflinks() {
+        const NAME: &str = "store::tests::linux_a_directory_that_takes_no_file_does_not_deny_reflinks";
+        const FLAG: &str = "__FORGE_TEST_UNWRITABLE_PROBE";
+        if std::env::var_os(FLAG).is_none() {
+            // What other tests learn about these filesystems is process-wide.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env(FLAG, "1")
+                .env_remove("FORGE_STORE_LINK_MODE")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        // root writes to any directory.
+        if running_as_root() {
+            return;
+        }
+        let unwritable = |parent: &Path| {
+            let dir = parent.join("project");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            dir
+        };
+        let known = |from: &Path, to: &Path| {
+            let dev = |dir: &Path| fs::metadata(dir).unwrap().dev();
+            reflink_cache::get(dev(from), dev(to))
+        };
+        // Two subvolumes of one btrfs: nothing says that they are apart.
+        if let Some([one, two]) = test_subvolumes("linux-unwritable-subvolume") {
+            let project = unwritable(&two);
+            for (from, to) in [(&one, &project), (&project, &one)] {
+                assert_eq!((can_reflink(from, to), known(from, to)), (None, None));
+                assert!(!different_filesystems(&from.join("store"), &to.join("target")));
+            }
+            assert!(Store::new(&one).prefers_buffered_ingest(&project));
+            let answer = can_reflink(&one, &two);
+            assert_ne!(answer, Some(false));
+            assert_eq!(known(&one, &two), answer);
+            fs::remove_dir_all(one.parent().unwrap()).unwrap();
+        }
+        // Any other two devices are two filesystems, tried or not.
+        let Some(other) = test_dir_elsewhere("linux-unwritable-directory") else { return };
+        let dir = test_dir("linux-unwritable-directory");
+        let project = unwritable(&other);
+        for (from, to) in [(&dir, &project), (&project, &dir)] {
+            assert_eq!((can_reflink(from, to), known(from, to)), (None, None));
+            assert!(different_filesystems(&from.join("store"), &to.join("target")));
+        }
+        assert!(Store::new(&dir).prefers_buffered_ingest(&project));
+        let answer = can_reflink(&dir, &other);
+        assert_ne!(answer, Some(true));
+        assert_eq!(known(&dir, &other), answer);
+        fs::remove_dir_all(other).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_a_store_on_another_filesystem_copies_after_one_attempt_each_way() {
+        if link_mode() != LinkMode::Auto {
+            return;
+        }
+        let Some(other) = test_dir_elsewhere("linux-two-filesystems") else { return };
+        let dir = test_dir("linux-two-filesystems");
+        let dev = |path: &Path| fs::metadata(path).unwrap().dev();
+        let target = dir.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let bytes = noise(64 * 1024, 5);
+        let sha = hash::hex_of(&bytes);
+        let (out, restored) = (target.join("libx.rlib"), target.join("restored.rlib"));
+        fs::write(&out, &bytes).unwrap();
+
+        let noted = |store: &Store| store.exdev_logged.load(Ordering::Relaxed);
+        let root = other.join("store");
+        let store = Store::open(&root).unwrap();
+        assert_eq!(store.ingest_file(&out, &sha).unwrap(), Method::Copy);
+        assert_eq!(reflink_cache::get(dev(&target), dev(&root)), Some(false));
+        assert!(noted(&store));
+        // The store has these bytes by now, and the output stays a file of
+        // its own.
+        assert_eq!(store.ingest_file(&out, &sha).unwrap(), Method::Copy);
+        // The first restore tries and the second knows: both say so.
+        for _ in 0..2 {
+            let store = Store::open(&root).unwrap();
+            assert_eq!(materialize(&store, &sha, &restored, false).unwrap(), Method::Copy);
+            assert_eq!(reflink_cache::get(dev(&root), dev(&target)), Some(false));
+            assert!(noted(&store));
+        }
+        assert_eq!(fs::read(&restored).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 2, "a failed clone leaves nothing behind");
+        assert!(fs::read_dir(root.join("v2/tmp")).unwrap().next().is_none());
+
+        assert!(different_filesystems(&root, &target.join("missing")));
+        assert!(store.prefers_buffered_ingest(&target));
+        let _ = fs::remove_dir_all(&other);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_filesystems_that_clone_are_not_different() {
+        const NAME: &str = "store::tests::linux_filesystems_that_clone_are_not_different";
+        const MODE: &str = "__FORGE_TEST_CLONING_FILESYSTEMS";
+        if std::env::var_os(MODE).is_none() {
+            // The link mode and `assume_reflinks` are process-wide.
+            for mode in ["auto", "hardlink"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([NAME, "--exact", "--test-threads=1"])
+                    .env(MODE, "1")
+                    .env("FORGE_STORE_LINK_MODE", mode)
+                    .env_remove("FORGE_STORE_NO_CLONE")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && stdout.contains("1 passed"), "{mode}: {stdout}{}", String::from_utf8_lossy(&out.stderr));
+            }
+            return;
+        }
+        let Some(other) = test_dir_elsewhere("linux-cloning-filesystems") else { return };
+        let dir = test_dir("linux-cloning-filesystems");
+        let (root, target) = (other.join("store"), dir.join("target"));
+        let store = Store::new(&root);
+        assert!(different_filesystems(&root, &target));
+        assert!(store.prefers_buffered_ingest(&target));
+        // As between the subvolumes of one btrfs.
+        assume_reflinks(&root, &target, true);
+        assume_reflinks(&target, &root, true);
+        // Nothing but a clone leaves a subvolume.
+        let hardlinks = link_mode() == LinkMode::Hardlink;
+        assert_eq!(different_filesystems(&root, &target), hardlinks);
+        assert_eq!(store.prefers_buffered_ingest(&target), hardlinks);
+        let _ = fs::remove_dir_all(&other);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_btrfs_subvolumes_share_blocks() {
+        if link_mode() != LinkMode::Auto {
+            return;
+        }
+        let Some([one, two]) = test_subvolumes("linux-btrfs-subvolumes") else { return };
+        assert_ne!(fs::metadata(&one).unwrap().dev(), fs::metadata(&two).unwrap().dev());
+        let (root, target) = (one.join("store"), two.join("target"));
+        assert!(!different_filesystems(&root, &target));
+        let store = Store::open(&root).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        assert!(!store.prefers_buffered_ingest(&target));
+
+        let bytes = noise(256 * 1024, 6);
+        let sha = hash::hex_of(&bytes);
+        let [out, again, restored] = ["libx.rlib", "again.rlib", "restored.rlib"].map(|name| target.join(name));
+        fs::write(&out, &bytes).unwrap();
+        assert_eq!(store.ingest_file(&out, &sha).unwrap(), Method::Clone);
+        // The same bytes compiled again take the blocks of the store's.
+        fs::write(&again, &bytes).unwrap();
+        let modified = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options().write(true).open(&again).unwrap().set_modified(modified).unwrap();
+        assert_eq!(store.ingest_file(&again, &sha).unwrap(), Method::Clone);
+        assert_eq!(fs::metadata(&again).unwrap().modified().unwrap(), modified);
+        assert_eq!(materialize(&store, &sha, &restored, false).unwrap(), Method::Clone);
+        for file in [&out, &again, &restored, &store.blob_path(&sha)] {
+            assert_eq!(fs::read(file).unwrap(), bytes, "{}", file.display());
+            assert_eq!(private_size(file), Some(0), "{}", file.display());
+        }
+        assert!(!store.exdev_logged.load(Ordering::Relaxed));
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 3);
+        assert!(fs::read_dir(root.join("v2/tmp")).unwrap().next().is_none());
+        let _ = fs::remove_dir_all(one.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn different_filesystems_detects_same_and_distinct_mounts() {
         let dir = test_dir("store-diff-fs");
         assert!(!different_filesystems(&dir.join("a/nonexistent"), &dir.join("b/nonexistent")));
@@ -12673,7 +13369,13 @@ mod tests {
         fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
     }
 
-    fn put_bytes_unit(store: &Store, k1: &str, k2: &str, rel: &str, content: &[u8]) -> (PathBuf, String) {
+    pub(super) fn put_bytes_unit(
+        store: &Store,
+        k1: &str,
+        k2: &str,
+        rel: &str,
+        content: &[u8],
+    ) -> (PathBuf, String) {
         let sha = store.ingest_bytes(content).unwrap();
         let m = Manifest {
             crate_name: rel.to_string(),
@@ -12691,7 +13393,7 @@ mod tests {
         (store.unit_manifest_path(k1, k2), sha)
     }
 
-    fn incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
+    pub(super) fn incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
         let mut s = seed;
         while out.len() < len {
@@ -13008,6 +13710,36 @@ mod tests {
         assert!(!bad_name.exists(), "malformed .zst name must be quarantined");
         assert!(live.quarantined >= 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_gc_counts_live_verdicts_before_stopping_compression() {
+        let dir = test_dir("cold-zstd-verdicts");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let cold = SystemTime::now() - COLD_BLOB_AGE - Duration::from_secs(120);
+        let (manifest, sha) = put_bytes_unit(&store, &"1".repeat(64), &"2".repeat(64), "lib.rlib", &[7; 128 * 1024]);
+        set_mtime(&manifest, cold);
+        set_mtime(&store.blob_path(&sha), cold);
+        let verdict = store.root.join("test-verdicts/ab").join(format!("ab{}.verdict", "0".repeat(62)));
+        fs::create_dir_all(verdict.parent().unwrap()).unwrap();
+        fs::write(&verdict, [1; 64 * 1024]).unwrap();
+
+        // An expired verdict will already be gone at the size pass.
+        let now = SystemTime::now();
+        set_mtime(&verdict, now - 3 * COLD_BLOB_AGE);
+        let opts = GcOpts { older_than: Some(2 * COLD_BLOB_AGE), max_bytes: Some(150 * 1024), all: false };
+        let mut report = GcReport::default();
+        store.compress_cold_blobs_unlocked(&opts, now, true, &mut report).unwrap();
+        assert_eq!(report.blobs_compressed, 0);
+        set_mtime(&verdict, now);
+
+        // The raw blob fits by itself. With the verdict, it must be
+        // compressed before the LRU pass to avoid dropping the older unit.
+        assert_eq!(store.auto_gc(160 * 1024).unwrap(), AutoGc::Collected);
+        assert!(store.compressed_blob_path(&sha).is_file());
+        assert!(manifest.is_file() && verdict.is_file());
+        assert!(store.status().bytes() <= auto_gc_target(160 * 1024));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -13630,6 +14362,7 @@ mod tests {
         put(&store, &dir, &k1, &k2, "demo", b"compiled-rlib-bytes");
         let staged = store
             .stage_incremental_pack(
+                &k1,
                 "demo-1abc",
                 "s-1000-2000-abcdef",
                 &files,
@@ -13655,6 +14388,7 @@ mod tests {
         let reversed: Vec<_> = files.iter().rev().cloned().collect();
         let staged_dup = store
             .stage_incremental_pack(
+                &k1,
                 "demo-1abc",
                 "s-1000-2000-abcdef",
                 &reversed,
@@ -13708,10 +14442,13 @@ mod tests {
         // 2. Non-blocking write_incremental_pack skips silently when exclusive incr.lock is held.
         let excl = store.incr_lock(true, true).unwrap().unwrap();
         let staged_blocked = store
-            .stage_incremental_pack("demo-1abc", "s-1000-2000-abcdef", &files, 16 << 20, 0, |_| false)
+            .stage_incremental_pack(&k1, "demo-1abc", "s-1000-2000-abcdef", &files, 16 << 20, 0, |_| false)
             .unwrap()
             .unwrap();
-        let blocked_tmp = staged_blocked.tmp_path.clone();
+        let StagedData::Solid(tmp) = &staged_blocked.data else {
+            panic!()
+        };
+        let blocked_tmp = tmp.path.clone();
         assert!(!store.write_incremental_pack(&k1, &k2, staged_blocked).unwrap());
         assert!(!blocked_tmp.exists(), "skipped pack temp file must be cleaned up on drop");
         // While exclusive incr.lock is held, collect reports incr.lock (not gc.lock) as busy.
@@ -13729,7 +14466,12 @@ mod tests {
         drop(excl);
 
         // 3. Per-pack cap rejection cleans up temp file and says so.
-        let refusal = store.stage_incremental_pack("demo-1abc", "s-1000-2000-abcdef", &files, 1, 0, |_| false).unwrap().err();
+        let refusal = store
+            .stage_incremental_pack(&k1, "demo-1abc", "s-1000-2000-abcdef", &files, 1, 0, |_| {
+                false
+            })
+            .unwrap()
+            .err();
         assert_eq!(refusal, Some(PackRefusal::TooLarge));
 
         // 4. Leak detection across 256 KiB chunk boundaries rejects staging,
@@ -13742,6 +14484,7 @@ mod tests {
         assert_eq!(
             store
                 .stage_incremental_pack(
+                    &k1,
                     "demo-1abc",
                     "s-1000-2000-abcdef",
                     &[("big.bin".into(), big_file.clone(), big_bytes.len() as u64)],
@@ -13763,6 +14506,7 @@ mod tests {
         assert_eq!(
             store
                 .stage_incremental_pack(
+                    &k1,
                     "demo-1abc",
                     "s-1000-2000-abcdef",
                     &[("big.bin".into(), big_file, long_bytes.len() as u64)],
@@ -13939,6 +14683,7 @@ mod tests {
             fs::write(&f, &payload).unwrap();
             let staged = store
                 .stage_incremental_pack(
+                    &k1,
                     &format!("crate{idx}-1abc"),
                     "s-1000-2000-abcdef",
                     &[("dep-graph.bin".into(), f, payload.len() as u64)],
@@ -14055,6 +14800,7 @@ mod tests {
         let stage = |name: &str, src: &Path, len: u64| {
             store
                 .stage_incremental_pack(
+                    &k1_a,
                     name,
                     "s-1000-2000-abcdef",
                     &[("dep-graph.bin".into(), src.to_path_buf(), len)],

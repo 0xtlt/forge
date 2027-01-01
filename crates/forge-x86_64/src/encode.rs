@@ -229,11 +229,198 @@ pub fn vex_rm(code: &mut Vec<u8>, map: VexMap, pp: VexPp, w: bool, l: bool, op: 
     modrm_mem(code, reg, mem)
 }
 
-/// `VPGATHERDD ymm, [base + ymm_index << shift], ymm_mask`.
-/// VSIB has a vector index, so index field 4 denotes YMM4, not "no index".
-pub fn vpgatherdd256(code: &mut Vec<u8>, dst: u8, base: u8, index: u8, mask: u8, shift: u8) {
-    debug_assert!(dst != index && dst != mask && index != mask && shift < 4);
-    vex_prefix(code, VexMap::Of38, VexPp::P66, false, true, dst, mask, base, index, 0x90);
+/// The 16 AVX2 VSIB gather instructions (`VEX.0F38.66` opcodes `0x90..=0x93`,
+/// `W` = 32/64-bit element, `L` = 128/256-bit form).
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Hash)]
+#[repr(u8)]
+pub enum VexGatherOp {
+    Vpgatherdd128,
+    Vpgatherdd256,
+    Vpgatherdq128,
+    Vpgatherdq256,
+    Vpgatherqd128,
+    Vpgatherqd256,
+    Vpgatherqq128,
+    Vpgatherqq256,
+    Vgatherdps128,
+    Vgatherdps256,
+    Vgatherdpd128,
+    Vgatherdpd256,
+    Vgatherqps128,
+    Vgatherqps256,
+    Vgatherqpd128,
+    Vgatherqpd256,
+}
+
+impl VexGatherOp {
+    /// All 16 AVX2 gather variants.
+    pub const ALL: [Self; 16] = [
+        Self::Vpgatherdd128,
+        Self::Vpgatherdd256,
+        Self::Vpgatherdq128,
+        Self::Vpgatherdq256,
+        Self::Vpgatherqd128,
+        Self::Vpgatherqd256,
+        Self::Vpgatherqq128,
+        Self::Vpgatherqq256,
+        Self::Vgatherdps128,
+        Self::Vgatherdps256,
+        Self::Vgatherdpd128,
+        Self::Vgatherdpd256,
+        Self::Vgatherqps128,
+        Self::Vgatherqps256,
+        Self::Vgatherqpd128,
+        Self::Vgatherqpd256,
+    ];
+
+    /// Resolve a `__forge_x86_<name>_<shift>` base intrinsic name.
+    pub fn from_intrinsic_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "vpgatherdd_128" => Self::Vpgatherdd128,
+            "vpgatherdd_256" => Self::Vpgatherdd256,
+            "vpgatherdq_128" => Self::Vpgatherdq128,
+            "vpgatherdq_256" => Self::Vpgatherdq256,
+            "vpgatherqd_128" => Self::Vpgatherqd128,
+            "vpgatherqd_256" => Self::Vpgatherqd256,
+            "vpgatherqq_128" => Self::Vpgatherqq128,
+            "vpgatherqq_256" => Self::Vpgatherqq256,
+            "vgatherdps_128" => Self::Vgatherdps128,
+            "vgatherdps_256" => Self::Vgatherdps256,
+            "vgatherdpd_128" => Self::Vgatherdpd128,
+            "vgatherdpd_256" => Self::Vgatherdpd256,
+            "vgatherqps_128" => Self::Vgatherqps128,
+            "vgatherqps_256" => Self::Vgatherqps256,
+            "vgatherqpd_128" => Self::Vgatherqpd128,
+            "vgatherqpd_256" => Self::Vgatherqpd256,
+            _ => return None,
+        })
+    }
+
+    /// Base intrinsic name (suffix after `__forge_x86_`, before `_<shift>`).
+    pub const fn intrinsic_name(self) -> &'static str {
+        match self {
+            Self::Vpgatherdd128 => "vpgatherdd_128",
+            Self::Vpgatherdd256 => "vpgatherdd_256",
+            Self::Vpgatherdq128 => "vpgatherdq_128",
+            Self::Vpgatherdq256 => "vpgatherdq_256",
+            Self::Vpgatherqd128 => "vpgatherqd_128",
+            Self::Vpgatherqd256 => "vpgatherqd_256",
+            Self::Vpgatherqq128 => "vpgatherqq_128",
+            Self::Vpgatherqq256 => "vpgatherqq_256",
+            Self::Vgatherdps128 => "vgatherdps_128",
+            Self::Vgatherdps256 => "vgatherdps_256",
+            Self::Vgatherdpd128 => "vgatherdpd_128",
+            Self::Vgatherdpd256 => "vgatherdpd_256",
+            Self::Vgatherqps128 => "vgatherqps_128",
+            Self::Vgatherqps256 => "vgatherqps_256",
+            Self::Vgatherqpd128 => "vgatherqpd_128",
+            Self::Vgatherqpd256 => "vgatherqpd_256",
+        }
+    }
+
+    /// Opcode byte under `VEX.0F38.66` (`0x90..=0x93`).
+    #[inline]
+    pub const fn opcode(self) -> u8 {
+        match self {
+            Self::Vpgatherdd128 | Self::Vpgatherdd256 | Self::Vpgatherdq128 | Self::Vpgatherdq256 => 0x90,
+            Self::Vpgatherqd128 | Self::Vpgatherqd256 | Self::Vpgatherqq128 | Self::Vpgatherqq256 => 0x91,
+            Self::Vgatherdps128 | Self::Vgatherdps256 | Self::Vgatherdpd128 | Self::Vgatherdpd256 => 0x92,
+            Self::Vgatherqps128 | Self::Vgatherqps256 | Self::Vgatherqpd128 | Self::Vgatherqpd256 => 0x93,
+        }
+    }
+
+    /// `VEX.W` bit: `true` for 64-bit elements (`q`/`pd`), `false` for 32-bit (`d`/`ps`).
+    #[inline]
+    pub const fn vex_w(self) -> bool {
+        matches!(
+            self,
+            Self::Vpgatherdq128
+                | Self::Vpgatherdq256
+                | Self::Vpgatherqq128
+                | Self::Vpgatherqq256
+                | Self::Vgatherdpd128
+                | Self::Vgatherdpd256
+                | Self::Vgatherqpd128
+                | Self::Vgatherqpd256
+        )
+    }
+
+    /// `VEX.L` bit: `true` for all 8 256-bit forms (including `qd`/`qps` whose
+    /// `dst`/`mask` are `xmm` and `dq`/`dpd` whose `idx` is `xmm`).
+    #[inline]
+    pub const fn vex_l(self) -> bool {
+        matches!(
+            self,
+            Self::Vpgatherdd256
+                | Self::Vpgatherdq256
+                | Self::Vpgatherqd256
+                | Self::Vpgatherqq256
+                | Self::Vgatherdps256
+                | Self::Vgatherdpd256
+                | Self::Vgatherqps256
+                | Self::Vgatherqpd256
+        )
+    }
+
+    /// Whether this is a floating-point gather (`vgather*ps/pd`) rather than integer (`vpgather*`).
+    #[inline]
+    pub const fn is_fp(self) -> bool {
+        matches!(
+            self,
+            Self::Vgatherdps128
+                | Self::Vgatherdps256
+                | Self::Vgatherdpd128
+                | Self::Vgatherdpd256
+                | Self::Vgatherqps128
+                | Self::Vgatherqps256
+                | Self::Vgatherqpd128
+                | Self::Vgatherqpd256
+        )
+    }
+
+    /// Whether `dst`, `src`, and `mask` are 256-bit `ymm` (`Type::V256`) rather than 128-bit `xmm` (`Type::V128`).
+    /// Note that `vpgatherqd_256` and `vgatherqps_256` have `VEX.L=1` (`ymm` indices) but 128-bit `dst`/`src`/`mask`.
+    #[inline]
+    pub const fn dst_is_256(self) -> bool {
+        matches!(
+            self,
+            Self::Vpgatherdd256
+                | Self::Vpgatherdq256
+                | Self::Vpgatherqq256
+                | Self::Vgatherdps256
+                | Self::Vgatherdpd256
+                | Self::Vgatherqpd256
+        )
+    }
+
+    /// Whether `idx` is a 256-bit `ymm` (`Type::V256`) rather than 128-bit `xmm` (`Type::V128`).
+    /// Note that `vpgatherdq_256` and `vgatherdpd_256` have `VEX.L=1` (`ymm` dst/mask) but 128-bit `idx`.
+    #[inline]
+    pub const fn idx_is_256(self) -> bool {
+        matches!(
+            self,
+            Self::Vpgatherdd256
+                | Self::Vpgatherqd256
+                | Self::Vpgatherqq256
+                | Self::Vgatherdps256
+                | Self::Vgatherqps256
+                | Self::Vgatherqpd256
+        )
+    }
+}
+
+/// AVX2 VSIB gather: `v(p)gather* dst, [base + index << shift], mask`.
+///
+/// VSIB has a vector index, so index field 4 denotes `XMM4`/`YMM4`, not "no index".
+/// Hardware raises `#UD` if `dst`, `index`, and `mask` do not name three distinct
+/// vector registers (regardless of `XMM`/`YMM` width).
+pub fn vex_gather(code: &mut Vec<u8>, op: VexGatherOp, dst: u8, base: u8, index: u8, mask: u8, shift: u8) {
+    assert!(
+        dst != index && dst != mask && index != mask && shift < 4,
+        "AVX2 gather {:?} requires distinct dst ({dst}), index ({index}), mask ({mask}) and shift < 4 (got {shift})",
+        op
+    );
+    vex_prefix(code, VexMap::Of38, VexPp::P66, op.vex_w(), op.vex_l(), dst, mask, base, index, op.opcode());
 
     // r/m=4 always selects SIB. Base field 5 (RBP/R13) with mod=00
     // denotes no base, so the real base needs mod=01 and zero disp8.

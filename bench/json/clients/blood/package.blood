@@ -1,0 +1,14 @@
+Package {
+    name: "checkffi"
+    src: "."
+    entry: "checkffi.main"
+    ffi: Ffi {
+        symbols: ["forge_std_json_abi_version", "check_member"]
+        linux: Link {
+            c_sources: ["bridge.c"]
+            include_dirs: ["include"]
+            lib_dirs: ["lib"]
+            libs: ["forge_std_json"]
+        }
+    }
+}

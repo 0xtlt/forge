@@ -11,8 +11,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use crate::native_objects;
+use crate::native_objects::forge_cc;
 use crate::hash::Hasher;
+use crate::{native_objects, zig_cache};
 
 const DRIVERS: &[&str] = &["cc", "c++", "clang", "clang++", "gcc", "g++"];
 const CHECK: &str = "forge-ccache-compiler-check";
@@ -22,6 +23,13 @@ const WRAPPERS: &str = "__FORGE_NATIVE_WRAPPERS";
 pub(super) const WRAPPER_DIR: &str = "native-wrappers";
 /// What the environment says about the toolchain.
 pub(super) const TOOL_ENV: [&[&str]; 2] = [crate::wrapper::APPLE_TOOL_ENV, &["TOOLCHAINS", "DRIVERKIT_DEPLOYMENT_TARGET"]];
+/// File selectors in libxcselect order after DEVELOPER_DIR.
+pub(super) const XCODE_SELECTORS: [&str; 4] = [
+    "/var/select/developer_dir",
+    "/var/db/xcode_select_link",
+    "/usr/share/xcode-select/xcode_dir_link",
+    "/usr/share/xcode-select/xcode_dir_path",
+];
 const XCODE_DEVELOPER: &str = "__FORGE_NATIVE_DEVELOPER_DIR";
 const XCODE_SDK: &str = "__FORGE_NATIVE_SDKROOT";
 
@@ -34,8 +42,15 @@ pub(super) fn find(path: &[PathBuf], name: &OsStr) -> Option<PathBuf> {
 
 pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) -> Option<PathBuf> {
     let inherited = std::env::var_os(WRAPPERS);
-    let enabled = !no_store && std::env::var_os("FORGE_NATIVE_CACHE").as_deref() != Some(OsStr::new("0"));
-    cmd.env_remove(XCODE_DEVELOPER).env_remove(XCODE_SDK).env_remove(native_objects::STORE);
+    let enabled = !no_store
+        && !zig_cache::disabled()
+        && std::env::var_os("FORGE_NATIVE_CACHE").as_deref() != Some(OsStr::new("0"));
+    let modes = forge_cc::configure(cmd, enabled);
+    let enabled = enabled && !modes.off();
+    cmd.env_remove(XCODE_DEVELOPER)
+        .env_remove(XCODE_SDK)
+        .env_remove(native_objects::STORE)
+        .env_remove(zig_cache::REAL);
     if !enabled && inherited.is_none() {
         cmd.env("PATH", path);
         return None;
@@ -53,22 +68,39 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) -> Op
     } else {
         path
     };
+    // Resolve Zig before adding any aliases. A user-supplied launcher
+    // stays in charge, even if a different Zig is also on PATH.
+    let zig = if enabled && std::env::var_os("ZIG").is_none() {
+        find(&dirs, OsStr::new("zig")).filter(|path| zig_cache::distribution(path).is_some())
+    } else {
+        None
+    };
     let cache = find(&dirs, OsStr::new("ccache"));
-    if enabled && (cache.is_none() || std::env::var_os("FORGE_NATIVE_CACHE").as_deref() == Some(OsStr::new("1"))) {
+    let forge = modes.forge();
+    if enabled && (cache.is_none() || forge || std::env::var_os("FORGE_NATIVE_CACHE").as_deref() == Some(OsStr::new("1"))) {
         if let Ok(executable) = std::env::current_exe()
             && let Ok(root) = std::path::absolute(native_objects::default_root())
-            && let Some(wrappers) = make_wrappers(&dirs, &executable)
+            && let Some(wrappers) = make_wrappers(&dirs, &executable, zig.as_deref())
             && let Ok(path) = std::env::join_paths(std::iter::once(&wrappers).chain(&dirs))
         {
-            cmd.env(WRAPPERS, wrappers).env("PATH", path).env(native_objects::STORE, &root);
+            if let Some(binary) = zig {
+                cmd.env(zig_cache::REAL, binary);
+            }
+            cmd.env(WRAPPERS, &wrappers).env("PATH", path).env(native_objects::STORE, &root);
+            if forge {
+                forge_cc::wrap_compilers(cmd, wrappers, &dirs, &executable, modes);
+            }
             return Some(root);
         }
     } else if enabled
         && let Some(cache) = cache
         && respects_path(&cache, &path)
-        && let Some(wrappers) = make_wrappers(&dirs, &cache)
+        && let Some(wrappers) = make_wrappers(&dirs, &cache, zig.as_deref())
         && let Ok(path) = std::env::join_paths(std::iter::once(&wrappers).chain(&dirs))
     {
+        if let Some(binary) = zig {
+            cmd.env(zig_cache::REAL, binary);
+        }
         // Preprocess even on hits so the appearance of a previously absent
         // header affects the result. The check identifies the Xcode compiler
         // behind /usr/bin/cc without bypassing that launcher's SDK selection.
@@ -212,6 +244,11 @@ fn binary_content_hash_in(
     let digest = hasher.finalize().to_hex().to_string();
 
     if settled {
+        // Independent compiler processes can miss together. Serialize only
+        // the merge and rename, so hashing and all hits remain concurrent.
+        let Ok(_lock) = crate::file_lock::LockedFile::cache_entry(&cache_file) else {
+            return Some(digest);
+        };
         let mut entries = Vec::with_capacity(MAX_BINARY_HASH_ENTRIES);
         entries.push(format!("{memo_key}\t{digest}"));
         if let Ok(existing) = fs::read_to_string(&cache_file) {
@@ -752,7 +789,7 @@ fn host_linux_multiarch() -> Option<&'static str> {
     }
 }
 
-fn ld_so_conf_dirs() -> Vec<PathBuf> {
+pub(super) fn ld_so_conf_dirs() -> Vec<PathBuf> {
     fn collect_from(path: &Path, depth: u8, out: &mut Vec<PathBuf>) {
         if depth > 2 {
             return;
@@ -1157,7 +1194,7 @@ fn respects_path_in(cache: &Path, path: &OsStr, cache_dir: &Path) -> bool {
     ok
 }
 
-fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
+fn make_wrappers(path: &[PathBuf], cache: &Path, zig: Option<&Path>) -> Option<PathBuf> {
     let executable = std::env::current_exe().ok()?;
     let cache_binary = cache.canonicalize().ok()?;
     let drivers: Vec<_> = DRIVERS
@@ -1171,7 +1208,7 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
             compiler != cache_binary && compiler_file(&compiler).is_some()
         })
         .collect();
-    if drivers.is_empty() {
+    if drivers.is_empty() && zig.is_none() {
         return None;
     }
     // Stable paths keep PATH lookups reproducible across runs. ccache can
@@ -1179,6 +1216,10 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
     let mut hash = Hasher::derive_key("forge store v2 native wrapper dir");
     hash.field(executable.as_os_str().as_encoded_bytes());
     hash.field(cache.as_os_str().as_encoded_bytes());
+    if let Some(zig) = zig {
+        hash.field("zig");
+        hash.field(zig.as_os_str().as_encoded_bytes());
+    }
     for driver in &drivers {
         hash.field(driver);
     }
@@ -1196,6 +1237,7 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
         .into_iter()
         .map(|name| (name, cache))
         .chain([(CHECK, executable.as_path())])
+        .chain(zig.map(|_| ("zig", executable.as_path())))
     {
         if !ensure_alias(&dir.join(name), target, fresh) {
             return None;
@@ -1204,11 +1246,17 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
-fn ensure_alias(link: &Path, target: &Path, fresh: bool) -> bool {
+pub(super) fn ensure_alias(link: &Path, target: &Path, fresh: bool) -> bool {
     let matches = || fs::read_link(link).is_ok_and(|p| p == target);
     // Warm directories normally need a single readlink. Another process
     // may be populating a new directory at the same time.
     (!fresh && matches()) || symlink(target, link).is_ok() || matches()
+}
+
+/// Is this a compiler to have an alias of `executable` for?
+pub(super) fn is_compiler(path: &Path, executable: &Path) -> bool {
+    let Ok(file) = path.canonicalize() else { return false };
+    executable.canonicalize().is_ok_and(|own| own != file) && compiler_file(&file).is_some()
 }
 
 /// Script-based launchers can dispatch to a compiler whose identity we
@@ -1261,8 +1309,7 @@ fn session_cc() -> Option<PathBuf> {
         .flatten()
 }
 
-#[cfg(target_os = "macos")]
-fn xcode_sdk_identity(root: &Path, hash: &mut Hasher) -> Option<()> {
+pub(super) fn xcode_sdk_identity(root: &Path, hash: &mut Hasher) -> Option<()> {
     let canonical = root.canonicalize().ok()?;
     hash.field(root.as_os_str().as_encoded_bytes());
     hash.field(canonical.as_os_str().as_encoded_bytes());
@@ -1306,14 +1353,15 @@ fn compiler_identity_in(compiler: &Path, cache_dir: &Path, started: SystemTime) 
     let shared_libs = toolchain_shared_lib_hashes_in(&resolved, &mut file, cache_dir, started)?;
     let mut hash = Hasher::derive_key("forge store v3 native compiler");
     #[cfg(target_os = "macos")]
-    if compiler.parent() == Some(Path::new("/usr/bin"))
+    let sdk = std::env::var_os("SDKROOT").map(PathBuf::from).filter(|p| p.is_absolute());
+    #[cfg(target_os = "macos")]
+    if sdk.is_some()
+        || compiler.parent() == Some(Path::new("/usr/bin"))
         || resolved.ancestors().any(|p| p.extension() == Some(OsStr::new("xctoolchain")))
     {
-        // Query the implicit SDK without setting SDKROOT for the actual
-        // compilation: setting it can change the resulting object bytes.
-        let root = std::env::var_os("SDKROOT").map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| crate::front::xcrun(&["--show-sdk-path"]).map(PathBuf::from))?;
+        // Standalone Clang reads SDKROOT too. Query the implicit Xcode
+        // SDK without setting SDKROOT for the actual compilation.
+        let root = sdk.or_else(|| crate::front::xcrun(&["--show-sdk-path"]).map(PathBuf::from))?;
         xcode_sdk_identity(&root, &mut hash)?;
     }
     hash.field(resolved.as_os_str().as_encoded_bytes());
@@ -1339,8 +1387,14 @@ fn compiler_identity_in(compiler: &Path, cache_dir: &Path, started: SystemTime) 
 /// a compiler. A build script can keep an alias's path (CMake does) and run
 /// it in another environment: it is always a compiler.
 pub(super) fn run(argv0: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Option<u8> {
+    if let Some(status) = forge_cc::run_alias(argv0, args) {
+        return Some(status);
+    }
     let name = Path::new(argv0).file_name()?;
-    if DRIVERS.iter().any(|driver| name == *driver) {
+    if name == "zig" {
+        return Some(zig_cache::run(&args.collect::<Vec<_>>()));
+    }
+    if DRIVERS.iter().any(|driver| name == *driver) || forge_cc::is_driver(name) {
         return Some(native_objects::run(name, &args.collect::<Vec<_>>()));
     }
     if Path::new(argv0).file_name()? != CHECK || std::env::var_os(WRAPPERS).is_none() {
@@ -1354,6 +1408,9 @@ pub(super) fn run(argv0: &OsStr, args: &mut impl Iterator<Item = OsString>) -> O
     Some(0)
 }
 
+
+#[cfg(test)]
+pub(super) use tests::build_synthetic_macho64;
 
 #[cfg(test)]
 mod tests {
@@ -1466,6 +1523,32 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_compilers_keep_each_others_digests() {
+        let dir = crate::private_tmp::PrivateDir::new("compiler-digests").unwrap();
+        let cache = dir.path().join("cache");
+        let files = (0..8)
+            .map(|i| {
+                let path = dir.path().join(i.to_string());
+                fs::write(&path, [i]).unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let started = SystemTime::now() + std::time::Duration::from_secs(10);
+        let gate = std::sync::Barrier::new(files.len());
+        std::thread::scope(|scope| {
+            let (gate, cache) = (&gate, &cache);
+            for path in &files {
+                scope.spawn(move || {
+                    gate.wait();
+                    binary_content_hash_in(path, &mut fs::File::open(path).unwrap(), cache, started).unwrap();
+                });
+            }
+        });
+        let saved = fs::read_to_string(cache.join(BINARY_HASH_CACHE_FILE)).unwrap();
+        assert_eq!(saved.lines().count(), files.len());
+    }
+
+    #[test]
     fn binary_content_hash_memoizes_settled_files_and_bounds_cache() {
         use std::time::Duration;
 
@@ -1474,6 +1557,12 @@ mod tests {
         let bin = dir.join("tool");
         let payload = b"\x7fELFbinary-payload-1";
         fs::write(&bin, payload).unwrap();
+        // The simulated clock advances, but both same-size writes can land in
+        // one filesystem tick. Give the first version a distinct timestamp.
+        fs::File::open(&bin)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(30))
+            .unwrap();
 
         // Unsettled files still return the exact BLAKE3 content hash without
         // writing a potentially racy memo entry.
@@ -1501,8 +1590,32 @@ mod tests {
             binary_content_hash_in(&bin, &mut fs::File::open(&bin).unwrap(), &cache_dir, settled_now).unwrap();
         assert_eq!(got_cached, expected);
 
+        // The kernel stamps files with a clock that advances every few
+        // milliseconds: without a pause, the new file, of the same length, can
+        // have the ctime of the old one. `settled` excludes that for real
+        // files; here the time given to the function is ahead of the clock.
+        std::thread::sleep(Duration::from_millis(50));
         let payload2 = b"\x7fELFbinary-payload-2";
+        // A simulated future clock does not advance the filesystem's
+        // actual tick. Check an in-place write before the file settles,
+        // then replace the inode while preserving size and mtime.
+        let original_date = fs::metadata(&bin).unwrap().modified().unwrap();
         fs::write(&bin, payload2).unwrap();
+        let same_tick = binary_content_hash_in(
+            &bin,
+            &mut fs::File::open(&bin).unwrap(),
+            &cache_dir,
+            SystemTime::UNIX_EPOCH,
+        )
+        .unwrap();
+        assert_eq!(same_tick, blake3::hash(payload2).to_hex().to_string());
+        let next = dir.join("replacement");
+        fs::write(&next, payload2).unwrap();
+        fs::File::open(&next)
+            .unwrap()
+            .set_modified(original_date)
+            .unwrap();
+        fs::rename(next, &bin).unwrap();
         let got2 = binary_content_hash_in(
             &bin,
             &mut fs::File::open(&bin).unwrap(),
@@ -1601,7 +1714,7 @@ mod tests {
         img
     }
 
-    fn build_synthetic_macho64(dylibs: &[&str], rpaths: &[&str]) -> Vec<u8> {
+    pub(crate) fn build_synthetic_macho64(dylibs: &[&str], rpaths: &[&str]) -> Vec<u8> {
         let mut cmds = Vec::new();
         let mut ncmds = 0u32;
         for &name in dylibs {
@@ -1671,6 +1784,8 @@ mod tests {
 
         // Changing a single byte in libLLVM.so.18 must invalidate compiler_identity
         // even though the driver binary itself is untouched.
+        // Linux may stamp two writes a few milliseconds apart alike.
+        std::thread::sleep(Duration::from_millis(25));
         fs::write(&libllvm_copy, b"\x7fELFllvm-codegen-v2").unwrap();
         fs::rename(&libllvm_copy, &libllvm).unwrap();
         let id2 = compiler_identity_in(&clang, &cache_dir, settled_now).unwrap();
@@ -1719,6 +1834,8 @@ mod tests {
         assert_eq!(compiler_identity_in(&clang, &cache_dir, settled_now).unwrap(), id1);
 
         // Updating libLLVM.dylib bytes invalidates compiler identity.
+        // Linux may stamp two writes a few milliseconds apart alike.
+        std::thread::sleep(Duration::from_millis(25));
         fs::write(&copy, b"macho-llvm-backend-v2").unwrap();
         fs::rename(&copy, &libllvm).unwrap();
         assert_ne!(compiler_identity_in(&clang, &cache_dir, settled_now).unwrap(), id1);

@@ -772,7 +772,7 @@ mod tests {
     #[test]
     fn a_shared_arm_remains_available_to_its_landing_pad() {
         let mut ec = four_cases();
-        ec.call_sites.push((NONE, 1, true));
+        ec.call_sites.push((NONE, 1, 1));
         assert_eq!(fold(&mut ec, false, true), 6);
         assert_eq!(word_at(&ec.code, ec.label_off[1]), Some(enc_movwide(2, Size::X, 0, 255, 0)));
     }

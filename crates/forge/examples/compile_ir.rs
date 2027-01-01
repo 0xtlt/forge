@@ -27,18 +27,23 @@ fn main() {
         verify: false,
         threads: 0,
         function_sections: false,
+        section_groups: false,
         import_redirects: Vec::new(),
         system_alloc: None,
+        forge_alloc: None,
         private_statics: Vec::new(),
         inline_policy: Default::default(),
         tls: Default::default(),
+        eager_binding: false,
         frame_pointers: Default::default(),
         static_reloc: false,
         no_unique_section_names: false,
         fold_identical: true,
+        share_bodies: false,
         pgo: Default::default(),
         fast_o0: false,
         relocatable_jump_tables: false,
+        ir_payload: None,
     };
     let (mut wall, mut cpu) = (f64::MAX, f64::MAX);
     let mut object = Vec::new();

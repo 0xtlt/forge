@@ -332,11 +332,20 @@ fn untrusted_forge_home_config_is_refused_with_warning() {
 #[cfg(unix)]
 #[test]
 fn cross_filesystem_warning_in_doctor_and_store_status() {
+    // Point CARGO_TARGET_DIR at a nonexistent path under /dev so st_dev resolves
+    // to /dev's mount without writing anything there. On Linux, /dev/shm is a
+    // tmpfs where a reflink from the store can be tried, and fails.
+    for fake_target in ["/dev/forge-nonexistent-target", "/dev/shm/forge-nonexistent-target"] {
+        cross_filesystem_warning_for(fake_target);
+    }
+}
+
+#[cfg(unix)]
+fn cross_filesystem_warning_for(fake_target: &str) {
     use std::os::unix::fs::MetadataExt;
 
     let tmp = TempDir::new("xdev");
-    let dev = Path::new("/dev");
-    let (Ok(m_tmp), Ok(m_dev)) = (fs::metadata(tmp.path()), fs::metadata(dev)) else {
+    let (Ok(m_tmp), Ok(m_dev)) = (fs::metadata(tmp.path()), fs::metadata(Path::new(fake_target).parent().unwrap())) else {
         return;
     };
     if m_tmp.dev() == m_dev.dev() {
@@ -346,9 +355,6 @@ fn cross_filesystem_warning_in_doctor_and_store_status() {
     let home = tmp.path().join("forge-home");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
-    // Point CARGO_TARGET_DIR at a nonexistent path under /dev so st_dev resolves
-    // to /dev's mount without writing anything there.
-    let fake_target = "/dev/forge-nonexistent-target";
 
     let status = run_forge(&home, &repo, &["store", "status"], &[("CARGO_TARGET_DIR", fake_target)]);
     assert!(status.status.success(), "{}", combined(&status));
@@ -1023,5 +1029,77 @@ fn store_config_incr_max_size_set_get_unset_and_status() {
         let out = run_forge(&fresh_home, &repo, &["store", "config", "set", bare], &[]);
         assert_eq!(out.status.code(), Some(2), "fresh bare `{bare}`: {}", combined(&out));
         assert!(!fresh_home.exists(), "bare `{bare}` must not create $FORGE_HOME");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_reclaims_idle_frontend_entries_and_preserves_active_locks() {
+    let tmp = TempDir::new("frontend-gc");
+    let home = tmp.path();
+    let swift = home.join("cache/swift-modules");
+    let zig = home.join("cache/zig-queries");
+    let module = swift.join(DIGEST);
+    fs::create_dir_all(module.join("pcm")).unwrap();
+    fs::write(module.join("pcm/value"), b"module").unwrap();
+    fs::create_dir_all(&zig).unwrap();
+    let query = zig.join(DIGEST);
+    let lock = query.with_added_extension("lock");
+    let stale = zig.join(format!("{}.lock", "e".repeat(64)));
+    fs::write(&query, b"answer").unwrap();
+    fs::write(&stale, b"").unwrap();
+    let unrelated = home.join("other");
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(unrelated.join("keep"), b"safe").unwrap();
+    std::os::unix::fs::symlink(&unrelated, module.join("external")).unwrap();
+    let driver = fs::File::open(&swift).unwrap();
+    driver.lock_shared().unwrap();
+    let publisher = fs::File::create(&lock).unwrap();
+    publisher.lock().unwrap();
+    let collect = || {
+        let out = run_forge(home, home, &["store", "gc", "--max-size", "0"], &[]);
+        assert!(out.status.success(), "{}", combined(&out));
+    };
+    collect();
+    assert!(module.join("pcm/value").is_file() && query.is_file() && lock.is_file());
+    assert!(!stale.exists());
+    drop(driver);
+    drop(publisher);
+    collect();
+    for dir in [&swift, &zig] {
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    }
+    assert_eq!(fs::read(unrelated.join("keep")).unwrap(), b"safe");
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_prunes_frontend_caches_by_age_then_size() {
+    use std::time::{Duration, SystemTime};
+    let tmp = TempDir::new("frontend-budget");
+    let home = tmp.path();
+    for name in ["swift-modules", "zig-queries"] {
+        let root = home.join("cache").join(name);
+        fs::create_dir_all(&root).unwrap();
+        for (c, hours) in [('a', 100), ('b', 2), ('c', 1)] {
+            let path = root.join(c.to_string().repeat(64));
+            if name == "swift-modules" {
+                fs::create_dir(&path).unwrap();
+                fs::write(path.join("module"), b"data").unwrap();
+            } else {
+                fs::write(&path, b"data").unwrap();
+            }
+            fs::File::open(path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+        }
+    }
+    for (budget, remaining) in [("12", 2), ("4", 1)] {
+        let out = run_forge(home, home, &["store", "gc", "--older-than", "1d", "--max-size", budget], &[]);
+        assert!(out.status.success(), "{}", combined(&out));
+        for name in ["swift-modules", "zig-queries"] {
+            let root = home.join("cache").join(name);
+            assert_eq!(fs::read_dir(&root).unwrap().count(), remaining);
+            assert!(!root.join("a".repeat(64)).exists());
+            assert!(root.join("c".repeat(64)).exists());
+        }
     }
 }

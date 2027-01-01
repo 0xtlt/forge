@@ -1,0 +1,13 @@
+namespace calc
+
+priv fn is_even(n: u64) -> bool { n % 2 == 0 }
+
+pub fn even_sum(n: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..n {
+        if is_even(i) {
+            total += i
+        }
+    }
+    total
+}

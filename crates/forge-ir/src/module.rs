@@ -1,7 +1,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::SmallVec;
 
 use crate::entity::*;
@@ -184,24 +184,152 @@ pub enum Linkage {
     Local,
     /// Defined here, may be defined in other objects too; one copy is kept.
     Weak,
+    /// [`Weak`](Self::Weak), visible in the same link unit only.
+    WeakHidden,
+    /// One of several equivalent copies (C++'s one-definition rule), such as
+    /// an explicit template instantiation: the object keeps it even unused,
+    /// since another one may rely on it.
+    WeakOdr,
+    /// [`WeakOdr`](Self::WeakOdr), visible in the same link unit only.
+    WeakOdrHidden,
+    /// One of several equivalent copies, such as an inline function: each
+    /// object that uses it has its own, so an unused one goes.
+    OnceOdr,
+    /// [`OnceOdr`](Self::OnceOdr), visible in the same link unit only.
+    OnceOdrHidden,
+    /// A copy of a function that another object defines (C++'s `extern
+    /// template`, such as `std::basic_string<char>`, or C's `extern inline`):
+    /// the optimizer may read its body, inline it and learn from it, but the
+    /// object never defines the symbol. Calls that stay, and the address of
+    /// the function, name the other object's definition. The body goes before
+    /// code generation ([`drop_available_externally`]), and the function is an
+    /// [`Import`](Self::Import) from then on. Functions only.
+    AvailableExternally,
 }
 
 impl Linkage {
+    /// Every linkage, in the order of their definitions.
+    pub const ALL: [Linkage; 12] = [
+        Self::Import,
+        Self::WeakImport,
+        Self::Export,
+        Self::Hidden,
+        Self::Local,
+        Self::Weak,
+        Self::WeakHidden,
+        Self::WeakOdr,
+        Self::WeakOdrHidden,
+        Self::OnceOdr,
+        Self::OnceOdrHidden,
+        Self::AvailableExternally,
+    ];
+
+    /// Does the object define the symbol? Not for
+    /// [`AvailableExternally`](Self::AvailableExternally), whose body is only
+    /// there for the optimizer to read.
     pub fn is_definition(self) -> bool {
-        !matches!(self, Self::Import | Self::WeakImport)
+        !matches!(self, Self::Import | Self::WeakImport | Self::AvailableExternally)
+    }
+    /// A copy of another object's definition, for the optimizer only.
+    pub fn is_available_externally(self) -> bool {
+        self == Self::AvailableExternally
+    }
+    /// A definition other objects may have too: the linker picks one copy.
+    /// What is *inferred* from this one (an attribute, a range of results)
+    /// must not be applied to a call that stays, whatever
+    /// [`is_odr`](Self::is_odr) says: the copy the program runs may be
+    /// another compiler's.
+    pub fn is_weak(self) -> bool {
+        matches!(
+            self,
+            Self::Weak | Self::WeakHidden | Self::WeakOdr | Self::WeakOdrHidden | Self::OnceOdr | Self::OnceOdrHidden
+        )
+    }
+    /// A body that may not be the one the program runs: a weak definition,
+    /// or a copy of another object's ([`AvailableExternally`](Self::AvailableExternally)),
+    /// which another compiler may have optimized otherwise. It may be inlined
+    /// when it is not [`interposable`](Self::is_interposable), but what is
+    /// inferred from it (`nounwind`, what it reads and captures) must not be
+    /// applied to a call that stays.
+    pub fn may_be_derefined(self) -> bool {
+        self.is_weak() || self.is_available_externally()
+    }
+    /// A weak definition whose copies all mean the same.
+    pub fn is_odr(self) -> bool {
+        matches!(self, Self::WeakOdr | Self::WeakOdrHidden | Self::OnceOdr | Self::OnceOdrHidden)
+    }
+    /// A definition the object leaves out when nothing in it uses it.
+    pub fn is_discardable(self) -> bool {
+        matches!(self, Self::OnceOdr | Self::OnceOdrHidden)
+    }
+    /// A definition no other link unit sees.
+    pub fn is_hidden(self) -> bool {
+        matches!(self, Self::Hidden | Self::WeakHidden | Self::WeakOdrHidden | Self::OnceOdrHidden)
+    }
+    /// A definition the linker may replace with one that means something
+    /// else.
+    pub fn is_interposable(self) -> bool {
+        self.is_weak() && !self.is_odr()
+    }
+    /// Does every use in this link unit reach a definition in it? Such a
+    /// symbol needs no GOT.
+    pub fn binds_locally(self) -> bool {
+        self == Self::Local || self.is_hidden()
+    }
+    /// A definition whose contents are what every use of the symbol sees,
+    /// even one in another link unit.
+    pub fn has_final_contents(self) -> bool {
+        matches!(self, Self::Local | Self::Hidden) || self.is_odr()
+    }
+    /// A definition whose body, or contents, may stand for a use of the
+    /// symbol: inlined, or read when it is a constant. So may the body of an
+    /// [`AvailableExternally`](Self::AvailableExternally) copy, which means
+    /// what the definition elsewhere does.
+    pub fn has_known_body(self) -> bool {
+        (self.is_definition() && !self.is_interposable()) || self.is_available_externally()
     }
     /// A definition the linker never replaces with another one, so what it
     /// says about its body holds for every call of the symbol.
     pub fn is_strong_definition(self) -> bool {
-        self.is_definition() && self != Self::Weak
+        self.is_definition() && !self.is_weak()
     }
-    /// Linker precedence for declarations with the same external name.
+    /// Linker precedence for declarations with the same external name. Two
+    /// weak definitions do not supersede each other ([`Self::merge_weak`]).
+    /// A copy of a body from elsewhere ([`AvailableExternally`](Self::AvailableExternally))
+    /// supersedes a reference, and any definition supersedes it.
     fn supersedes(self, old: Self) -> bool {
         match old {
             Self::WeakImport => self != Self::WeakImport,
-            Self::Import => self.is_definition(),
-            Self::Weak => self.is_definition() && self != Self::Weak,
+            Self::Import => self.is_definition() || self.is_available_externally(),
+            Self::AvailableExternally => self.is_definition(),
+            old if old.is_weak() => self.is_strong_definition(),
             _ => false,
+        }
+    }
+    /// The linkage of the one copy that stands for two weak definitions of a
+    /// symbol. It keeps every promise either of them made to other objects:
+    /// to be there, and to be visible. It is only ODR if both are.
+    pub fn merge_weak(self, other: Self) -> Self {
+        debug_assert!(self.is_weak() && other.is_weak());
+        let hidden = self.is_hidden() && other.is_hidden();
+        let odr = self.is_odr() && other.is_odr();
+        let discardable = self.is_discardable() && other.is_discardable();
+        match (odr, discardable, hidden) {
+            (false, _, false) => Self::Weak,
+            (false, _, true) => Self::WeakHidden,
+            (true, false, false) => Self::WeakOdr,
+            (true, false, true) => Self::WeakOdrHidden,
+            (true, true, false) => Self::OnceOdr,
+            (true, true, true) => Self::OnceOdrHidden,
+        }
+    }
+    /// What a discardable definition becomes when something the object
+    /// cannot see needs it.
+    pub fn kept(self) -> Self {
+        match self {
+            Self::OnceOdr => Self::WeakOdr,
+            Self::OnceOdrHidden => Self::WeakOdrHidden,
+            other => other,
         }
     }
     pub fn name(self) -> &'static str {
@@ -212,19 +340,37 @@ impl Linkage {
             Linkage::Hidden => "hidden",
             Linkage::Local => "local",
             Linkage::Weak => "weak",
+            Linkage::WeakHidden => "weak_hidden",
+            Linkage::WeakOdr => "weak_odr",
+            Linkage::WeakOdrHidden => "weak_odr_hidden",
+            Linkage::OnceOdr => "once_odr",
+            Linkage::OnceOdrHidden => "once_odr_hidden",
+            Linkage::AvailableExternally => "available_externally",
         }
     }
     pub fn from_name(s: &str) -> Option<Self> {
-        Some(match s {
-            "import" => Linkage::Import,
-            "weak_import" => Linkage::WeakImport,
-            "export" => Linkage::Export,
-            "hidden" => Linkage::Hidden,
-            "local" => Linkage::Local,
-            "weak" => Linkage::Weak,
-            _ => return None,
-        })
+        Self::ALL.into_iter().find(|l| l.name() == s)
     }
+}
+
+/// Whether `name` is one rustc's mangler made: v0 (`_R...`), or legacy
+/// (`_ZN...17h<16 hexadecimal digits>E`), with what LLVM or Forge appends
+/// (`.llvm.123`, `.m1`). C++ names also start with `_ZN`, but do not end
+/// with a hash.
+pub fn is_rust_mangled(name: &str) -> bool {
+    if name.starts_with("_R") {
+        return true;
+    }
+    // What follows the hash is a suffix; the path itself may have dots (`..`)
+    // and dollars (`$LT$`).
+    name.starts_with("_ZN")
+        && name.rmatch_indices("17h").any(|(at, _)| {
+            let hash = &name.as_bytes()[at + 3..];
+            hash.len() >= 17
+                && hash[..16].iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                && hash[16] == b'E'
+                && matches!(hash.get(17), None | Some(b'.' | b'$'))
+        })
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
@@ -275,6 +421,26 @@ pub struct FuncDecl {
     /// `0` when unspecified (use the backend default).
     #[serde(default)]
     pub align: u32,
+    /// The program may compare the function's address: no other function may
+    /// share it, so identical code folding leaves the function alone and a
+    /// merge keeps an entry point of its own for it. Off for Rust, whose
+    /// function addresses are not unique (LLVM's `unnamed_addr`); on for the
+    /// languages that promise distinct addresses, such as C.
+    #[serde(skip)]
+    pub addr_significant: bool,
+    /// The object file has to ask the linker to keep the function, whoever
+    /// uses it (`llvm.used` on Mach-O: a function Swift code exports). Only
+    /// the Mach-O writer does.
+    #[serde(skip)]
+    pub used: bool,
+    /// The key of the COMDAT group the function is in, when it is not the
+    /// function's own name: `C5` and `D5` stand for a constructor or a
+    /// destructor with its aliases. An ODR definition without one is in a
+    /// group of its own, any other one in none ([`FuncDecl::group`]). The
+    /// members of a group with a key stay, or go, together. Only ELF has such
+    /// groups.
+    #[serde(skip)]
+    pub comdat: Option<Box<str>>,
 }
 
 impl FuncDecl {
@@ -317,7 +483,10 @@ pub enum TargetArch {
 /// `arch` is `Some(TargetArch::X86_64)` on x86-64, `Some(TargetArch::AArch64)`
 /// on aarch64, or `None` on wasm32/architecture-agnostic checks (only
 /// unambiguous arch-specific features imply).
-fn direct_implied_target_features(feature: &str, arch: Option<TargetArch>) -> &'static [&'static str] {
+pub fn direct_implied_target_features(
+    feature: &str,
+    arch: Option<TargetArch>,
+) -> &'static [&'static str] {
     match feature {
         // Unambiguous x86-64 feature implications (matching rustc / LLVM X86).
         "sse2" => &["sse"],
@@ -327,6 +496,7 @@ fn direct_implied_target_features(feature: &str, arch: Option<TargetArch>) -> &'
         "sse4.2" => &["sse4.1"],
         "sse4a" => &["sse3"],
         "pclmulqdq" => &["sse2"],
+        "gfni" => &["sse2"],
         "avx" => &["sse4.2"],
         "avx2" => &["avx"],
         "avxvnni" => &["avx2"],
@@ -465,6 +635,64 @@ impl TargetFeatures {
     }
 }
 
+/// AArch64 ISA extensions that affect instruction selection and late
+/// optimization passes (`lse`, `crc`, `dotprod`, `fp16`), resolved from a
+/// function's declared `target_features` including rustc/LLVM implications.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Aarch64Features {
+    /// LSE atomic instructions (Armv8.1-A).
+    pub lse: bool,
+    /// Hardware CRC32 / CRC32C instructions.
+    pub crc: bool,
+    /// Dot product instructions (`udot`/`sdot`, FEAT_DotProd).
+    pub dotprod: bool,
+    /// Half-precision floating-point data processing (FEAT_FP16).
+    pub fp16: bool,
+}
+
+impl Aarch64Features {
+    /// The features a list of Rust AArch64 target feature names enables.
+    pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut f = Self::default();
+        for name in names {
+            match name {
+                "lse" | "lse128" => f.lse = true,
+                "crc" => f.crc = true,
+                "dotprod" => f.dotprod = true,
+                "fp16" | "fhm" | "sve" => f.fp16 = true,
+                n if n.starts_with("sve2") => f.fp16 = true,
+                "v8.1a" | "v8.2a" | "v8.3a" => {
+                    f.lse = true;
+                    f.crc = true;
+                }
+                "v8.4a" | "v8.5a" | "v8.6a" | "v8.7a" | "v8.8a" | "v8.9a" | "v9a" | "v9.1a" | "v9.2a" | "v9.3a"
+                | "v9.4a" | "v9.5a" => {
+                    f.lse = true;
+                    f.crc = true;
+                    f.dotprod = true;
+                }
+                _ => {}
+            }
+        }
+        f
+    }
+
+    /// The features `decl`'s `target_features` enable.
+    #[inline]
+    pub fn of_decl(decl: &FuncDecl) -> Self {
+        Self::from_names(decl.target_features().iter().map(String::as_str))
+    }
+
+    /// The features `func`'s declaration enables (none if it is not declared).
+    #[inline]
+    pub fn of(decls: &ModuleDecls, func: &Function) -> Self {
+        decls
+            .func_by_name(&func.name)
+            .map(|id| Self::of_decl(decls.func(id)))
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasmImport {
     pub module: String,
@@ -485,6 +713,22 @@ pub enum DataKind {
     MachOConstInitFuncs,
     /// Thread-local data (initialized from contents).
     ThreadLocal,
+    /// Tentative C storage. The linker takes the largest size and alignment
+    /// requested by any object unless a definition provides the storage.
+    Common,
+}
+
+impl DataDecl {
+    /// Common storage cannot provide initial values or relocation slots.
+    pub fn is_valid_common(&self) -> bool {
+        self.kind == DataKind::Common
+            && self.linkage == Linkage::Export
+            && self.section.is_none()
+            && self.align.is_power_of_two()
+            && !self.bytes.is_empty()
+            && self.bytes.iter().all(|&b| b == 0)
+            && self.relocs.is_empty()
+    }
 }
 
 impl DataKind {
@@ -497,6 +741,7 @@ impl DataKind {
             DataKind::ReadOnly => "rodata",
             DataKind::Writable => "data",
             DataKind::Zeroed => "bss",
+            DataKind::Common => "common",
             DataKind::MachOInitFuncs => "macho_init_funcs",
             DataKind::MachOConstInitFuncs => "macho_const_init_funcs",
             DataKind::ThreadLocal => "tls",
@@ -507,6 +752,7 @@ impl DataKind {
             "rodata" => DataKind::ReadOnly,
             "data" => DataKind::Writable,
             "bss" => DataKind::Zeroed,
+            "common" => DataKind::Common,
             "macho_init_funcs" => DataKind::MachOInitFuncs,
             "macho_const_init_funcs" => DataKind::MachOConstInitFuncs,
             "tls" => DataKind::ThreadLocal,
@@ -515,12 +761,42 @@ impl DataKind {
     }
 }
 
-/// An absolute pointer-sized relocation inside a data object.
+/// The section name of a data object that is a load command instead: an
+/// `LC_LINKER_OPTION` of a Mach-O object, with the arguments it gives the
+/// linker (`-lswiftCore`, or `-framework` and `Foundation`) as its contents,
+/// each ended by a NUL. Not the name of a section: those have a segment.
+pub const LINKER_OPTION_SECTION: &str = "LC_LINKER_OPTION";
+
+/// The pseudo-call that notes which asynchronous function a Swift frame runs
+/// for (`llvm.swift.async.context.addr`): `(context: ptr)`. The code
+/// generators write the context below the saved frame pointer, where
+/// debuggers and crash reports look for it. Only a function with an
+/// [`ArgPurpose::SwiftAsync`](crate::ArgPurpose::SwiftAsync) parameter has that place.
+pub const SWIFT_ASYNC_CONTEXT: &str = "__forge_swift_async_context";
+/// The absolute symbol of the Swift runtime whose address is what a frame with
+/// an asynchronous context adds to the frame pointer it saves, for programs
+/// that also run on systems that do not know such frames.
+pub const SWIFT_ASYNC_FRAME_FLAG: &str = "swift_async_extendedFramePointerFlags";
+
+/// A relocation inside a data object: an absolute pointer, or a 32-bit
+/// distance.
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct DataReloc {
     pub offset: u32,
     pub target: Symbol,
     pub addend: i64,
+    /// The four bytes at `offset` hold `target + addend` minus the address of
+    /// these bytes, as Swift's metadata does, instead of the address
+    /// `target + addend` in a pointer-sized slot.
+    #[serde(skip)]
+    pub rel32: bool,
+}
+
+impl DataReloc {
+    /// How many bytes it fills, with pointers of `ptr` bytes.
+    pub fn size(&self, ptr: u32) -> u32 {
+        if self.rel32 { 4 } else { ptr }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -541,9 +817,21 @@ pub struct DataDecl {
     /// allowing the linker to garbage-collect it (`#[used(compiler)]`).
     #[serde(skip)]
     pub compiler_used: bool,
+    /// A declaration requires hidden ELF visibility, even if another
+    /// module supplies its definition when the modules are merged.
+    #[serde(skip)]
+    pub elf_hidden: bool,
+    /// The frontend permits ELF string merging for this named constant.
+    /// The writer checks the contents and the other members of the section.
+    #[serde(skip)]
+    pub mergeable_string: bool,
     /// Object section from `#[link_section]`, in the target's own syntax.
     #[serde(skip)]
     pub section: Option<String>,
+    /// The key of the COMDAT group, as [`FuncDecl::comdat`]: the guard of an
+    /// inline variable is in the group of the variable.
+    #[serde(skip)]
+    pub comdat: Option<Box<str>>,
 }
 
 /// An alternate symbol name pointing to the same storage as `target` (used for
@@ -554,13 +842,58 @@ pub struct DataAlias {
     pub name: String,
     pub target: DataId,
     pub linkage: Linkage,
+    /// Where the symbol is inside `target`, in bytes (the address point of
+    /// Swift's type metadata).
+    #[serde(skip)]
+    pub offset: u32,
+}
+
+/// Another symbol at the address of a function: the complete constructor of a
+/// C++ class without virtual bases is often the base one (`C1` and `C2`).
+///
+/// The target is a definition other objects see and the object keeps: neither
+/// `local` nor discardable. Its name never moves elsewhere, and no pass that
+/// wants to know all its callers looks at it. Uses of the alias inside the
+/// module name the target. A declaration with the name of the alias is an
+/// import; the object writers give it the alias's symbol.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FuncAlias {
+    pub name: String,
+    pub target: FuncId,
+    pub linkage: Linkage,
+}
+
+impl FuncDecl {
+    /// The key of the COMDAT group the definition is in, if any.
+    pub fn group(&self) -> Option<&str> {
+        group(&self.name, self.linkage, &self.comdat)
+    }
+    /// Does something outside the IR use this function? Not the copy of
+    /// another object's ([`Linkage::AvailableExternally`]): that object has
+    /// the definition, and the copy goes when nothing here calls it.
+    pub fn is_root(&self) -> bool {
+        self.used || (self.linkage != Linkage::Local && !self.linkage.is_discardable() && !self.linkage.is_available_externally())
+    }
+}
+
+/// The key of the COMDAT group a definition is in: the one it has, or the name
+/// of an ODR symbol.
+fn group<'a>(name: &'a str, linkage: Linkage, comdat: &'a Option<Box<str>>) -> Option<&'a str> {
+    if !linkage.is_definition() {
+        return None;
+    }
+    comdat.as_deref().or(linkage.is_odr().then_some(name))
 }
 
 impl DataDecl {
+    /// The key of the COMDAT group the definition is in, if any.
+    pub fn group(&self) -> Option<&str> {
+        group(&self.name, self.linkage, &self.comdat)
+    }
     /// Does something outside the IR use this object (an exported symbol, a
     /// loader table, a section a linker or runtime walks)?
     pub fn is_root(&self) -> bool {
-        self.linkage != Linkage::Local
+        (self.linkage != Linkage::Local && !self.linkage.is_discardable())
             || self.used
             || self.compiler_used
             || self.kind.is_macho_initializer()
@@ -777,6 +1110,13 @@ pub struct ModuleDecls {
     /// Alternate symbols aliasing an existing data definition.
     #[serde(skip)]
     pub data_aliases: Vec<DataAlias>,
+    /// Alternate symbols of functions, by increasing name after a merge.
+    #[serde(skip)]
+    pub func_aliases: Vec<FuncAlias>,
+    /// Symbols the object names although nothing in it uses them, so that the
+    /// linker loads what defines them (`.globl` in a module's assembly).
+    #[serde(skip)]
+    pub undefined: Vec<String>,
     /// Panics unwind (`panic=unwind`): a call may leave its caller through
     /// an unwind edge ([`InstData::Invoke`](crate::InstData::Invoke)) or,
     /// without one, straight out of the function, unless the callee is
@@ -790,6 +1130,10 @@ pub struct ModuleDecls {
     /// `unreachable`): a `switch` whose default only is that trap need not
     /// test for it. When false (the default) the trap is reached.
     pub unreachable_traps: bool,
+    /// Probe large stack frames at most 4 KiB apart even on targets whose
+    /// guard page is larger. Kept for the whole module across inlining.
+    #[serde(skip)]
+    pub probe_stack_4k: bool,
     /// Floating-point `fadd` and `fmul` may commute their operands even when
     /// both could be NaN (Rust RFC 3514 leaves arithmetic NaN sign and
     /// payload unspecified). When false (the default), strict IEEE-754
@@ -803,6 +1147,13 @@ pub struct ModuleDecls {
     /// targets order the zeros.
     #[serde(skip)]
     pub unordered_float_zeros: bool,
+    /// The integers that the code assembles from narrower loads side by side
+    /// may be read at once, as GCC and Clang do in C. When false (the
+    /// default), a store may just have written one of the parts, and most of
+    /// them stay apart: the wide load would wait for that store. Says nothing
+    /// about floating point, unlike `commute_float_nans`.
+    #[serde(skip)]
+    pub join_loads: bool,
     /// The personality routine of functions with landing pads
     /// (`rust_eh_personality` when not set).
     pub personality: Option<FuncId>,
@@ -908,6 +1259,8 @@ impl ModuleDecls {
             if linkage.supersedes(d.linkage) {
                 d.linkage = linkage;
                 d.sig = sig;
+            } else if linkage.is_weak() && d.linkage.is_weak() {
+                d.linkage = d.linkage.merge_weak(linkage);
             }
             return id;
         }
@@ -926,6 +1279,9 @@ impl ModuleDecls {
             target_features: None,
             explicit_target_features: false,
             align: 0,
+            addr_significant: false,
+            used: false,
+            comdat: None,
         });
         self.func_names.insert_unique_with_hash(hash, id.0);
         id
@@ -939,6 +1295,8 @@ impl ModuleDecls {
             if linkage.supersedes(d.linkage) {
                 d.linkage = linkage;
                 d.kind = kind;
+            } else if linkage.is_weak() && d.linkage.is_weak() {
+                d.linkage = d.linkage.merge_weak(linkage);
             }
             return id;
         }
@@ -952,23 +1310,87 @@ impl ModuleDecls {
             relocs: Vec::new(),
             used: false,
             compiler_used: false,
+            elf_hidden: false,
+            mergeable_string: false,
             section: None,
+            comdat: None,
         });
         self.data_names.insert_unique_with_hash(hash, id.0);
         id
     }
 
     /// Adds a symbol alias targeting `target`, or upgrades an existing alias
-    /// with the same name when `linkage` has higher linker precedence.
+    /// with the same name when `linkage` has higher linker precedence. The
+    /// object keeps the target.
     pub fn add_data_alias(&mut self, name: &str, target: DataId, linkage: Linkage) {
+        self.add_data_alias_at(name, target, 0, linkage);
+    }
+
+    /// [`Self::add_data_alias`] for a symbol `offset` bytes inside `target`.
+    pub fn add_data_alias_at(&mut self, name: &str, target: DataId, offset: u32, linkage: Linkage) {
+        let d = &mut self.datas[target.index()];
+        d.linkage = d.linkage.kept();
         if let Some(existing) = self.data_aliases.iter_mut().find(|a| a.name == name) {
             if linkage.supersedes(existing.linkage) {
                 existing.target = target;
                 existing.linkage = linkage;
+                existing.offset = offset;
             }
             return;
         }
-        self.data_aliases.push(DataAlias { name: name.to_string(), target, linkage });
+        self.data_aliases.push(DataAlias { name: name.to_string(), target, linkage, offset });
+    }
+
+    /// Adds the symbol `name` at the address of `target`, which the object
+    /// then keeps. A symbol that is there already keeps its target (two
+    /// objects with the same aliases have the same functions), and the
+    /// linkage that promises more.
+    pub fn add_func_alias(&mut self, name: &str, target: FuncId, linkage: Linkage) {
+        let d = &mut self.funcs[target.index()];
+        debug_assert!(d.linkage != Linkage::Local && linkage != Linkage::Local, "{name}: an alias, or its target, is local");
+        d.linkage = d.linkage.kept();
+        match self.func_aliases.iter_mut().find(|a| a.name == name) {
+            Some(a) if linkage.supersedes(a.linkage) => (a.target, a.linkage) = (target, linkage),
+            Some(a) if linkage.is_weak() && a.linkage.is_weak() => a.linkage = a.linkage.merge_weak(linkage),
+            Some(_) => {}
+            None => self.func_aliases.push(FuncAlias { name: name.to_string(), target, linkage }),
+        }
+    }
+
+    /// Gives a function of this module another name and linkage. False when
+    /// the name is taken.
+    pub fn redeclare_func(&mut self, id: FuncId, name: &str, linkage: Linkage) -> bool {
+        if self.func_by_name(name).is_some() || self.data_by_name(name).is_some() {
+            return false;
+        }
+        self.rename_func(id, name.to_string());
+        self.funcs[id.index()].linkage = linkage;
+        true
+    }
+
+    /// Gives a data object of this module another name and linkage. False when
+    /// the name is taken.
+    pub fn redeclare_data(&mut self, id: DataId, name: &str, linkage: Linkage) -> bool {
+        if self.func_by_name(name).is_some() || self.data_by_name(name).is_some() {
+            return false;
+        }
+        self.rename_data(id, name.to_string());
+        self.datas[id.index()].linkage = linkage;
+        true
+    }
+
+    /// Whether only the wire format since `forge-lto 9` can say what is in
+    /// this module. A module that does not need it is written as it always
+    /// was: the bytes of Rust's sidecars, and the cache keys made of them, do
+    /// not change.
+    pub fn needs_wire_9(&self) -> bool {
+        let new = |l: Linkage| l.is_odr() || l == Linkage::WeakHidden || l.is_available_externally();
+        !self.func_aliases.is_empty()
+            || !self.undefined.is_empty()
+            || self.join_loads
+            || self.funcs.iter().any(|f| new(f.linkage) || f.comdat.is_some())
+            || self.datas.iter().any(|d| new(d.linkage) || d.comdat.is_some())
+            || self.data_aliases.iter().any(|a| new(a.linkage))
     }
 
     /// Defines (or redefines) the contents of a data object.
@@ -979,16 +1401,21 @@ impl ModuleDecls {
         d.relocs = relocs;
     }
 
+    /// The frame-address pseudo-op, if declared in this module.
+    pub fn frame_address(&self) -> Option<FuncId> {
+        self.func_by_name(crate::x86_intrinsic::FRAME_ADDRESS)
+    }
+
     pub fn func_by_name(&self, name: &str) -> Option<FuncId> {
         let funcs = &self.funcs;
         let found = self.func_names.get(name, |i| funcs[i].name.as_str()).map(FuncId);
-        crate::body_cache::note_lookup(found.map(Symbol::Func));
+        crate::body_cache::note_lookup(name, found.map(Symbol::Func));
         found
     }
     pub fn data_by_name(&self, name: &str) -> Option<DataId> {
         let datas = &self.datas;
         let found = self.data_names.get(name, |i| datas[i].name.as_str()).map(DataId);
-        crate::body_cache::note_lookup(found.map(Symbol::Data));
+        crate::body_cache::note_lookup(name, found.map(Symbol::Data));
         found
     }
     /// Rebuilds the name-lookup maps from `funcs` and `datas` (e.g. after deserialization).
@@ -1027,9 +1454,18 @@ impl ModuleDecls {
     }
     /// Anonymous private data object with a unique name.
     pub fn anon_data(&mut self, kind: DataKind, align: u32, bytes: Vec<u8>, relocs: Vec<DataReloc>) -> DataId {
-        // Merged modules may already hold any `__forge_anon.N`.
+        self.numbered_data("__forge_anon.", kind, align, bytes, relocs)
+    }
+    /// Anonymous read-only constant whose address identifies nothing (a C
+    /// string literal): equal ones may become one object, and objects have no
+    /// symbol for it.
+    pub fn anon_const(&mut self, align: u32, bytes: Vec<u8>, relocs: Vec<DataReloc>) -> DataId {
+        self.numbered_data("__forge_alloc.", DataKind::ReadOnly, align, bytes, relocs)
+    }
+    fn numbered_data(&mut self, prefix: &str, kind: DataKind, align: u32, bytes: Vec<u8>, relocs: Vec<DataReloc>) -> DataId {
+        // Merged modules may already hold any number.
         let name = (self.datas.len()..)
-            .map(|n| format!("__forge_anon.{n}"))
+            .map(|n| format!("{prefix}{n}"))
             .find(|n| self.data_by_name(n).is_none())
             .unwrap();
         let id = self.declare_data(&name, Linkage::Local, kind);
@@ -1149,13 +1585,6 @@ fn fresh_name<'a>(
     }
 }
 
-/// True for symbol names produced by rustc's mangler: two `local` copies with
-/// the same such name are copies of the same instance (e.g. an `#[inline]`
-/// function instantiated in several codegen units).
-fn is_mangled(name: &str) -> bool {
-    name.starts_with("_R") || name.starts_with("_ZN")
-}
-
 /// Rewrites live direct `Call`s whose callee's original signature differs from
 /// the merged declaration's signature into `symbol_addr` + `call_indirect`
 /// carrying the original call-site signature, preserving instruction indices
@@ -1254,6 +1683,11 @@ fn remap_body(
             }
         }
     }
+    if !identity_map && let Some(eh) = &mut body.eh {
+        for t in &mut eh.types {
+            *t = dmap[t.index()];
+        }
+    }
     if body.name != target_name {
         body.name.clear();
         body.name.push_str(target_name);
@@ -1314,6 +1748,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     out.decls.commute_float_nans = !mods.is_empty() && mods.iter().all(|m| m.decls.commute_float_nans);
     // The same for the order of zeros in `fmin` and `fmax`.
     out.decls.unordered_float_zeros = !mods.is_empty() && mods.iter().all(|m| m.decls.unordered_float_zeros);
+    // And for wide loads: what is linked with Rust follows the rule of Rust.
+    out.decls.join_loads = !mods.is_empty() && mods.iter().all(|m| m.decls.join_loads);
     if mods.iter().any(|m| {
         m.decls.ptr_32 != out.decls.ptr_32
             || m.bodies.iter().flatten().any(|body| body.ptr_32 != out.decls.ptr_32)
@@ -1321,6 +1757,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         return Err("cannot merge Forge modules with different pointer widths".into());
     }
     let mut files: FxHashMap<String, u32> = FxHashMap::default();
+    let mut func_aliases: Vec<FuncAlias> = Vec::new();
     let mut home: Vec<u32> = Vec::new();
     let mut func_suffix = FxHashMap::default();
     let mut data_suffix = FxHashMap::default();
@@ -1356,10 +1793,13 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         out.decls.unwind |= unwinds;
         out.decls.no_trap_after_noreturn |= decls.no_trap_after_noreturn;
         out.decls.unreachable_traps |= decls.unreachable_traps;
+        out.decls.probe_stack_4k |= decls.probe_stack_4k;
         // Function declarations: moved into the result, not copied (a
         // whole program is half a million of them, most seen first here).
         let funcs = std::mem::take(&mut decls.funcs);
-        bodies.resize_with(funcs.len(), || None);
+        // A producer can leave trailing imports out of the body table.
+        // Never allocate a Function-sized slot just to discover it is empty.
+        bodies.truncate(funcs.len());
         let mut fmap = Vec::with_capacity(funcs.len());
         let mut fmap_is_identity = true;
         let mut keep = vec![false; funcs.len()];
@@ -1369,14 +1809,20 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         // `symbol_addr` + `call_indirect`.
         let mut mismatched_in: FxHashMap<FuncId, Signature> = FxHashMap::default();
         let mut superseded: FxHashMap<FuncId, Signature> = FxHashMap::default();
+        // The functions this module has aliases of: their group is the one
+        // the aliases are in.
+        let aliased: FxHashSet<usize> = decls.func_aliases.iter().map(|a| a.target.index()).collect();
         for (i, d) in funcs.into_iter().enumerate() {
-            let defined = bodies[i].is_some();
+            let defined = bodies.get(i).is_some_and(Option::is_some);
             let hash = hash_name(&d.name);
             let existing = out.decls.func_names.get_with_hash(&d.name, hash, |idx| out.decls.funcs[idx].name.as_str()).map(FuncId);
             let sig_diff = existing.and_then(|e| {
                 let prev = &out.decls.funcs[e.index()].sig;
                 (prev != &d.sig).then(|| (e, prev.clone(), d.sig.clone()))
             });
+            // Whichever copy stays, every module's claim on the address holds.
+            let addr_significant = d.addr_significant || existing.is_some_and(|e| out.decls.funcs[e.index()].addr_significant);
+            let used = d.used || existing.is_some_and(|e| out.decls.funcs[e.index()].used);
             let id = match existing {
                 None => {
                     keep[i] = defined;
@@ -1385,8 +1831,10 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 Some(e) => {
                     let ed = &out.decls.funcs[e.index()];
                     let (el, edef) = (ed.linkage, out.bodies.get(e.index()).is_some_and(|b| b.is_some()));
-                    if d.linkage == Linkage::Local && el == Linkage::Local && is_mangled(&d.name) {
-                        // Copies of one instance: one symbol, so every reference
+                    if d.linkage == Linkage::Local && el == Linkage::Local && is_rust_mangled(&d.name) {
+                        // Copies of one instance (an `#[inline]` function that
+                        // several codegen units have, and not two C++ functions
+                        // of unnamed namespaces): one symbol, so every reference
                         // stays together. The first body stays; a copy that only
                         // declared the symbol takes the other copy's only body
                         // instead of being renamed apart from it.
@@ -1429,6 +1877,31 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         }
                         keep[i] = defined;
                         out.decls.push_func_unique_hash(d, hash)
+                    } else if d.linkage.is_available_externally() {
+                        // A copy of a body that another object defines: it
+                        // stands in for a reference, never for a definition.
+                        // The first body stays; a definition from any module
+                        // wins over it.
+                        let ed = &mut out.decls.funcs[e.index()];
+                        if defined && !edef && !el.is_definition() {
+                            let mut replacement = d;
+                            replacement.noreturn = merged_noreturn(&replacement, ed);
+                            replacement.nounwind = merged_nounwind((&replacement, unwinds), (ed, out_unwinds));
+                            replacement.cold |= ed.cold;
+                            replacement.drop_glue |= ed.drop_glue;
+                            replacement.align = replacement.align.max(ed.align);
+                            *ed = replacement;
+                            keep[i] = true;
+                        } else {
+                            ed.noreturn = merged_noreturn(ed, &d);
+                            ed.nounwind = merged_nounwind((ed, out_unwinds), (&d, unwinds));
+                            ed.cold |= d.cold;
+                            ed.drop_glue |= d.drop_glue;
+                            if !el.is_definition() && !edef {
+                                ed.linkage = Linkage::AvailableExternally;
+                            }
+                        }
+                        e
                     } else if !d.linkage.is_definition() {
                         // A regular import makes an unresolved reference strong.
                         let ed = &mut out.decls.funcs[e.index()];
@@ -1441,7 +1914,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         ed.cold |= d.cold;
                         ed.drop_glue |= d.drop_glue;
                         ed.align = ed.align.max(d.align);
-                        if !ed.linkage.is_definition() {
+                        // (The features of a body that stays are its own.)
+                        if !ed.linkage.is_definition() && !edef {
                             if ed.target_features.is_none() {
                                 ed.target_features = d.target_features;
                                 ed.explicit_target_features = d.explicit_target_features;
@@ -1457,6 +1931,16 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         }
                         e
                     } else if d.linkage.supersedes(el) {
+                        if el.is_available_externally() && edef {
+                            // The definition replaces the copy of its body,
+                            // with or without a body of its own here.
+                            out.bodies[e.index()] = None;
+                            home[e.index()] = u32::MAX;
+                            if let Some(debug) = out.decls.debug.as_deref_mut() {
+                                debug.funcs.retain(|df| df.func != e);
+                                debug.vars.retain(|v| v.func != e);
+                            }
+                        }
                         let ed = &mut out.decls.funcs[e.index()];
                         if !el.is_definition() {
                             let mut replacement = d;
@@ -1494,6 +1978,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         // one - unless only this module brought a body. The
                         // linkages need not match: a declaration of one
                         // linkage and the body under another name one symbol.
+                        let weak = (d.linkage.is_weak() && el.is_weak()).then(|| el.merge_weak(d.linkage));
                         if defined && !edef {
                             let ed = &mut out.decls.funcs[e.index()];
                             let mut replacement = d;
@@ -1505,20 +1990,36 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                             if el.supersedes(replacement.linkage) {
                                 replacement.linkage = el;
                             }
+                            replacement.linkage = weak.unwrap_or(replacement.linkage);
                             *ed = replacement;
                             keep[i] = true;
                         } else {
                             let ed = &mut out.decls.funcs[e.index()];
                             ed.noreturn = merged_noreturn(ed, &d);
                             ed.nounwind = merged_nounwind((ed, out_unwinds), (&d, unwinds));
-                            if defined && el == d.linkage {
+                            if defined && (el == d.linkage || weak.is_some()) {
                                 home[e.index()] = HOME_SHARED;
+                            }
+                            ed.linkage = weak.unwrap_or(el);
+                            // The body stays in the group of the copy every
+                            // object keeps (an explicit instantiation, not an
+                            // inline copy), or of the one with aliases (`C5`,
+                            // with `C1` and `C2`): an alias left in another
+                            // group is missing when another object's copy of
+                            // that group wins.
+                            let aliases = aliased.contains(&i) && !func_aliases.iter().any(|a| a.target == e);
+                            if defined && (aliases || el.is_discardable() && !d.linkage.is_discardable()) {
+                                ed.comdat = d.comdat;
                             }
                         }
                         e
                     }
                 }
             };
+            if existing == Some(id) {
+                out.decls.funcs[id.index()].addr_significant = addr_significant;
+                out.decls.funcs[id.index()].used = used;
+            }
             if let Some((e, old_sig, in_sig)) = sig_diff
                 && id == e
             {
@@ -1578,11 +2079,22 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         let ed = &mut out.decls.datas[e.index()];
                         ed.used |= d.used;
                         ed.compiler_used |= d.compiler_used;
+                        ed.elf_hidden |= d.elf_hidden;
                         if d.linkage.supersedes(el) {
                             ed.linkage = d.linkage;
                             ed.kind = d.kind;
                             ed.section = d.section.take();
+                            ed.mergeable_string = d.mergeable_string;
+                            ed.comdat = d.comdat.take();
                         } else {
+                            if d.linkage.is_weak() && el.is_weak() {
+                                ed.linkage = el.merge_weak(d.linkage);
+                            }
+                            // As for functions: the group of the copy every
+                            // object keeps.
+                            if el.is_discardable() && d.linkage.is_definition() && !d.linkage.is_discardable() {
+                                ed.comdat = d.comdat.take();
+                            }
                             keep = false;
                         }
                         e
@@ -1607,15 +2119,21 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
             out.decls.define_data(id, align, bytes, relocs);
         }
         for a in decls.data_aliases {
-            out.decls.add_data_alias(&a.name, dmap[a.target.index()], a.linkage);
+            out.decls.add_data_alias_at(&a.name, dmap[a.target.index()], a.offset, a.linkage);
         }
+        for a in decls.func_aliases {
+            func_aliases.push(FuncAlias { target: fmap[a.target.index()], ..a });
+        }
+        out.decls.undefined.append(&mut decls.undefined);
         if out.bodies.len() < out.decls.funcs.len() {
             out.bodies.resize_with(out.decls.funcs.len(), || None);
         }
-        let mut kept: Vec<(FuncId, Function)> = bodies
-            .into_iter()
+        // Remap in place, moving the bodies only once into their final
+        // slots after superseded signatures have been fixed up.
+        let mut kept: Vec<_> = bodies
+            .iter_mut()
             .enumerate()
-            .filter_map(|(i, b)| if keep[i] { b.map(|body| (fmap[i], body)) } else { None })
+            .filter_map(|(i, b)| if keep[i] { b.as_mut().map(|body| (fmap[i], body)) } else { None })
             .collect();
         let remap_debug_locs = match (&debug, out.decls.debug.as_deref_mut()) {
             (Some(d), Some(od)) => {
@@ -1680,28 +2198,33 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 });
             }
         }
-        for (id, body) in kept {
-            out.bodies[id.index()] = Some(body);
+        drop(kept);
+        for (i, body) in bodies.into_iter().enumerate() {
+            if keep[i] && body.is_some() {
+                out.bodies[fmap[i].index()] = body;
+            }
         }
-        if let (Some(d), Some(od)) = (debug, out.decls.debug.as_deref_mut()) {
-            for df in &d.funcs {
+        if let (Some(mut d), Some(od)) = (debug, out.decls.debug.as_deref_mut()) {
+            // The input is consumed. Keep its file table available while
+            // moving the owned names and types into the merged records.
+            for df in std::mem::take(&mut d.funcs) {
                 let idx = df.func.index();
                 if idx >= keep.len() {
                     return Err(format!("debug function {} out of range", df.func));
                 }
                 if keep[idx] {
                     let file = merged_file(od, &mut files, &mut file_map, &d, df.file);
-                    od.funcs.push(DebugFunc { func: fmap[idx], file, ..df.clone() });
+                    od.funcs.push(DebugFunc { func: fmap[idx], file, ..df });
                 }
             }
-            for dv in &d.vars {
+            for dv in std::mem::take(&mut d.vars) {
                 let idx = dv.func.index();
                 if idx >= keep.len() {
                     return Err(format!("debug variable `{}` references out-of-range function {}", dv.name, dv.func));
                 }
                 if keep[idx] {
                     let file = merged_file(od, &mut files, &mut file_map, &d, dv.file);
-                    od.vars.push(DebugVar { func: fmap[idx], file, ..dv.clone() });
+                    od.vars.push(DebugVar { func: fmap[idx], file, ..dv });
                 }
             }
         }
@@ -1714,7 +2237,100 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     out.bodies.resize_with(n, || None);
     home.resize(n, u32::MAX);
     out.decls.home = home;
+    merge_func_aliases(&mut out, func_aliases);
+    out.decls.undefined.sort_unstable();
+    out.decls.undefined.dedup();
     Ok(out)
+}
+
+/// Puts the function aliases of the merged modules, whose targets are ids of
+/// `out`, in `out`: one per name, next to at most one function of that name,
+/// and calls of the name go to the target.
+fn merge_func_aliases(out: &mut Module, mut aliases: Vec<FuncAlias>) {
+    if aliases.is_empty() {
+        return;
+    }
+    // (Stable: the first module's copy comes first.)
+    aliases.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut target: FxHashMap<FuncId, FuncId> = FxHashMap::default();
+    for mut a in aliases {
+        let same = out.decls.func_names.get(&a.name, |i| out.decls.funcs[i].name.as_str()).map(FuncId);
+        if let Some(f) = same {
+            // One module has the symbol as an alias and another one as a
+            // function or a declaration: C++ has the two constructors of a
+            // template as two functions where it is used, and as one where it
+            // is instantiated.
+            let d = &mut out.decls.funcs[f.index()];
+            if d.linkage.is_available_externally() {
+                // The alias is a definition: the copy of the body goes.
+                d.linkage = Linkage::Import;
+                out.bodies[f.index()] = None;
+                out.decls.home[f.index()] = u32::MAX;
+                if let Some(debug) = out.decls.debug.as_deref_mut() {
+                    debug.funcs.retain(|df| df.func != f);
+                    debug.vars.retain(|v| v.func != f);
+                }
+            } else if d.linkage.is_definition() {
+                if f == a.target || a.linkage.is_weak() && !d.linkage.is_weak() {
+                    continue;
+                }
+                if a.linkage.is_weak() && d.linkage.is_weak() {
+                    a.linkage = a.linkage.merge_weak(d.linkage);
+                }
+                (d.linkage, d.comdat) = (Linkage::Import, None);
+                out.bodies[f.index()] = None;
+                out.decls.home[f.index()] = u32::MAX;
+                if let Some(debug) = out.decls.debug.as_deref_mut() {
+                    debug.funcs.retain(|df| df.func != f);
+                    debug.vars.retain(|v| v.func != f);
+                }
+            }
+        }
+        out.decls.add_func_alias(&a.name, a.target, a.linkage);
+        let to = out.decls.func_aliases.iter().rfind(|kept| kept.name == a.name).expect("just added");
+        // A call of another signature keeps the name, and so does one the
+        // linker may bind to something else than this target.
+        if let Some(f) = same
+            && to.linkage.has_known_body()
+            && out.decls.funcs[to.target.index()].linkage.has_known_body()
+            && out.decls.funcs[f.index()].sig == out.decls.funcs[to.target.index()].sig
+        {
+            target.insert(f, to.target);
+        }
+    }
+    // An alias of what is itself an alias now.
+    let resolve = |mut f: FuncId| {
+        for _ in 0..4 {
+            match target.get(&f) {
+                Some(&to) => f = to,
+                None => break,
+            }
+        }
+        f
+    };
+    for a in &mut out.decls.func_aliases {
+        a.target = resolve(a.target);
+    }
+    if target.is_empty() {
+        return;
+    }
+    let map = |s: &mut Symbol| {
+        if let Symbol::Func(f) = s {
+            *f = resolve(*f);
+        }
+    };
+    for body in out.bodies.iter_mut().flatten() {
+        for inst in &mut body.insts {
+            match inst {
+                crate::InstData::Call { callee, .. } => *callee = resolve(*callee),
+                crate::InstData::SymbolAddr { sym, .. } => map(sym),
+                _ => {}
+            }
+        }
+    }
+    for r in out.decls.datas.iter_mut().flat_map(|d| &mut d.relocs) {
+        map(&mut r.target);
+    }
 }
 
 /// The number, in the merged module's debug info `od`, of file `file` of a
@@ -1735,6 +2351,34 @@ fn merged_file(od: &mut DebugInfo, files: &mut FxHashMap<String, u32>, file_map:
         });
     }
     *slot
+}
+
+/// Turns every [`Linkage::AvailableExternally`] function of `m` into an
+/// import, without its body: once the optimizer is done with them, the calls
+/// left and the addresses taken name the definition in another object (the
+/// C++ library, another unit). Returns how many bodies went. What only they
+/// used (local helpers, constants) is for dead code elimination to remove.
+pub fn drop_available_externally(m: &mut Module) -> usize {
+    let mut dropped = Vec::new();
+    for (i, d) in m.decls.funcs.iter_mut().enumerate() {
+        if !d.linkage.is_available_externally() {
+            continue;
+        }
+        (d.linkage, d.comdat) = (Linkage::Import, None);
+        if let Some(home) = m.decls.home.get_mut(i) {
+            *home = u32::MAX;
+        }
+        if m.bodies.get_mut(i).and_then(Option::take).is_some() {
+            dropped.push(FuncId::new(i));
+        }
+    }
+    if !dropped.is_empty()
+        && let Some(debug) = m.decls.debug.as_deref_mut()
+    {
+        debug.funcs.retain(|df| dropped.binary_search(&df.func).is_err());
+        debug.vars.retain(|v| dropped.binary_search(&v.func).is_err());
+    }
+    dropped.len()
 }
 
 /// Removes the data objects of `dead` from the module and renumbers the
@@ -1785,6 +2429,11 @@ pub fn remove_datas(m: &mut Module, dead: &BitSet) -> usize {
                 crate::InstData::TlsAddr { data } => *data = DataId::new(dmap[data.index()].index().min(last)),
                 _ => {}
             }
+        }
+        // (A catch type is a reference: the caller keeps what one names.)
+        for t in body.eh.iter_mut().flat_map(|eh| &mut eh.types) {
+            debug_assert!(!dead.contains(t.index()), "a catch type was removed");
+            *t = DataId::new(dmap[t.index()].index().min(last));
         }
     }
     n - next
@@ -1890,6 +2539,7 @@ fn merge_identical_consts_inner(m: &mut Module, merge_into_statics: bool) -> usi
                 r.offset.hash(&mut h);
                 map_target(r.target, rep).hash(&mut h);
                 r.addend.hash(&mut h);
+                r.rel32.hash(&mut h);
             }
             h.finish()
         };
@@ -1900,6 +2550,7 @@ fn merge_identical_consts_inner(m: &mut Module, merge_into_statics: bool) -> usi
                 && a.relocs.iter().zip(&b.relocs).all(|(ra, rb)| {
                     ra.offset == rb.offset
                         && ra.addend == rb.addend
+                        && ra.rel32 == rb.rel32
                         && map_target(ra.target, rep) == map_target(rb.target, rep)
                 })
         };
@@ -1992,6 +2643,9 @@ fn merge_identical_consts_inner(m: &mut Module, merge_into_statics: bool) -> usi
                 crate::InstData::TlsAddr { data } => *data = dmap[data.index()],
                 _ => {}
             }
+        }
+        for t in body.eh.iter_mut().flat_map(|eh| &mut eh.types) {
+            *t = dmap[t.index()];
         }
     };
     if m.bodies.len() >= 128 && crate::threads::limit() > 1 {

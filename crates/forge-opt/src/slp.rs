@@ -53,6 +53,10 @@ const MAX_DEPTH: u32 = 32;
 const MAX_HSEEDS: usize = 128;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    run_with_v256(f, cx, !crate::vectorize::no_v256())
+}
+
+fn run_with_v256(f: &mut Function, cx: &PassCtx, v256_enabled: bool) -> bool {
     // wasm32 without `simd128`: no v128 at all.
     if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
@@ -62,8 +66,11 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let aarch64 = cx.decls.aarch64 && !cx.decls.x86_64 && !f.ptr_32;
     let mut touched = SmallVec::<[Block; 4]>::new();
     let has_avx2 = avx2(cx, f);
-    let mut changed = has_avx2 && pack_strict_dots(f);
-    let packed = slp_inner(f, cx.decls.x86_64, aarch64, has_avx2, Some(&mut touched));
+    let has_fma = fma(cx, f);
+    let allow_v256 = v256_enabled && (has_avx2 || (cx.decls.x86_64 && has_fma));
+    let reduce_at_root = cx.level == crate::OptLevel::O3 && f.opt_size == OptSize::None;
+    let mut changed = allow_v256 && pack_strict_dots(f, reduce_at_root, has_avx2, has_fma);
+    let packed = slp_inner(f, cx.decls.x86_64, aarch64, has_avx2, has_fma, Some(&mut touched));
     changed |= packed;
     if packed {
         changed |= crate::vecload::run(f);
@@ -71,7 +78,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             changed |= hoist_invariant_vec_builds(f, &touched);
         }
     }
-    changed |= has_avx2 && wide_pairs(f);
+    changed |= allow_v256 && wide_pairs(f, has_avx2, has_fma) != 0;
     changed
 }
 
@@ -207,15 +214,32 @@ fn avx2(cx: &PassCtx, f: &Function) -> bool {
         })
 }
 
+/// Whether `f` may emit `VFma` (AArch64 baseline, x86-64 with `+fma`/AVX-512,
+/// or target-neutral 64-bit IR; never wasm32).
+fn fma(cx: &PassCtx, f: &Function) -> bool {
+    if f.ptr_32 {
+        return false;
+    }
+    let x86_fma = cx
+        .decls
+        .func_by_name(&f.name)
+        .is_some_and(|id| cx.decls.func(id).target_features().iter().any(|t| t == "fma" || t.starts_with("avx512")));
+    if cx.decls.x86_64 { x86_fma } else { true }
+}
+
 // Four independent strict sums of products are already parallel: carry
 // them in one YMM, without changing the order within or between lanes.
-fn pack_strict_dots(f: &mut Function) -> bool {
+fn pack_strict_dots(f: &mut Function, reduce_at_root: bool, has_avx2: bool, has_fma: bool) -> bool {
     if !f.layout.iter().any(|&b| f.block_params(b).windows(4).any(|p| p.iter().all(|&v| f.value_type(v) == Type::F64))) {
         return false;
     }
     let mut changed = false;
     for (h, b) in crate::vectorize::two_block_loops(f) {
-        changed |= pack_strict_dot_loop(f, h, b);
+        // One or two four-lane groups normally fit across the tail without
+        // spilling. Keep the packed accumulators live through the epilogue
+        // only for high-pressure loops such as a fused three-way dot.
+        let many_accumulators = f.block_params(h).iter().filter(|&&p| f.value_type(p) == Type::F64).count() >= 12;
+        changed |= pack_strict_dot_loop(f, h, b, reduce_at_root && many_accumulators, has_avx2, has_fma);
     }
     changed
 }
@@ -247,7 +271,14 @@ fn strict_dot_addr(f: &Function, body: &FxHashSet<Inst>, addr: Value, off: i32) 
     Some((terms, off))
 }
 
-fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block) -> bool {
+fn pack_strict_dot_loop(
+    f: &mut Function,
+    h: Block,
+    b: Block,
+    reduce_at_root: bool,
+    has_avx2: bool,
+    has_fma: bool,
+) -> bool {
     if !f.block_params(b).is_empty() || f.block_params(h).len() < 4 {
         return false;
     }
@@ -263,9 +294,10 @@ fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block) -> bool {
         InstData::Load { flags, .. } => flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE),
         InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul
             | BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor
-            | BinaryOp::Fadd | BinaryOp::Fmul, .. }
+            | BinaryOp::Fadd | BinaryOp::FaddFast | BinaryOp::Fmul | BinaryOp::FmulFast, .. }
         | InstData::Unary { op: UnaryOp::NonNull | UnaryOp::Bitcast | UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc, .. }
         | InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } => true,
+        InstData::Fma { .. } => has_fma,
         _ => false,
     }) {
         return false;
@@ -277,28 +309,62 @@ fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block) -> bool {
         if f.value_type(p) != Type::F64 { return None; }
         let add = f.value_inst(n)?;
         if !body.contains(&add) { return None; }
-        let InstData::Binary { op: BinaryOp::Fadd, args: [x, y] } = *f.inst(add) else { return None };
-        let (mul, lhs) = if f.resolve(x) == p { (f.resolve(y), true) } else if f.resolve(y) == p { (f.resolve(x), false) } else { return None };
-        let m = f.value_inst(mul)?;
-        if !body.contains(&m) { return None; }
-        let InstData::Binary { op: BinaryOp::Fmul, args } = *f.inst(m) else { return None };
         let load = |v| {
             let i = f.value_inst(f.resolve(v))?;
             if !body.contains(&i) { return None; }
             let InstData::Load { ty: Type::F64, flags, addr, offset } = *f.inst(i) else { return None };
             Some((addr, offset, flags))
         };
-        Some((add, lhs, [load(args[0])?, load(args[1])?]))
+        if has_fma
+            && let InstData::Fma { args: [x, y, c] } = *f.inst(add)
+            && f.resolve(c) == p
+        {
+            return Some((add, true, None, [load(x)?, load(y)?]));
+        }
+        if !has_avx2 {
+            return None;
+        }
+        let InstData::Binary {
+            op: add_op @ (BinaryOp::Fadd | BinaryOp::FaddFast),
+            args: [x, y],
+        } = *f.inst(add)
+        else {
+            return None;
+        };
+        let (mul, lhs) = if f.resolve(x) == p {
+            (f.resolve(y), true)
+        } else if f.resolve(y) == p {
+            (f.resolve(x), false)
+        } else {
+            return None;
+        };
+        let m = f.value_inst(mul)?;
+        if !body.contains(&m) {
+            return None;
+        }
+        let InstData::Binary {
+            op: mul_op @ (BinaryOp::Fmul | BinaryOp::FmulFast),
+            args,
+        } = *f.inst(m)
+        else {
+            return None;
+        };
+        Some((
+            add,
+            lhs,
+            Some((add_op, mul_op)),
+            [load(args[0])?, load(args[1])?],
+        ))
     };
     let mut groups = Vec::new();
     let mut k = 0;
     while k + 4 <= params.len() {
         let m = (|| {
             let lanes = [lane(k)?, lane(k + 1)?, lane(k + 2)?, lane(k + 3)?];
-            for (j, &(_, lhs, loads)) in lanes.iter().enumerate() {
-                if lhs != lanes[0].1 { return None; }
+            for (j, &(_, lhs, ops, loads)) in lanes.iter().enumerate() {
+                if lhs != lanes[0].1 || ops != lanes[0].2 { return None; }
                 for (t, &(addr, offset, flags)) in loads.iter().enumerate() {
-                    let (a, o, fl) = lanes[0].2[t];
+                    let (a, o, fl) = lanes[0].3[t];
                     let (base, start) = strict_dot_addr(f, &body, a, o)?;
                     let (other, off) = strict_dot_addr(f, &body, addr, offset)?;
                     if base != other || start.checked_add(8 * j as i64) != Some(off) || flags != fl {
@@ -306,20 +372,20 @@ fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block) -> bool {
                     }
                 }
             }
-            Some((k, lanes[0].1, lanes[0].2, lanes.map(|l| l.0)))
+            Some((k, lanes[0].1, lanes[0].2, lanes[0].3, lanes.map(|l| l.0)))
         })();
         if let Some(group) = m { groups.push(group); k += 4; } else { k += 1; }
     }
     if groups.is_empty() { return false; }
-    let cfg = forge_ir::analysis::Cfg::compute(f);
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dom) = (&ana.cfg, ana.dt());
     if cfg.preds(exit.block) != [h] { return false; }
-    let dom = forge_ir::analysis::DomTree::compute(f, &cfg);
     let block_of = inst_blocks(f);
     let mut users: FxHashMap<Value, SmallVec<[Inst; 2]>> = FxHashMap::default();
     for (_, i) in f.layout_insts() {
         f.for_each_arg(i, |v| users.entry(f.resolve(v)).or_default().push(i));
     }
-    groups.retain(|&(k, _, _, adds)| {
+    groups.retain(|&(k, _, _, _, adds)| {
         adds.iter().enumerate().all(|(j, &add)| {
             users.get(&f.resolve(next[k + j])).is_some_and(|us| us.as_slice() == [bt])
                 && users.get(&params[k + j]).is_some_and(|is| {
@@ -340,7 +406,37 @@ fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block) -> bool {
         }
     }
     let mut packed_loads = FxHashMap::default();
-    for (k, lhs, loads, _) in groups {
+    for (k, lhs, ops, loads, adds) in groups {
+        let add_op = ops.map_or(BinaryOp::Fadd, |(add, _)| add);
+        // The usual four-accumulator dot ends with (p0+p1)+(p2+p3).
+        // Match exclusive lane uses and retain the same parenthesization
+        // at the original horizontal sum, carrying the packed accumulator
+        // through the scalar epilogue instead of four extracted lanes.
+        let pair_sum = |a: usize, b: usize| {
+            let outside = |j: usize| {
+                let mut it = users.get(&params[k + j])?.iter().copied().filter(|&i| i != adds[j]);
+                let i = it.next()?;
+                it.next().is_none().then_some(i)
+            };
+            let i = outside(a)?;
+            if outside(b)? != i { return None; }
+            match *f.inst(i) {
+                InstData::Binary { op, args } if op == add_op && args.map(|v| f.resolve(v)) == [params[k + a], params[k + b]] => Some(f.first_result(i)),
+                _ => None,
+            }
+        };
+        let horizontal = (|| {
+            if !reduce_at_root { return None; }
+            let a = pair_sum(0, 1)?;
+            let b = pair_sum(2, 3)?;
+            let [i] = users.get(&a)?.as_slice() else { return None };
+            if users.get(&b)?.as_slice() != [*i] { return None; }
+            if !dom.dominates(exit.block, block_of[i.index()]) { return None; }
+            match *f.inst(*i) {
+                InstData::Binary { op, args } if op == add_op && args.map(|v| f.resolve(v)) == [a, b] => Some(*i),
+                _ => None,
+            }
+        })();
         let acc = f.append_block_param(h, Type::V256);
         let mut code = Vec::new();
         let mut push = |f: &mut Function, d, ty| { let (i, v) = make1(f, d, ty); code.push(i); v };
@@ -350,8 +446,35 @@ fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block) -> bool {
             }, Type::V256))
         });
         let shape = VecShape::F64x4;
-        let mul = push(f, InstData::VBinary { op: BinaryOp::Fmul, shape, args: [x, y] }, Type::V256);
-        let sum = push(f, InstData::VBinary { op: BinaryOp::Fadd, shape, args: if lhs { [acc, mul] } else { [mul, acc] } }, Type::V256);
+        let sum = if let Some((add_op, mul_op)) = ops {
+            let mul = push(
+                f,
+                InstData::VBinary {
+                    op: mul_op,
+                    shape,
+                    args: [x, y],
+                },
+                Type::V256,
+            );
+            push(
+                f,
+                InstData::VBinary {
+                    op: add_op,
+                    shape,
+                    args: if lhs { [acc, mul] } else { [mul, acc] },
+                },
+                Type::V256,
+            )
+        } else {
+            push(
+                f,
+                InstData::VFma {
+                    shape,
+                    args: [x, y, acc],
+                },
+                Type::V256,
+            )
+        };
         let end = f.end_insert_pos(b);
         f.blocks[b.index()].insts.splice(end..end, code);
         for &(p, t, e) in &edges {
@@ -360,9 +483,24 @@ fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block) -> bool {
             let mut is = Vec::new();
             let [lo, hi] = [0, 2].map(|off| {
                 let shape = VecShape::F64x2;
-                let (i, v) = make1(f, InstData::Splat { shape, arg: args[off] }, Type::V128);
-                let (j, r) = make1(f, InstData::InsertLane { shape, lane: 1, args: [v, args[off + 1]] }, Type::V128);
-                is.extend([i, j]);
+                let a = f.resolve(args[off]);
+                let b = f.resolve(args[off + 1]);
+                // Build constant halves directly. This pass runs after the
+                // final instcombine, so splat/insert chains would otherwise
+                // survive into lowering. Preserve each scalar's exact bits,
+                // including the sign of zero and NaN payloads.
+                if let (Some((Type::F64, lo)), Some((Type::F64, hi))) = (const_of(f, a), const_of(f, b)) {
+                    let (i, v) = make1(f, InstData::Vconst { bits: [lo as u64, hi as u64] }, Type::V128);
+                    is.push(i);
+                    return v;
+                }
+                let (i, v) = make1(f, InstData::Splat { shape, arg: a }, Type::V128);
+                is.push(i);
+                if a == b {
+                    return v;
+                }
+                let (j, r) = make1(f, InstData::InsertLane { shape, lane: 1, args: [v, b] }, Type::V128);
+                is.push(j);
                 r
             });
             let (i, v) = make1(f, InstData::VConcat { args: [lo, hi] }, Type::V256);
@@ -370,6 +508,32 @@ fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block) -> bool {
             let end = f.end_insert_pos(p);
             f.blocks[p.index()].insts.splice(end..end, is);
             append_edge_args(f, t, e, &[v]);
+        }
+        if let Some(root_inst) = horizontal {
+            let root = f.first_result(root_inst);
+            let root_block = block_of[root_inst.index()];
+            let root_pos = f.block_insts(root_block).iter().position(|&i| i == root_inst).expect("matched root is in layout");
+            let mut reduce = Vec::new();
+            let sums = [false, true].map(|hi| {
+                let (i, half) = make1(f, InstData::VHalf { hi, arg: acc }, Type::V128);
+                reduce.push(i);
+                let (i, sum) = make1(f, InstData::VReduce { op: add_op, shape: VecShape::F64x2, arg: half }, Type::F64);
+                reduce.push(i);
+                sum
+            });
+            let (i, sum) = make1(f, InstData::Binary { op: add_op, args: sums }, Type::F64);
+            reduce.push(i);
+            for &i in users.get(&root).into_iter().flatten() {
+                let mut old = SmallVec::<[Value; 2]>::new();
+                f.for_each_arg(i, |v| {
+                    if f.resolve(v) == root {
+                        old.push(v);
+                    }
+                });
+                f.map_args(i, |v| if old.contains(&v) { sum } else { v });
+            }
+            f.blocks[root_block.index()].insts.splice(root_pos..root_pos, reduce);
+            continue;
         }
         let mut extract = Vec::new();
         let mut replacement = FxHashMap::default();
@@ -404,6 +568,8 @@ enum Wide {
     Load { lo: Inst, hi: Inst },
     /// The same lane-wise operation on both sides, on the pairs `args`.
     Op { lo: Inst, hi: Inst, args: [usize; 2] },
+    /// The same 128-bit `VFma` on both sides, on the pairs `args`.
+    Fma { lo: Inst, hi: Inst, args: [usize; 3] },
     /// Any other two values side by side.
     Concat { lo: Value, hi: Value },
 }
@@ -433,156 +599,196 @@ fn wide_op(op: BinaryOp) -> bool {
 /// the earlier store is written with the later one: nothing in between may
 /// write what the loads read, nor touch what the stores write. Pairs that
 /// save fewer than two instructions are left alone.
-fn wide_pairs(f: &mut Function) -> bool {
-    let uses = f.use_counts();
-    let mut changed = false;
+/// Returns the number of batches committed across all blocks.
+fn wide_pairs(f: &mut Function, has_avx2: bool, has_fma: bool) -> usize {
+    let mut uses = f.use_counts();
+    let mut alias: Option<AliasInfo> = None;
+    let mut batches = 0;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
-        let insts = f.block_insts(b).to_vec();
-        let pos: FxHashMap<Inst, usize> = insts.iter().enumerate().map(|(k, &i)| (i, k)).collect();
-        // 16-byte stores by base and offset.
-        let mut stores: Vec<(Base, i64, usize)> = Vec::new();
-        for (k, &i) in insts.iter().enumerate() {
-            if let InstData::Store { flags, value, addr, offset } = *f.inst(i)
-                && !flags.contains(MemFlags::VOLATILE)
-                && f.value_type(value) == Type::V128
-            {
-                let (base, off) = decompose(f, addr, i64::from(offset));
-                if base != Base::Unknown {
-                    stores.push((base, off, k));
+        // Only batch rewrites whose complete instruction ranges are disjoint.
+        // Overlapping candidates must see the updated order of loads and stores.
+        loop {
+            let insts = f.block_insts(b).to_vec();
+            let pos: FxHashMap<Inst, usize> = insts.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+            // 16-byte stores by base and offset.
+            let mut stores: Vec<(Base, i64, usize)> = Vec::new();
+            for (k, &i) in insts.iter().enumerate() {
+                if let InstData::Store { flags, value, addr, offset } = *f.inst(i)
+                    && !flags.contains(MemFlags::VOLATILE)
+                    && f.value_type(value) == Type::V128
+                {
+                    let (base, off) = decompose(f, addr, i64::from(offset));
+                    if base != Base::Unknown {
+                        stores.push((base, off, k));
+                    }
                 }
             }
-        }
-        if stores.len() < 2 {
-            continue;
-        }
-        // By base (in order of first store), then offset.
-        let mut group: FxHashMap<Base, usize> = FxHashMap::default();
-        for &(base, _, _) in &stores {
-            let n = group.len();
-            group.entry(base).or_insert(n);
-        }
-        stores.sort_by_key(|&(base, off, k)| (group[&base], off, k));
-        // What each pair replaces: instructions dropped, and those put
-        // before the instruction at a position.
-        let mut drop: FxHashSet<Inst> = FxHashSet::default();
-        let mut before: FxHashMap<usize, Vec<Inst>> = FxHashMap::default();
-        let mut taken = vec![false; insts.len()];
-        for w in 0..stores.len() - 1 {
-            let ((base, off, k0), (base1, off1, k1)) = (stores[w], stores[w + 1]);
-            if base != base1 || off1 != off + 16 || taken[k0] || taken[k1] {
-                continue;
+            if stores.len() < 2 {
+                break;
             }
-            let (first, last) = (k0.min(k1), k0.max(k1));
-            // Nothing between the stores touches memory, but stores beside them.
-            let clear = insts[first + 1..last].iter().all(|&i| match *f.inst(i) {
-                InstData::Store { flags, value, addr, offset } => {
-                    let (b2, o2) = decompose(f, addr, i64::from(offset));
-                    !flags.contains(MemFlags::VOLATILE)
-                        && b2 == base
-                        && (o2 + i64::from(f.value_type(value).bytes()) <= off || o2 >= off + 32)
+            // By base (in order of first store), then offset.
+            let mut group: FxHashMap<Base, usize> = FxHashMap::default();
+            for &(base, _, _) in &stores {
+                let n = group.len();
+                group.entry(base).or_insert(n);
+            }
+            stores.sort_by_key(|&(base, off, k)| (group[&base], off, k));
+            let mut occupied = vec![false; insts.len()];
+            let mut drop: FxHashSet<Inst> = FxHashSet::default();
+            let mut before: FxHashMap<usize, Vec<Inst>> = FxHashMap::default();
+            for w in 0..stores.len() - 1 {
+                let ((base, off, k0), (base1, off1, k1)) = (stores[w], stores[w + 1]);
+                if base != base1 || off1 != off + 16 || occupied[k0] || occupied[k1] {
+                    continue;
                 }
-                ref d => !d.reads_memory() && !d.writes_memory() && !d.is_sync_barrier(),
-            });
-            if !clear {
-                continue;
-            }
-            let (InstData::Store { flags: fl, value: vl, addr, offset }, InstData::Store { flags: fh, value: vh, .. }) =
-                (*f.inst(insts[k0]), *f.inst(insts[k1]))
-            else {
-                unreachable!()
-            };
-            let mut nodes: Vec<Wide> = Vec::new();
-            let in_block = |i: Inst| pos.get(&i).copied();
-            let Some(root) = pair_wide(f, &uses, &insts, &in_block, vl, vh, 0, &mut nodes) else { continue };
-            let merged = nodes.iter().filter(|n| !matches!(n, Wide::Concat { .. })).count() + 1;
-            let joins = nodes.iter().filter(|n| matches!(n, Wide::Concat { .. })).count();
-            if merged < joins + 2 {
-                continue;
-            }
-            if nodes.iter().any(|n| match *n {
-                Wide::Load { lo, hi } | Wide::Op { lo, hi, .. } => taken[pos[&lo]] || taken[pos[&hi]],
-                Wide::Concat { .. } => false,
-            }) {
-                continue;
-            }
-            // Build the 256-bit tree: loads where the earlier load was, the
-            // operations where the later of the paired ones was (next to the
-            // loads they read, which may then fold into them), and the store
-            // where the later store was.
-            let ops_at = nodes
-                .iter()
-                .filter_map(|n| match *n {
-                    Wide::Op { lo, hi, .. } => Some(pos[&lo].max(pos[&hi]) + 1),
-                    _ => None,
-                })
-                .max()
-                .unwrap_or(last);
-            let mut vals: Vec<Value> = Vec::with_capacity(nodes.len());
-            let mut tail: Vec<Inst> = Vec::new();
-            for n in &nodes {
-                let v = match *n {
-                    Wide::Load { lo, hi } => {
-                        let (InstData::Load { flags: f0, addr, offset, .. }, InstData::Load { flags: f1, .. }) =
-                            (*f.inst(lo), *f.inst(hi))
-                        else {
-                            unreachable!()
-                        };
-                        let flags = f0.common(f1).widened();
-                        let (i, v) = make1(f, InstData::Load { ty: Type::V256, flags, addr, offset }, Type::V256);
-                        before.entry(pos[&lo].min(pos[&hi])).or_default().push(i);
-                        for x in [lo, hi] {
-                            drop.insert(x);
-                            taken[pos[&x]] = true;
-                        }
-                        v
-                    }
-                    Wide::Op { lo, hi, args: [a0, a1] } => {
-                        let InstData::VBinary { op, shape, .. } = *f.inst(lo) else { unreachable!() };
-                        let shape = shape.wider().unwrap();
-                        let (i, v) = make1(f, InstData::VBinary { op, shape, args: [vals[a0], vals[a1]] }, Type::V256);
-                        tail.push(i);
-                        for x in [lo, hi] {
-                            drop.insert(x);
-                            taken[pos[&x]] = true;
-                        }
-                        v
-                    }
-                    Wide::Concat { lo, hi } => {
-                        let (i, v) = make1(f, InstData::VConcat { args: [lo, hi] }, Type::V256);
-                        tail.push(i);
-                        v
-                    }
+                let (first, last) = (k0.min(k1), k0.max(k1));
+                let (
+                    InstData::Store { flags: fl, value: vl, addr, offset },
+                    InstData::Store { flags: fh, value: vh, .. },
+                ) = (*f.inst(insts[k0]), *f.inst(insts[k1]))
+                else {
+                    unreachable!()
                 };
-                vals.push(v);
+                let first_notrap = if k0 < k1 { fl.contains(MemFlags::NOTRAP) } else { fh.contains(MemFlags::NOTRAP) };
+                // Nothing between the stores touches memory, except non-volatile
+                // disjoint stores (non-trapping across bases) or non-trapping
+                // disjoint loads.
+                let st_loc = Loc { base, off, size: 32 };
+                let clear = insts[first + 1..last].iter().all(|&i| match *f.inst(i) {
+                    InstData::Store { flags, value, addr, offset } => {
+                        if flags.contains(MemFlags::VOLATILE) {
+                            return false;
+                        }
+                        let (b2, o2) = decompose(f, addr, i64::from(offset));
+                        let sz = u64::from(f.value_type(value).bytes());
+                        (b2 == base && (o2 + sz as i64 <= off || o2 >= off + 32))
+                            || (first_notrap
+                                && flags.contains(MemFlags::NOTRAP)
+                                && !alias
+                                    .get_or_insert_with(|| AliasInfo::compute(f))
+                                    .may_alias(&Loc { base: b2, off: o2, size: sz }, &st_loc))
+                    }
+                    InstData::Load { ty, flags, addr, offset } => {
+                        if flags.contains(MemFlags::VOLATILE) || !flags.contains(MemFlags::NOTRAP) {
+                            return false;
+                        }
+                        let (b2, o2) = decompose(f, addr, i64::from(offset));
+                        !alias
+                            .get_or_insert_with(|| AliasInfo::compute(f))
+                            .may_alias(&Loc { base: b2, off: o2, size: u64::from(ty.bytes()) }, &st_loc)
+                    }
+                    ref d => !d.reads_memory() && !d.writes_memory() && !d.is_sync_barrier(),
+                });
+                if !clear {
+                    continue;
+                }
+                let mut nodes: Vec<Wide> = Vec::new();
+                let in_block = |i: Inst| pos.get(&i).copied();
+                let Some(root) = pair_wide(f, &uses, &mut alias, &insts, &in_block, vl, vh, 0, has_avx2, has_fma, &mut nodes) else { continue };
+                let merged = nodes.iter().filter(|n| !matches!(n, Wide::Concat { .. })).count() + 1;
+                let joins = nodes.iter().filter(|n| matches!(n, Wide::Concat { .. })).count();
+                if merged < joins + 2 {
+                    continue;
+                }
+                let start = nodes.iter().fold(first, |start, node| match *node {
+                    Wide::Load { lo, hi } | Wide::Op { lo, hi, .. } | Wide::Fma { lo, hi, .. } => {
+                        start.min(pos[&lo]).min(pos[&hi])
+                    }
+                    Wide::Concat { .. } => start,
+                });
+                if occupied[start..=last].contains(&true) {
+                    continue;
+                }
+                occupied[start..=last].fill(true);
+                // Build the 256-bit tree: loads where the earlier load was, the
+                // operations where the later of the paired ones was (next to the
+                // loads they read, which may then fold into them), and the store
+                // where the later store was.
+                let ops_at = nodes
+                    .iter()
+                    .filter_map(|n| match *n {
+                        Wide::Op { lo, hi, .. } | Wide::Fma { lo, hi, .. } => Some(pos[&lo].max(pos[&hi]) + 1),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(last);
+                let mut vals: Vec<Value> = Vec::with_capacity(nodes.len());
+                let mut tail: Vec<Inst> = Vec::new();
+                for n in &nodes {
+                    let v = match *n {
+                        Wide::Load { lo, hi } => {
+                            let (InstData::Load { flags: f0, addr, offset, .. }, InstData::Load { flags: f1, .. }) =
+                                (*f.inst(lo), *f.inst(hi))
+                            else {
+                                unreachable!()
+                            };
+                            let flags = f0.common(f1).widened();
+                            let (i, v) = make1(f, InstData::Load { ty: Type::V256, flags, addr, offset }, Type::V256);
+                            before.entry(pos[&lo].min(pos[&hi])).or_default().push(i);
+                            for x in [lo, hi] {
+                                drop.insert(x);
+                            }
+                            v
+                        }
+                        Wide::Op { lo, hi, args: [a0, a1] } => {
+                            let InstData::VBinary { op, shape, .. } = *f.inst(lo) else { unreachable!() };
+                            let shape = shape.wider().unwrap();
+                            let (i, v) = make1(f, InstData::VBinary { op, shape, args: [vals[a0], vals[a1]] }, Type::V256);
+                            tail.push(i);
+                            for x in [lo, hi] {
+                                drop.insert(x);
+                            }
+                            v
+                        }
+                        Wide::Fma { lo, hi, args: [a0, a1, a2] } => {
+                            let InstData::VFma { shape, .. } = *f.inst(lo) else { unreachable!() };
+                            let shape = shape.wider().unwrap();
+                            let (i, v) =
+                                make1(f, InstData::VFma { shape, args: [vals[a0], vals[a1], vals[a2]] }, Type::V256);
+                            tail.push(i);
+                            for x in [lo, hi] {
+                                drop.insert(x);
+                            }
+                            v
+                        }
+                        Wide::Concat { lo, hi } => {
+                            let (i, v) = make1(f, InstData::VConcat { args: [lo, hi] }, Type::V256);
+                            tail.push(i);
+                            v
+                        }
+                    };
+                    vals.push(v);
+                }
+                let st = f.make_inst(
+                    InstData::Store { flags: fl.common(fh).widened(), value: vals[root], addr, offset },
+                    &[],
+                );
+                before.entry(ops_at).or_default().extend(tail);
+                before.entry(last).or_default().push(st);
+                for k in [k0, k1] {
+                    drop.insert(insts[k]);
+                }
             }
-            let st = f.make_inst(
-                InstData::Store { flags: fl.common(fh).widened(), value: vals[root], addr, offset },
-                &[],
-            );
-            before.entry(ops_at).or_default().extend(tail);
-            before.entry(last).or_default().push(st);
-            for k in [k0, k1] {
-                drop.insert(insts[k]);
-                taken[k] = true;
+            if drop.is_empty() {
+                break;
             }
-            changed = true;
+            let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
+            for (k, &i) in insts.iter().enumerate() {
+                if let Some(new) = before.remove(&k) {
+                    out.extend(new);
+                }
+                if !drop.contains(&i) {
+                    out.push(i);
+                }
+            }
+            f.blocks[b.index()].insts = out;
+            uses = f.use_counts();
+            alias = None;
+            batches += 1;
         }
-        if drop.is_empty() {
-            continue;
-        }
-        let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
-        for (k, &i) in insts.iter().enumerate() {
-            if let Some(new) = before.remove(&k) {
-                out.extend(new);
-            }
-            if !drop.contains(&i) {
-                out.push(i);
-            }
-        }
-        f.blocks[b.index()].insts = out;
     }
-    changed
+    batches
 }
 
 /// Pairs the 128-bit values `a` (low) and `b` (high) into `nodes` (children
@@ -591,11 +797,14 @@ fn wide_pairs(f: &mut Function) -> bool {
 fn pair_wide(
     f: &Function,
     uses: &[u32],
+    alias: &mut Option<AliasInfo>,
     insts: &[Inst],
     in_block: &dyn Fn(Inst) -> Option<usize>,
     a: Value,
     b: Value,
     depth: u32,
+    has_avx2: bool,
+    has_fma: bool,
     nodes: &mut Vec<Wide>,
 ) -> Option<usize> {
     let (a, b) = (f.resolve(a), f.resolve(b));
@@ -611,11 +820,19 @@ fn pair_wide(
     let (Some(ka), Some(kb)) = (in_block(ia), in_block(ib)) else { return push(concat, nodes) };
     match (*f.inst(ia), *f.inst(ib)) {
         (InstData::VBinary { op, shape, args: [a0, a1] }, InstData::VBinary { op: op1, shape: shape1, args: [b0, b1] })
-            if op == op1 && shape == shape1 && shape.bits() == 128 && wide_op(op) =>
+            if has_avx2 && op == op1 && shape == shape1 && shape.bits() == 128 && wide_op(op) =>
         {
-            let l = pair_wide(f, uses, insts, in_block, a0, b0, depth + 1, nodes)?;
-            let r = pair_wide(f, uses, insts, in_block, a1, b1, depth + 1, nodes)?;
+            let l = pair_wide(f, uses, alias, insts, in_block, a0, b0, depth + 1, has_avx2, has_fma, nodes)?;
+            let r = pair_wide(f, uses, alias, insts, in_block, a1, b1, depth + 1, has_avx2, has_fma, nodes)?;
             push(Wide::Op { lo: ia, hi: ib, args: [l, r] }, nodes)
+        }
+        (InstData::VFma { shape, args: [a0, a1, a2] }, InstData::VFma { shape: shape1, args: [b0, b1, b2] })
+            if has_fma && shape == shape1 && shape.bits() == 128 =>
+        {
+            let x = pair_wide(f, uses, alias, insts, in_block, a0, b0, depth + 1, has_avx2, has_fma, nodes)?;
+            let y = pair_wide(f, uses, alias, insts, in_block, a1, b1, depth + 1, has_avx2, has_fma, nodes)?;
+            let z = pair_wide(f, uses, alias, insts, in_block, a2, b2, depth + 1, has_avx2, has_fma, nodes)?;
+            push(Wide::Fma { lo: ia, hi: ib, args: [x, y, z] }, nodes)
         }
         (
             InstData::Load { ty: Type::V128, flags: fa, addr: pa, offset: oa },
@@ -623,10 +840,26 @@ fn pair_wide(
         ) if !fa.contains(MemFlags::VOLATILE) && !fb.contains(MemFlags::VOLATILE) => {
             let (ba, xa) = decompose(f, pa, i64::from(oa));
             let (bb, xb) = decompose(f, pb, i64::from(ob));
-            // Read both where the earlier load is: nothing in between writes.
+            // Read both where the earlier load is: nothing in between writes
+            // what they read (allow hoisting a NOTRAP load past disjoint stores).
             let (first, last) = (ka.min(kb), ka.max(kb));
-            let still = insts[first + 1..last].iter().all(|&i| !f.inst(i).writes_memory() && !f.inst(i).is_sync_barrier());
-            if ba == bb && ba != Base::Unknown && xb == xa + 16 && still {
+            let addr_ok = ka <= kb || f.value_inst(f.resolve(pa)).and_then(in_block).is_none_or(|p| p < first);
+            let later_notrap = if kb > ka { fb.contains(MemFlags::NOTRAP) } else { fa.contains(MemFlags::NOTRAP) };
+            let ld_loc = Loc { base: ba, off: xa, size: 32 };
+            let still = addr_ok
+                && ba == bb
+                && ba != Base::Unknown
+                && xb == xa + 16
+                && insts[first + 1..last].iter().all(|&i| match *f.inst(i) {
+                    InstData::Store { flags, value, addr, offset } if later_notrap && !flags.contains(MemFlags::VOLATILE) => {
+                        let (sb, so) = decompose(f, addr, i64::from(offset));
+                        !alias
+                            .get_or_insert_with(|| AliasInfo::compute(f))
+                            .may_alias(&Loc { base: sb, off: so, size: u64::from(f.value_type(value).bytes()) }, &ld_loc)
+                    }
+                    ref d => !d.writes_memory() && !d.is_sync_barrier(),
+                });
+            if still {
                 push(Wide::Load { lo: ia, hi: ib }, nodes)
             } else {
                 push(concat, nodes)
@@ -640,22 +873,29 @@ pub fn run_pairs(f: &mut Function, cx: &PassCtx) -> bool {
     if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
     }
-    slp_pairs_inner(f, cx.decls.x86_64)
+    slp_pairs_inner(f, cx.decls.x86_64, fma(cx, f))
 }
 
 pub fn slp(f: &mut Function) -> bool {
-    slp_inner(f, false, false, false, None)
+    slp_inner(f, false, false, false, !f.ptr_32, None)
 }
 
-fn slp_inner(f: &mut Function, x86_64: bool, aarch64: bool, minpos: bool, touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
+fn slp_inner(
+    f: &mut Function,
+    x86_64: bool,
+    aarch64: bool,
+    minpos: bool,
+    fma: bool,
+    touched: Option<&mut SmallVec<[Block; 4]>>,
+) -> bool {
     if f.layout.is_empty() {
         return false;
     }
     let mut changed = false;
     if may_have_loops(f) {
-        changed |= slp_loops(f, x86_64);
+        changed |= slp_loops(f, x86_64, fma);
     }
-    changed |= slp_stores(f, x86_64, aarch64, minpos, touched);
+    changed |= slp_stores(f, x86_64, aarch64, minpos, fma, touched);
     if changed {
         fold_vbin_shuffles(f);
     }
@@ -680,8 +920,11 @@ fn fold_vbin_shuffles(f: &mut Function) {
             if !matches!(
                 op,
                 BinaryOp::Fadd
+                    | BinaryOp::FaddFast
                     | BinaryOp::Fsub
+                    | BinaryOp::FsubFast
                     | BinaryOp::Fmul
+                    | BinaryOp::FmulFast
                     | BinaryOp::Iadd
                     | BinaryOp::Isub
                     | BinaryOp::Band
@@ -839,6 +1082,8 @@ struct Graph<'a> {
     pos: FxHashMap<Inst, u32>,
     lp: Option<&'a LoopCx>,
     x86_64: bool,
+    /// Target supports native lane-wise `VFma`.
+    fma: bool,
     /// AArch64-only narrow (8/16-bit lane) computed-store graph.
     narrow: bool,
     nodes: Vec<Node>,
@@ -884,7 +1129,7 @@ struct Parts {
 }
 
 impl<'a> Graph<'a> {
-    fn new(f: &'a Function, blk: Block, lp: Option<&'a LoopCx>, x86_64: bool, narrow: bool) -> Self {
+    fn new(f: &'a Function, blk: Block, lp: Option<&'a LoopCx>, x86_64: bool, fma: bool, narrow: bool) -> Self {
         let pos = f.block_insts(blk).iter().enumerate().map(|(k, &i)| (i, k as u32)).collect();
         Graph {
             f,
@@ -892,6 +1137,7 @@ impl<'a> Graph<'a> {
             pos,
             lp,
             x86_64,
+            fma,
             narrow,
             nodes: Vec::new(),
             memo: FxHashMap::default(),
@@ -924,13 +1170,14 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn from_parts(f: &'a Function, blk: Block, lp: Option<&'a LoopCx>, x86_64: bool, p: Parts) -> Self {
+    fn from_parts(f: &'a Function, blk: Block, lp: Option<&'a LoopCx>, x86_64: bool, fma: bool, p: Parts) -> Self {
         Graph {
             f,
             blk,
             pos: p.pos,
             lp,
             x86_64,
+            fma,
             narrow: p.narrow,
             nodes: p.nodes,
             memo: p.memo,
@@ -1464,6 +1711,26 @@ impl<'a> Graph<'a> {
                     let nb = self.build(b, depth + 1)?;
                     Some(self.op_node(lanes, &insts, d0, ty, &[na, nb]))
                 }
+                InstData::Fma { .. } => {
+                    if !self.fma || !shape.is_float() || f.ptr_32 {
+                        return None;
+                    }
+                    let (mut a, mut b, mut c) = (Lanes::new(), Lanes::new(), Lanes::new());
+                    for &i in &insts {
+                        match *f.inst(i) {
+                            InstData::Fma { args: [x, y, z] } => {
+                                a.push(f.resolve(x));
+                                b.push(f.resolve(y));
+                                c.push(f.resolve(z));
+                            }
+                            _ => return None,
+                        }
+                    }
+                    let na = self.build(a, depth + 1)?;
+                    let nb = self.build(b, depth + 1)?;
+                    let nc = self.build(c, depth + 1)?;
+                    Some(self.op_node(lanes, &insts, d0, ty, &[na, nb, nc]))
+                }
                 InstData::Unary { op, ty: rt, arg } => {
                     let from = f.value_type(arg);
                     let vshape = crate::vectorize::vunary_shape(op, from, rt)?;
@@ -1815,12 +2082,15 @@ impl<'a> Graph<'a> {
 fn vbinary_ok(op: BinaryOp, shape: VecShape, x86_64: bool) -> Option<()> {
     use BinaryOp::*;
     let ok = if shape.is_float() {
-        matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign)
+        matches!(op, Fadd | FaddFast | Fsub | FsubFast | Fmul | FmulFast | Fdiv | Fmin | Fmax | Fcopysign)
     } else {
         match op {
             Imul => shape != VecShape::I64x2,
-            // x86-64 lowers 64-bit lane min/max scalarized through the stack;
-            // AArch64 NEON lowers them in registers with cmgt/cmhi + bsl.
+            // On x86-64 without AVX-512VL, 64-bit min/max lowers in registers as
+            // pcmpgtq+pblendvb (plus two sign-bias pxor for unsigned), whereas
+            // SLP packs only 2 lanes and models each op as unit cost; straight-line
+            // 2-lane clamps with unhoisted GPR->XMM splats are not reliably cheaper
+            // than scalar cmp+cmov. AArch64 NEON uses cmgt/cmhi+bsl with cheap dup.
             Smin | Smax | Umin | Umax => !(x86_64 && shape == VecShape::I64x2),
             Iadd | Isub | Band | Bor | Bxor => true,
             _ => false,
@@ -2458,6 +2728,7 @@ fn emit(f: &mut Function, blk: Block, lp: Option<&LoopCx>, g: Parts, plan: &Plan
                 let a = |k: usize| vecs[n.ops[k] as usize];
                 let d = match *d {
                     InstData::Binary { op, .. } => InstData::VBinary { op, shape, args: [a(0), a(1)] },
+                    InstData::Fma { .. } => InstData::VFma { shape, args: [a(0), a(1), a(2)] },
                     InstData::Unary { op, ty: rt, .. } => InstData::VUnary { op, shape: VecShape::from_lane(rt).unwrap(), arg: a(0) },
                     InstData::Icmp { cc, .. } => InstData::VIcmp { cc, shape, args: [a(0), a(1)] },
                     InstData::Fcmp { cc, .. } => InstData::VFcmp { cc, shape, args: [a(0), a(1)] },
@@ -2632,6 +2903,7 @@ fn slp_val_op(f: &Function, value: Value) -> Option<(u8, u8)> {
         Some(InstData::Binary { op, .. }) => Some((0, *op as u8)),
         Some(InstData::Unary { op, .. }) if !matches!(op, UnaryOp::Bitcast | UnaryOp::NonNull) => Some((1, *op as u8)),
         Some(InstData::Select { .. }) => Some((2, 0)),
+        Some(InstData::Fma { .. }) => Some((3, 0)),
         _ => None,
     }
 }
@@ -2970,7 +3242,7 @@ struct StoreSeed {
 fn is_hreduce_op(f: &Function, op: BinaryOp, ty: Type, x86_64: bool, minpos: bool) -> bool {
     let ok = match ty {
         Type::I16 => minpos && op == BinaryOp::Umin,
-        Type::F32 | Type::F64 => matches!(op, BinaryOp::Fadd | BinaryOp::Fmin | BinaryOp::Fmax),
+        Type::F32 | Type::F64 => matches!(op, BinaryOp::Fadd | BinaryOp::FaddFast | BinaryOp::Fmin | BinaryOp::Fmax),
         Type::I32 => matches!(op, BinaryOp::Iadd | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax),
         Type::I64 => {
             op == BinaryOp::Iadd
@@ -3081,7 +3353,14 @@ fn match_hreduce(
     }
 }
 
-fn slp_stores(f: &mut Function, x86_64: bool, aarch64: bool, minpos: bool, mut touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
+fn slp_stores(
+    f: &mut Function,
+    x86_64: bool,
+    aarch64: bool,
+    minpos: bool,
+    fma: bool,
+    mut touched: Option<&mut SmallVec<[Block; 4]>>,
+) -> bool {
     let is_pack_bin = |v: Value| {
         let v = f.resolve(v);
         let v = match f.value_inst_data(v) {
@@ -3190,7 +3469,7 @@ fn slp_stores(f: &mut Function, x86_64: bool, aarch64: bool, minpos: bool, mut t
         let mut run_stlf_only = false;
         loop {
             let fr: &Function = f;
-            let mut g = Graph::new(fr, b, None, x86_64, aarch64);
+            let mut g = Graph::new(fr, b, None, x86_64, fma, aarch64);
             let mut seeds: Vec<StoreSeed> = Vec::new();
             let mut deferred_stlf = false;
             if has_stores {
@@ -3628,10 +3907,10 @@ fn pair_seed(f: &Function, i: Inst, roots: bool) -> bool {
 /// lane's (it is pure and does not depend on it), so that the vector code
 /// precedes every user of the first result.
 pub fn slp_pairs(f: &mut Function) -> bool {
-    slp_pairs_inner(f, false)
+    slp_pairs_inner(f, false, !f.ptr_32)
 }
 
-fn slp_pairs_inner(f: &mut Function, x86_64: bool) -> bool {
+fn slp_pairs_inner(f: &mut Function, x86_64: bool, fma: bool) -> bool {
     let mut changed = false;
     for k in 0..f.layout.len() {
         let b = f.layout[k];
@@ -3648,10 +3927,10 @@ fn slp_pairs_inner(f: &mut Function, x86_64: bool) -> bool {
             continue;
         }
         if divs >= 2 {
-            changed |= pack_block(f, b, false, x86_64);
+            changed |= pack_block(f, b, false, x86_64, fma);
         }
         if roots >= 2 {
-            changed |= pack_block(f, b, true, x86_64);
+            changed |= pack_block(f, b, true, x86_64, fma);
         }
     }
     changed
@@ -3661,9 +3940,9 @@ fn slp_pairs_inner(f: &mut Function, x86_64: bool) -> bool {
 /// pairing hoists the second lane's computation before the cost model
 /// decides, and a pass that reports no change must leave the function as it
 /// was (`run_pass_indices` skips it later assuming exactly that).
-fn pack_block(f: &mut Function, b: Block, roots: bool, x86_64: bool) -> bool {
+fn pack_block(f: &mut Function, b: Block, roots: bool, x86_64: bool, fma: bool) -> bool {
     let before: Vec<Inst> = f.block_insts(b).to_vec();
-    if slp_pairs_block(f, b, roots, x86_64) {
+    if slp_pairs_block(f, b, roots, x86_64, fma) {
         return true;
     }
     f.blocks[b.index()].insts = before;
@@ -3718,7 +3997,7 @@ fn hoist_slice(f: &mut Function, b: Block, a: Inst, c: Inst) -> bool {
     true
 }
 
-fn slp_pairs_block(f: &mut Function, b: Block, roots: bool, x86_64: bool) -> bool {
+fn slp_pairs_block(f: &mut Function, b: Block, roots: bool, x86_64: bool, fma: bool) -> bool {
     // Pair the seeds in block order: neighbours of the same shape.
     let seeds: Vec<Inst> = f.block_insts(b).iter().copied().filter(|&i| pair_seed(f, i, roots)).collect();
     let similar = |f: &Function, a: Inst, c: Inst| {
@@ -3754,7 +4033,7 @@ fn slp_pairs_block(f: &mut Function, b: Block, roots: bool, x86_64: bool) -> boo
     let mut no_pack: FxHashSet<Value> = FxHashSet::default();
     let mut round = 0;
     let (mut g, users) = loop {
-        let mut g = Graph::new(fr, b, None, x86_64, false);
+        let mut g = Graph::new(fr, b, None, x86_64, fma, false);
         g.no_pack = no_pack.clone();
         let mut tops: FxHashSet<u32> = FxHashSet::default();
         for &(a, c) in &pairs {
@@ -3822,21 +4101,17 @@ fn slp_pairs_block(f: &mut Function, b: Block, roots: bool, x86_64: bool) -> boo
 
 // -------------------------------------------------------------- loop seeds
 
-fn slp_loops(f: &mut Function, x86_64: bool) -> bool {
+fn slp_loops(f: &mut Function, x86_64: bool, fma: bool) -> bool {
     let loops = crate::vectorize::two_block_loops(f);
     if loops.is_empty() {
         return false;
     }
-    let has_fp_bitcast = f.layout_insts().any(|(_, i)| {
-        matches!(f.inst(i), InstData::Unary { op: UnaryOp::Bitcast, ty, .. } if matches!(ty, Type::F32 | Type::F64))
-    });
-    let mut changed = has_fp_bitcast && retype_float_params(f, &loops);
     let has_vector_bitcast = f.layout_insts().any(|(_, i)| {
         matches!(*f.inst(i), InstData::Unary { op: UnaryOp::Bitcast, ty: Type::V128, arg } if f.value_type(arg) == Type::I128)
     });
-    changed |= has_vector_bitcast && retype_vector_params(f, &loops);
+    let mut changed = has_vector_bitcast && retype_vector_params(f, &loops);
     for (h, b) in loops {
-        if f.block_params(h).len() >= 2 && slp_loop(f, h, b, x86_64) {
+        if f.block_params(h).len() >= 2 && slp_loop(f, h, b, x86_64, fma) {
             changed = true;
             crate::dce::dce(f);
         }
@@ -4057,149 +4332,6 @@ fn carry_lanes(f: &mut Function, h: Block, b: Block) -> bool {
     true
 }
 
-/// Loop-carried values kept as integer bits but only used as floats (SROA
-/// types memcpy'd fields as integers): a header param of int type whose
-/// every use is a `bitcast` to one float type, and whose incoming values
-/// are `bitcast`s from that float type, integer constants or the param
-/// itself, becomes a float param. Saves two register-file moves per
-/// iteration and lets such values pack with float neighbours.
-fn retype_float_params(f: &mut Function, loops: &[(Block, Block)]) -> bool {
-    // Candidate params -> float type they are bitcast to (None: no use yet).
-    let mut cand: FxHashMap<Value, Option<Type>> = FxHashMap::default();
-    for &(h, _) in loops {
-        for &p in f.block_params(h) {
-            if matches!(f.value_type(p), Type::I32 | Type::I64) {
-                cand.insert(p, None);
-            }
-        }
-    }
-    if cand.is_empty() {
-        return false;
-    }
-    let float_of = |t: Type| if t == Type::I32 { Type::F32 } else { Type::F64 };
-    let mut bad: FxHashSet<Value> = FxHashSet::default();
-    let mut casts: Vec<(Value, Value)> = Vec::new();
-    for (_, i) in f.layout_insts() {
-        let d = f.inst(i);
-        if let InstData::Unary { op: UnaryOp::Bitcast, ty, arg } = *d
-            && let Some(e) = cand.get_mut(&arg)
-            && ty == float_of(f.value_type(arg))
-        {
-            *e = Some(ty);
-            casts.push((arg, f.first_result(i)));
-            continue;
-        }
-        if d.is_terminator() {
-            // Branch args are checked per edge below; other operands
-            // (conditions, switch selectors, returned values) disqualify.
-            let mut other: SmallVec<[Value; 4]> = SmallVec::new();
-            match *d {
-                InstData::Brif { cond, .. } => other.push(cond),
-                InstData::Switch { arg, .. } => other.push(arg),
-                InstData::Return { args } => other.extend(f.list(args).iter().copied()),
-                _ => {}
-            }
-            for v in other {
-                if cand.contains_key(&v) {
-                    bad.insert(v);
-                }
-            }
-            continue;
-        }
-        f.for_each_arg(i, |v| {
-            if cand.contains_key(&v) {
-                bad.insert(v);
-            }
-        });
-    }
-    // Incoming values, edge by edge.
-    let mut edges: FxHashMap<Block, Vec<(Inst, usize)>> = FxHashMap::default();
-    let headers: FxHashSet<Block> = loops.iter().map(|x| x.0).collect();
-    for &b in &f.layout {
-        if let Some(t) = f.terminator(b) {
-            for e in 0..num_edges(f, t) {
-                let bc = edge(f, t, e);
-                if headers.contains(&bc.block) {
-                    edges.entry(bc.block).or_default().push((t, e));
-                }
-                for (pos, &a) in f.list(bc.args).iter().enumerate() {
-                    // A candidate passed to anything but its own position.
-                    if cand.contains_key(&a) && f.block_params(bc.block).get(pos) != Some(&a) {
-                        bad.insert(a);
-                    }
-                }
-            }
-        }
-    }
-    let mut changed = false;
-    let mut dead_casts: FxHashSet<Inst> = FxHashSet::default();
-    for &(h, _) in loops {
-        let params: Vec<Value> = f.block_params(h).to_vec();
-        for (k, &p) in params.iter().enumerate() {
-            let Some(&Some(fty)) = cand.get(&p) else { continue };
-            if bad.contains(&p) {
-                continue;
-            }
-            let Some(es) = edges.get(&h) else { continue };
-            let ok = es.iter().all(|&(t, e)| {
-                let a = f.resolve(f.list(edge(f, t, e).args)[k]);
-                a == p
-                    || iconst_of(f, a).is_some()
-                    || matches!(f.value_inst_data(a), Some(&InstData::Unary { op: UnaryOp::Bitcast, arg, .. }) if f.value_type(arg) == fty)
-            });
-            if !ok {
-                continue;
-            }
-            // A new float param in the same position (bundles of neighbouring
-            // params still line up). `p` keeps its integer type: aliases that
-            // earlier rewrites left in the body name it, and an alias has the
-            // type of the value it names.
-            let np = f.make_value(fty, ValueDef::Param(h, k as u16));
-            f.blocks[h.index()].params[k] = np;
-            let es = es.clone();
-            for (t, e) in es {
-                let a = f.resolve(f.list(edge(f, t, e).args)[k]);
-                let na = if a == p {
-                    np
-                } else if let Some((_, bits)) = iconst_of(f, a) {
-                    let pb = f.layout.iter().copied().find(|&b| f.terminator(b) == Some(t)).unwrap();
-                    let (ci, cv) = make_const(f, fty, bits).unwrap();
-                    let at = f.end_insert_pos(pb);
-                    f.blocks[pb.index()].insts.insert(at, ci);
-                    cv
-                } else {
-                    let &InstData::Unary { arg, .. } = f.value_inst_data(a).unwrap() else { unreachable!() };
-                    f.resolve(arg)
-                };
-                let bc = edge(f, t, e);
-                let mut args: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
-                args[k] = na;
-                let l = f.make_list(&args);
-                edge_mut(f, t, e).args = l;
-            }
-            for &(src, r) in &casts {
-                if src == p {
-                    dead_casts.insert(f.value_inst(r).unwrap());
-                    f.replace_uses(r, np);
-                }
-            }
-            changed = true;
-        }
-    }
-    if !dead_casts.is_empty() {
-        // The casts read the old integer param: drop them (their results
-        // are aliased to the float one).
-        for bi in 0..f.layout.len() {
-            let b = f.layout[bi];
-            f.blocks[b.index()].insts.retain(|i| !dead_casts.contains(i));
-        }
-    }
-    if changed {
-        resolve_aliases(f);
-    }
-    changed
-}
-
 /// A loop-carried `i128` that the loop uses as a vector and that comes
 /// around the loop as one (`u128` state updated with vector intrinsics)
 /// becomes a `v128` param: the value stays in a vector register instead of
@@ -4320,7 +4452,7 @@ fn top_op(f: &Function, mut v: Value) -> Option<(std::mem::Discriminant<InstData
     None
 }
 
-fn slp_loop(f: &mut Function, h: Block, b: Block, x86_64: bool) -> bool {
+fn slp_loop(f: &mut Function, h: Block, b: Block, x86_64: bool, fma: bool) -> bool {
     if !f.block_params(b).is_empty() {
         return false;
     }
@@ -4408,7 +4540,7 @@ fn slp_loop(f: &mut Function, h: Block, b: Block, x86_64: bool) -> bool {
             }
         }
         let lp = LoopCx { h, exit: exit.block, preheader, bundles: bundles.clone(), param_lane, in_loop: in_loop.clone() };
-        let mut g = Graph::new(fr, b, Some(&lp), x86_64, false);
+        let mut g = Graph::new(fr, b, Some(&lp), x86_64, fma, false);
         for (bi, bd) in bundles.iter().enumerate() {
             let lanes: Lanes = bd.iter().map(|&pi| params[pi]).collect();
             let ty = fr.value_type(lanes[0]);
@@ -4479,7 +4611,7 @@ fn slp_loop(f: &mut Function, h: Block, b: Block, x86_64: bool) -> bool {
             }
         }
     };
-    let mut g = Graph::from_parts(fr, b, Some(&lp), x86_64, parts);
+    let mut g = Graph::from_parts(fr, b, Some(&lp), x86_64, fma, parts);
     // Param bundles whose lanes have mixed types: the node type is lane 0's;
     // extracts use each value's own type (same width).
     // Horizontal seeds: op(a, b) with [a, b] packing.
@@ -4492,7 +4624,7 @@ fn slp_loop(f: &mut Function, h: Block, b: Block, x86_64: bool) -> bool {
         let InstData::Binary { op, args: [x, y] } = *fr.inst(i) else { continue };
         let ty = fr.value_type(x);
         let ok = match ty {
-            Type::F64 => matches!(op, BinaryOp::Fadd | BinaryOp::Fmin | BinaryOp::Fmax),
+            Type::F64 => matches!(op, BinaryOp::Fadd | BinaryOp::FaddFast | BinaryOp::Fmin | BinaryOp::Fmax),
             Type::I64 => {
                 op == BinaryOp::Iadd
                     || (!x86_64 && matches!(op, BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax))
@@ -4652,7 +4784,291 @@ block0(a: i64, b: i64, n: i64):
                 assert_eq!(f.layout_insts().any(|(_, i)| matches!(f.inst(i),
                     InstData::VBinary { op: actual, shape: VecShape::F64x4, .. } if *actual == op)), enabled, "{f}");
             }
+            if enabled {
+                assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Splat { .. } | InstData::InsertLane { .. })), "{f}");
+                assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Vconst { bits: [0, 0] })), "{f}");
+            }
         }
+    }
+
+
+    #[test]
+    fn strict_dot_horizontal_reduction_stays_after_scalar_tail() {
+        let src = format!(r#"func @dot(i64, i64, i64) -> f64 export target_features "avx2" {{
+block0(aa: i64, bb: i64, n: i64):
+  z = fconst.f64 0x0000000000000000
+  off = iconst.i64 0
+  jump block1(off, z, z, z, z)
+{}  return sum
+}}
+"#, strict_dot_loop().replace("block3:\n  s01", r#"block3:
+  jump block4(off)
+block4(t: i64):
+  tail_more = icmp ult t, n
+  brif tail_more, block5, block6
+block5:
+  one = iconst.i64 1
+  next = iadd t, one
+  jump block4(next)
+block6:
+  s01"#));
+        let pack = |src: &str, reduce_at_root: bool| {
+            let mut m = parse_module(src).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            assert!(super::pack_strict_dot_loop(f, Block::new(1), Block::new(2), reduce_at_root, true, false), "{f}");
+            verify_module(&m).unwrap();
+            m
+        };
+        let m = pack(&src, true);
+        let f = m.bodies.iter().flatten().next().unwrap();
+        let reduces: Vec<_> = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::VReduce { op: BinaryOp::Fadd, shape: VecShape::F64x2, .. })).map(|(b, _)| b).collect();
+        assert_eq!(reduces, [Block::new(6), Block::new(6)], "{f}");
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::ExtractLane { shape: VecShape::F64x4, .. })), "{f}");
+        let fallback = pack(&src, false);
+        let f = fallback.bodies.iter().flatten().next().unwrap();
+        assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::ExtractLane { shape: VecShape::F64x4, .. })), "{f}");
+        // A single four-lane group does not meet the production pressure gate.
+        let mut low_pressure = parse_module(&src).unwrap();
+        let f = low_pressure.bodies.iter_mut().flatten().next().unwrap();
+        assert!(super::pack_strict_dots(f, true, true, false));
+        assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::ExtractLane { shape: VecShape::F64x4, .. })), "{f}");
+        // Three independent groups using separate recurrence and result trees.
+        let mut high = src.replace("off, z, z, z, z)", &format!("off, z, z, z, z{})", ", z".repeat(8)));
+        let extra_params = (4..12).map(|j| format!(", p{j}: f64")).collect::<String>();
+        high = high.replace("p3: f64)", &format!("p3: f64{extra_params})"));
+        let updates = (4..12).map(|j| format!("  r{j} = fadd p{j}, m{}\n", j % 4)).collect::<String>();
+        high = high.replace("  step =", &format!("{updates}  step ="));
+        let extra_args = (4..12).map(|j| format!(", r{j}")).collect::<String>();
+        high = high.replace("j, r0, r1, r2, r3)", &format!("j, r0, r1, r2, r3{extra_args})"));
+        high = high.replace("  return sum", r#"  s45 = fadd p4, p5
+  s67 = fadd p6, p7
+  sum2 = fadd s45, s67
+  s89 = fadd p8, p9
+  s1011 = fadd p10, p11
+  sum3 = fadd s89, s1011
+  t01 = fadd sum, sum2
+  t012 = fadd t01, sum3
+  return t012"#);
+        let mut high_pressure = parse_module(&high).unwrap();
+        let f = high_pressure.bodies.iter_mut().flatten().next().unwrap();
+        assert!(super::pack_strict_dots(f, true, true, false), "{f}");
+        let reduces: Vec<_> = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::VReduce { op: BinaryOp::Fadd, shape: VecShape::F64x2, .. })).map(|(b, _)| b).collect();
+        assert_eq!(reduces, [Block::new(6); 6], "{f}");
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::ExtractLane { shape: VecShape::F64x4, .. })), "{f}");
+        verify_module(&high_pressure).unwrap();
+        for changed in [
+            src.replace("fadd p0, p1", "fadd p1, p0"),
+            // Crossed pairs round differently.
+            src.replace("fadd p0, p1", "fadd p0, p2").replace("fadd p2, p3", "fadd p1, p3"),
+            src.replace("return sum", "extra = fadd sum, p1\n  return extra"),
+            src.replace("return sum", "extra = fadd sum, s01\n  return extra"),
+        ] {
+            let m = pack(&changed, true);
+            let f = m.bodies.iter().flatten().next().unwrap();
+            assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::ExtractLane { shape: VecShape::F64x4, .. })), "{f}");
+        }
+
+        // Algebraic four-accumulator dot packs preserving `vfmul_fast`, `vfadd_fast`,
+        // and `vreduce_fadd_fast`, while mixed strict/fast lanes are not packed.
+        let fast_src = src
+            .replace("fmul ", "fmul_fast ")
+            .replace("fadd ", "fadd_fast ");
+        let m_fast = pack(&fast_src, true);
+        let f_fast = m_fast.bodies.iter().flatten().next().unwrap();
+        assert!(
+            f_fast.layout_insts().any(|(_, i)| matches!(
+                f_fast.inst(i),
+                InstData::VBinary {
+                    op: BinaryOp::FmulFast,
+                    shape: VecShape::F64x4,
+                    ..
+                }
+            )),
+            "{f_fast}"
+        );
+        assert!(
+            f_fast.layout_insts().any(|(_, i)| matches!(
+                f_fast.inst(i),
+                InstData::VBinary {
+                    op: BinaryOp::FaddFast,
+                    shape: VecShape::F64x4,
+                    ..
+                }
+            )),
+            "{f_fast}"
+        );
+        let fast_reduces: Vec<_> = f_fast
+            .layout_insts()
+            .filter(|&(_, i)| {
+                matches!(
+                    f_fast.inst(i),
+                    InstData::VReduce {
+                        op: BinaryOp::FaddFast,
+                        shape: VecShape::F64x2,
+                        ..
+                    }
+                )
+            })
+            .map(|(b, _)| b)
+            .collect();
+        assert_eq!(fast_reduces, [Block::new(6), Block::new(6)], "{f_fast}");
+        let mixed_src = fast_src.replacen("fadd_fast p0,", "fadd p0,", 1);
+        let mut m_mixed = parse_module(&mixed_src).unwrap();
+        let f_mixed = m_mixed.bodies.iter_mut().flatten().next().unwrap();
+        assert!(
+            !super::pack_strict_dot_loop(f_mixed, Block::new(1), Block::new(2), true, true, false),
+            "mixed strict/fast lanes must not pack:\n{f_mixed}"
+        );
+    }
+
+    #[test]
+    fn strict_dots_across_the_scalar_tail_keep_every_value() {
+        // Three fused dots of 0 to 13 elements, two trips of an outer loop
+        // that starts lane 0 of each at the sum before. `direct`: the outer
+        // latch enters the inner header itself.
+        let source = |direct: bool| {
+            let join = |n: usize, item: &dyn Fn(usize) -> String| (0..n).map(item).collect::<Vec<_>>().join(", ");
+            let mut s = String::from(r#"func @dot3(i64, i64, i64, i64) -> f64, f64, f64 export target_features "avx2" {
+block0(a: i64, b: i64, c: i64, n: i64):
+  off = iconst.i64 0
+  z = fconst.f64 0x8000000000000000
+  mask = iconst.i64 -32
+  m = band n, mask
+  jump block1(off, z, z, z)
+block1(first: i64, u0: f64, u1: f64, u2: f64):
+  jump block2(off, first, u0, z, z, z, u1, z, z, z, u2, z, z, z)
+"#);
+            s += &format!("block2(i: i64, row: i64, {}):\n", join(12, &|k| format!("p{k}: f64")));
+            s += "  keep = icmp ult i, m\n  brif keep, block3, block4\nblock3:\n  a0 = iadd a, i\n  b0 = iadd b, i\n  c0 = iadd c, i\n";
+            for l in 0..4 {
+                for (x, base) in [("x", "a0"), ("y", "b0"), ("w", "c0")] {
+                    s += &format!("  {x}{l} = load.f64 notrap {base}+{}\n", 8 * l);
+                }
+            }
+            for k in 0..12 {
+                let (x, y) = [("x", "y"), ("x", "w"), ("y", "w")][k / 4];
+                s += &format!("  m{k} = fmul {x}{l}, {y}{l}\n  s{k} = fadd p{k}, m{k}\n", l = k % 4);
+            }
+            s += &format!("  step = iconst.i64 32\n  j = iadd i, step\n  jump block2(j, row, {})\n", join(12, &|k| format!("s{k}")));
+            s += r#"block4:
+  jump block5(m, z, z, z)
+block5(t: i64, q0: f64, q1: f64, q2: f64):
+  more = icmp ult t, n
+  brif more, block6, block7
+block6:
+  at = iadd a, t
+  bt = iadd b, t
+  ct = iadd c, t
+  xt = load.f64 notrap at
+  yt = load.f64 notrap bt
+  wt = load.f64 notrap ct
+  h0 = fmul xt, yt
+  h1 = fmul xt, wt
+  h2 = fmul yt, wt
+  o0 = fadd q0, h0
+  o1 = fadd q1, h1
+  o2 = fadd q2, h2
+  eight = iconst.i64 8
+  tn = iadd t, eight
+  jump block5(tn, o0, o1, o2)
+block7:
+"#;
+            for g in 0..3 {
+                let k = 4 * g;
+                s += &format!("  lo{g} = fadd p{k}, p{}\n  hi{g} = fadd p{}, p{}\n", k + 1, k + 2, k + 3);
+                s += &format!("  d{g} = fadd lo{g}, hi{g}\n  r{g} = fadd d{g}, q{g}\n");
+            }
+            let latch = if direct { "block2(off, next, r0, z, z, z, r1, z, z, z, r2, z, z, z)" } else { "block1(next, r0, r1, r2)" };
+            s += "  one = iconst.i64 1\n  next = iadd row, one\n  two = iconst.i64 2\n  again = icmp ult next, two\n";
+            s + &format!("  brif again, {latch}, block8\nblock8:\n  return r0, r1, r2\n}}\n")
+        };
+        // Rounding tells every other order of the lanes apart.
+        const INPUT: [f64; 7] = [0.1, -0.7, 1.3, 1e3 / 7.0, -1.9, 0.3, 11.7];
+        let mut cases: Vec<[Vec<f64>; 3]> = Vec::new();
+        for len in 0..=13 {
+            let finite = [0, 3, 5].map(|s| (0..len).map(|k| INPUT[(k + s) % 7]).collect::<Vec<_>>());
+            for pos in 0..len {
+                for (arg, x) in [(0, f64::NAN), (1, f64::INFINITY)] {
+                    let mut case = finite.clone();
+                    case[arg][pos] = x;
+                    cases.push(case);
+                }
+            }
+            cases.push(finite);
+            cases.push([-0.0, 1.0, 1.0].map(|x| vec![x; len]));
+        }
+        let run = |m: &forge_ir::Module, case: &[Vec<f64>; 3]| {
+            let mut it = forge_interp::Interpreter::new(m);
+            let mut args = Vec::new();
+            for xs in case {
+                // Allocations of the exact size: a load past the end traps.
+                let p = it.mem.malloc(8 * xs.len() as u64).unwrap();
+                for (k, x) in xs.iter().enumerate() {
+                    it.mem.write_uint(p + 8 * k as u64, 8, x.to_bits().into()).unwrap();
+                }
+                args.push(Val::ptr(p));
+            }
+            args.push(Val::u64(8 * case[0].len() as u64));
+            let sums = it.call("dot3", &args).unwrap();
+            // Not the payload of a NaN, which Rust leaves open.
+            sums.iter().map(|v| Some(v.as_u64()).filter(|&x| !f64::from_bits(x).is_nan())).collect::<Vec<_>>()
+        };
+        for direct in [false, true] {
+            let orig = parse_module(&source(direct)).unwrap();
+            verify_module(&orig).unwrap();
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let mut m = orig.clone();
+                m.decls.x86_64 = true;
+                let decls = m.decls.clone();
+                let cx = crate::PassCtx { decls: &decls, level, attrs: None };
+                let f = m.bodies.iter_mut().flatten().next().unwrap();
+                assert!(crate::run_pass("slp", f, &cx), "{f}");
+                crate::run_pass("dce", f, &cx);
+                // Three packed accumulators replace the twelve scalar ones.
+                let head: Vec<_> = f.block_params(Block::new(2)).iter().map(|&p| f.value_type(p)).collect();
+                assert_eq!(head, [Type::I64, Type::I64, Type::V256, Type::V256, Type::V256], "{f}");
+                // Only O3 keeps them packed up to the sums after the tail.
+                let halves: Vec<_> =
+                    f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::VHalf { .. })).map(|(b, _)| b).collect();
+                assert_eq!(!halves.is_empty(), level == crate::OptLevel::O3, "{f}");
+                assert!(halves.iter().all(|&b| b == Block::new(7)), "{f}");
+                verify_module(&m).unwrap();
+                for case in &cases {
+                    assert_eq!(run(&orig, case), run(&m, case), "{level:?}, direct {direct}, {case:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_dot_constant_initializers_keep_lane_bits() {
+        // The zero-trip path observes the initial values, and the -0.0 /
+        // payload bits of the packed halves must survive exactly.
+        let src = format!(r#"func @dot(i64, i64, i64) -> f64 export target_features "avx2" {{
+block0(a: i64, b: i64, n: i64):
+  off = iconst.i64 0
+  z = fconst.f64 0x0000000000000000
+  nz = fconst.f64 0x8000000000000000
+  q = fconst.f64 0x7ff8000000001234
+  one = fconst.f64 0x3ff0000000000000
+  aa = iadd a, n
+  bb = iadd b, n
+  jump block1(off, z, nz, q, one)
+{}  return sum
+}}
+"#, strict_dot_loop());
+        let (orig, m, _) = run_slp_target(&src, true, false);
+        let id = m.decls.func_by_name("dot").unwrap();
+        let f = m.body(id).unwrap();
+        let consts: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+            InstData::Vconst { bits } => Some(bits),
+            _ => None,
+        }).collect();
+        assert!(consts.contains(&[0, 0x8000_0000_0000_0000]), "{f}");
+        assert!(consts.contains(&[0x7ff8_0000_0000_1234, 0x3ff0_0000_0000_0000]), "{f}");
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Splat { .. } | InstData::InsertLane { .. })), "{f}");
+        let args = [Val::i64(0), Val::i64(0), Val::i64(0)];
+        check_refines(&run_outcome(&orig, id, &args, 1000), &run_outcome(&m, id, &args, 1000)).unwrap();
     }
 
     #[test]
@@ -5253,53 +5669,6 @@ block0(p: i64, q: i64):
         let changed = crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx);
         verify_module(&m).unwrap();
         assert!(!changed, "unknown aliasing pointers in interleaved RMW must not SLP-reorder");
-    }
-
-    /// A loop-carried integer only read as a float becomes a float param
-    /// while an alias of the integer param is still in the body (the
-    /// parser leaves one for the exit's forward use, as other passes do
-    /// with `replace_uses`): the alias must keep the type of what it names.
-    #[test]
-    fn float_param_retype_keeps_stale_aliases_well_typed() {
-        for (int, float, init, step) in [("i32", "f32", "1", "-1082130432"), ("i64", "f64", "-1", "4607182418800017408")] {
-            let src = format!(
-                r#"
-func @f(i64) -> {float} export {{
-block0(n: i64):
-  zero = iconst.i64 0
-  one = iconst.i64 1
-  a = iconst.{int} {init}
-  jump block1(zero, a)
-block2:
-  r = bitcast.{float} x
-  return r
-block1(i: i64, x: {int}):
-  more = icmp ult i, n
-  brif more, block3, block2
-block3:
-  b = iconst.{int} {step}
-  i2 = iadd i, one
-  jump block1(i2, b)
-}}
-"#
-            );
-            let orig = parse_module(&src).unwrap();
-            verify_module(&orig).unwrap();
-            let id = orig.decls.func_by_name("f").unwrap();
-            assert!(orig.body(id).unwrap().has_aliases(), "{int}: the forward use must leave an alias");
-            let mut m = orig.clone();
-            let decls = m.decls.clone();
-            let cx = crate::PassCtx { decls: &decls, level: crate::OptLevel::O3, attrs: None };
-            assert!(crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx), "{int}");
-            verify_module(&m).unwrap_or_else(|e| panic!("{int}: {e}\n{m}"));
-            let f = m.body(id).unwrap();
-            let h = f.layout[2];
-            assert_eq!(f.value_type(f.block_params(h)[1]).to_string(), float, "{int}: not retyped\n{f}");
-            for n in 0..3 {
-                let (before, after) = (run_outcome(&orig, id, &[Val::i64(n)], 100), run_outcome(&m, id, &[Val::i64(n)], 100));
-                check_refines(&before, &after).unwrap_or_else(|e| panic!("{int} n={n}: {e}\n{m}"));
-            }
-        }
     }
 
     fn window(defs: &str, taps: [&str; 2], exit: &str) -> String {
@@ -7764,9 +8133,10 @@ block3:
 
     #[test]
     fn i64_minmax_slp_declined_on_x86_64_but_vectorized_on_aarch64() {
-        // Two consecutive i64 clamps (`x.max(lo).min(hi)`): must not produce I64x2
-        // Smin/Smax on x86-64 (where 64-bit min/max lowers scalarized through the stack),
-        // while AArch64 NEON vectorizes both lanes in registers.
+        // Two consecutive i64 clamps (`x.max(lo).min(hi)`): SLP keeps 2-lane
+        // i64 min/max scalar on x86-64 because pcmpgtq+pblendvb plus unhoisted
+        // GPR->XMM splats is not priced below 2x scalar cmp+cmov in the unit-cost
+        // SLP model, while AArch64 NEON packs both lanes with cmgt+bsl.
         let src = r#"
 func @clamp_i64(ptr, ptr, i64, i64) export {
   noalias_args 0 1
@@ -8701,5 +9071,374 @@ block0(x: i64, y: i64):
         verify_module(&x86).unwrap();
         let x86_f = x86.body(x86.decls.func_by_name("bytes").unwrap()).unwrap();
         assert!(!format!("{x86_f}").contains("viadd.i8x16"), "x86-64 pipeline must not pack narrow stores:\n{x86_f}");
+    }
+
+    #[test]
+    fn slp_packs_scalar_fma_into_vfma_and_gates_targets() {
+        use crate::{OptLevel, PassCtx};
+        use forge_ir::{Module, WasmFeatures};
+
+        let make_slp_fma = |ty: &str, lanes: usize, feat: &str, ptr32: bool| -> String {
+            let (pt, bytes, hdr) = if ptr32 {
+                ("i32", if ty == "f32" { 4 } else { 8 }, "ptr32\nwasm_simd\n")
+            } else {
+                ("i64", if ty == "f32" { 4 } else { 8 }, "")
+            };
+            let mut s = format!(
+                "{hdr}func @kern({pt}, {pt}, {pt}, {pt}) export{feat} {{\n  noalias_args 0 1 2 3\nblock0(a: {pt}, b: {pt}, c: {pt}, out: {pt}):\n"
+            );
+            for k in 0..lanes {
+                let off = k * bytes;
+                s.push_str(&format!(
+                    "  a{k} = load.{ty} notrap a+{off}\n  b{k} = load.{ty} notrap b+{off}\n  c{k} = load.{ty} notrap c+{off}\n  r{k} = fma a{k}, b{k}, c{k}\n  store notrap r{k}, out+{off}\n"
+                ));
+            }
+            s.push_str("  return\n}\n");
+            s
+        };
+
+        let run_slp = |src: &str, arch: &str| -> (Module, Module, bool) {
+            let mut orig = parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            match arch {
+                "x86_64" => orig.decls.x86_64 = true,
+                "aarch64" => orig.decls.aarch64 = true,
+                "wasm32" => orig.decls.wasm_features.insert(WasmFeatures::SIMD128),
+                _ => {}
+            }
+            verify_module(&orig).unwrap();
+            let mut opt = orig.clone();
+            let id = opt.decls.func_by_name("kern").unwrap();
+            let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs: None };
+            let changed = super::run(opt.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&opt).unwrap();
+            (orig, opt, changed)
+        };
+
+        let vfma_shapes = |m: &Module| -> Vec<VecShape> {
+            let f = m.body(m.decls.func_by_name("kern").unwrap()).unwrap();
+            f.layout_insts()
+                .filter_map(|(_, i)| match *f.inst(i) {
+                    InstData::VFma { shape, .. } => Some(shape),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 4x f32 and 2x f64 pack into v128 VFma on AArch64 and x86-64 +fma.
+        for (ty, lanes, want128, want256) in
+            [("f32", 4usize, VecShape::F32x4, VecShape::F32x8), ("f64", 2usize, VecShape::F64x2, VecShape::F64x4)]
+        {
+            let (_, arm, changed) = run_slp(&make_slp_fma(ty, lanes, "", false), "aarch64");
+            assert!(changed);
+            assert_eq!(vfma_shapes(&arm), [want128], "aarch64 {ty}x{lanes}");
+
+            let (_, x86_fma, changed) = run_slp(&make_slp_fma(ty, lanes, " target_features \"fma\"", false), "x86_64");
+            assert!(changed);
+            assert_eq!(vfma_shapes(&x86_fma), [want128], "x86_64 +fma {ty}x{lanes}");
+
+            // Double width (8x f32 / 4x f64) widens via wide_pairs into v256 VFma on x86-64 +avx2,+fma!
+            let (_, x86_wide, changed) =
+                run_slp(&make_slp_fma(ty, lanes * 2, " target_features \"avx2,fma\"", false), "x86_64");
+            assert!(changed);
+            assert_eq!(vfma_shapes(&x86_wide), [want256], "x86_64 +avx2,+fma {ty}x{}", lanes * 2);
+
+            // Safety gate: x86-64 WITHOUT +fma (even with +avx2) must NOT emit VFma.
+            let (_, x86_nofma, _) = run_slp(&make_slp_fma(ty, lanes, " target_features \"avx2\"", false), "x86_64");
+            assert!(vfma_shapes(&x86_nofma).is_empty(), "x86_64 without +fma must not emit vfma");
+
+            // Safety gate: wasm32 must NOT emit VFma.
+            let (_, wasm, _) = run_slp(&make_slp_fma(ty, lanes, "", true), "wasm32");
+            assert!(vfma_shapes(&wasm).is_empty(), "wasm32 must not emit vfma");
+        }
+
+        // Differential check via forge-interp with single-rounding-sensitive inputs (4x f32).
+        let eps = f32::from_bits(0x3580_0000);
+        let a_bits = (1.0f32 + eps).to_bits();
+        let b_bits = (1.0f32 - eps).to_bits();
+        let c_bits = (-1.0f32).to_bits();
+        let mut drv = make_slp_fma("f32", 4, " target_features \"fma\"", false);
+        drv.push_str(&format!(
+            r#"
+func @drive() -> f32 export {{
+  ss0 = slot 16 align 16
+  ss1 = slot 16 align 16
+  ss2 = slot 16 align 16
+  ss3 = slot 16 align 16
+block0:
+  pa = stack_addr ss0
+  pb = stack_addr ss1
+  pc = stack_addr ss2
+  po = stack_addr ss3
+  ka = fconst.f32 {a_bits:#x}
+  kb = fconst.f32 {b_bits:#x}
+  kc = fconst.f32 {c_bits:#x}
+  store ka, pa
+  store ka, pa+4
+  store ka, pa+8
+  store ka, pa+12
+  store kb, pb
+  store kb, pb+4
+  store kb, pb+8
+  store kb, pb+12
+  store kc, pc
+  store kc, pc+4
+  store kc, pc+8
+  store kc, pc+12
+  call @kern(pa, pb, pc, po)
+  r = load.f32 po+12
+  return r
+}}
+"#
+        ));
+        let (orig, opt, changed) = run_slp(&drv, "x86_64");
+        assert!(changed);
+        assert_eq!(vfma_shapes(&opt), [VecShape::F32x4]);
+        let did = orig.decls.func_by_name("drive").unwrap();
+        let b = run_outcome(&orig, did, &[], 5000);
+        let o = run_outcome(&opt, did, &[], 5000);
+        assert_eq!(b.result, o.result);
+        assert_eq!(o.result.as_ref().unwrap()[0].bits as u32, (-f32::from_bits(0x2b80_0000)).to_bits());
+        check_refines(&b, &o).unwrap();
+
+        // 4-way unrolled strict f64 FMA dot product packs into vfma.f64x4 via pack_strict_dots.
+        let dot_fma = r#"
+func @kern(i64, i64, i64) -> f64 export target_features "avx2,fma" {
+block0(a: i64, b: i64, n: i64):
+  z = iconst.i64 0
+  fz = fconst.f64 0x0
+  jump block1(z, fz, fz, fz, fz)
+block1(i: i64, p0: f64, p1: f64, p2: f64, p3: f64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  s = iconst.i64 5
+  off = ishl i, s
+  pa = iadd a, off
+  pb = iadd b, off
+  a0 = load.f64 notrap pa
+  a1 = load.f64 notrap pa+8
+  a2 = load.f64 notrap pa+16
+  a3 = load.f64 notrap pa+24
+  b0 = load.f64 notrap pb
+  b1 = load.f64 notrap pb+8
+  b2 = load.f64 notrap pb+16
+  b3 = load.f64 notrap pb+24
+  r0 = fma a0, b0, p0
+  r1 = fma a1, b1, p1
+  r2 = fma a2, b2, p2
+  r3 = fma a3, b3, p3
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni, r0, r1, r2, r3)
+block3:
+  s01 = fadd p0, p1
+  s23 = fadd p2, p3
+  sum = fadd s01, s23
+  return sum
+}
+"#;
+        let (_, opt_dot, changed) = run_slp(dot_fma, "x86_64");
+        assert!(changed);
+        assert_eq!(vfma_shapes(&opt_dot), [VecShape::F64x4], "4-way strict FMA dot should pack to vfma.f64x4");
+
+        // A separate multiply and add cannot share an explicit FMA lane.
+        let mixed = dot_fma.replace(
+            "r0 = fma a0, b0, p0",
+            "m0 = fmul_fast a0, b0\n  r0 = fadd_fast p0, m0",
+        );
+        let mut mixed = parse_module(&mixed).unwrap();
+        let f = mixed.bodies.iter_mut().flatten().next().unwrap();
+        assert!(!super::pack_strict_dot_loop(
+            f,
+            Block::new(1),
+            Block::new(2),
+            true,
+            true,
+            true
+        ));
+
+        // `FORGE_NO_V256` suppresses v256 in both `pack_strict_dots` and `wide_pairs`.
+        let mut dot_no_v256 = parse_module(dot_fma).unwrap();
+        dot_no_v256.decls.x86_64 = true;
+        let kid = dot_no_v256.decls.func_by_name("kern").unwrap();
+        let cx = PassCtx { decls: &dot_no_v256.decls, level: OptLevel::O3, attrs: None };
+        super::run_with_v256(dot_no_v256.bodies[kid.index()].as_mut().unwrap(), &cx, false);
+        assert!(
+            vfma_shapes(&dot_no_v256).iter().all(|s| s.bits() <= 128),
+            "no_v256 must suppress pack_strict_dots v256:\n{}",
+            dot_no_v256.body(kid).unwrap()
+        );
+
+        let mut wide_no_v256 = parse_module(&make_slp_fma("f32", 8, " target_features \"avx2,fma\"", false)).unwrap();
+        wide_no_v256.decls.x86_64 = true;
+        let kid = wide_no_v256.decls.func_by_name("kern").unwrap();
+        let cx = PassCtx { decls: &wide_no_v256.decls, level: OptLevel::O3, attrs: None };
+        super::run_with_v256(wide_no_v256.bodies[kid.index()].as_mut().unwrap(), &cx, false);
+        assert_eq!(
+            vfma_shapes(&wide_no_v256),
+            [VecShape::F32x4, VecShape::F32x4],
+            "no_v256 must suppress wide_pairs v256 widening"
+        );
+    }
+
+    #[test]
+    fn wide_pairs_batches_only_disjoint_instruction_ranges() {
+        // The stores never overlap. Moving the second pair's loads above the
+        // first pair's stores makes their instruction ranges intersect, so
+        // the second pair must wait for a fresh view of the block.
+        let first = "  store notrap x0, d\n  store notrap x1, d+16";
+        let loads = "  y0 = load.v128 notrap s+32\n  y1 = load.v128 notrap s+48";
+        for (middle, batches) in [(format!("{first}\n{loads}"), 1), (format!("{loads}\n{first}"), 2)] {
+            let src = format!(
+                r#"func @copy(i64, i64) export target_features "avx2" {{
+  noalias_args 0 1
+block0(s: i64, d: i64):
+  x0 = load.v128 notrap s
+  x1 = load.v128 notrap s+16
+{middle}
+  store notrap y0, d+32
+  store notrap y1, d+48
+  return
+}}
+"#
+            );
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            let f = m.bodies[0].as_mut().unwrap();
+            assert_eq!(super::wide_pairs(f, true, false), batches, "{src}");
+            let wide_stores = f.layout_insts().filter(
+                |&(_, i)| matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V256),
+            );
+            assert_eq!(wide_stores.count(), 2, "{f}");
+            verify_module(&m).unwrap();
+        }
+    }
+
+    #[test]
+    fn wide_pairs_does_not_reorder_straddling_overlapping_store_and_load() {
+        use crate::{OptLevel, PassCtx};
+
+        // Regression test: store pair (S0 at p, S1 at p+16) straddles load pair
+        // (l1 at p-24, l2 at p-8). Individually, l1 is disjoint from [p, p+32)
+        // and S1 is disjoint from [p-24, p+8), but applying both simultaneously
+        // hoists l2 above S0 (which sunk to S1), reading stale bytes at [p, p+8).
+        let src = r#"
+func @kern(i64, i64, i64) export target_features "avx2,fma" {
+  noalias_args 0 1 2
+block0(s: i64, p_base: i64, r: i64):
+  off24 = iconst.i64 24
+  p = iadd p_base, off24
+  t0 = load.v128 notrap s
+  t1 = load.v128 notrap s+16
+  store notrap t0, p
+  l1 = load.v128 notrap p-24
+  store notrap t1, p+16
+  l2 = load.v128 notrap p-8
+  store notrap l1, r
+  store notrap l2, r+16
+  return
+}
+
+func @drive() -> i64 export {
+  ss0 = slot 32 align 16
+  ss1 = slot 64 align 16
+  ss2 = slot 32 align 16
+block0:
+  ps = stack_addr ss0
+  pp = stack_addr ss1
+  pr = stack_addr ss2
+  k1 = iconst.i64 0x1111111111111111
+  k2 = iconst.i64 0x2222222222222222
+  k3 = iconst.i64 0x3333333333333333
+  k4 = iconst.i64 0x4444444444444444
+  z0 = iconst.i64 0xaaaaaaaaaaaaaaaa
+  z1 = iconst.i64 0xbbbbbbbbbbbbbbbb
+  z2 = iconst.i64 0xcccccccccccccccc
+  z3 = iconst.i64 0xdddddddddddddddd
+  store k1, ps
+  store k2, ps+8
+  store k3, ps+16
+  store k4, ps+24
+  store z0, pp
+  store z1, pp+8
+  store z2, pp+16
+  store z3, pp+24
+  store z0, pp+32
+  store z1, pp+40
+  store z2, pp+48
+  store z3, pp+56
+  call @kern(ps, pp, pr)
+  v0 = load.i64 pr
+  v1 = load.i64 pr+8
+  v2 = load.i64 pr+16
+  v3 = load.i64 pr+24
+  x0 = bxor v0, v1
+  x1 = bxor v2, v3
+  out = bxor x0, x1
+  return out
+}
+"#;
+        let mut orig = parse_module(src).unwrap();
+        orig.decls.x86_64 = true;
+        verify_module(&orig).unwrap();
+        let did = orig.decls.func_by_name("drive").unwrap();
+        let kid = orig.decls.func_by_name("kern").unwrap();
+        let base_out = run_outcome(&orig, did, &[], 5000);
+        // Expected: pr[0..24] = z0, z1, z2 and pr[24..32] = k1 (from S0 at p = pp+24).
+        let want: u64 = 0xaaaa_aaaa_aaaa_aaaa ^ 0xbbbb_bbbb_bbbb_bbbb ^ 0xcccc_cccc_cccc_cccc ^ 0x1111_1111_1111_1111;
+        assert_eq!(base_out.result.as_ref().unwrap()[0].bits as u64, want);
+
+        // 1. Direct slp::run
+        let mut opt_slp = orig.clone();
+        let cx = PassCtx { decls: &opt_slp.decls, level: OptLevel::O2, attrs: None };
+        crate::slp::run(opt_slp.bodies[kid.index()].as_mut().unwrap(), &cx);
+        verify_module(&opt_slp).unwrap();
+        let slp_out = run_outcome(&opt_slp, did, &[], 5000);
+        assert_eq!(
+            base_out.result,
+            slp_out.result,
+            "slp miscompiled straddling store/load:\n{}",
+            opt_slp.body(kid).unwrap()
+        );
+        check_refines(&base_out, &slp_out).unwrap();
+
+        // 2. Full O2 pipeline (with x86-64 target so wide_pairs actually runs)
+        let mut opt_o2 = orig.clone();
+        crate::optimize_module_hooked_for_target(
+            &mut opt_o2,
+            OptLevel::O2,
+            None,
+            "x86_64-unknown-linux-gnu",
+            crate::InlinePolicy::Default,
+        );
+        verify_module(&opt_o2).unwrap();
+        let o2_out = run_outcome(&opt_o2, did, &[], 5000);
+        assert_eq!(base_out.result, o2_out.result, "O2 miscompiled straddling store/load");
+        check_refines(&base_out, &o2_out).unwrap();
+
+        // 3. Reverse group order (r seen before p via an earlier independent
+        // store to r+32 so t0 keeps a single use), exercising the mirror
+        // direction where (l1, l2) commits first and its widened load.v256 at
+        // l1 must then block (S0, S1) from sinking S0 past it.
+        let src_rev = src
+            .replace("ss2 = slot 32 align 16", "ss2 = slot 48 align 16")
+            .replace("  store notrap t0, p\n", "  zv = vconst 0, 0\n  store notrap zv, r+32\n  store notrap t0, p\n");
+        let mut orig_rev = parse_module(&src_rev).unwrap();
+        orig_rev.decls.x86_64 = true;
+        verify_module(&orig_rev).unwrap();
+        let base_rev = run_outcome(&orig_rev, did, &[], 5000);
+        assert_eq!(base_rev.result.as_ref().unwrap()[0].bits as u64, want);
+        let mut opt_rev = orig_rev.clone();
+        let cx_rev = PassCtx { decls: &opt_rev.decls, level: OptLevel::O2, attrs: None };
+        crate::slp::run(opt_rev.bodies[kid.index()].as_mut().unwrap(), &cx_rev);
+        verify_module(&opt_rev).unwrap();
+        let rev_out = run_outcome(&opt_rev, did, &[], 5000);
+        assert_eq!(base_rev.result, rev_out.result, "slp (reverse order) miscompiled:\n{}", opt_rev.body(kid).unwrap());
+        check_refines(&base_rev, &rev_out).unwrap();
+        // Verify (l1, l2) actually widened to a single v256 load/store while (S0, S1) stayed v128.
+        let kf = opt_rev.body(kid).unwrap();
+        let v256_loads =
+            kf.layout_insts().filter(|&(_, i)| matches!(kf.inst(i), InstData::Load { ty: Type::V256, .. })).count();
+        assert_eq!(v256_loads, 1, "expected exactly (l1, l2) to widen to v256 in reverse order:\n{kf}");
     }
 }

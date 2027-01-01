@@ -831,8 +831,8 @@ extern "C" int64_t thrower(int64_t a) {
 int main() {
   const int64_t as[] = {5, 13, 20, 13};
   for (int64_t a : as) std::printf("chain %lld\n", (long long)chain(a));
-  const int64_t bs[][2] = {{4, 5}, {13, 5}, {13, 13}, {13, 6}};
-  for (auto &b : bs) std::printf("nested %lld\n", (long long)nested(b[0], b[1]));
+  const int64_t pairs[][2] = {{4, 5}, {13, 5}, {13, 13}, {13, 6}};
+  for (auto &b : pairs) std::printf("nested %lld\n", (long long)nested(b[0], b[1]));
   return 0;
 }
 "#;
@@ -840,6 +840,130 @@ int main() {
                 nested 8\nnested 23\nnote 13\nnested -2\nnested 25\n";
     for (tag, opt) in [("msvc_chain0", forge::OptLevel::O0), ("msvc_chain2", forge::OptLevel::O2)] {
         assert_eq!(common::run_lang(tag, ir, cpp, opt, "cpp"), want, "{tag}");
+    }
+}
+
+/// MSVC C++ EH: two calls that throw to one catch handler, in a loop with
+/// more values live across them than there are callee-saved registers. The
+/// handler continues in the loop, which reads those values and then defines
+/// them again for the next iteration. Many temporaries between the calls make
+/// some values change places, so where the CRT resumes at a landing that is
+/// not the pad of the call that threw, they must come from slots.
+#[test]
+fn msvc_catch_in_a_loop_keeps_the_values_live_across_its_calls() {
+    require_cc!();
+    if !msvc() {
+        eprintln!("skipping: MSVC funclets only");
+        return;
+    }
+    let (live, temps) = (8, 12);
+    let mut ir = format!("unwind\ndecl @thrower(i64) -> i64 import\ndecl @note(i64) import nounwind\ndecl @_Unwind_Resume(ptr) import cold\n{MSVC_RUST_PANIC_TYPEINFO}");
+    // The second call unwinds to the handler directly, or through a cleanup
+    // that resumes into it.
+    for (name, edge, pad) in [
+        ("direct", "catch", "jump block7(e2)"),
+        ("cleanup", "unwind", "call @note(i)\n  call @_Unwind_Resume(e2)\n  invoke block8, catch block9"),
+    ] {
+        ir += &format!("func @{name}(i64, i64) -> i64 export noinline {{\nblock0(n: i64, s: i64):\n  zero = iconst.i64 0\n  jump block1(zero, s)\nblock1(i: i64, acc: i64):\n");
+        for k in 0..live {
+            ir += &format!("  k{k} = iconst.i64 {}\n  m{k} = imul acc, k{k}\n  x{k} = bxor m{k}, i\n", 2 * k + 3);
+        }
+        ir += "  r1 = call @thrower(i)\n  invoke block2, catch block4\nblock2:\n";
+        // Each step reads the one before: all of `t` is live at once.
+        let mut last = "r1".to_string();
+        let ts = (0..temps).map(|k| (format!("t{k}"), "i".to_string()));
+        let us = (0..temps).rev().map(|k| (format!("u{k}"), format!("t{k}")));
+        let xs = (live - 2..live).map(|k| (format!("y{k}"), format!("x{k}")));
+        for (name, with) in ts.chain(us).chain(xs) {
+            ir += &format!("  {name}m = imul {last}, k0\n  {name} = iadd {name}m, {with}\n");
+            last = name;
+        }
+        ir += &format!(
+            "  hundred = iconst.i64 100
+  j = iadd i, hundred
+  r2 = call @thrower(j)
+  invoke block3, {edge} block5
+block3:
+  r3 = iadd r2, {last}
+  jump block6(r3)
+block4: cold
+  e1 = landingpad
+  jump block7(e1)
+block5: cold
+  e2 = landingpad
+  {pad}
+block6(r: i64):
+"
+        );
+        let mut acc = "r".to_string();
+        for k in 0..live {
+            ir += &format!("  a{k} = iadd {acc}, x{k}\n");
+            acc = format!("a{k}");
+        }
+        ir += &format!(
+            "  one = iconst.i64 1
+  i2 = iadd i, one
+  c = icmp ult i2, n
+  brif c, block1(i2, {acc}), block10
+block7(e: ptr): cold
+  v = load.i64 e+8
+  jump block6(v)
+"
+        );
+        if edge == "unwind" {
+            ir += "block8: cold\n  trap 1\nblock9: cold\n  e3 = landingpad\n  jump block7(e3)\n";
+        }
+        ir += &format!("block10:\n  return {acc}\n}}\n");
+    }
+    let cpp = r#"
+#include <cstdio>
+#include <cstdint>
+struct rust_panic { int64_t pad, v; };
+extern "C" uint64_t direct(uint64_t, uint64_t);
+extern "C" uint64_t cleanup(uint64_t, uint64_t);
+static uint64_t notes;
+extern "C" void note(uint64_t v) { notes = notes * 31 + v; }
+extern "C" int64_t thrower(int64_t a) {
+  if (a % 3 == 1) throw rust_panic{0, a * 1000};
+  return a * 2;
+}
+// The second call throws for i % 3 == 0, the first one for 1.
+static uint64_t model(uint64_t n, uint64_t acc, uint64_t &cleanups) {
+  for (uint64_t i = 0; i < n; i++) {
+    uint64_t x[LIVE], t[TEMPS];
+    for (int k = 0; k < LIVE; k++) x[k] = (acc * (2 * k + 3)) ^ i;
+    if (i % 3 == 0) {
+      acc = (i + 100) * 1000;
+      cleanups = cleanups * 31 + i;
+    } else if (i % 3 == 1) {
+      acc = i * 1000;
+    } else {
+      acc = i * 2;
+      for (int k = 0; k < TEMPS; k++) acc = t[k] = acc * 3 + i;
+      for (int k = TEMPS; k-- > 0;) acc = acc * 3 + t[k];
+      for (int k = LIVE - 2; k < LIVE; k++) acc = acc * 3 + x[k];
+      acc += (i + 100) * 2;
+    }
+    for (int k = 0; k < LIVE; k++) acc += x[k];
+  }
+  return acc;
+}
+int main() {
+  for (uint64_t n = 1; n < 8; n++) {
+    uint64_t cleanups = 0;
+    uint64_t want = model(n, 7, cleanups);
+    if (direct(n, 7) != want) std::printf("direct %d\n", int(n));
+    notes = 0;
+    if (cleanup(n, 7) != want || notes != cleanups) std::printf("cleanup %d\n", int(n));
+  }
+  std::printf("done\n");
+  return 0;
+}
+"#
+    .replace("LIVE", &live.to_string())
+    .replace("TEMPS", &temps.to_string());
+    for (tag, opt) in [("msvc_loop0", forge::OptLevel::O0), ("msvc_loop2", forge::OptLevel::O2)] {
+        assert_eq!(common::run_lang(tag, &ir, &cpp, opt, "cpp"), "done\n", "{tag}");
     }
 }
 
@@ -1058,6 +1182,99 @@ fn msvc_cleanup_funclets_copy_the_panic_path_they_share() {
             // The normal code's call and the cleanup funclet's copy.
             assert_eq!(relocs(".text", "fail"), 2, "merged {merged}, {opt:?}");
             assert_eq!(relocs(".xdata", "__CxxFrameHandler3"), 1, "merged {merged}, {opt:?}");
+        }
+    }
+}
+
+/// #1705: the parent and a catch handler share a cleanup that resumes
+/// into a terminate pad. Exercise the full MSVC pipeline on any host.
+#[test]
+fn msvc_parent_and_handler_share_a_resume() {
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "msvc_parent_and_handler_share_a_resume"])
+            .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let ir = r#"
+unwind
+personality @rust_eh_personality
+decl @rust_eh_personality() import
+decl @work() import
+decl @recover() import
+decl @fail() import
+decl @guard() import nounwind
+decl @stop() import nounwind
+decl @_Unwind_Resume(i64) import cold
+func @execute(i64) export nounwind {
+block0(v0: i64):
+  brif v0, block1, block4
+block1:
+  call @work()
+  invoke block3, catch block2
+block2: cold
+  v1 = landingpad
+  call @recover()
+  invoke block3, unwind block5
+block3:
+  return
+block4: cold
+  call @fail()
+  invoke block8, unwind block6
+block5: cold
+  v2 = landingpad
+  jump block7(v2)
+block6: cold
+  v3 = landingpad
+  jump block7(v3)
+block7(v5: i64): cold
+  call @guard()
+  call @_Unwind_Resume(v5)
+  invoke block8, catch block9
+block8: cold
+  trap 1
+block9: cold
+  v4 = landingpad
+  call @stop()
+  trap 1
+}
+"#;
+    let cpp = r#"
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+extern "C" void execute(int64_t);
+extern "C" void work() { throw 1; }
+extern "C" void recover() { std::puts("recover"); throw 2; }
+extern "C" void fail() { std::puts("fail"); throw 3; }
+extern "C" void guard() { std::puts("guard"); }
+extern "C" void stop() { std::puts("stop"); std::exit(0); }
+int main(int argc, char **) {
+  execute(argc - 1);
+  return 1;
+}
+"#;
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarget};
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O1, forge::OptLevel::O2, forge::OptLevel::O3] {
+        let opts = forge::CompileOptions { triple: "x86_64-pc-windows-msvc".to_string(), opt_level: opt, verify: true, threads: 1, ..Default::default() };
+        let obj = common::compile_ir_with(ir, &opts);
+        let file = object::File::parse(&*obj).unwrap();
+        let xdata = file.section_by_name(".xdata").unwrap();
+        assert!(
+            xdata.relocations().any(|(_, r)| {
+                let RelocationTarget::Symbol(s) = r.target() else { return false };
+                file.symbol_by_index(s).unwrap().name() == Ok("__CxxFrameHandler3")
+            }),
+            "{opt:?}"
+        );
+        assert!(!file.symbols().any(|s| s.name() == Ok("_Unwind_Resume")), "{opt:?}");
+        if msvc() && common::have_cc() {
+            let driver = common::link_objects("msvc_shared_resume", vec![obj], cpp, "cpp");
+            assert_eq!(driver.run(&[]), "fail\nguard\nstop\n", "{opt:?}");
+            assert_eq!(driver.run(&["catch"]), "recover\nguard\nstop\n", "{opt:?}");
         }
     }
 }

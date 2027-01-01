@@ -1,14 +1,82 @@
-//! Soundness analysis for sibling tail calls in functions with stack slots.
+//! Sibling tail calls: the soundness analysis for functions with stack slots,
+//! and the guaranteed ones ([`settle`]).
 //!
 //! A function that takes the address of a stack slot (`InstData::StackAddr`)
 //! can still lower a call right before `return` as a sibling tail call
 //! provided no pointer derived from any stack slot can outlive the departing
 //! frame when execution reaches `tail_call`.
 
-use forge_ir::{ArgPurpose, Block, BlockCall, Function, Inst, InstData, MemOpKind, ModuleDecls, NOCAPTURE_MAX_ARGS, Type, Value};
+use forge_ir::{
+    ArgPurpose, Block, BlockCall, FuncId, Function, Inst, InstData, MemOpKind, ModuleDecls, NOCAPTURE_MAX_ARGS, Type, Value, ValueDef,
+};
 
-use crate::isa::LibCall;
+use crate::isa::{CodegenError, LibCall};
 use crate::legalize::func_id_libcall;
+
+/// Whether `inst` is a call that has to be a jump
+/// ([`forge_ir::CallConv::SwiftTail`]).
+pub fn is_guaranteed(f: &Function, decls: &ModuleDecls, inst: Inst) -> bool {
+    match *f.inst(inst) {
+        InstData::Call { callee, .. } => func_id_libcall(callee).is_none() && decls.func(callee).sig.is_swift_tail(),
+        InstData::CallIndirect { sig, .. } => f.sigs[sig.index()].is_swift_tail(),
+        _ => false,
+    }
+}
+
+/// Puts a `return` right after each guaranteed tail call of `f`. The optimizer
+/// may have left the two in blocks of their own, or have found that the callee
+/// never comes back and ended the block with a trap. `None` when there is
+/// nothing to do. An error when something else would run after such a call, or
+/// when `f` is not a function that may end with one.
+pub fn settle(f: &Function, decls: &ModuleDecls) -> Result<Option<Function>, CodegenError> {
+    let mut ends: Vec<(Block, usize)> = Vec::new();
+    let mut any = false;
+    for &b in &f.layout {
+        let insts = f.block_insts(b);
+        let Some(at) = insts.iter().position(|&i| is_guaranteed(f, decls, i)) else { continue };
+        any = true;
+        if at + 2 == insts.len() && matches!(*f.inst(insts[at + 1]), InstData::Return { .. }) {
+            continue;
+        }
+        let nothing_left = |insts: &[Inst]| insts.iter().all(|&i| f.inst(i).is_removable_if_unused() || matches!(*f.inst(i), InstData::Lifetime { .. }));
+        let mut rest = &insts[at + 1..];
+        let mut steps = 0;
+        loop {
+            let ends = rest.split_last().filter(|(_, body)| nothing_left(body)).map(|(&last, _)| *f.inst(last));
+            match ends {
+                Some(InstData::Return { .. } | InstData::Trap { .. }) => break,
+                Some(InstData::Jump { dest }) if steps <= f.layout.len() => rest = f.block_insts(dest.block),
+                _ => return Err(CodegenError::Unsupported("a guaranteed tail call with code after it".into())),
+            }
+            steps += 1;
+        }
+        ends.push((b, at));
+    }
+    if any && !f.sig.is_swift_tail() {
+        return Err(CodegenError::Unsupported("a guaranteed tail call in a function of another convention".into()));
+    }
+    if ends.is_empty() {
+        return Ok(None);
+    }
+    let mut g = f.clone();
+    for (b, at) in ends {
+        let ret = g.make_inst(InstData::Return { args: forge_ir::ValueList::EMPTY }, &[]);
+        let insts = &mut g.blocks[b.index()].insts;
+        insts.truncate(at + 1);
+        insts.push(ret);
+    }
+    // What only followed such a call is no longer reached.
+    let mut reached = vec![false; g.blocks.len()];
+    let mut work: Vec<Block> = g.entry_block().into_iter().collect();
+    while let Some(b) = work.pop() {
+        if !std::mem::replace(&mut reached[b.index()], true) {
+            work.extend(g.successors(b));
+        }
+    }
+    g.layout.retain(|b| reached[b.index()]);
+    g.emit_order.retain(|b| reached[b.index()]);
+    Ok(Some(g))
+}
 
 /// Returns `true` if any stack-frame address (`StackAddr`, `VariadicStart`, or
 /// a `ByVal` incoming slot) might escape to or outlive `tail_call` in
@@ -16,14 +84,19 @@ use crate::legalize::func_id_libcall;
 ///
 /// Only called by backends when the function actually has a `StackAddr` /
 /// `VariadicStart` / `ByVal` and `tail_call` already passed all ABI checks.
-pub fn stack_addr_escapes_to_tail_call(
-    f: &Function,
-    decls: &ModuleDecls,
-    tail_block: Block,
-    tail_call: Inst,
-) -> bool {
+pub fn stack_addr_escapes_to_tail_call(f: &Function, decls: &ModuleDecls, tail_block: Block, tail_call: Inst) -> bool {
     if f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. })) {
         return true;
+    }
+
+    // These read nothing but the object's own header, and work only as tail
+    // calls: they look at the return address of the function they end. Where
+    // else the address of a slot went is nothing to them.
+    if let InstData::Call { callee, args } = *f.inst(tail_call)
+        && func_id_libcall(callee).is_none()
+        && matches!(decls.func(callee).name.as_str(), "objc_autoreleaseReturnValue" | "objc_retainAutoreleaseReturnValue")
+    {
+        return f.list(args).iter().any(|&a| can_be_stack_addr(f, decls, a));
     }
 
     let nb = f.blocks.len();
@@ -125,6 +198,8 @@ pub fn stack_addr_escapes_to_tail_call(
                     | InstData::TlsAddr { .. }
                     | InstData::Fence { .. }
                     | InstData::LandingPad
+                    | InstData::ReturnAddress
+                    | InstData::EhTypeId { .. }
                     | InstData::Trap { .. }
                     | InstData::Load { .. }
                     | InstData::AtomicLoad { .. }
@@ -311,7 +386,9 @@ pub fn stack_addr_escapes_to_tail_call(
                             }
                         }
                     }
-                    InstData::VSelect { args: [m, a, b] } => {
+                    InstData::Fma { args: [m, a, b] }
+                    | InstData::VFma { args: [m, a, b], .. }
+                    | InstData::VSelect { args: [m, a, b] } => {
                         if is_tainted(&tainted, m) || is_tainted(&tainted, a) || is_tainted(&tainted, b) {
                             for r in f.inst_results(inst) {
                                 if !tainted[r.index()] {
@@ -327,6 +404,65 @@ pub fn stack_addr_escapes_to_tail_call(
         if !changed {
             return false;
         }
+    }
+}
+
+/// Whether `v` can be the address of a stack slot or one computed from it: by
+/// another name, as the parameter of a block, through arithmetic, or returned
+/// by a function that returns its argument.
+///
+/// For the address of an object. One that another function returned, or that a
+/// load read, is not in this frame: the only objects there are blocks, and one
+/// that is returned or kept is a copy in the heap.
+fn can_be_stack_addr(f: &Function, decls: &ModuleDecls, v: Value) -> bool {
+    let mut seen = vec![false; f.values.len()];
+    let mut work = vec![v];
+    while let Some(v) = work.pop() {
+        let v = f.resolve(v);
+        if std::mem::replace(&mut seen[v.index()], true) {
+            continue;
+        }
+        let inst = match f.value_def(v) {
+            ValueDef::Result(inst, _) => inst,
+            ValueDef::Param(block, k) => {
+                for t in f.layout.iter().filter_map(|&b| f.terminator(b)) {
+                    f.for_each_dest(t, |bc| {
+                        if bc.block == block {
+                            work.extend(f.list(bc.args).get(k as usize));
+                        }
+                    });
+                }
+                continue;
+            }
+            ValueDef::Alias(_) => unreachable!("resolved"),
+        };
+        match *f.inst(inst) {
+            InstData::StackAddr { .. } | InstData::VariadicStart => return true,
+            InstData::Icmp { .. } | InstData::Fcmp { .. } => {}
+            InstData::Select { args, .. } => work.extend(args),
+            InstData::Call { callee, args } if returns_its_argument(decls, callee) => work.extend(f.list(args).first()),
+            ref data if data.is_pure() || matches!(data, InstData::Binary { .. }) => f.for_each_arg(inst, |a| work.push(a)),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `callee` returns its first argument.
+fn returns_its_argument(decls: &ModuleDecls, callee: FuncId) -> bool {
+    match func_id_libcall(callee) {
+        Some(lc) => matches!(lc, LibCall::Memcpy | LibCall::Memmove | LibCall::Memset),
+        None => matches!(
+            decls.func(callee).name.as_str(),
+            "objc_retain"
+                | "objc_autorelease"
+                | "objc_retainAutorelease"
+                | "objc_autoreleaseReturnValue"
+                | "objc_retainAutoreleaseReturnValue"
+                | "objc_retainAutoreleasedReturnValue"
+                | "objc_claimAutoreleasedReturnValue"
+                | "objc_unsafeClaimAutoreleasedReturnValue"
+        ),
     }
 }
 
@@ -358,6 +494,94 @@ mod tests {
             })
             .expect("expected a tail call before return");
         stack_addr_escapes_to_tail_call(f, &m.decls, tail_block, tail_call)
+    }
+
+    /// The runtime reads the object's header and the return address: a slot
+    /// whose address went elsewhere is nothing to it.
+    #[test]
+    fn autorelease_of_a_return_value_is_a_tail_call() {
+        let escapes = |callee: &str, arg: &str| {
+            let src = format!(
+                "decl @use(i64) import\ndecl @{callee}(i64) -> i64 import\nfunc @f(i64) -> i64 export {{\n  ss0 = slot 16 align 8\n\
+                 block0(x: i64):\n  a = stack_addr ss0\n  call @use(a)\n  r = call @{callee}({arg})\n  return r\n}}\n"
+            );
+            let m = parse_module(&src).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let block = f.entry_block().unwrap();
+            let insts = f.block_insts(block);
+            stack_addr_escapes_to_tail_call(f, &m.decls, block, insts[insts.len() - 2])
+        };
+        for callee in ["objc_autoreleaseReturnValue", "objc_retainAutoreleaseReturnValue"] {
+            assert!(!escapes(callee, "x") && escapes(callee, "a"), "{callee}");
+        }
+        assert!(escapes("objc_retain", "x"));
+    }
+
+    /// The address of a slot is one by any name, and the object of these calls
+    /// must not be in the frame they leave.
+    #[test]
+    fn an_object_in_the_frame_is_autoreleased_before_the_frame_goes() {
+        let parse = |body: &str| {
+            let src = format!(
+                "decl @use(i64) -> i64 import\ndecl @objc_retain(i64) -> i64 import\ndecl @objc_autoreleaseReturnValue(i64) -> i64 import\n\
+                 func @f(i64, i64) -> i64 export {{\n  ss0 = slot 32 align 8\nblock0(x: i64, y: i64):\n  a = stack_addr ss0\n  k = iconst.i64 8\n{body}\
+                 \x20 r = call @objc_autoreleaseReturnValue(o)\n  return r\n}}\n"
+            );
+            parse_module(&src).unwrap()
+        };
+        let escapes = |f: &Function, decls: &ModuleDecls| {
+            let block = *f.layout.iter().find(|&&b| matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Return { .. }))).unwrap();
+            let insts = f.block_insts(block);
+            stack_addr_escapes_to_tail_call(f, decls, block, insts[insts.len() - 2])
+        };
+        for (body, expected) in [
+            // Computed from it.
+            ("  o = iadd a, k\n", true),
+            ("  b = band a, y\n  c = isub b, k\n  o = nonnull.i64 c\n", true),
+            ("  o = select y, x, a\n", true),
+            // The parameter of a block, also of a loop.
+            ("  jump block1(a)\nblock1(o: i64):\n", true),
+            ("  brif y, block1(x), block1(a)\nblock1(o: i64):\n", true),
+            ("  b = iadd a, k\n  jump block1(x, b)\nblock1(p: i64, q: i64):\n  brif y, block1(q, q), block2(p)\nblock2(o: i64):\n", true),
+            // Returned as it was passed.
+            ("  o = call @objc_retain(a)\n", true),
+            // Others, next to one that went elsewhere.
+            ("  o = call @use(a)\n", false),
+            ("  u = call @use(a)\n  o = load.i64 a\n", false),
+            ("  u = call @use(a)\n  c = icmp eq a, y\n  o = select c, x, y\n", false),
+            ("  u = call @use(a)\n  jump block1(x, a)\nblock1(p: i64, q: i64):\n  brif y, block1(p, q), block2(p)\nblock2(o: i64):\n", false),
+        ] {
+            let m = parse(body);
+            let (_, f) = m.defined_funcs().next().unwrap();
+            assert_eq!(escapes(f, &m.decls), expected, "{body}");
+        }
+        // Another name, which a pass leaves behind.
+        let m = parse("  u = call @use(a)\n  o = iadd x, k\n");
+        let mut f = m.defined_funcs().next().unwrap().1.clone();
+        assert!(!escapes(&f, &m.decls));
+        let insts = f.block_insts(f.entry_block().unwrap()).to_vec();
+        let (slot, object) = (f.first_result(insts[0]), f.first_result(insts[3]));
+        f.replace_uses(object, slot);
+        assert!(escapes(&f, &m.decls));
+    }
+
+    /// Functions of the runtime library have no declaration.
+    #[test]
+    fn a_library_function_can_be_the_tail_call() {
+        let decls = ModuleDecls::default();
+        let mut f = Function::new("f", Signature::new(&[Type::I128, Type::I128], &[Type::I128]));
+        let slot = f.create_stack_slot(8, 8);
+        let entry = f.append_block();
+        let (x, y) = (f.append_block_param(entry, Type::I128), f.append_block_param(entry, Type::I128));
+        let addr = f.make_inst(InstData::StackAddr { slot, offset: 0 }, &[Type::I64]);
+        let args = f.make_list(&[x, y]);
+        let tail = f.make_inst(InstData::Call { callee: crate::legalize::libcall_func_id(LibCall::Udivti3), args }, &[Type::I128]);
+        let args = f.make_list(&[f.first_result(tail)]);
+        let ret = f.make_inst(InstData::Return { args }, &[]);
+        for i in [addr, tail, ret] {
+            f.append_inst(entry, i);
+        }
+        assert!(!stack_addr_escapes_to_tail_call(&f, &decls, entry, tail));
     }
 
     #[test]
@@ -506,3 +730,52 @@ block1(arg: i64):
     }
 }
 
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+
+    fn settled(body: &str) -> Result<String, String> {
+        let src = format!(
+            "decl @next(i64 swiftasync, i64) swifttailcc import\ndecl @plain() import\n\
+             func @f(i64 swiftasync, i64) swifttailcc export {{\nblock0(v0: i64, v1: i64):\n{body}}}\n"
+        );
+        let m = forge_ir::parse::parse_module(&src).unwrap();
+        let f = m.bodies.iter().flatten().next().unwrap();
+        match settle(f, &m.decls) {
+            Ok(Some(g)) => {
+                let mut text = String::new();
+                forge_ir::print::write_function(&mut text, &g, Some(&m.decls), None).unwrap();
+                Ok(text)
+            }
+            Ok(None) => Ok("as it was".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    #[test]
+    fn a_return_follows_each_guaranteed_tail_call() {
+        assert_eq!(settled("  call @next(v0, v1)\n  return\n").unwrap(), "as it was");
+        assert_eq!(settled("  call @plain()\n  jump block1\nblock1:\n  return\n").unwrap(), "as it was");
+        // A return of their own for two calls that shared one.
+        let shared = "  brif v1, block1, block2\nblock1:\n  call @next(v0, v1)\n  jump block3\nblock2:\n  call @next(v1, v0)\n  jump block3\nblock3:\n  return\n";
+        let text = settled(shared).unwrap();
+        assert_eq!((text.matches("return").count(), text.matches("block3").count()), (2, 0), "{text}");
+        // The optimizer knows that it never comes back.
+        let text = settled("  call @next(v0, v1)\n  trap 1\n").unwrap();
+        assert!(text.contains("return") && !text.contains("trap"), "{text}");
+    }
+
+    #[test]
+    fn nothing_may_run_after_a_guaranteed_tail_call() {
+        for after in ["  call @plain()\n  return\n", "  store v1, v0\n  return\n", "  jump block1\nblock1:\n  call @plain()\n  return\n", "  jump block1\nblock1:\n  jump block1\n"] {
+            let why = settled(&format!("  call @next(v0, v1)\n{after}")).unwrap_err();
+            assert!(why.contains("code after it"), "{after}: {why}");
+        }
+        let m = forge_ir::parse::parse_module(
+            "decl @next(i64 swiftasync) swifttailcc import\nfunc @f(i64) export {\nblock0(v0: i64):\n  call @next(v0)\n  return\n}\n",
+        )
+        .unwrap();
+        assert!(settle(m.bodies.iter().flatten().next().unwrap(), &m.decls).is_err());
+    }
+}

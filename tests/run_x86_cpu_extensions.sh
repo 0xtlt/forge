@@ -25,11 +25,11 @@ build() {
         "$ROOT/tests/rust/$test.rs" -o "$OUT/$name"
 }
 
-# Forge lowers wrapping AVX-VNNI byte dot products natively (VPDPBUSD) and
+# Forge lowers all four 128-/256-bit AVX-VNNI dot products natively (VEX) and
 # emulates the remaining VNNI forms. On CPUs with AVX-VNNI both LLVM and Forge
 # detect it directly; on CPUs with AVX512-VNNI and AVX512VL only, Forge masks
 # AVX512-VNNI so --emulated selects the emulated AVX512-VNNI path to match
-# LLVM's digest without executing VEX VPDPBUSD.
+# LLVM's digest without executing VEX VNNI instructions.
 vnni=
 if host_has avx512_vnni avx512vl; then
     vnni=--emulated

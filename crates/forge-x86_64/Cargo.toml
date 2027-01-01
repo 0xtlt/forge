@@ -4,6 +4,8 @@ description = "x86-64 backend of Forge: instruction selection, SysV and Win64 AB
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
 
 [dependencies]
 forge-ir.workspace = true
@@ -12,5 +14,6 @@ smallvec.workspace = true
 rustc-hash.workspace = true
 
 [dev-dependencies]
+forge-interp = { path = "../forge-interp" }
 forge-object.workspace = true
 object = { workspace = true, features = ["read"] }

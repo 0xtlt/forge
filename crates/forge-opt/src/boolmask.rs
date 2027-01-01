@@ -193,7 +193,7 @@ fn ret_bool_of(f: &Function, ret_bool: &dyn Fn(FuncId) -> RetBool, params: u64) 
 fn exact_body(m: &Module, i: usize) -> Option<&Function> {
     let d = &m.decls.funcs[i];
     let b = m.bodies.get(i)?.as_ref()?;
-    (d.linkage.is_definition() && d.linkage != Linkage::Weak && b.sig == d.sig && d.sig.variadic_from.is_none()).then_some(b)
+    (d.linkage.is_strong_definition() && b.sig == d.sig && d.sig.variadic_from.is_none()).then_some(b)
 }
 
 /// Result lanes, from what is known up: a function that returns what a
@@ -231,9 +231,16 @@ fn solve_params(m: &Module, ret: &[RetBool]) -> Vec<u64> {
     let nf = m.decls.funcs.len();
     let mut cand: Vec<u64> = (0..nf)
         .map(|i| {
-            let (Some(b), d) = (exact_body(m, i), &m.decls.funcs[i]) else { return 0 };
-            let Some(entry) = b.entry_block() else { return 0 };
-            if d.linkage != Linkage::Local || b.block_params(entry).len() != d.sig.params.len() {
+            let (Some(b), d) = (exact_body(m, i), &m.decls.funcs[i]) else {
+                return 0;
+            };
+            let Some(entry) = b.entry_block() else {
+                return 0;
+            };
+            if d.linkage != Linkage::Local
+                || d.used
+                || b.block_params(entry).len() != d.sig.params.len()
+            {
                 return 0;
             }
             let plain = d.sig.params.iter().take(MAX_PARAMS).enumerate().filter(|(_, p)| p.ty.is_int() && p.purpose == ArgPurpose::Normal);

@@ -44,6 +44,48 @@ block_body:
 "#;
 
 #[test]
+fn selects_before_the_prologue_share_unchanged_flags() {
+    let source = r#"
+decl @slow(i64, i64) -> i64 import
+func @choose(i64, i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64, d: i64, guard: i64):
+  cond = icmp ult a, b
+  first = select cond, c, d
+  other = icmp ugt a, b
+  second = select other, a, b
+  brif guard, block_body, block_ret
+block_ret:
+  value = iadd first, second
+  return value
+block_body:
+  r1 = call @slow(first, second)
+  r2 = call @slow(r1, first)
+  s = iadd r2, second
+  return s
+}
+"#;
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        for (pair, expected) in [("a, b", 1), ("c, d", 2), ("a, first", 2)] {
+            let ir = source.replace("ugt a, b", &format!("ugt {pair}"));
+            let (_, _, cf) = compile(&ir, triple);
+            let UnwindInfo::CompactUnwindAt {
+                prologue_offset, ..
+            } = cf.unwind
+            else {
+                panic!("{triple}: expected a deferred prologue");
+            };
+            let code = words(&cf);
+            let before = &code[..prologue_offset as usize / 4];
+            let tests = before
+                .iter()
+                .filter(|&&w| w & 0xffe0_fc1f == 0xeb00_001f)
+                .count();
+            assert_eq!(tests, expected, "{triple} {pair} {before:x?}");
+        }
+    }
+}
+
+#[test]
 fn early_return_emits_before_prologue_with_zero_stp() {
     for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
         let (_, _, cf) = compile(EARLY_RET_IR, triple);
@@ -220,4 +262,61 @@ block_body:
     assert!(is_prologue_stp(ws[pro_idx]));
     assert!(ws[..pro_idx].iter().all(|&w| !is_prologue_stp(w)));
     assert!(ws[..pro_idx].contains(&RET));
+}
+
+/// `variadic_start` reads `x29`, which only the prologue sets: the entry
+/// block must not run before it.
+#[test]
+fn variadic_start_in_the_entry_block_skips_shrink_wrapping() {
+    let ir = r#"
+decl @slow(i64) -> i64 import
+func @v(i64, ...) -> i64 export {
+block0(a: i64):
+  p = variadic_start
+  x = load.i64 p
+  brif x, block_body, block_ret
+block_ret:
+  return a
+block_body:
+  r = call @slow(x)
+  return r
+}
+"#;
+    let (_, _, cf) = compile(ir, "aarch64-apple-darwin");
+    assert!(matches!(cf.unwind, UnwindInfo::CompactUnwind(_)), "got {:?}", cf.unwind);
+    assert!(is_prologue_stp(words(&cf)[0]), "{:08x?}", words(&cf));
+}
+
+/// `return_address` reads the frame record: a leaf has one for it, set up
+/// before the read, also on a path the prologue is moved to.
+#[test]
+fn return_address_reads_a_frame_record() {
+    const LDR_X_FP_8: u32 = 0xf940_07a0;
+    let leaf = "func @f() -> i64 export noinline {\nblock0:\n  r = return_address\n  return r\n}\n";
+    let cold = r#"
+decl @slow(i64, i64) -> i64 import
+func @f(i64, i64, i64) -> i64 export noinline {
+block0(a: i64, b: i64, n: i64):
+  brif n, block_body, block_ret
+block_ret:
+  z = iconst.i64 0
+  return z
+block_body:
+  r1 = call @slow(a, b)
+  r2 = call @slow(r1, a)
+  r = return_address
+  s = iadd r2, r
+  return s
+}
+"#;
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        for ir in [leaf, cold] {
+            let (_, _, cf) = compile(ir, triple);
+            let ws = words(&cf);
+            // add x29, sp, #n (`mov x29, sp` when n is 0)
+            let frame = ws.iter().position(|w| w & 0xffc0_03ff == 0x9100_03fd).unwrap_or_else(|| panic!("{triple}: no frame: {ws:08x?}"));
+            let read = ws.iter().position(|w| w & !0x1f == LDR_X_FP_8).unwrap_or_else(|| panic!("{triple}: {ws:08x?}"));
+            assert!(frame < read, "{triple}: {ws:08x?}");
+        }
+    }
 }

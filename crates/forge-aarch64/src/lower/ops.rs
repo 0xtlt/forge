@@ -15,6 +15,9 @@ impl<'a> Lower<'a> {
         match *f.inst(inst) {
             InstData::Iconst { ty, imm } => {
                 let r = f.first_result(inst);
+                if ty == Type::I64 && self.shared_const(imm as u64).is_some() {
+                    return Ok(());
+                }
                 let rd = self.vreg(r);
                 self.emit(MInst::LoadConst { sz: size_of(ty), rd, value: imm as u64 & ty.mask() });
             }
@@ -28,6 +31,7 @@ impl<'a> Lower<'a> {
             }
             InstData::Unary { op, ty, arg } => self.lower_unary(inst, op, ty, arg)?,
             InstData::Binary { op, args } => self.lower_binary(inst, op, args[0], args[1])?,
+            InstData::Fma { args } => self.lower_fma(inst, args)?,
             InstData::Overflow { op, args } => self.lower_overflow(inst, op, args[0], args[1]),
             InstData::Icmp { cc, args } => {
                 let rd = self.vreg(f.first_result(inst));
@@ -69,6 +73,33 @@ impl<'a> Lower<'a> {
                     self.emit_access(MInst::Store { op: StoreOp::F32, rt, mem }, false);
                     return Ok(());
                 }
+                // An exact-width scalar SIMD store can read the low result directly.
+                if !flags.contains(MemFlags::VOLATILE)
+                    && let Some(op) = match ty {
+                        Type::I16 => Some(StoreOp::F16),
+                        Type::I32 => Some(StoreOp::F32),
+                        Type::I64 => Some(StoreOp::F64),
+                        _ => None,
+                    }
+                    && let Some(d) = self.fusable(value, inst)
+                    && let Some(rt) = match *f.inst(d) {
+                        // Keep the vector-load-to-scalar-load fold.
+                        InstData::ExtractLane { shape, lane: 0, arg } if shape.bits() == 128
+                            && !self.fusable(arg, d).is_some_and(|i| matches!(f.inst(i), InstData::Load { ty: Type::V128, .. }))
+                            => Some(self.reg(arg)),
+                        // The store advances the color once. Do not extend a vector
+                        // live range across an intervening call, write or trap.
+                        InstData::VReduce { op, shape, arg } if shape.lane_ty() == ty
+                            && self.c.inst_color[d.index()] + 1 == self.c.inst_color[inst.index()]
+                            => self.int_reduce_reg(d, op, shape, arg),
+                        _ => None,
+                    }
+                {
+                    self.fuse(d);
+                    let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
+                    self.emit_access(MInst::Store { op, rt, mem }, false);
+                    return Ok(());
+                }
                 let rt = if ty.is_int() && self.iconst(value) == Some(0) {
                     self.consume(value);
                     zr()
@@ -78,10 +109,16 @@ impl<'a> Lower<'a> {
                 let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
                 self.emit_access(MInst::Store { op: store_op(ty), rt, mem }, flags.contains(MemFlags::VOLATILE));
             }
+            // AAPCS64: the `va_list` that `lower_params` builds next to the
+            // register save area.
+            InstData::VariadicStart if self.platform == Platform::Linux => {
+                let Some(slot) = self.c.va_area else {
+                    return Err(CodegenError::Abi("va_start outside variadic function".into()));
+                };
+                let rd = self.vreg(f.first_result(inst));
+                self.emit(MInst::StackAddr { rd, slot, off: i64::from(crate::abi::VA_LIST_OFFSET) });
+            }
             InstData::VariadicStart => {
-                if self.platform == Platform::Linux {
-                    return unsupported("initializing a native variadic argument list on this target");
-                }
                 // Ask the call classifier for the start of an ordinary
                 // eight-byte optional slot. Named stack arguments on Darwin
                 // may end at a smaller alignment.
@@ -90,15 +127,19 @@ impl<'a> Lower<'a> {
                     Some(ArgLoc::Reg(p)) if self.c.varargs_home && p.0 < 8 => 8 * u64::from(p.0),
                     Some(ArgLoc::Stack(off)) => u64::from(*off) + if self.c.varargs_home { 64 } else { 0 },
                     _ => return unsupported("invalid variadic function signature"),
-                } + 16; // saved fp and lr separate the cursor from fp
-                self.c.uses_incoming_stack = true;
+                };
                 let rd = self.vreg(f.first_result(inst));
-                if let Some((imm, lsl12)) = imm12(offset) {
-                    self.emit(MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd, rn: xr(29), imm, lsl12 });
-                } else {
-                    let rm = self.load_const(Size::X, offset);
-                    self.emit(MInst::AluRRR { op: AluOp::Add, sz: Size::X, rd, rn: xr(29), rm });
-                }
+                self.incoming_stack_addr(rd, offset);
+            }
+            // The link register in the frame record. `x30` itself holds the
+            // return address until the first call only. Forge signs no
+            // return address (no `paciasp`), and the caller's `bl` writes a
+            // plain one, so there is no signature to strip (`xpaci`).
+            InstData::ReturnAddress => {
+                let rd = self.vreg(f.first_result(inst));
+                self.c.needs_record = true;
+                self.c.reads_fp = true;
+                self.emit(MInst::Load { op: LoadOp::X64, rd, mem: AMode::RegOff { rn: xr(29), off: 8 } });
             }
             InstData::StackAddr { slot, offset } => {
                 let rd = self.vreg(f.first_result(inst));
@@ -155,6 +196,15 @@ impl<'a> Lower<'a> {
                 } else if let Some(lc) = forge_codegen::legalize::func_id_libcall(callee) {
                     let sig = forge_codegen::legalize::libcall_signature(lc);
                     self.lower_call(inst, &sig, Ok(RelocTarget::LibCall(lc)), &args)?;
+                } else if decls.func(callee).name == forge_ir::SWIFT_ASYNC_CONTEXT {
+                    let &[context] = &args[..] else { return Err(CodegenError::Invalid("one asynchronous context expected".into())) };
+                    if !self.c.async_context {
+                        return unsupported("an asynchronous context in a function without one");
+                    }
+                    let rt = self.reg(context);
+                    self.c.stores_context = true;
+                    self.c.reads_fp = true;
+                    self.emit(MInst::Store { op: StoreOp::X64, rt, mem: AMode::RegOff { rn: xr(29), off: -8 } });
                 } else {
                     let sig = &self.decls.func(callee).sig;
                     self.lower_call(inst, sig, Ok(RelocTarget::Func(callee)), &args)?;
@@ -163,15 +213,29 @@ impl<'a> Lower<'a> {
             InstData::CallIndirect { sig, callee, args } => {
                 let sig = &f.sigs[sig.index()];
                 let args: SmallVec<[Value; 8]> = f.list(args).iter().copied().collect();
-                self.lower_call(inst, sig, Err(callee), &args)?;
+                let target = match forge_codegen::legalize::called_symbol(f, self.decls, callee) {
+                    Some(id) => {
+                        self.consume(callee);
+                        Ok(RelocTarget::Func(id))
+                    }
+                    None => Err(callee),
+                };
+                self.lower_call(inst, sig, target, &args)?;
             }
             InstData::LandingPad => {
-                // The unwinder enters the block with the exception pointer in x0.
-                let r = f.first_result(inst);
-                if self.c.uses[r.index()] > 0 {
-                    let rd = self.vreg(r);
-                    self.emit(MInst::Mov { rd, rm: xr(0) });
+                // The unwinder enters the block with the exception pointer
+                // in x0 and the selector in x1 (live in until read here:
+                // the allocator gives a register read before any write a
+                // fixed range from the block's start).
+                for (k, r) in f.inst_results(inst).enumerate() {
+                    if self.c.uses[r.index()] > 0 {
+                        let rd = self.vreg(r);
+                        self.emit(MInst::Mov { rd, rm: xr(k as u8) });
+                    }
                 }
+            }
+            InstData::EhTypeId { .. } => {
+                return Err(CodegenError::Invalid("eh_typeid reached lowering (see forge_codegen::eh::prepare)".into()));
             }
 
             InstData::MemOp { kind, args } => self.lower_memop(inst, kind, args)?,
@@ -270,11 +334,17 @@ impl<'a> Lower<'a> {
                 let rnew = self.reg(replacement);
                 self.emit(MInst::AtomicCas { size: ty.bytes().trailing_zeros() as u8, ord: ordering(order), rd, rexp, rnew, rn, lse: self.lse });
             }
-            InstData::Fence { order } => match order {
-                AtomicOrdering::Relaxed => {}
-                AtomicOrdering::Acquire => self.emit(MInst::Fence { ld: true }),
-                _ => self.emit(MInst::Fence { ld: false }),
-            },
+            InstData::Fence { order, singlethread } => {
+                if singlethread {
+                    self.emit(MInst::CompilerBarrier);
+                } else {
+                    match order {
+                        AtomicOrdering::Relaxed => self.emit(MInst::CompilerBarrier),
+                        AtomicOrdering::Acquire => self.emit(MInst::Fence { ld: true }),
+                        _ => self.emit(MInst::Fence { ld: false }),
+                    }
+                }
+            }
             // Used by the frame layout (stack slot coloring) only.
             InstData::Lifetime { .. } => {}
             InstData::Vconst { .. }
@@ -283,6 +353,7 @@ impl<'a> Lower<'a> {
             | InstData::InsertLane { .. }
             | InstData::VUnary { .. }
             | InstData::VBinary { .. }
+            | InstData::VFma { .. }
             | InstData::VIcmp { .. }
             | InstData::VFcmp { .. }
             | InstData::VSelect { .. }
@@ -308,6 +379,52 @@ impl<'a> Lower<'a> {
         self.emit(MInst::CSel { op: CselOp::Csinc, sz: Size::W, cond: c.invert(), rd, rn: zr(), rm: zr() });
     }
 
+    /// Lowers scalar `fma(a, b, c) = a * b + c` to `fmadd`/`fmsub`/`fnmadd`/`fnmsub`,
+    /// fusing single-use `fneg` operands into the instruction opcode.
+    fn lower_fma(&mut self, inst: Inst, args: [Value; 3]) -> R<()> {
+        let ftype_bit = match self.ty(args[0]) {
+            Type::F32 => 0u32,
+            Type::F64 => 1 << 22,
+            ty => return unsupported(format!("scalar fma of {ty}")),
+        };
+        let (mut a, mut b, mut c) = (args[0], args[1], args[2]);
+        let mut neg_prod = false;
+        let mut neg_acc = false;
+        let strip_fneg = |me: &mut Self, v: Value| -> Option<Value> {
+            let d = me.fusable(v, inst)?;
+            let InstData::Unary { op: UnaryOp::Fneg, arg, .. } = *me.f.inst(d) else { return None };
+            me.fuse(d);
+            Some(arg)
+        };
+        if let Some(inner) = strip_fneg(self, a) {
+            a = inner;
+            neg_prod = !neg_prod;
+        }
+        if let Some(inner) = strip_fneg(self, b) {
+            b = inner;
+            neg_prod = !neg_prod;
+        }
+        if let Some(inner) = strip_fneg(self, c) {
+            c = inner;
+            neg_acc = true;
+        }
+        // FMADD:  +c + a*b  (o1=0, o0=0)
+        // FMSUB:  +c - a*b  (o1=0, o0=1)
+        // FNMSUB: -c + a*b  (o1=1, o0=1)
+        // FNMADD: -c - a*b  (o1=1, o0=0)
+        let op_bits = match (neg_prod, neg_acc) {
+            (false, false) => 0,
+            (true, false) => 1 << 15,
+            (false, true) => (1 << 21) | (1 << 15),
+            (true, true) => 1 << 21,
+        };
+        let enc = 0x1F00_0000 | ftype_bit | op_bits;
+        let rd = self.vreg(self.f.first_result(inst));
+        let regs = [rd, self.reg(a), self.reg(b), self.reg(c)];
+        self.emit(MInst::Raw { enc, regs, shifts: [0, 5, 16, 10], n: 4, ndef: 1, tied: 0 });
+        Ok(())
+    }
+
     /// Whether the address of a symbol with this linkage is loaded from the
     /// GOT. Symbols defined elsewhere always are. On ELF so is every symbol
     /// with default visibility: in a shared object it can be preempted, and
@@ -317,8 +434,8 @@ impl<'a> Lower<'a> {
     /// directly (an imported function through its import thunk).
     fn through_got(&self, l: Linkage) -> bool {
         match self.platform {
-            Platform::Darwin => matches!(l, Linkage::Import | Linkage::Weak),
-            Platform::Linux => matches!(l, Linkage::Import | Linkage::WeakImport | Linkage::Weak | Linkage::Export),
+            Platform::Darwin => matches!(l, Linkage::Import | Linkage::WeakImport) || (l.is_weak() && !l.is_hidden()),
+            Platform::Linux => !l.binds_locally(),
             Platform::Windows => false,
         }
     }
@@ -470,9 +587,7 @@ impl<'a> Lower<'a> {
         if separate { self.emit(MInst::CompilerBarrier); }
     }
 
-    /// Keep a wide numeric base visible to `reuse_consts`. A `RegOff`
-    /// here would leave the shift separate and rebuild the constant in
-    /// the emitter's scratch register at every access.
+    /// Unfoldable wide numeric address `base + (i << scale)`.
     fn wide_indexed(&mut self, add: Inst, index: Value, off: i64, size: u32) -> Option<AMode> {
         let index = self.f.resolve(index);
         let d = self.f.value_inst(index)?;
@@ -489,14 +604,6 @@ impl<'a> Lower<'a> {
         {
             return None;
         }
-
-        // A64 cannot encode both a register index and a displacement.
-        // Only spend an ADD on a field if dropping the low halfword
-        // saves at least one move even without another use of the base.
-        let low = off as u16;
-        let high = off as u64 & !0xffff;
-        let scaled = u32::from(low).is_multiple_of(size) && (u32::from(low) >> scale) < 4096;
-        let split = low != 0 && (low < 256 || scaled) && const_cost(high, Size::X) < const_cost(off as u64, Size::X);
         if self.c.uses[index.index()] == 1 {
             self.fuse(d);
             self.consume(shift);
@@ -506,16 +613,29 @@ impl<'a> Lower<'a> {
             self.consume(index);
             self.c.uses[self.f.resolve(i).index()] += 1;
         }
-        let rn = self.new_int();
-        self.mark_fresh(rn);
-        self.emit(MInst::LoadConst { sz: Size::X, rd: rn, value: if split { high } else { off as u64 } });
+
+        let (rn, delta) = if let Some(base) = self.shared_base_off(off, size) {
+            base
+        } else {
+            // A64 cannot encode both a register index and a displacement.
+            // Only spend an ADD on a field if dropping the low halfword
+            // saves at least one move even without another use of the base.
+            let low = off as u16;
+            let high = off as u64 & !0xffff;
+            let scaled = u32::from(low).is_multiple_of(size) && (u32::from(low) >> scale) < 4096;
+            let split = low != 0 && (low < 256 || scaled) && const_cost(high, Size::X) < const_cost(off as u64, Size::X);
+            let rn = self.new_int();
+            self.mark_fresh(rn);
+            self.emit(MInst::LoadConst { sz: Size::X, rd: rn, value: if split { high } else { off as u64 } });
+            (rn, if split { i64::from(low) } else { 0 })
+        };
         let rm = self.reg(i);
-        if !split {
+        if delta == 0 {
             return Some(AMode::RegReg { rn, rm, scaled: true });
         }
         let rd = self.new_int();
         self.emit(MInst::AluRRRShift { op: AluOp::Add, sz: Size::X, rd, rn, rm, shift: ShiftOp::Lsl, amt: scale as u8 });
-        Some(AMode::RegOff { rn: rd, off: i64::from(low) })
+        Some(AMode::RegOff { rn: rd, off: delta })
     }
 
     /// Address mode for an access of `size` bytes at `addr + offset`.
@@ -666,6 +786,21 @@ impl<'a> Lower<'a> {
                                 && let Some(mem) = self.wide_indexed(d, x, off, size)
                             {
                                 return mem;
+                            }
+                            // A hoisted/shared index (or one the local shift
+                            // fold cannot take) still needs the base: use the
+                            // shared entry register instead of rebuilding a
+                            // wide constant in the emitter's scratch register.
+                            if !self.c.fast
+                                && let Some((rn, delta)) = self.shared_base_off(off, size)
+                            {
+                                let rm = self.reg(x);
+                                if delta == 0 {
+                                    return AMode::RegReg { rn, rm, scaled: false };
+                                }
+                                let rd = self.new_int();
+                                self.emit(MInst::AluRRR { op: AluOp::Add, sz: Size::X, rd, rn, rm });
+                                return AMode::RegOff { rn: rd, off: delta };
                             }
                             let rn = self.reg(x);
                             return AMode::RegOff { rn, off };
@@ -859,11 +994,18 @@ impl<'a> Lower<'a> {
                 let fsz = if bits == 64 { FSize::D } else { FSize::S };
                 let t1 = self.new_vreg(RegClass::Float);
                 let t2 = self.new_vreg(RegClass::Float);
-                let t3 = self.new_vreg(RegClass::Float);
                 self.emit(MInst::MovToFpu { sz: fsz, rd: t1, rn: src });
                 self.emit(MInst::VecCnt { rd: t2, rn: t1 });
-                self.emit(MInst::VecAddv { rd: t3, rn: t2 });
-                self.emit(MInst::MovFromFpu { sz: FSize::S, rd, rn: t3 });
+                // A zero-extended byte has only one nonzero lane after CNT.
+                // FMOV W, S can read its count directly, without ADDV.
+                let count = if bits == 8 {
+                    t2
+                } else {
+                    let t3 = self.new_vreg(RegClass::Float);
+                    self.emit(MInst::VecAddv { rd: t3, rn: t2 });
+                    t3
+                };
+                self.emit(MInst::MovFromFpu { sz: FSize::S, rd, rn: count });
             }
             UnaryOp::Bswap => {
                 let rn = self.reg(arg);
@@ -1194,15 +1336,18 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::CSel { op: CselOp::Csel, sz, cond, rd, rn, rm });
             }
             BinaryOp::Fadd
+            | BinaryOp::FaddFast
             | BinaryOp::Fsub
+            | BinaryOp::FsubFast
             | BinaryOp::Fmul
+            | BinaryOp::FmulFast
             | BinaryOp::Fdiv
             | BinaryOp::Fmin
             | BinaryOp::Fmax => {
                 // x * lane 1 of a vector: fmul by element, reading the lane
                 // in place (no `mov d, v[1]`, even when the lane has other
                 // users: the extract dies when all of them fold).
-                if op == BinaryOp::Fmul && ty == Type::F64 {
+                if matches!(op, BinaryOp::Fmul | BinaryOp::FmulFast) && ty == Type::F64 {
                     for (x, s) in [(a, b), (b, a)] {
                         let s = f.resolve(s);
                         if let Some(d) = f.value_inst(s)
@@ -1222,9 +1367,9 @@ impl<'a> Lower<'a> {
                     }
                 }
                 let fop = match op {
-                    BinaryOp::Fadd => FpuOp2::Add,
-                    BinaryOp::Fsub => FpuOp2::Sub,
-                    BinaryOp::Fmul => FpuOp2::Mul,
+                    BinaryOp::Fadd | BinaryOp::FaddFast => FpuOp2::Add,
+                    BinaryOp::Fsub | BinaryOp::FsubFast => FpuOp2::Sub,
+                    BinaryOp::Fmul | BinaryOp::FmulFast => FpuOp2::Mul,
                     BinaryOp::Fdiv => FpuOp2::Div,
                     BinaryOp::Fmin => FpuOp2::MinNm,
                     _ => FpuOp2::MaxNm,
@@ -2636,6 +2781,46 @@ impl<'a> Lower<'a> {
             }
             return;
         }
+        // Repeat an 8- or 16-bit value to rotate it in a W register. BFI
+        // overwrites the next lane even if the incoming register has dirty
+        // bits above the narrow type; ORR is sufficient for a clean input.
+        if matches!(bits, 8 | 16) && matches!(op, BinaryOp::Rotl | BinaryOp::Rotr) {
+            let clean = self.known_zext32(a);
+            let rn = self.reg(a);
+            let pair = self.new_int();
+            if clean {
+                self.emit(MInst::AluRRRShift { op: AluOp::Orr, sz: Size::W, rd: pair, rn, rm: rn, shift: ShiftOp::Lsl, amt: bits as u8 });
+            } else {
+                self.emit(MInst::BfmInsert { sz: Size::W, rd: pair, base: rn, src: rn, immr: (32 - bits) as u8, imms: (bits - 1) as u8 });
+            }
+            let count = self.reg_for_bits(b, u64::from(bits - 1));
+            if op == BinaryOp::Rotl {
+                // Shift in the duplicated low lane, then extract the second
+                // lane. The extracted result is already zero-extended.
+                let amt = self.new_int();
+                let mask = logical_imm(u64::from(bits - 1), 32).unwrap();
+                self.emit(MInst::AluRRImmLogic { op: AluOp::And, sz: Size::W, rd: amt, rn: count, bits: mask });
+                let shifted = self.new_int();
+                self.emit(MInst::AluRRR { op: AluOp::Lslv, sz: Size::W, rd: shifted, rn: pair, rm: amt });
+                self.emit(MInst::Bfm { signed: false, sz: Size::W, rd, rn: shifted, immr: bits as u8, imms: (2 * bits - 1) as u8 });
+            } else {
+                // Fill all of W. Every lane is identical, so the hardware
+                // count modulo 32 gives the required count modulo 8 or 16.
+                let repeated = if bits == 8 {
+                    let t = self.new_int();
+                    if clean {
+                        self.emit(MInst::AluRRRShift { op: AluOp::Orr, sz: Size::W, rd: t, rn: pair, rm: pair, shift: ShiftOp::Lsl, amt: 16 });
+                    } else {
+                        self.emit(MInst::BfmInsert { sz: Size::W, rd: t, base: pair, src: pair, immr: 16, imms: 15 });
+                    }
+                    t
+                } else {
+                    pair
+                };
+                self.emit(MInst::AluRRR { op: AluOp::Rorv, sz: Size::W, rd, rn: repeated, rm: count });
+            }
+            return;
+        }
         // Narrow variable shifts: mask the amount, extend the value.
         let mask = logical_imm(bits as u64 - 1, 32).unwrap();
         let (val, sop) = match op {
@@ -2842,7 +3027,7 @@ impl<'a> Lower<'a> {
             let data = self.decls.data(id);
             let start = i64::from(base) + i64::from(offset);
             let end = start + i64::from(self.decls.ptr_bytes());
-            if !matches!(data.linkage, Linkage::Local | Linkage::Hidden) || data.kind != DataKind::ReadOnly
+            if !data.linkage.has_final_contents() || data.kind != DataKind::ReadOnly
                 || start < 0 || end > data.bytes.len() as i64
             {
                 return None;
@@ -2852,11 +3037,11 @@ impl<'a> Lower<'a> {
                 i64::from(r.offset) < end && i64::from(r.offset) + i64::from(self.decls.ptr_bytes()) > start
             });
             let r = overlapping.next()?;
-            if i64::from(r.offset) != start || r.addend != 0 || overlapping.next().is_some() {
+            if i64::from(r.offset) != start || r.addend != 0 || r.rel32 || overlapping.next().is_some() {
                 return None;
             }
             let Symbol::Func(id) = r.target else { return None };
-            matches!(self.decls.func(id).linkage, Linkage::Local | Linkage::Hidden).then_some(RelocTarget::Func(id))
+            self.decls.func(id).linkage.binds_locally().then_some(RelocTarget::Func(id))
         };
         let (left, right) = (slot(a)?, slot(b)?);
         self.fuse(select);
@@ -2869,6 +3054,75 @@ impl<'a> Lower<'a> {
         });
         let cond = self.cond_flags(cond, select);
         self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::X, cond, rd, rn, rm });
+        Some(())
+    }
+
+    /// Two tests choose one result only when both succeed. Test the outer
+    /// integer with CCMP, setting Z on the skipped path to pick the shared
+    /// fallback. Both original selects already evaluate all three operands.
+    fn select_with_fallback(
+        &mut self,
+        inst: Inst,
+        rd: Reg,
+        flag: Value,
+        a: Value,
+        b: Value,
+    ) -> Option<()> {
+        if !matches!(self.ty(a), Type::I32 | Type::I64)
+            || !matches!(self.ty(flag), Type::I32 | Type::I64)
+            || self.iconst(flag).is_some()
+        {
+            return None;
+        }
+        let (inner, shared, nonzero) =
+            [(a, b, true), (b, a, false)]
+                .into_iter()
+                .find_map(|(v, other, nonzero)| {
+                    let d = self.fusable(v, inst)?;
+                    matches!(self.f.inst(d), InstData::Select { .. }).then_some((d, other, nonzero))
+                })?;
+        let InstData::Select { cond, args: [x, y] } = *self.f.inst(inner) else {
+            return None;
+        };
+        let cmp = self.fusable(cond, inner)?;
+        if !matches!(self.f.inst(cmp), InstData::Icmp { .. })
+            || self.c.inst_color[cmp.index()] != self.c.inst_color[inst.index()]
+        {
+            return None;
+        }
+        let shared = self.f.resolve(shared);
+        let (value, when_true) = if self.f.resolve(y) == shared {
+            (x, true)
+        } else if self.f.resolve(x) == shared {
+            (y, false)
+        } else {
+            return None;
+        };
+        // Leave the constant specializations of CSINC and CSINV available.
+        if self.iconst(value).is_some() || self.iconst(shared).is_some() {
+            return None;
+        }
+        self.fuse(inner);
+        self.consume(shared);
+        let rn = self.reg(value);
+        let rm = self.reg(shared);
+        let test = self.reg(flag);
+        let first = self.cond_flags(cond, inner);
+        self.emit(MInst::CCmpImm {
+            sz: size_of(self.ty(flag)),
+            rn: test,
+            imm: 0,
+            nzcv: if nonzero { 4 } else { 0 },
+            cond: if when_true { first } else { first.invert() },
+        });
+        self.emit(MInst::CSel {
+            op: CselOp::Csel,
+            sz: size_of(self.ty(a)),
+            cond: if nonzero { Cond::Ne } else { Cond::Eq },
+            rd,
+            rn,
+            rm,
+        });
         Some(())
     }
 
@@ -2888,6 +3142,9 @@ impl<'a> Lower<'a> {
             let rm = self.reg(b);
             let c = self.cond_flags(cond, inst);
             self.emit(MInst::FpuCsel { sz: fsize(ty), cond: c, rd, rn, rm });
+            return Ok(());
+        }
+        if self.select_with_fallback(inst, rd, cond, a, b).is_some() {
             return Ok(());
         }
         let (ca, cb) = (self.iconst(a), self.iconst(b));
@@ -3067,6 +3324,58 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// [`crate::A64_SAVE_REGISTERS`]. What a stack walk reads is the same
+    /// wherever it is done in the function: `sp`, the frame pointer, and the
+    /// registers the function saves nowhere.
+    fn lower_save_registers(&mut self, inst: Inst, args: &[Value]) -> R<()> {
+        let &[base] = args else { return unsupported("register save without an address") };
+        if self.f.num_results(inst) != 0 || self.ty(base) != Type::I64 {
+            return unsupported("register save signature");
+        }
+        self.c.needs_record = true;
+        self.c.reads_fp = true;
+        let base = self.reg(base);
+        let raw = |me: &mut Self, enc: u32, regs: &[(Reg, u8)], ndef: u8| {
+            let (mut r, mut s) = ([xr(0); 4], [0u8; 4]);
+            for (i, &(reg, shift)) in regs.iter().enumerate() {
+                (r[i], s[i]) = (reg, shift);
+            }
+            me.emit(MInst::Raw { enc, regs: r, shifts: s, n: regs.len() as u8, ndef, tied: 0 });
+        };
+        // stp x<r>, x<r+1>, [base, #8*r]
+        for r in (0..30).step_by(2) {
+            raw(self, 0xa900_0000 | r << 15 | (r + 1) << 10 | r, &[(base, 5)], 0);
+        }
+        let str_x = |slot: u32| 0xf900_0000 | slot << 10;
+        raw(self, str_x(30) | 30, &[(base, 5)], 0);
+        // mov <t>, sp; adr <t>, .
+        for (slot, enc) in [(31, 0x9100_03e0), (32, 0x1000_0000)] {
+            let t = self.new_int();
+            raw(self, enc, &[(t, 0)], 1);
+            raw(self, str_x(slot), &[(t, 0), (base, 5)], 0);
+        }
+        Ok(())
+    }
+
+    /// [`crate::A64_SYSCALL`].
+    fn lower_syscall(&mut self, inst: Inst, args: &[Value]) -> R<()> {
+        let results: SmallVec<[Value; 1]> = self.f.inst_results(inst).collect();
+        let i64s = |me: &Self, vals: &[Value]| vals.iter().all(|&v| me.ty(v) == Type::I64);
+        if !(1..=7).contains(&args.len()) || results.len() != 1 || !i64s(self, args) || !i64s(self, &results) {
+            return unsupported("system call signature");
+        }
+        // The values first, then their moves, as for a call.
+        let from: SmallVec<[Reg; 7]> = args.iter().map(|&a| self.reg(a)).collect();
+        for (rd, &rm) in std::iter::once(8).chain(0..6).zip(&from) {
+            self.emit(MInst::Mov { rd: xr(rd), rm });
+        }
+        let n = args.len() as u8 - 1;
+        self.emit(MInst::Raw { enc: crate::SVC, regs: [xr(0); 4], shifts: [0; 4], n, ndef: 0, tied: 0 });
+        let rd = self.vreg(results[0]);
+        self.emit(MInst::Mov { rd, rm: xr(0) });
+        Ok(())
+    }
+
     /// The register of a vector source that is only read in its low 64
     /// bits: for an 8-byte vector's `splat.f64x2` of an `f64` (how the
     /// frontend widens it), the `f64`'s own register, whose low half it is.
@@ -3130,9 +3439,43 @@ impl<'a> Lower<'a> {
     /// each, emitted by the Rust frontend for the
     /// `llvm.aarch64.*` intrinsics behind `core::arch`.
     fn lower_a64_intrinsic(&mut self, inst: Inst, name: &str, args: &[Value]) -> R<()> {
+        if crate::A64_SAVE_REGISTERS.strip_prefix(crate::A64_INTRINSIC_PREFIX) == Some(name) {
+            return self.lower_save_registers(inst, args);
+        }
+        if crate::A64_SYSCALL.strip_prefix(crate::A64_INTRINSIC_PREFIX) == Some(name) {
+            return self.lower_syscall(inst, args);
+        }
         if name == "fjcvtzs" {
             // FJCVTZS Wd, Dn implements JavaScript ToInt32, including wraparound.
             return self.lower_a64_raw(inst, "1e7e0000_Dn", args);
+        }
+        if name == "prefetch" {
+            let &[addr, write, locality, data] = args else {
+                return unsupported("prefetch arity");
+            };
+            if self.f.num_results(inst) != 0
+                || self.ty(addr) != Type::I64
+                || args[1..].iter().any(|&v| self.ty(v) != Type::I32)
+            {
+                return unsupported("prefetch signature");
+            }
+            // PLD, PLI or PST. Map temporal locality to L3, L2 or L1 KEEP
+            // and zero to L1 STRM. All three policy operands are advisory.
+            let kind = if self.iconst(data) == Some(0) {
+                8
+            } else if self.iconst(write) == Some(1) {
+                16
+            } else {
+                0
+            };
+            let level = self.iconst(locality).filter(|&v| v < 4).unwrap_or(3) as usize;
+            let hint = kind | [1, 4, 2, 0][level];
+            for &v in &args[1..] {
+                self.consume(v);
+            }
+            let mem = self.amode(addr, 0, 8, inst);
+            self.emit(MInst::Prefetch { hint, mem });
+            return Ok(());
         }
         if name == "fma16" {
             let rd = self.vreg(self.f.first_result(inst));
@@ -3377,9 +3720,21 @@ impl<'a> Lower<'a> {
         let extra: SmallVec<[Type; 4]> = args[nargs..].iter().map(|&a| self.ty(a)).collect();
         let abi = classify(&passed, &extra, self.platform)?;
         let tail = self.c.tail_call == Some(inst);
-        // A tail call leaves through the epilogue with LR intact.
-        self.c.has_calls |= !tail;
-        self.c.outgoing_size = self.c.outgoing_size.max(abi.stack_size);
+        let guaranteed = sig.is_swift_tail();
+        if guaranteed && !tail {
+            return unsupported("a guaranteed tail call that is not the last thing of its block");
+        }
+        // A tail call leaves through the epilogue with LR intact. A call
+        // between two Go functions needs no more than the frame that is
+        // there already: Go's compiler emits it, and saves LR.
+        let go = self.f.sig.call_conv == CallConv::Go && sig.call_conv == CallConv::Go;
+        self.c.has_calls |= !tail && !go;
+        // The stack arguments of a guaranteed tail call replace the function's
+        // own: they end where those ended.
+        let stack_args = if guaranteed { self.c.stack_in as i64 - abi.stack_size as i64 } else { 0 };
+        if !guaranteed {
+            self.c.outgoing_size = self.c.outgoing_size.max(abi.stack_size);
+        }
         // Expand pair locations: (location, value, param index).
         let mut locs: SmallVec<[(ArgLoc, Value, usize); 12]> = SmallVec::new();
         let mut ai = 0;
@@ -3414,7 +3769,15 @@ impl<'a> Lower<'a> {
                 } else {
                     self.reg(a)
                 };
-                self.emit(MInst::Store { op: store_op(ty), rt, mem: AMode::OutArg { off: off as i64 } });
+                let off = off as i64;
+                let mem = if guaranteed {
+                    // From x29, which must then be this function's.
+                    self.c.uses_incoming_stack = true;
+                    AMode::InArg { off: stack_args + off }
+                } else {
+                    AMode::OutArg { off }
+                };
+                self.emit(MInst::Store { op: store_op(ty), rt, mem });
             }
         }
         // Register arguments: compute values first, then move into place.
@@ -3422,6 +3785,25 @@ impl<'a> Lower<'a> {
         let mut uses = PRegSet::EMPTY;
         for &(loc, a, k) in &locs {
             let ArgLoc::Reg(p) = loc else { continue };
+            // Darwin's selector stub loads its own _cmd into x1. The
+            // ordinary objc_msgSend entry point still needs its selector.
+            if k == 1 && p == x(1) && self.platform == Platform::Darwin
+                && let Ok(RelocTarget::Func(id)) = target
+                && self.decls.func(id).linkage == Linkage::Import
+                && self.decls.func(id).name.strip_prefix("objc_msgSend$").is_some_and(|s| !s.is_empty())
+                && self.ty(a) == Type::I64 && self.iconst(a) == Some(0)
+            {
+                self.consume(a);
+                continue;
+            }
+            if p == SWIFT_SELF || p == SWIFT_ERROR {
+                // (A tail call has the function's own `swiftself`, which the
+                // epilogue puts back: `tail_call_candidate`.)
+                if tail && p == SWIFT_SELF && !self.c.swift_tail {
+                    continue;
+                }
+                self.c.swift_regs.insert(p);
+            }
             let ty = self.ty(a);
             let ext = if k < sig.params.len() { sig.params[k].ext } else { ArgExt::None };
             let r = if ty.is_int() && ty.bits() < 32 && ext != ArgExt::None {
@@ -3454,6 +3836,9 @@ impl<'a> Lower<'a> {
         }
         if tail {
             let info = self.add_info(CallInfo { uses, ..Default::default() });
+            if abi.stack_size != 0 {
+                self.c.tail_args.push((info, abi.stack_size));
+            }
             match (target, callee) {
                 (Ok(t), _) => self.emit(MInst::TailCall { target: t, info }),
                 (Err(_), Some(rn)) => self.emit(MInst::TailCallInd { rn, info }),
@@ -3461,7 +3846,17 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let info = self.add_info(CallInfo { uses, defs, clobbers: caller_saved(self.x18) });
+        let clobbers = match target {
+            Ok(RelocTarget::Func(id)) if go && self.decls.func(id).name.starts_with(forge_ir::GO_LIGHT_PREFIX) => crate::regs::go_light_clobbers(),
+            _ if go => crate::regs::go_clobbers(),
+            _ => caller_saved(self.x18),
+        };
+        let info = self.add_info(CallInfo { uses, defs, clobbers });
+        if let Ok(RelocTarget::Func(id)) = target
+            && forge_codegen::objc::takes_returned_object(&self.decls.func(id).name)
+        {
+            self.c.takes_returned_object = true;
+        }
         match (target, callee) {
             (Ok(t), _) => self.emit(MInst::Call { target: t, info }),
             (Err(_), Some(rn)) => self.emit(MInst::CallInd { rn, info }),

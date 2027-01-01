@@ -3,7 +3,7 @@
 //! load of the body becomes `ldr w, [p], #64`. Bias both sides of the
 //! end comparison equally; integer equality is preserved even on wrap.
 use super::increment;
-use crate::util::{const_data, edge, edge_mut, incoming_edges, inst_blocks, make1, use_counts};
+use crate::util::{analyses_incoming, const_data, edge, edge_mut, inst_blocks, make1, use_counts};
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 
@@ -94,7 +94,8 @@ pub(crate) fn run(f: &mut Function, _cx: &crate::PassCtx) -> bool {
     if candidates.is_empty() {
         return false;
     }
-    let incoming = incoming_edges(f);
+    let ana = analyses_incoming(f);
+    let incoming = ana.incoming(f);
     let blocks = inst_blocks(f);
     let counts = use_counts(f);
     // Index only prospective increments. Multiple candidates still need one

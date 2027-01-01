@@ -40,6 +40,24 @@ pub struct BlockData {
     /// may run often, but its path can afford the branches there and back.
     #[serde(skip)]
     pub aside: bool,
+    /// How far the count of the block in [`Function::pgo_block_counts`] can
+    /// be trusted.
+    #[serde(skip)]
+    pub pgo_trust: PgoTrust,
+}
+
+/// Where a PGO block count comes from, from the best to the worst.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub enum PgoTrust {
+    /// The profile counted it, or it follows from such counts.
+    #[default]
+    Exact,
+    /// Scaled to one call site of an inlined callee, and rounded.
+    Rounded,
+    /// Nothing counted it (a callee without a profile, a branch or a loop an
+    /// optimization made): it need not add up with the counts around it, and
+    /// how often a loop repeats is left out or assumed.
+    Guess,
 }
 
 // Grow from the values actually read. SmallVec's default deserializer
@@ -180,6 +198,11 @@ pub struct Function {
     /// `forge-lto 3` bodies predate it and keep their layout.
     #[serde(skip)]
     pub stack_protector: StackProtector,
+    /// A call in this frame can resume after an intervening call (setjmp).
+    /// The ordinary CFG omits that edge. Keep the frame, its locals and
+    /// spill homes intact until the function actually returns.
+    #[serde(skip)]
+    pub has_returns_twice: bool,
     pub insts: Vec<InstData>,
     /// Indexed by `Inst`.
     pub results: Vec<Results>,
@@ -191,6 +214,10 @@ pub struct Function {
     /// function params.
     pub layout: Vec<Block>,
     pub slots: Vec<StackSlotData>,
+    /// For optimized variable locations, maps the original debug slot
+    /// numbers to the current slots. Eliminated slots become INVALID.
+    #[serde(skip)]
+    pub debug_slot_map: Box<[StackSlot]>,
     pub sigs: Vec<Signature>,
     pub switches: Vec<SwitchData>,
     /// Entry params (by index) pointing to memory that stays unchanged and
@@ -205,8 +232,19 @@ pub struct Function {
     /// Entry params (by index) pointing to memory that stays dereferenceable
     /// for this many bytes while the function runs (`&T` and `&mut T`
     /// arguments, values passed by reference, the return slot): a load from
-    /// it cannot fault wherever it is placed.
+    /// it cannot fault wherever it is placed. An entry also says that the
+    /// param is never zero; 0 bytes says only that (a `NonZero*` argument).
     pub deref_args: Vec<(u32, u32)>,
+    /// Pointer parameters aligned to the pointer width and safe to read
+    /// for the indicated byte count at function entry. A call or a
+    /// synchronizing operation may invalidate the guarantee. Legacy
+    /// bincode bodies omit these optional optimization hints.
+    #[serde(skip)]
+    pub entry_deref_args: Vec<(u32, u32)>,
+    /// As for `entry_deref_args`, but only the byte count is known.
+    /// No alignment stronger than one byte is implied.
+    #[serde(skip)]
+    pub entry_read_args: Vec<(u32, u32)>,
     /// Preferred order to emit blocks in (set by block layout; empty means
     /// `layout`). `layout` stays the order code generation works in.
     pub emit_order: Vec<Block>,
@@ -223,6 +261,11 @@ pub struct Function {
     /// legacy bincode `forge-lto 3` bodies predate it and keep their layout.
     #[serde(skip)]
     pub opt_size: OptSize,
+    /// Explicit speed preference. With `opt_size == None` a body normally
+    /// inherits the module's size policy, including when linked from raw IR.
+    /// This flag opts out without promoting the module's optimization level.
+    #[serde(skip)]
+    pub opt_speed: bool,
     /// The body went through inlining and the early pipeline in its own
     /// crate, which wrote it for the whole-program mode. The executable's
     /// optimizer only looks at what that crate could not see: the callees
@@ -237,6 +280,13 @@ pub struct Function {
     /// in its block.
     #[serde(with = "locs_serde")]
     pub locs: Vec<u64>,
+    /// The unwind tables of the function's landing pads when they are not
+    /// the module's Rust ones: the personality routine, catch types and
+    /// clauses (see [`EhTable`](crate::EhTable)). `None`: the Rust routine,
+    /// actions 0 and 1 only. Carried by the text and wire (`forge-lto 7`
+    /// and later) formats; the legacy bincode `forge-lto 3` refuses it.
+    #[serde(skip)]
+    pub eh: Option<Box<crate::EhTable>>,
     /// Profile-guided function entry execution count (`FORGE_PGO_USE`); `None` when no profile applies.
     #[serde(skip)]
     pub pgo_entry_count: Option<u64>,
@@ -281,12 +331,47 @@ mod locs_serde {
 }
 
 impl Function {
+    /// Apply a crate's size policy without overriding a function attribute.
+    pub fn inherit_opt_size(&mut self, size: OptSize) {
+        if !self.opt_speed {
+            self.opt_size = self.opt_size.max(size);
+        }
+    }
+
     pub fn new(name: impl Into<String>, sig: Signature) -> Self {
         Function { name: name.into(), sig, ..Default::default() }
     }
 
     pub fn new_with_ptr(name: impl Into<String>, sig: Signature, ptr_32: bool) -> Self {
         Function { name: name.into(), sig, ptr_32, ..Default::default() }
+    }
+
+    /// Moves the body out into tables of exactly the size it needs, and
+    /// leaves `self` empty with the room of the larger ones.
+    ///
+    /// Every body of a crate waits in memory for the others, and tables
+    /// that grew by doubling, or were sized from an estimate, hold a third
+    /// more than what is in them. Building each function in the same buffer
+    /// also saves the allocator the intermediate sizes.
+    pub fn take_exact(&mut self) -> Function {
+        let mut body = std::mem::take(self);
+        macro_rules! exact {
+            ($($table:ident)*) => {$(
+                let mut table = Vec::with_capacity(body.$table.len());
+                table.append(&mut body.$table);
+                self.$table = std::mem::replace(&mut body.$table, table);
+            )*};
+        }
+        exact!(insts results values pool blocks layout slots locs);
+        for block in &mut body.blocks {
+            // (Most blocks are short: not worth a call each.)
+            if block.insts.capacity() - block.insts.len() >= 8 {
+                block.insts.shrink_to_fit();
+            }
+        }
+        body.sigs.shrink_to_fit();
+        body.switches.shrink_to_fit();
+        body
     }
 
     #[inline]
@@ -319,6 +404,7 @@ impl Function {
                 | InstData::InsertLane { shape, .. }
                 | InstData::VUnary { shape, .. }
                 | InstData::VBinary { shape, .. }
+                | InstData::VFma { shape, .. }
                 | InstData::VIcmp { shape, .. }
                 | InstData::VFcmp { shape, .. }
                 | InstData::VReduce { shape, .. }
@@ -343,6 +429,7 @@ impl Function {
                 | InstData::InsertLane { shape, .. }
                 | InstData::VUnary { shape, .. }
                 | InstData::VBinary { shape, .. }
+                | InstData::VFma { shape, .. }
                 | InstData::VIcmp { shape, .. }
                 | InstData::VFcmp { shape, .. }
                 | InstData::VReduce { shape, .. }
@@ -386,6 +473,7 @@ impl Function {
                 | InstData::InsertLane { shape, .. }
                 | InstData::VUnary { shape, .. }
                 | InstData::VBinary { shape, .. }
+                | InstData::VFma { shape, .. }
                 | InstData::VIcmp { shape, .. }
                 | InstData::VFcmp { shape, .. }
                 | InstData::VReduce { shape, .. }
@@ -538,6 +626,22 @@ impl Function {
         inst
     }
 
+    /// A stack address can fold into a store. Use the first store as the
+    /// inline call site only when another memory access on the same line
+    /// can still carry the callee's location.
+    pub fn inline_entry_store(&self, range: std::ops::Range<usize>) -> Option<usize> {
+        let mut effects = range.filter(|&i| !self.insts[i].is_pure());
+        let first = effects.next()?;
+        let next = effects.next()?;
+        (matches!(self.insts[first], InstData::Store { .. })
+            && matches!(
+                self.insts[next],
+                InstData::Store { .. } | InstData::Load { .. }
+            )
+            && self.locs.get(first)? == self.locs.get(next)?)
+        .then_some(first)
+    }
+
     /// Gives `to` the source location of `from` (debug info: nothing to do
     /// without it, or when `from` has none). For a pass that copies or
     /// replaces an instruction.
@@ -631,6 +735,22 @@ impl Function {
 
     // ------------------------------------------------------------- operands
 
+    /// Whether the function reads the address it returns to
+    /// ([`InstData::ReturnAddress`]).
+    pub fn reads_return_address(&self) -> bool {
+        self.reads_frame(None)
+    }
+
+    /// Whether moving this body into another function would change its
+    /// return address or the frame read by the x86 pseudo-op.
+    pub fn reads_frame(&self, frame_address: Option<FuncId>) -> bool {
+        self.layout_insts().any(|(_, i)| match *self.inst(i) {
+            InstData::ReturnAddress => true,
+            InstData::Call { callee, .. } => Some(callee) == frame_address,
+            _ => false,
+        })
+    }
+
     /// Calls `f` for every value operand of `inst` (including branch args).
     pub fn for_each_arg(&self, inst: Inst, mut f: impl FnMut(Value)) {
         let lst = |l: ValueList, f: &mut dyn FnMut(Value)| {
@@ -642,6 +762,7 @@ impl Function {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
             | InstData::VariadicStart
+            | InstData::ReturnAddress
             | InstData::StackAddr { .. }
             | InstData::Lifetime { .. }
             | InstData::SymbolAddr { .. }
@@ -649,6 +770,7 @@ impl Function {
             | InstData::Fence { .. }
             | InstData::Vconst { .. }
             | InstData::LandingPad
+            | InstData::EhTypeId { .. }
             | InstData::Trap { .. } => {}
             InstData::Unary { arg, .. }
             | InstData::Splat { arg, .. }
@@ -657,7 +779,9 @@ impl Function {
             | InstData::VReduce { arg, .. }
             | InstData::VBitmask { arg, .. }
             | InstData::VHalf { arg, .. } => f(*arg),
-            InstData::VSelect { args } => args.iter().for_each(|&v| f(v)),
+            InstData::Fma { args } | InstData::VFma { args, .. } | InstData::VSelect { args } => {
+                args.iter().for_each(|&v| f(v))
+            }
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
             | InstData::Icmp { args, .. }
@@ -737,6 +861,7 @@ impl Function {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
             | InstData::VariadicStart
+            | InstData::ReturnAddress
             | InstData::StackAddr { .. }
             | InstData::Lifetime { .. }
             | InstData::SymbolAddr { .. }
@@ -744,6 +869,7 @@ impl Function {
             | InstData::Fence { .. }
             | InstData::Vconst { .. }
             | InstData::LandingPad
+            | InstData::EhTypeId { .. }
             | InstData::Trap { .. } => {}
             InstData::Unary { arg, .. }
             | InstData::Splat { arg, .. }
@@ -752,7 +878,9 @@ impl Function {
             | InstData::VReduce { arg, .. }
             | InstData::VBitmask { arg, .. }
             | InstData::VHalf { arg, .. } => *arg = f(*arg),
-            InstData::VSelect { args } => args.iter_mut().for_each(|v| *v = f(*v)),
+            InstData::Fma { args } | InstData::VFma { args, .. } | InstData::VSelect { args } => {
+                args.iter_mut().for_each(|v| *v = f(*v))
+            }
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
             | InstData::Icmp { args, .. }
@@ -948,6 +1076,58 @@ impl Function {
     /// Iterates `(block, inst)` over the layout in order.
     pub fn layout_insts(&self) -> impl Iterator<Item = (Block, Inst)> + '_ {
         self.layout.iter().flat_map(move |&b| self.blocks[b.index()].insts.iter().map(move |&i| (b, i)))
+    }
+
+    /// Calls `f` with every symbol the body names: those of its
+    /// instructions in layout order, then the catch types of its
+    /// [`EhTable`](crate::EhTable). Every reader of the symbols of a body
+    /// (module merges, reachability, the sidecar's reference lists) goes
+    /// through it, so that none misses a type only a landing pad names.
+    pub fn for_each_symbol(&self, mut f: impl FnMut(Symbol)) {
+        for (_, i) in self.layout_insts() {
+            match *self.inst(i) {
+                InstData::Call { callee, .. } => f(Symbol::Func(callee)),
+                InstData::SymbolAddr { sym, .. } => f(sym),
+                InstData::TlsAddr { data } => f(Symbol::Data(data)),
+                _ => {}
+            }
+        }
+        if let Some(eh) = &self.eh {
+            for &t in &eh.types {
+                f(Symbol::Data(t));
+            }
+        }
+    }
+
+    /// [`Self::for_each_symbol`] over every instruction (laid out or not),
+    /// letting `f` replace each symbol.
+    pub fn for_each_symbol_mut(&mut self, mut f: impl FnMut(&mut Symbol)) {
+        for inst in &mut self.insts {
+            match inst {
+                InstData::Call { callee, .. } => {
+                    let mut s = Symbol::Func(*callee);
+                    f(&mut s);
+                    let Symbol::Func(c) = s else { panic!("a callee must stay a function") };
+                    *callee = c;
+                }
+                InstData::SymbolAddr { sym, .. } => f(sym),
+                InstData::TlsAddr { data } => {
+                    let mut s = Symbol::Data(*data);
+                    f(&mut s);
+                    let Symbol::Data(d) = s else { panic!("a TLS address must stay data") };
+                    *data = d;
+                }
+                _ => {}
+            }
+        }
+        if let Some(eh) = &mut self.eh {
+            for t in &mut eh.types {
+                let mut s = Symbol::Data(*t);
+                f(&mut s);
+                let Symbol::Data(d) = s else { panic!("a catch type must stay data") };
+                *t = d;
+            }
+        }
     }
 
     /// Number of uses of each value among placed instructions (aliases are

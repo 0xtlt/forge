@@ -10,7 +10,7 @@ used by `forge` and `rustc_codegen_forge`):
   per-function pipeline only (no inlining).
 
 Every pass keeps the IR verifier-clean. Every pass is near-linear in the
-function size (no O(n²) on blocks/instructions; dominator-scoped tables,
+function size (no O(n^2) on blocks/instructions; dominator-scoped tables,
 worklists, bitsets, bounded searches).
 
 ## Pipelines
@@ -23,11 +23,11 @@ callees never pay for it). `optimize_function` runs both phases.
 
 | level | inlining | early phase | late phase |
 |---|---|---|---|
-| O0 | none (identity) | – | – |
-| O1 | `alwaysinline`; threshold 16 (28 for leaf callees), 55 (95 for leaf and single-call `#[inline]` helpers), 250 for single-call-site local callees, +25% in loops, +4 per constant argument | `ro_args cfg_simplify sroa muldiv instcombine cse memcpyopt dse dce tre cfg_simplify compact` | `ro_args licm muldiv instcombine loop_loads cse memcpyopt dse ifconv eqprop jump_thread dce cfg_simplify loop_idiom rotate countdown promote dce cfg_simplify slice_cmp small_copy fsched chain_resumes layout compact` (`fsched` only reorders blocks at O1: no sinking) |
-| O2 | threshold 45 (×2 `inlinehint`, ≥1000 for single-call-site local, +50% in loops, +4 per constant argument) | `ro_args cfg_simplify loop_fill sroa muldiv instcombine cse memcpyopt dse heap2stack eqprop dce deadloop peel tagphi tagsplit heapfwd jump_thread cfg_simplify rewalk instcombine cse dce tre cfg_simplify compact` | `ro_args licm coiv modiv muldiv instcombine loop_loads cse memcpyopt dse heap2stack heapfwd jump_thread loop_unswitch byte_pred ifconv dce cfg_simplify loop_idiom loop_vectorize slp instcombine carry_store dce carry_lanes jump_thread branch_dup rotate countdown promote hoist bump sink dce chain_resumes cfg_simplify heap2stack slice_cmp small_copy reassoc fsched append_copy field_cursor pgo_switch_peel switch_branches merge_ends merge_tails tail_dup layout compact` |
-| O2, size (`-Copt-level=s` / `z`) | as O2, threshold 20 / 6 (`InlinePolicy::Size` / `MinSize`), ≥120 for single-call-site local on native targets (≥1000 on wasm32) | as O2 without `peel tagsplit branch_dup slice_cmp small_copy` | as O2 without `peel tagsplit loop_unswitch branch_dup slice_cmp small_copy tail_dup byte_pred loop_vectorize slp carry_lanes` |
-| O3 | as O2, threshold 110 | as O2 | `ro_args licm coiv modiv unroll cfg_simplify sroa muldiv instcombine cse memcpyopt dse heap2stack heapfwd jump_thread loop_unswitch byte_pred ifconv dce cfg_simplify loop_idiom loop_vectorize runroll sroa instcombine loop_loads range_version carry_store cse memcpyopt dse heapfwd slp dce carry_lanes slp_pairs jump_thread branch_dup rotate countdown promote hoist bump sink guarded_args merge_steps dce chain_resumes cfg_simplify heap2stack slice_cmp small_copy reassoc fsched append_copy field_cursor pgo_switch_peel switch_branches merge_ends merge_tails tail_dup layout compact` |
+| O0 | none (identity) | - | - |
+| O1 | `alwaysinline`; threshold 16 (28 for leaf callees), 55 (95 for leaf and single-call `#[inline]` helpers), 250 for single-call-site local callees, +25% in loops, +4 per constant argument | `ro_args cfg_simplify sroa muldiv instcombine cse memcpyopt dse dce tre cfg_simplify compact` | `ro_args licm muldiv instcombine loop_loads cse memcpyopt dse ifconv eqprop jump_thread dce cfg_simplify loop_idiom rotate countdown promote loop_guard bit_rotate dce cfg_simplify slice_cmp small_copy fsched chain_resumes layout compact` (`fsched` only reorders blocks at O1: no sinking) |
+| O2 | threshold 45 (x2 `inlinehint`, >=1000 for single-call-site local, +50% in loops, +4 per constant argument) | `ro_args cfg_simplify loop_fill sroa muldiv instcombine cse memcpyopt dse heap2stack eqprop dce deadloop peel tagphi tagsplit heapfwd jump_thread cfg_simplify rewalk instcombine cse dce tre cfg_simplify compact` | `ro_args one_entry licm coiv modiv wide_iv table_switch unroll muldiv instcombine loop_loads cse memcpyopt dse heap2stack heapfwd jump_thread loop_unswitch byte_pred ifconv dce cfg_simplify loop_idiom loop_vectorize slp instcombine carry_store dce carry_lanes jump_thread branch_dup rotate countdown promote loop_guard poly_iv hoist bump sink bit_rotate dce chain_resumes cfg_simplify heap2stack slice_cmp small_copy reassoc fsched append_copy field_cursor pgo_switch_peel switch_branches merge_ends merge_tails tail_dup addr_sink split_tests layout late_sink compact` |
+| O2, size (`-Copt-level=s` / `z`) | as O2, threshold 20 / 6 (`InlinePolicy::Size` / `MinSize`), >=120 for single-call-site local on native targets (>=1000 on wasm32) | as O2 without `peel tagsplit branch_dup slice_cmp small_copy` | as O2 without `wide_iv peel tagsplit loop_unswitch branch_dup slice_cmp small_copy tail_dup byte_pred loop_vectorize slp carry_lanes` |
+| O3 | as O2, threshold 110 | as O2 | `ro_args one_entry licm coiv modiv wide_iv table_switch unroll cfg_simplify sroa muldiv instcombine cse memcpyopt dse heap2stack heapfwd jump_thread loop_unswitch byte_pred ifconv dce cfg_simplify unroll cfg_simplify loop_idiom loop_vectorize runroll sroa instcombine licm loop_loads range_version carry_store cse memcpyopt dse heapfwd slp dce carry_lanes slp_pairs minscan jump_thread branch_dup rotate countdown promote loop_guard poly_iv hoist bump sink guarded_args merge_steps bit_rotate dce chain_resumes cfg_simplify heap2stack slice_cmp small_copy reassoc fsched append_copy field_cursor pgo_switch_peel switch_branches merge_ends merge_tails tail_dup bit_const_diamond late_path_tests flag_pairs length_thread addr_sink split_tests layout late_sink compact` |
 
 The vectorizers run after if-conversion (single-block bodies) and full
 unrolling (straight-line code for SLP), like LLVM's late placement.
@@ -38,8 +38,7 @@ On 64-bit targets a sum wider than its elements (`u8` bytes added to a `u32`,
 them to the accumulator in pairs, the lane width doubling up to the sum's; at
 O3 a loop that only reduces is interleaved by four while its vectors fit the
 registers, with a second vector loop of one vector a trip before the scalar one.
-`FORGE_VECTORIZE=0` takes them out of the pipelines. Together they cost
-about 1% of optimizer time (synbench, regex + serde_json). On wasm32 they
+`FORGE_VECTORIZE=0` takes them out of the pipelines. On wasm32 they
 run only in modules marked `wasm_simd` (`-Ctarget-feature=+simd128`, as
 `cfg(target_feature = "simd128")` sees it), at speed levels, and emit only
 what the SIMD128 lowering has (`vectorize::wasm_simd_ok`).
@@ -95,24 +94,27 @@ since (passes are deterministic, so this is exact).
   local it drops, which keeps the local in memory and lets what it owns
   escape, so `heap2stack`/`heapfwd` would keep an allocation that the
   `panic=abort` build removes.
+* A result dropped at once: a callee that allocates and whose result the
+  caller frees before anything else sees it is taken whole, so that
+  `heap2stack` can remove the allocation. In a loop at O3 on 64-bit targets,
+  this holds in a caller of any size for a callee of cost at most 400 with at
+  most four call sites (a search that returns its path in a `Vec`, of which
+  the loop reads the length).
 * Rare call sites, at O3: a static estimate gives every block the share
   of its function's calls that reach it. A `switch` (a `match` on an enum,
   a `?`, an `if let`) divides evenly among its targets that are not cold,
   a merge takes its most frequent side, a `brif` does not divide, back
   edges are ignored. A call outside loops at 1/8 or less (behind three
   enum tests, or in an arm of a wide `match`) takes callees up to the O2
-  threshold only (45, ×2 `inlinehint`, +4 per constant argument);
+  threshold only (45, x2 `inlinehint`, +4 per constant argument);
   `alwaysinline`, single-call-site and dropped-result callees are
   exempt. In an arm of a wide `match` (1/16 or less) of a caller past 150,
   a single-call-site callee is held to 90 (45 with a loop or a large
   frame) when it is heavy; when a loop or a recursion runs the caller,
   only a callee with a loop of its own above 90 is (a protobuf
   `merge_field` keeps its nested decoders out of line, an interpreter
-  keeps its straight-line opcodes). synbench `__text` −1.5%, realworld −0.9%; cycles −0.16% /
-  +0.23% (median of paired runs), instructions −0.17% / +0.14%; 3.7%
-  less optimizer time on syn. (Dividing at `brif` as well, cutoff 1/4:
-  −3.7% `__text` and +0.65% instructions; a 1/16 cutoff: −1.0%.)
-* Growth cap per caller: max(4 × original, original + 3000), at most 60k
+  keeps its straight-line opcodes).
+* Growth cap per caller: max(4 x original, original + 3000), at most 60k
   (`alwaysinline` up to 200k).
 * Cloning remaps values, blocks, stack slots, signatures and switch tables;
   `return` becomes a jump to a continuation block whose params are the call
@@ -135,11 +137,37 @@ since (passes are deterministic, so this is exact).
   plus 24, what a function costs besides its body (symbol, unwind entry).
   `cold`, `noreturn` and `noinline` callees stay (a call of the first two
   marks its block as cold). Changed functions rerun `cfg_simplify`; the
-  functions left without a reference are removed. synbench: 176 functions
-  fewer, file −1.5%, for 0.6% more optimizer time.
+  functions left without a reference are removed.
 * Afterwards `Local` functions with no remaining references (direct calls,
   `symbol_addr`, data relocations) get their body removed (`bodies[id] =
   None`, declaration kept).
+
+## Small growable buffers on the stack (`growbuf.rs`)
+
+A `Vec` or a `VecDeque` made in a loop grows 4, 8, 16, 32 elements: an
+allocation and three reallocations for a few hundred bytes, once per
+iteration. At O2 and O3 (not `s`/`z`), after the last inlining, such a buffer
+gets its first 512 bytes on the stack:
+
+* The growth functions of the standard library are cold and never inlined,
+  and they take the address of the header (capacity, pointer, length). Where
+  only they and drops take it, and a loop makes the buffer (or runs the
+  function that does), their bodies are copied in a copy of the caller. The
+  copy is kept only when all the reallocations it brought were promoted. A
+  user's `#[inline(never)]` function that grows a buffer is copied the same
+  way, but not one that holds a guaranteed tail call (`become` on wasm32).
+* `promote` follows every pointer connected to a reallocation. All of them
+  must come from the allocator, and none may be stored, returned, compared
+  with another object or given to a parameter that captures it.
+* The calls of the allocator are then replaced by a one-block allocator in
+  front of it: 512 bytes and a flag that says whether they are taken. The
+  flag is tested when the program runs, so buffers that are alive together,
+  swapped or leaked need no proof: the second one is on the heap. A buffer
+  that outgrows the room moves to the heap and frees it.
+* Limits: eight rooms per function (the budget of `heap2stack`), callers of
+  at most 2,000 instructions, no recursive function.
+
+`FORGE_PRINT_AFTER=growbuf` prints the functions it changed.
 
 ## A frame only where it is needed (`fastpath.rs`)
 
@@ -211,6 +239,47 @@ pointer pointed. `sroa`, `instcombine`, `cse`, `dse`, `dce`,
 `FORGE_NO_SRET_PROMOTE=1` disables it, `FORGE_PRINT_SRET=1` prints each
 decision.
 
+## Copies for constant arguments (`specialize.rs`)
+
+The inliner sees what a constant argument leaves of a small body. A large
+one stays a call, and tests the flag or the mode its callers pass on every
+turn of its loops:
+
+```text
+walk(graph, trace: bool) {            walk.spec.1(graph, _) {
+  while let Some(u) = queue.pop() {     while let Some(u) = queue.pop() {
+    if trace { println!("{u}") }  =>
+    for &v in graph[u] { .. }             for &v in graph[u] { .. }
+  }                                     }
+}                                     }
+```
+
+The message costs more than the test: the values of the loop cross a call,
+and `u`, borrowed by the formatter, lives in memory. `specialize` runs once
+per module at O2/O3 (not for functions optimized for size), between the
+inliner and the late pipeline, callers first:
+
+* a candidate is a final definition (not `weak`, `comdat` or variadic)
+  that is not recursive, directly or through others. Its sites are the
+  direct calls outside cold code that pass constant integers;
+* the body is solved for the constants of each site (sparse conditional
+  constant propagation). Only the parameters that decide a branch in a loop
+  count: sites that agree on those share a copy;
+* the gain weighs, by loop depth (that of the call included), the tests that
+  go, the calls behind them, and the accesses of the slots whose address
+  only those calls took. At least one test has to run in a loop. What is
+  left of the body may cost 16 per unit of gain, at most 600 at O3 and 300
+  at O2; a function has at most 3 copies, and the copies of a module add at
+  most a tenth to it (or 1200, for a small one);
+* a copy is a `local` function with the same signature, hints and profile
+  share; the dead side of each test and the slots it held go at once
+  (`cfg_simplify`, `sroa`, `dse`, `jump_thread`). The original stays for
+  its other callers and for its address, and goes when it has neither. A
+  `local` function all of whose calls agree changes in place.
+
+`FORGE_NO_SPECIALIZE=1` turns it off, `FORGE_PRINT_SPECIALIZE=1` prints each
+decision with its gain and cost.
+
 ## Call targets known through a join or a call (`devirt.rs`, `ipcp.rs`)
 
 `instcombine` already calls a function directly when the callee of a
@@ -272,51 +341,111 @@ exactly that pointer; never by a volatile load. Two different callees at
 a join stay one indirect call: a guarded call of each grows the code and
 needs a profile to pay. `FORGE_NO_DEVIRT=1` turns both parts off.
 
-`bench/programs/dyn_dispatch.rs` at O3, indirect calls 16 → 5 (LLVM: 5):
-the ones left pick among two types at run time or read the vtable from
-memory the function was given. A helper's loop over a known `dyn Trait`
-runs 30 → 20 ms, a static table of function pointers 50 → 20 ms.
-`bench/realworld` and synbench are unchanged (322 and 354 `blr`): their
-vtables come out of heap objects. One kernel is slower, 30 → 66 ms: the
-closure of `callback`, now inlined into `each`, keeps its accumulator in
-memory through the loop (a load, the operation and a store per turn,
-where the call hid the store from the next load). Nothing here promotes a
-captured variable to a register across a loop yet.
+Calls stay indirect when the receiver's type varies at run time or the
+vtable comes from an object passed into the function. Inlining a closure
+can leave its captured accumulator in memory. This pass does not promote
+captured variables to registers across a loop.
+
+## Heap buffers that need not be there (`dead_buffer.rs`, `sret_partial.rs`, `heap2stack.rs`)
+
+`heap2stack` (in the pipelines) removes an allocation that nobody reads and
+gives a slot to one of at most 512 bytes, when the size is a constant and the
+pointer only moves by constants. Two steps of the module driver take the
+buffers it has to leave, at O2 and O3 and not under `-Copt-level=s`/`z`. Both
+look at the *web* of a buffer (`heapweb.rs`): every value that may point into
+it, through additions, `select`s, block params and `__rust_realloc`.
+
+**Buffers nobody reads.** Once the calls are final and before the late phase,
+a web goes whose pointers are only the address of plain stores, fills and of
+loads that end up in the web again (a `reverse`, a `swap`), are compared with
+each other or with null, resized and freed. Allocations, stores, shuffles and
+frees go; the loops around them, the checks of other memory, the panics and
+the arithmetic on length and capacity (`capacity overflow`) stay. A failed
+allocation must lead to Rust's allocation error handler and nothing else: an
+error that `try_reserve` hands to the program keeps its buffer. (An
+allocation that is gone can no longer fail, as for every unused one `dce`
+removes: the abort for lack of memory goes with it.) Volatile and
+atomic accesses, a pointer stored, returned, passed to a call or turned into
+any other number keep it too, and so does an allocator that is not the global
+one. The growth functions (`RawVec::grow_one`, `finish_grow`) take the address
+of the header: their calls are inlined in a copy of the function when all the
+function itself does with the buffer passes the test, and the copy is kept if
+the buffer goes.
+
+**Results of which only a field is read.** `route(&graph).len()` gets a
+`Vec` through `sret`, reads the length and frees the rest. Such a call (the
+slot is only loaded at constant offsets, capacity and pointer only for
+`if capacity != 0 { dealloc }`, at most two scalar fields for anything else)
+calls a clone `route.ret0` instead, which returns the fields and would free
+the buffers itself. The clone is kept only if all of these buffers are gone by
+the rule above. The original serves the calls that read more. An element with
+a destructor, `capacity()`, an element read or the result handed on are uses
+the rule does not allow. `FORGE_NO_DEAD_BUFFERS=1` turns both off,
+`FORGE_PRINT_DEAD_BUFFERS=1` prints their decisions and `FORGE_OPT_TIME=1`
+shows them as `dead_buffers`.
+
+**Sizes known at run time.** After the late phase, an allocation whose size
+is not a constant gets a slot of 1024 bytes and a branch: up to 1024 bytes (and
+an alignment up to 16) use the slot, the rest goes to the heap with its test
+for a failed allocation. Every free, in a cleanup too, becomes
+`if pointer != slot { dealloc }`. The pointer must not leave the function
+(loads, stores, `memcpy`, comparisons, calls that do not keep it and the frees
+are all its uses), it must be freed on a path that is not cold, and the
+allocation must not run again while the last one is in use. At most two slots
+per function, counted in the 4096 bytes `heap2stack` may move; none in a
+function that may be entered again before it returns (a cycle of the call
+graph, where an unknown function may call any whose address is taken), and none
+with 32-bit pointers. The loops were optimized before, for a block of its own.
+`FORGE_NO_BOUNDED_SLOTS=1` turns it off.
+
+`vec![x; n]` tests `n * size_of::<T>()` for the allocation and `n` for the
+loop that fills it. `eqprop` turns the first into the second below the check
+that the product does not wrap around; `jump_thread` then finds that the
+branch that would grow the new vector is never taken, and the pointer stays in
+sight.
 
 ## Passes
 
 | name | what it does | guarantees / limits |
 |---|---|---|
-| `cfg_simplify` | folds constant `brif`/`switch`; drops impossible or default-equivalent switch cases; 1-case switch → `brif`; removes unreachable blocks; threads edges through empty forwarding blocks; duplicates `return`/`trap`-only blocks into jump predecessors; merges a block into its single jump predecessor; removes trivial block params (all incoming args identical); splits a packed `i64` block param into two `i32` halves when every use reads one half | forwarding blocks whose params are used elsewhere are not threaded; bounded outer loop (6) |
+| `cfg_simplify` | folds constant `brif`/`switch`; drops impossible or default-equivalent switch cases; 1-case switch -> `brif`; removes unreachable blocks; threads edges through empty forwarding blocks; duplicates `return`/`trap`-only blocks into jump predecessors; merges a block into its single jump predecessor; removes trivial block params (all incoming args identical); splits a packed `i64` block param into two `i32` halves when every use reads one half | forwarding blocks whose params are used elsewhere are not threaded; bounded outer loop (6) |
 | `sroa` | promotes stack slots to SSA (see below); slot bytes that nothing writes read as zero, and a partial store covering every written bit of a field does not merge with its old contents; a 16-byte `memcpy` to or from a range a slot accesses as one `v128` is one vector load/store (`_mm_loadu_si128`), so the slot is a single vector field | an escaping address keeps memory semantics in the region it reaches; the rest of the slot is still promoted, storing the fields back on the edges entering that region (bounded) |
 | `muldiv` | constant-fraction reduction for the wrapping `mul_div64` idiom (`q=num/C; rem=num%C; q*M + (rem*M)/C`) with constant `0<M<C<=2^32`, `C` not a power of two, on 64-bit x86-64/AArch64 at non-size levels: source equals exact `floor(num*M/C)`, so reduce `M/C` by gcd and compute `q'*m + floor(rem'*m/c)` with a low-product reciprocal/shift for the bounded remainder term, removing one full-width magic division. Rewrites only the final `iadd` operands; leaves non-constant rates, size pipelines, other targets and shared intermediates untouched. | all pattern intermediates must be single-use with no external uses; `C<=2^32` and `M<C`; requires a bounded low-product/shift or power-of-two reduced divisor; no calls, traps, CFG or memory effects touched |
-| `instcombine` | constant folding of every op (vector ops too, lane by lane per the interpreter's semantics); vector identities: `extractlane` of `splat`/`insertlane`/`shuffle`, `insertlane` of its own `extractlane`, integer ops with splat constants (x+0, x*1, x&-1, ...), `vselect` with constant masks or equal arms, identity shuffles, `vreduce` of a splat, `vbitmask` of a constant and of `x < 0` (the sign bits of `x`);  (exact IR semantics: wrapping, masked shifts, saturating float→int, NaN payloads preserved); identities (x+0, x*1, x*0, x&0, x\|-1, x^x, x-x, double neg/not, ext-of-ext, trunc-of-ext, icmp x,x, select with equal/constant arms, bool ops on 0/1); canonicalization (constants right for integer commutative ops, `isub x,c` → `iadd x,-c`, icmp constants right); reassociation of constant chains (add/mul/and/or/xor/shl/shr); strength reduction (mul by 2^k → shl; udiv/urem by 2^k → shr/and; sdiv/srem by ±2^k → shift sequence; udiv/urem/sdiv/srem by other constants → `umulhi`/`smulhi` magic numbers, i8/i16 widened to i32; udiv by c > 2^(n-1) → compare); range facts (upper bounds through and/urem/ushr/uext/umin/…) fold `icmp`s such as masked-index bounds checks; constant offsets folded into load/store offsets and `stack_addr`/`symbol_addr`; loads from defined read-only data fold to constants (or `symbol_addr` for relocated words); `call_indirect` of a known function → `call`; `switch` on `select c, k1, k2` / 0-1 values → `brif`, on `uext` → narrower switch; `(x+k)*n - x*n` → `k*n` (also for shifts: slice lengths of `&v[i*n..(i+1)*n]`); `bxor (icmp), 1` → inverted compare; bitfield words: `(x >> k & 1) == 1 ? 1 << k : 0` → `x & (1 << k)`, `x & k1 \| (y \| x & k2)` → `y \| x & (k1 \| k2)`; zeros below a constant left shift: `(x << s) & k` → `x << s`, `trunc` of them → 0, `(x << s) >> s` → `x` when nothing is shifted out; `brif` on `icmp ne x,0` / `uext` / select-of-constants simplified; memcpy/memmove/memset of constant length ≤ 64 between non-stack pointers → loads/stores; under a constant mask, `xor`/`or`/`and` constants that cannot change the masked bits dropped anywhere in a single-use tree of bit operations (`!(x ^ k) & m` → `!x & m`), and `(p & n) \| (q & n)` → `(p \| q) & n` (also `^`) | float algebra limited to constant folding (bit-exact); `sdiv MIN,-1` and division by zero never folded; float operands are never swapped |
+| `instcombine` | constant folding of every op (vector ops too, lane by lane per the interpreter's semantics); vector identities: `extractlane` of `splat`/`insertlane`/`shuffle`, `insertlane` of its own `extractlane`, integer ops with splat constants (x+0, x*1, x&-1, ...), `vselect` with constant masks or equal arms, identity shuffles, `vreduce` of a splat, `vbitmask` of a constant and of `x < 0` (the sign bits of `x`);  (exact IR semantics: wrapping, masked shifts, saturating float->int, NaN payloads preserved); identities (x+0, x*1, x*0, x&0, x\|-1, x^x, x-x, double neg/not, ext-of-ext, trunc-of-ext, icmp x,x, select with equal/constant arms, bool ops on 0/1); canonicalization (constants right for integer commutative ops, `isub x,c` -> `iadd x,-c`, icmp constants right); reassociation of constant chains (add/mul/and/or/xor/shl/shr); strength reduction (mul by 2^k -> shl; udiv/urem by 2^k -> shr/and; sdiv/srem by +/-2^k -> shift sequence; udiv/urem/sdiv/srem by other constants -> `umulhi`/`smulhi` magic numbers, i8/i16 widened to i32; udiv by c > 2^(n-1) -> compare); range facts (upper bounds through and/urem/ushr/uext/umin/...) fold `icmp`s such as masked-index bounds checks; constant offsets folded into load/store offsets and `stack_addr`/`symbol_addr`; loads from defined read-only data fold to constants (or `symbol_addr` for relocated words); `call_indirect` of a known function -> `call`; `switch` on `select c, k1, k2` / 0-1 values -> `brif`, on `uext` -> narrower switch; `(x+k)*n - x*n` -> `k*n` (also for shifts: slice lengths of `&v[i*n..(i+1)*n]`); `bxor (icmp), 1` -> inverted compare; bitfield words: `(x >> k & 1) == 1 ? 1 << k : 0` -> `x & (1 << k)`, `x & k1 \| (y \| x & k2)` -> `y \| x & (k1 \| k2)`; zeros below a constant left shift: `(x << s) & k` -> `x << s`, `trunc` of them -> 0, `(x << s) >> s` -> `x` when nothing is shifted out; `brif` on `icmp ne x,0` / `uext` / select-of-constants simplified; memcpy/memmove/memset of constant length <= 64 between non-stack pointers -> loads/stores; under a constant mask, `xor`/`or`/`and` constants that cannot change the masked bits dropped anywhere in a single-use tree of bit operations (`!(x ^ k) & m` -> `!x & m`), and `(p & n) \| (q & n)` -> `(p \| q) & n` (also `^`) | float algebra limited to constant folding (bit-exact); `sdiv MIN,-1` and division by zero never folded; float operands are never swapped |
 | `cse` | dominator-tree scoped CSE of pure instructions (commutative/`icmp` normalized); dominating-branch facts: a block entered only through one edge of `brif c` knows `c` and the `icmp` relation behind it, so implied `icmp`s fold (e.g. `i < len` re-checked inside `if i < len`, and the bounds check in `for i in 0..len { a[i] }`), and `brif`/`select` on known conditions fold; a fact on `y` decides a comparison of `y + c` too (the range the fact leaves to `y`, turned by `c`: below `len >= 256`, the check `len - 16 < 16` of a second `&data[16..]` is false); windows of valid indices (at most 6 live): `lo <= hi` with `hi - lo >= w`, or `lo + w <= hi` where the sum provably does not wrap (a `checked_add` that succeeded, `lo <= lo + w`, `lo + w >= w`, or `lo` bounded by `MAX - w`; the wrapping comparison alone is never enough), fold the checks `lo + j < hi` for every `j < w`, so the bytes a guarded reader loads join into one word (`i <= len && len - i >= 4`, `i.checked_add(4) <= len`, `while len - i >= 4 { ..; i += 4 }`); load forwarding from dominating stores/loads (same base, offset, size; int/float punning via `bitcast`; an integer load covered by up to 3 wider or adjacent facts is assembled from them with shifts, e.g. the tag of an enum moved word by word) | memory facts flow from the immediate dominator only if it is the single predecessor or no block on any path between them writes memory (bounded search: 48 levels deep and 256 steps, 24 blocks for a slot region); facts on non-escaping slots also flow when those blocks only call or store elsewhere; `readonly` facts always flow. At any other merge (2 to 6 predecessors) each fact of the dominator is looked at alone: the location's value at the end of every predecessor is the fact's (nothing on the way writes memory, or the predecessor is a block below the dominator that does not write the location) or what the predecessor itself loads or stores last. The same value everywhere keeps the fact; a block param fed exactly those values is the location's value (`len` kept in a variable around a cold `reserve`, or around a loop); otherwise, when the merge starts by loading the location, a new param is made and a predecessor without a value that only jumps to the merge reloads it at its end (load PRE, at most 4 per merge, never around a back edge): `Vec::len` stays in a register from one `push` to the next. Volatile accesses never forwarded; at most 48 live memory facts |
 | `dce` | aggressive DCE from side-effect roots; removes dead instructions and dead block params (including dead loop-carried cycles) | loads, divisions and `tls_addr` are removable when unused |
 | `tre` | (O1-O3, end of the early pipeline) tail recursion elimination: a direct self-call whose result is returned as it is, or combined with a value computed before it by `iadd`/`imul`/`band`/`bor`/`bxor`, becomes a jump back to the old entry block (a new entry passes the parameters and the operation's identity; the other returns apply the accumulator): `fib(n - 1) + fib(n - 2)` makes half the calls | not the invoking call of an `invoke` (a cleanup per level); no stack slots, variadic or non-plain parameters, weak definitions; only pure instructions that do not use the result may follow the call; scoped `readonly` loads lose the mark, as in inlining |
 | `dse` | stores/memops into never-read non-escaping slots; stores overwritten later in the same block with no possible read in between; stores to non-escaping slots not read before a `return`/`trap` | calls, atomics and fences block elimination of non-local stores (they may read memory or not return) |
-| `licm` | creates preheaders, hoists (innermost loops first) pure loop-invariant instructions (including `splat` and `vconst`), division by constants other than 0/−1, `readonly`+`notrap` loads, and plain loads the loop cannot write that cannot fault in the preheader (already read before the loop, or within an argument's dereferenceable bytes: `Function::deref_args`, e.g. `self.table`'s pointer under `&mut self`) | constants are copied, not moved; never hoists stores, calls, other plain loads, possibly trapping divisions |
+| `one_entry` | (O2/O3, before the loop passes) a cycle entered in several places (a `goto` into a loop, a threaded jump) gets one header: the blocks that run from the entries to one block of the cycle are copied for the ways in, and the loop passes, `layout` and the register allocator then see an ordinary loop | <=256 blocks in the cycle, <=96 instructions copied; not for size |
+| `licm` | creates preheaders, hoists (innermost loops first) pure loop-invariant instructions (including `splat` and `vconst`), division by constants other than 0/-1, `readonly`+`notrap` loads, and plain loads the loop cannot write that cannot fault in the preheader (already read before the loop, or within an argument's dereferenceable bytes: `Function::deref_args`, e.g. `self.table`'s pointer under `&mut self`) | constants are copied, not moved; never hoists stores, calls, other plain loads, possibly trapping divisions |
 | `countdown` | (O1-O3, after `rotate`) a two-block `0..n` unsigned loop (`H: icmp ugt end, i; brif H->B/E`, `B: ...; i2 = iadd i, 1; jump H(i2)`) becomes a countdown-to-zero loop: the first argument from the single `jump` preheader (`iconst` zero) is replaced by the invariant bound, the header test is lowered to the same zero test (`icmp ne slot, 0`, or `icmp eq` when the body is the false side), the back-edge increment becomes `isub slot, 1`, and the decrement is placed last in the latch. The preheader bound moves into the header slot and the decrement test folds into one branch (`cbnz`/`cbz` on AArch64, `test`/`jcc` on x86-64); unsigned `end` from zero runs exactly `end` trips (0 at 0, `2^n-1` at max), and the zero-start/unit-step/single-use guards make the rewrite identical for every wrapping value. | only innermost two-block loops with one entry edge and one back-edge, a plain `jump` latch, a header of exactly the compare and `brif`, a literal constant-zero start, a unit increment whose result is the sole back-edge argument for that counter, an invariant bound dominating the preheader, and no other use of the counter, increment result or compare result; `I32`/`I64` only (no `I64` on `ptr_32`), signed/ordered-inclusive predicates, non-zero starts, extra header instructions, aliased operands, shared intermediates and multiple entries/latches are left unchanged; no instructions are added; moving the decrement to the latch end is valid because it is pure, its result has no reader in the body, and all operands dominate its new position |
-| `promote` | (O2/O3, after `rotate`) loop scalar promotion: a location `(base, offset, type)` with an address made outside the loop, that the loop loads and stores, lives in a block param for the length of the loop: loads become the value, stores update it, and every edge leaving the loop stores it (in a block of its own when the exit has other predecessors). Needs one preheader; every access that may touch the bytes (`AliasInfo`) is a plain load/store of exactly that location and type, no call may read or write it; a store runs on every path from the header to each exit, or the location is in a stack slot that no pointer outside the function's own values can reach before or during the loop and the loop makes no call (an exit no store reached then stores back the value loaded in the preheader, and `ifconv` runs on that loop's blocks so branches that only stored become `select`s); the value from before the loop is loaded in the preheader only if a load may read it, and only where that cannot fault (a slot or a dereferenceable argument in bounds, already read before the loop, or accessed on every turn of an innermost loop before any call or trap) | no unwinding call, `invoke`, atomic, fence or volatile access in the loop; a `while` loop is promoted once `rotate` made it a `do`/`while` behind its test |
-| `coiv` | two integer block params that stay a constant apart (on every incoming edge their arguments are the same value plus constants with one difference, or both params advanced by the same constant; looks through `nonnull`) become one: `q = iadd p, c`, so addresses through them are disjoint by offset | blocks with more than 32 params or 16 incoming edges are skipped; the difference must be a compile-time constant |
-| `sink` | moves a pure instruction into the successor that dominates all its uses when that successor has no other predecessor (the remainder of a slice computed in a scan loop for its exit only): the other paths out of the block do not compute it or keep it in a register; an `iconst` unused in the defining block can instead be cloned into a strict subset of at most 3 such arms | never into a loop (a single-predecessor block is no loop header); floating/vector constants and addresses are left to `fsched`; only nonvolatile `readonly notrap` loads move, and only when the rest of the source block has no memory or control effects |
-| `reassoc` | (O2/O3, last before `fsched`) per block, a tree of one of `iadd`/`band`/`bor`/`bxor`/`umin`/`umax`/`smin`/`smax` on integers whose inner nodes have no other use is rewritten as a chain with its leaves in order of depth (the latency of the longest chain of the block's instructions that leads to a value), when that makes the root less deep: `((e + rol(a, 5)) + f) + w` becomes `((e + f) + w) + rol(a, 5)`, and the sum is ready one addition after the operand that arrives last instead of three (the 80 rounds of a SHA-1 block: 77 ms → 49 ms for 1000 buffers of 64 KiB on an M4). Trees that a chain does not improve keep their shape, and an operation with a constant is never a node: the constant stays outermost, where an address or an immediate form takes it. In a loop, the leaf the previous trip's root comes back through (the header parameter, or the one leaf computed from it) joins last: the Wagner-Fischer step `min(min(up + 1, c + 1), diag + cost)` becomes `min(min(up + 1, diag + cost), c + 1)`, one `min` a trip on the carried path instead of two |
+| `promote` | (O2/O3, after `rotate`) loop scalar promotion: a location `(base, offset, type)` with an address made outside the loop, that the loop loads and stores, lives in a block param for the length of the loop: loads become the value, stores update it, and every edge leaving the loop stores it (in a block of its own when the exit has other predecessors). Needs one preheader; every access that may touch the bytes (`AliasInfo`) is a plain load/store of exactly that location and type, no call may read or write it; a store runs on every path from the header to each exit, or the location is in a stack slot that no pointer outside the function's own values can reach before or during the loop and the loop makes no call (an exit no store reached then stores back the value loaded in the preheader, and `ifconv` runs on that loop's blocks so branches that only stored become `select`s); a rare call (in cold code, of a cold function, or, except on x86-64, behind a test that the loop never changes, such as `if verbose`) does not count: the value is stored before it and loaded again after it, if the callee may touch it; an exit that already stores the location first thing gets no second store; the value from before the loop is loaded in the preheader only if a load may read it, and only where that cannot fault (a slot or a dereferenceable argument in bounds, already read before the loop, or accessed on every turn of an innermost loop before any call or trap) | no unwinding call, `invoke`, atomic, fence or volatile access in the loop; a `while` loop is promoted once `rotate` made it a `do`/`while` behind its test |
+| `loop_guard` | (after `promote`) a copy of the header's test in front of a loop whose preheader computes something that only the body reads (what `licm` moved out of it), so that a loop that makes no turn does not pay for it; then `rotate` moves the loop's own test to its end | the preheader computes at least 3 instructions more than the test has; the test is pure; <=16 loops per function; not for size |
+| `coiv` | two integer block params that stay a constant apart (on every incoming edge their arguments are the same value plus constants with one difference, or both params advanced by the same constant; looks through `nonnull`) become one: `q = iadd p, c`, so addresses through them are disjoint by offset. Of two counters that start from constants, the one the loop header compares with a bound from before the loop stays, for the passes that read the trip count from that test | blocks with more than 32 params or 16 incoming edges are skipped; the difference must be a compile-time constant |
+| `wide_iv` | (O2/O3, after `licm` and `coiv`) a loop counter narrower than 64 bits whose 64-bit extension the loop uses (`a[i]` with an `int i`: `sext.i64 i` in every address) becomes a 64-bit counter: the extension is the counter itself, the loop's tests compare it with the extended bound, and other uses read its low bits. A signed counter that starts at a constant of zero or more and runs while `i < n` gets the form of a `size_t` loop, `ult w, uext(smax(n, 0))`. `loop_idiom`, `loop_vectorize` and the addressing modes then see how the address moves | 64-bit targets; every back edge adds the same positive constant, and the loop's own tests must show that the narrow addition never wraps: `i < n` on the way to the back edge (with a step above one, only for a constant `n` far enough from the largest number), or a constant start and the same test of the next value on the back edge; signed tests show it for `sext`, unsigned ones for `uext`. `i <= n` shows nothing (`n` may be the largest number): `loop_vectorize` computes the trip count of such a loop when it runs |
+| `sink` | moves a pure instruction into the successor that dominates all its uses when that successor has no other predecessor (the remainder of a slice computed in a scan loop for its exit only): the other paths out of the block do not compute it or keep it in a register; an `iconst` unused in the defining block can instead be cloned into a strict subset of at most 3 such arms. What a loop computes only for the code behind it is computed there even if several ways out lead to that code | never into a loop (a single-predecessor block is no loop header); floating/vector constants and addresses are left to `fsched`; only nonvolatile `readonly notrap` loads move, and only when the rest of the source block has no memory or control effects |
+| `bit_rotate` | (O1-O3, before the last `dce`) two shifts of one `i32` or `i64` that make a rotation become `rotl` or `rotr`: `x << 7 \| x >> 25`, `x << n \| x >> (-n & 31)`, and `^` or `+` for a constant amount. After the vectorizers: they take the two shifts of any width and amount (all but a loop that only rotates `i64` by a variable amount, where vectors have two lanes), but a rotation only on AArch64, for an `i32` and a constant |
+| `reassoc` | (O2/O3, last before `fsched`) per block, a tree of one of `iadd`/`band`/`bor`/`bxor`/`umin`/`umax`/`smin`/`smax` on integers whose inner nodes have no other use is rewritten as a chain with its leaves in order of depth (the latency of the longest chain of the block's instructions that leads to a value), when that makes the root less deep: `((e + rol(a, 5)) + f) + w` becomes `((e + f) + w) + rol(a, 5)`, and the sum is ready one addition after the operand that arrives last instead of three (the 80 rounds of a SHA-1 block: 77 ms -> 49 ms for 1000 buffers of 64 KiB on an M4). Trees that a chain does not improve keep their shape, and an operation with a constant is never a node: the constant stays outermost, where an address or an immediate form takes it. In a loop, the leaf the previous trip's root comes back through (the header parameter, or the one leaf computed from it) joins last: the Wagner-Fischer step `min(min(up + 1, c + 1), diag + cost)` becomes `min(min(up + 1, diag + cost), c + 1)`, one `min` a trip on the carried path instead of two. On x86-64 the operand of `(x + y) + k` (`i32`) that arrives last goes second, to be the index of the `lea`: Zen 4 has the sum one cycle after the index and two after the base |
 | `carry_store` | (O2/O3, after the loop passes) a loop whose only write is one store, run by every trip that goes on (its block dominates the latch, in no inner loop), and that loads before it, in the same trip, the location the store wrote in the trip before (`out[i + 1] = f(out[i], ..)`: prefix sums, the row of a 2-row DP): addresses compared as `sum(coef * value) + k` over the header's parameters (substituted by the latch's arguments) and values defined before the loop. The value goes round in a new header parameter, its first from the store (or load) of that location before the loop, found in the preheader or a chain of single predecessors above it with nothing that may write it in between; the loads go | one store per loop (no call, atomic or fence); same type for the load, the store and the first value; 64-bit addresses; no load is added before the loop |
 | `range_version` | (O3, after `loop_loads`) a loop that checks indexes `x0 + t` (`t` the trip) against lengths fixed in the loop, which its own test (`q != e`, `q == e` or unsigned `q < e`, `q` moving by one) does not bound: in front of it, `x0 <= len && n <= len - x0` for each check (`n` the trips the test allows, and `q0 <= e` for `<`) picks a copy without the checks; otherwise the loop runs as it was, failing the same check at the same trip | one preheader that only jumps to the header, one latch; up to 8 unsigned `<`/`>`/`<=`/`>=` checks whose failing side leaves the loop; the loop's values used after it only past a check's failing side; loops of at most 96 instructions, 4 per function |
-| `jump_thread` | threads predecessors whose arguments make the block's branch condition constant (also by their known bits: a `None` tag `bor`ed into a word) straight to the known successor (inlined `Option`-returning `next()` followed by `match`) | only blocks with ≤4 pure instructions, not loop headers; body values used later are recomputed in the (single-predecessor) successor; params used later are re-plumbed through new params of the successor, which may have other predecessors when they sit under a non-threaded single-predecessor successor (they pass the params too: the `None` arm of a peeked `Option` that the tests of the `Some` value also reach); 32 rounds max |
-| `ifconv` | small diamonds/triangles (≤3 pure instructions per side, ≤3 differing values) and `brif c, j(a), j(b)` → `select`; also both-sides-return diamonds | side blocks must have a single predecessor and not be cold |
-| `byte_pred` | (O2/O3, before `ifconv`) a decision on one byte loaded in an innermost loop (`is_ascii_whitespace`, `c < 32 \|\| c == b'"' \|\| c == b'\\'`, a bit test behind a range check), made of several branches or a `switch`, becomes one straight-line predicate of at most three range or equality compares, so the loop is a single chain for the vectorizer. The decision is evaluated for each of the 256 bytes along the edges that byte takes, and the emitted predicate is evaluated for all of them again before it replaces the branches. Counting ASCII whitespace in 64 KiB: 34.7 µs → 2.5 µs on an M4 Pro | at most 5 tests, 16 operations and two results, in blocks that hold only non-trapping integer operations on the byte and constants; loads, stores, calls, divisions and values of the loop stay behind their branch; no call, atomic or volatile access in the loop, ≤ 96 instructions; tried on a copy of the function, and kept only for loops `loop_vectorize` then takes |
-| `loop_unswitch` | unswitches a loop-invariant branch inside a loop (every destination stays in the loop): a `brif`, or a `switch` whose edges reach exactly two destinations. The loop is cloned, each copy keeps one destination (the branch becomes a `jump`), and a new preheader branches on the same value to pick the copy, so each copy is a single chain for the passes after it | one entry edge, no `invoke` or landing pad in the loop, loop ≤ 64 instructions, ≤ 2 invariant conditions per function; every family testing a condition is unswitched, at most once per condition (two selectors make at most four families) |
+| `jump_thread` | threads predecessors whose arguments make the block's branch condition constant (also by their known bits: a `None` tag `bor`ed into a word) straight to the known successor (inlined `Option`-returning `next()` followed by `match`) | only blocks with <=4 pure instructions, not loop headers; body values used later are recomputed in the (single-predecessor) successor; params used later are re-plumbed through new params of the successor, which may have other predecessors when they sit under a non-threaded single-predecessor successor (they pass the params too: the `None` arm of a peeked `Option` that the tests of the `Some` value also reach); 32 rounds max |
+| `ifconv` | small diamonds/triangles (<=3 pure instructions per side, <=3 differing values) and `brif c, j(a), j(b)` -> `select`; also both-sides-return diamonds | side blocks must have a single predecessor and not be cold |
+| `byte_pred` | (O2/O3, before `ifconv`) a decision on one byte loaded in an innermost loop (`is_ascii_whitespace`, `c < 32 \|\| c == b'"' \|\| c == b'\\'`, a bit test behind a range check), made of several branches or a `switch`, becomes one straight-line predicate of at most three range or equality compares, so the loop is a single chain for the vectorizer. The decision is evaluated for each of the 256 bytes along the edges that byte takes, and the emitted predicate is evaluated for all of them again before it replaces the branches. Counting ASCII whitespace in 64 KiB: 34.7 us -> 2.5 us on an M4 Pro | at most 5 tests, 16 operations and two results, in blocks that hold only non-trapping integer operations on the byte and constants; loads, stores, calls, divisions and values of the loop stay behind their branch; no call, atomic or volatile access in the loop, <= 96 instructions; tried on a copy of the function, and kept only for loops `loop_vectorize` then takes |
+| `loop_unswitch` | unswitches a loop-invariant branch inside a loop (every destination stays in the loop): a `brif`, or a `switch` whose edges reach exactly two destinations. The loop is cloned, each copy keeps one destination (the branch becomes a `jump`), and a new preheader branches on the same value to pick the copy, so each copy is a single chain for the passes after it | one entry edge, no `invoke` or landing pad in the loop, loop <= 64 instructions, <= 2 invariant conditions per function; every family testing a condition is unswitched, at most once per condition (two selectors make at most four families) |
 | `loop_fill` | (O2/O3, before the first `sroa`) a fill in a single-block counted loop that does other work is one `memset` before the loop: `core::array::from_fn`, `GenericArray::default()` and other builders that store element `i` and a count of the elements written so far on every turn (the varying address keeps the array, and the count beside it, in memory). The loop stays without the stores; `sroa` then promotes the count and `deadloop` removes a loop that only counts | one entering block ending in a `jump`; the only exit is the loop's own `brif`, with a constant number of turns (`!=` against a bound a multiple of the step away, constants or addresses off one base; ordered tests between constants, reached without wrapping); the stores write one invariant byte (an `i8` from outside the loop or a constant of equal bytes) and together cover exactly the stride on each turn; no other load, store or memory operation of the loop may alias the filled range; no call (but pure backend instructions), atomic, fence, volatile access or trapping instruction in the loop; with 32-bit pointers every access must be `notrap`; fills of at most 1 GiB |
-| `unroll` | (O3) full unrolling of innermost loops with a single exit at the header, an induction param starting at a constant, constant step on every back edge, compared to a constant (itself or plus a constant: `while i + 1 < N`); trip count by simulation | ≤16 trips and ≤400 instructions total (O3) |
-| `loop_vectorize` | innermost two-block counted loops (`H: brif (p cc n), B, E`, `B: ...; jump H`): induction `p` (+2^k) against an invariant bound (`ult`/`slt`/`ne`); other header params must be inductions, integer reductions (`iadd isub smin smax umin umax`, accumulator used nowhere else), ordered floating-point reductions (`fadd`/`fsub` of the accumulator and a vectorized value, kept in strict left-to-right IEEE-754 order), accumulator-first floating-point min/max reductions (`fmin`/`fmax` of the accumulator and a vectorized value, packed into lanes under the min/max total order before one horizontal reduction) or unchanged. Vectorizes what the stores and reductions need: unit-stride loads/stores, lane-wise ops, compares feeding selects, inductions used as data; addresses stay scalar (lane 0). `VF = 128/W` for one lane width W per loop (v256 on AVX2 when every op lowers natively), interleaved ×2 for small bodies. A guard block computes the trip count T, `K = T & -(VF*UF)` and checks every stored range against every other accessed range (`[start, start + K*W/8)` disjoint, same-address pairs exempt). A pointer, length or scalar reloaded from an invariant address every iteration (`y: &Vec<f64>` kept behind a reference: `y.ptr`, `y.len`) is read once by the guard, when the load cannot trap, comes before every store of the first iteration and no stored range reaches it; a load that depends on an earlier side exit waits for that test in a guard block of its own. The vector loop runs K iterations, a middle block reduces and re-enters the original loop, which runs the rest. A bottom-tested loop of one block (`B: ...; brif (p' cc n), B, E` with `p'` the induction's next value: `slice::Iter::fold`, so `sum`, `max`, `min` and `for_each` over a slice) is vectorized too: its values leave only as exit edge arguments (loop invariant, or a param's next value), and the middle block makes the last vector iteration's test, leaving by the exit edge when nothing is left | float reductions other than `fadd`/`fsub` and accumulator-first `fmin`/`fmax` stay scalar (no reassociation without exact semantics; RHS-order `fmin(x, acc)` is left scalar because NaN payload selection is operand-order sensitive); i64x2 multiply only for widening products on x86-64 and Wasm SIMD128; one exit; bodies ≤ 96 instructions, ≤ 16 runtime checks |
-| `slp` | packs isomorphic scalar code of one block into v128 ops. Seeds: runs of consecutive stores of computed values (2×64 or 4×32 bits; on AArch64 also complete 16-byte runs of 16×i8 or 8×i16 simple add/sub/bitwise computed stores), loop-carried header params of two-block loops (the back-edge values pack; params become v128), and horizontal `op(a, b)` of 64-bit lanes (`vreduce`, lane order: exact for `fadd`). Bundles grow through same-opcode ops (operands never swapped), consecutive loads, splats, constants, gathers; bitcasts are free. Narrow AArch64 bundles do not gather arbitrary scalars. Vector ops are placed late (at the bundle's last scalar), extracts serve surviving scalar uses; the block or loop is packed only if the instruction count drops. Also retypes loop-carried int params that only carry float bits into float params | each scalar in one bundle; loads/stores move only past provably non-aliasing accesses; copy-only store pairs are left to the backend's ldp/stp |
+| `unroll` | (O2/O3) full unrolling of innermost loops with a single exit at the header, an induction param starting at a constant, constant step on every back edge, compared to a constant (itself or plus a constant: `while i + 1 < N`); trip count by simulation | <=16 trips and <=400 instructions total (O3), <=8 and <=48 (O2, where only a loop of one trip unrolls for size); a trip count that is only bounded needs O3 |
+| `loop_vectorize` | innermost two-block counted loops (`H: brif (p cc n), B, E`, `B: ...; jump H`): induction `p` (+2^k, or -2^k) against an invariant bound (`ult`/`slt`/`ne`, `ule`/`sle` as the test against the bound plus one, and the opposite ones counting down); other header params must be inductions, integer reductions (`iadd isub smin smax umin umax`, accumulator used nowhere else, or a minimum or maximum written as a compare and a select), ordered floating-point reductions (`fadd`/`fsub` of the accumulator and a vectorized value, kept in strict left-to-right IEEE-754 order), accumulator-first floating-point min/max reductions (`fmin`/`fmax` of the accumulator and a vectorized value, packed into lanes under the min/max total order before one horizontal reduction) or unchanged. Vectorizes what the stores and reductions need: unit-stride loads/stores, lane-wise ops, compares feeding selects, inductions used as data; addresses stay scalar (lane 0). `VF = 128/W` for one lane width W per loop (v256 on AVX2 when every op lowers natively), interleaved x2 for small bodies. Loops on bytes and half words that compute in `i32`, as C does (`d[i] = (a[i] * 3) >> 2`), are tried on a copy with those expressions in `i8` or `i16` (`narrow_lanes.rs`), where the ranges of the extended elements show that the low bits come out the same. On AArch64 narrow elements beside wider ones are loaded and stored a whole vector at a time, shared by the parts that extend its halves. A guard block computes the trip count T, `K = T & -(VF*UF)` and checks every stored range against every other accessed range (`[start, start + K*W/8)` disjoint, same-address pairs exempt). A pointer, length or scalar reloaded from an invariant address every iteration (`y: &Vec<f64>` kept behind a reference: `y.ptr`, `y.len`) is read once by the guard, when the load cannot trap, comes before every store of the first iteration and no stored range reaches it; a load that depends on an earlier side exit waits for that test in a guard block of its own. The vector loop runs K iterations, a middle block reduces and re-enters the original loop, which runs the rest. A bottom-tested loop of one block (`B: ...; brif (p' cc n), B, E` with `p'` the induction's next value: `slice::Iter::fold`, so `sum`, `max`, `min` and `for_each` over a slice) is vectorized too: its values leave only as exit edge arguments (loop invariant, or a param's next value), and the middle block makes the last vector iteration's test, leaving by the exit edge when nothing is left | float reductions other than `fadd`/`fsub` and accumulator-first `fmin`/`fmax` stay scalar (no reassociation without exact semantics; RHS-order `fmin(x, acc)` is left scalar because NaN payload selection is operand-order sensitive); i64x2 multiply only for products of two extended 32-bit lanes, and sums of them only on AArch64, x86-64 (unsigned, O3) and Wasm SIMD128; one exit; bodies <= 96 instructions, <= 16 runtime checks |
+| `slp` | packs isomorphic scalar code of one block into v128 ops. Seeds: runs of consecutive stores of computed values (2x64 or 4x32 bits; on AArch64 also complete 16-byte runs of 16xi8 or 8xi16 simple add/sub/bitwise computed stores), loop-carried header params of two-block loops (the back-edge values pack; params become v128), and horizontal `op(a, b)` of 64-bit lanes (`vreduce`, lane order: exact for `fadd`). Bundles grow through same-opcode ops (operands never swapped), consecutive loads, splats, constants, gathers; bitcasts are free. Narrow AArch64 bundles do not gather arbitrary scalars. Vector ops are placed late (at the bundle's last scalar), extracts serve surviving scalar uses; the block or loop is packed only if the instruction count drops. Also retypes loop-carried int params that only carry float bits into float params | each scalar in one bundle; loads/stores move only past provably non-aliasing accesses; copy-only store pairs are left to the backend's ldp/stp |
 | `slp_pairs` | (O3) packs pairs of independent f64 divisions / square roots of one block, with the isomorphic code feeding them, into `fdiv.2d` / `fsqrt.2d` (a divider serves two lanes in the time of one: an unrolled n-body step is bound by it). The second lane's computation is first moved up to the first's; two `vreduce_fadd.f64x2` pack into one pairwise add (`zip1 + zip2`); operations whose scalars are needed elsewhere stay scalar and are gathered; results are extracted for their scalar users. Same cost model as `slp` | lanes are independent (the second never depends on the first); only pure instructions move, and loads that no effect separates from the first lane |
 | `carry_lanes` | (O2/O3, after the `dce` that follows `slp`) splats of lanes a two-block loop carries as scalars: a header parameter that feeds one `splat` and whose back-edge value is `extractlane v, l` of a vector defined in the loop becomes a v128 parameter. The trip's own broadcast of that lane (a `shuffle v, v, [l...]` in the loop) feeds it when there is one, and the splat goes away; otherwise the vector is carried and the splat becomes a broadcast of the parameter. Entry edges pack the start values | at most 8 per loop; any other reader of the parameter (after `dce`) keeps it scalar; lanes of one vector share a parameter only once per lane; the parameter of an existing broadcast carries no other lane; the entry edge ends in a `jump` and makes no call |
+| `minscan` | (O3, 64-bit targets) four steps at a time of `y = umin x, y + c` where a two-block loop also stores `y`: one row of an edit distance or of a shortest path. The ramp `[3c, 2c, c, 0]` makes the four steps independent, two shuffled minima give the prefix, and subtracting the ramp gives the results. `x` may use loads of `u32` or `u8` elements, invariants, sums, bitwise operations, minima, maxima and equality tests | one `u32` carry and one store, `c` constant; a guard bounds the carry over the loop, checks that the store overlaps no load and wants 16 iterations, else the original loop runs; no load that may trap |
 | `guarded_args` | At O3, stop carrying stale payloads when a join clears a loop tag. DCE then removes unused parameters. | Every use of the join parameter must feed a guarded header input. Outside the nonzero branch, each input may only be forwarded to itself with the same tag. |
 | `merge_steps` | At O3, branch once when a comparison selects the value to store and which input to advance. The next loads can start on the predicted path. | Two loaded inputs with complementary, loop-carried strides. No intervening memory access or trap. Unpredictable merges can lose to selects. |
-| `tail_dup` | (O2/O3, after `merge_tails`) a join that only computes a call's target or arguments (≤4 pure instructions or loads) and returns that call's results is copied into every predecessor that jumps to it, so each arm ends in its own tail call (the handlers of a threaded interpreter: `jmp [table + 8*op]` per arm instead of a jump to a shared one) | the join has ≥2 incoming edges and at most 8, is not the entry block; predecessors reaching it by a `brif`/`switch` keep the shared block; no store or other effect before the call |
+| `tail_dup` | (O2/O3, after `merge_tails`) a join that only computes a call's target or arguments (<=4 pure instructions or loads) and returns that call's results is copied into every predecessor that jumps to it, so each arm ends in its own tail call (the handlers of a threaded interpreter: `jmp [table + 8*op]` per arm instead of a jump to a shared one) | the join has >=2 incoming edges and at most 8, is not the entry block; predecessors reaching it by a `brif`/`switch` keep the shared block; no store or other effect before the call |
+| `addr_sink` | (O2/O3, x86-64 only, before `layout`) a load or store whose address is `K + (x << 1..=3)` (`K` a 64-bit constant no displacement holds) or `y + c` (32-bit `c`) computed in another block gets its own copy of the add and the shift, which the backend folds into its address mode; the shared add dies when nothing else uses it | a block with a call keeps a shared `K + (x << s)`; `FORGE_NO_ADDR_SINK=1` turns it off |
+| `split_tests` | (O2/O3, x86-64 only, before `layout`) a branch on `c & d` or `c \| d` of two comparisons becomes two branches, each of which its comparison feeds directly (one branch costs two `setcc`, a `test` and both comparisons); what only the second one reads moves along with it; chains are taken apart one test at a time | the comparisons have no other use; never a second way back into a loop; not for size |
 | `layout` | derives cold blocks (flag, `trap`, cold/noreturn calls, all-successors-cold) and writes the flag back; reverse post-order with the `then` successor placed right after its branch; cold blocks last | entry stays first |
+| `late_sink` | (opt-in: `FORGE_LATE_SINK=1` for whole-program bodies, `=all` for every module; O2/O3, after `layout`) a pure instruction moves to the nearest common dominator of its uses when that block is strictly below its own (`sink` only handles a single-predecessor successor) | same innermost loop; no loads, stores, calls or divisions; never into an unwind destination, nor between an invoking call and its `invoke` |
 | `compact` | renumbers blocks/values/instructions densely in layout order; drops dead instructions, aliases, unused pool entries, stack slots, signatures and switch tables | run last |
 
 ### SROA / mem2reg (`sroa.rs`)
@@ -324,7 +453,7 @@ captured variable to a register across a loop yet.
 A slot is promoted when every use of its address (through `stack_addr` +
 constant `iadd`/`isub` chains) is the address of a non-volatile load or store
 (not the stored value), or an operand of a memcpy/memmove/memset with a
-constant length ≤ 128 (≤ 256 for a copy between two promotable slots that
+constant length <= 128 (<= 256 for a copy between two promotable slots that
 their fields cut into at most 32 pieces: a state of words passed by value
 from one temporary to the next, or for `v256` slots). If the address does escape (passed to a call, stored,
 used as a block argument, ...), the blocks reachable from the escaping uses
@@ -335,7 +464,7 @@ the loop (`let mut sum = 0; for .. { sum += x } println!("{}", sum)`). Such memo
 loads/stores chunked along the field boundaries of the slots involved.
 Accesses are partitioned into fields: identical `(offset, size)` accesses
 form one field (int/float punning via `bitcast`); overlapping accesses of
-different sizes form one integer field of ≤ 8 bytes accessed with
+different sizes form one integer field of <= 8 bytes accessed with
 shift/trunc/mask (little-endian). Each field becomes an SSA variable: block
 params are placed on the iterated dominance frontier of its stores, pruned by
 liveness, and loads are renamed in one dominator-tree walk. Reads of
@@ -450,8 +579,8 @@ Environment variables (read once):
   handed out by the cache is compared with a fresh computation, as are
   the alias facts one pass hands to the next (below).
 * `FORGE_OPT_TIME=1`: per-pass timings at the end of `optimize_module`.
-* `FORGE_VECTORIZE=0`: no `loop_vectorize`, `slp`, `slp_pairs` or `carry_lanes` in the
-  pipelines (they still run when named explicitly, e.g. by tests or `optfile`).
+* `FORGE_VECTORIZE=0`: no `loop_vectorize`, `slp`, `slp_pairs`, `carry_lanes` or
+  `minscan` in the pipelines (they still run when named explicitly, e.g. by tests or `optfile`).
 * `FORGE_NO_DEVIRT=1`: vtables and function pointers known through a
   join, a parameter or a result are not followed (see above).
 
@@ -476,7 +605,7 @@ FORGE_FUZZ_SEEDS=20000 CARGO_TARGET_DIR=target-opt cargo test --release -p forge
 ```
 
 * `tests_ir.rs`: per-pass tests on hand-written IR shaped like rustc's
-  lowering (struct memcpy, enum tags, bounds checks, closures, iterators…),
+  lowering (struct memcpy, enum tags, bounds checks, closures, iterators...),
   checked textually and differentially in the interpreter.
 * `tests.rs`: differential fuzzing with `forge_interp::progen` programs:
   every pass alone, pass combinations, and the module pipeline at O1/O2/O3,

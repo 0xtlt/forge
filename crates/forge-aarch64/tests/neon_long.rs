@@ -197,6 +197,31 @@ fn pairwise(from: u32, levels: u32, signed: bool, accumulate: bool) -> String {
 }
 
 #[test]
+fn unsigned_byte_pairs_reduce_directly_to_uaddlv() {
+    let reduction = |signed| pairwise(8, 1, signed, false)
+        .replace("-> v128", "-> i16")
+        .replace("return sum0", "r = vreduce_iadd.i16x8 sum0\n  return r");
+    let src = reduction(false);
+    let has_uaddlv = |ir: &str| compile(ir).iter().any(|&word| word & !0x3ff == 0x6e30_3800);
+    assert!(has_uaddlv(&src));
+    assert!(pairs(&lower(&src, false)).is_empty());
+
+    // The pair sums must be exact, unsigned and used only by the reduction.
+    for other in [
+        reduction(true),
+        src.replace("vushr.i16x8 t,", "vushr.i16x8 acc,"),
+        src.replace("0xff00ff00ff00ff", "0x7f007f007f007f"),
+        src.replace("0x8000800080008", "0x7000700070007"),
+    ] {
+        assert_ne!(other, src);
+        assert!(!has_uaddlv(&other), "{other}");
+    }
+    let shared = src.replace("return r", "q = vreduce_umax.i16x8 sum0\n  both = iadd r, q\n  return both");
+    assert!(!has_uaddlv(&shared));
+    assert_eq!(pairs(&lower(&shared, false)), [(VecOp2::Uaddlp, 0)]);
+}
+
+#[test]
 fn pairwise_widening_adds_are_addlp_and_adalp() {
     for signed in [false, true] {
         let (addlp, adalp, dot) = if signed { (VecOp2::Saddlp, VecAccOp::Sadalp, VecAccOp::Sdot) } else { (VecOp2::Uaddlp, VecAccOp::Uadalp, VecAccOp::Udot) };
@@ -322,6 +347,40 @@ fn dot_mmla_ops_preserve_operands_when_registers_are_shared() {
             enc_ins_gpr(3, 1, 17, 1),
         ]
     );
+}
+
+/// Half of the lanes of a vector, extended and added to wider ones: a sum in
+/// lanes the pairwise adds do not fit, such as Swift's of `Int32`s in an `Int`.
+#[test]
+fn extended_halves_are_addw_and_sxtl() {
+    let ops3 = |v: &[MInst]| v.iter().filter_map(|i| if let MInst::VecRRR { op, size, .. } = *i { Some((op, size)) } else { None }).collect::<Vec<_>>();
+    let ops2 = |v: &[MInst]| v.iter().filter_map(|i| if let MInst::VecRR { op, size, .. } = *i { Some((op, size)) } else { None }).collect::<Vec<_>>();
+    // (The lanes of `t` in the high halves of wider ones, then down.)
+    let signed = |idx: &str, ret: &str| {
+        format!(
+            "func @f(v128, v128) -> v128 export {{\nblock0(acc: v128, t: v128):\n  z = vconst 0x0, 0x0\n  by = vconst 0x20, 0x20\n\
+             \x20 up = shuffle z, t, [{idx}]\n  x = vsshr.i64x2 up, by\n  r = viadd.i64x2 acc, x\n  return {ret}\n}}\n"
+        )
+    };
+    let (low, high) = ("0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23", "0, 1, 2, 3, 24, 25, 26, 27, 4, 5, 6, 7, 28, 29, 30, 31");
+    for (idx, add, ext) in [(low, VecOp3::Saddw, VecOp2::Sxtl), (high, VecOp3::Saddw2, VecOp2::Sxtl2)] {
+        let v = lower(&signed(idx, "r"), true);
+        assert_eq!((ops3(&v), ops2(&v)), (vec![(add, 2)], vec![]), "{v:?}");
+        let v = lower(&signed(idx, "x"), true);
+        assert_eq!((ops3(&v), ops2(&v)), (vec![], vec![(ext, 2)]), "{v:?}");
+    }
+    // Other lanes, or another distance, are no extension.
+    let other = "0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 24, 25, 26, 27";
+    for ir in [signed(other, "r"), signed(low, "r").replace("0x20, 0x20", "0x1f, 0x1f")] {
+        let v = lower(&ir, true);
+        assert!(!ops3(&v).iter().any(|o| o.0 == VecOp3::Saddw) && ops2(&v).is_empty(), "{v:?}");
+    }
+    let unsigned = "func @f(v128, v128) -> v128 export {\nblock0(acc: v128, t: v128):\n  z = vconst 0x0, 0x0\n\
+                    \x20 x = shuffle t, z, [0, 16, 1, 16, 2, 16, 3, 16, 4, 16, 5, 16, 6, 16, 7, 16]\n  r = viadd.i16x8 x, acc\n  return r\n}\n";
+    let v = lower(unsigned, true);
+    assert_eq!((ops3(&v), ops2(&v)), (vec![(VecOp3::Uaddw, 0)], vec![]), "{v:?}");
+    let v = lower(&unsigned.replace("[0, 16, 1, 16, 2, 16, 3, 16, 4, 16, 5, 16, 6, 16, 7, 16]", "[8, 16, 9, 16, 10, 16, 11, 16, 12, 16, 13, 16, 14, 16, 15, 16]"), true);
+    assert_eq!(ops3(&v), [(VecOp3::Uaddw2, 0)], "{v:?}");
 }
 
 const U32_LOW: &str = "[0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 16, 17, 18, 19]";

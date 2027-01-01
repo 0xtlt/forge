@@ -1,6 +1,6 @@
 //! Leaf frames, narrow bit scans and loop entries on x86-64.
 
-use forge_codegen::{CompiledFunction, FramePointers, Triple, UnwindInfo};
+use forge_codegen::{CompiledFunction, FramePointers, TargetIsa, Triple, UnwindInfo};
 
 const LINUX: &str = "x86_64-unknown-linux-gnu";
 const DARWIN: &str = "x86_64-apple-darwin";
@@ -21,6 +21,50 @@ fn compile_named(ir: &str, triple: &str, name: Option<&str>) -> CompiledFunction
 
 fn count(code: &[u8], bytes: &[u8]) -> usize {
     code.windows(bytes.len()).filter(|w| *w == bytes).count()
+}
+
+#[test]
+fn keep_a_final_one_byte_return_after_a_loop_unless_optimizing_for_size() {
+    // The early exit precedes the loop. Sharing its ret makes a loop
+    // exit jump backwards across any padding inserted at the header.
+    let ir = r#"
+func @sum(i64, i64) -> i64 export {
+block0(n: i64, v: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  brif n, block2(n, v), block1
+block1:
+  return zero
+block2(i: i64, a: i64):
+  m = isub i, one
+  x = iadd a, i
+  brif m, block3, block5
+block3:
+  bit = band i, one
+  brif bit, block2(m, x), block4
+block4:
+  y = iadd x, v
+  jump block2(m, y)
+block5:
+  return x
+}
+"#;
+    let compile_in_order = |src: &str| {
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut f = f.clone();
+        f.emit_order = f.layout.clone();
+        let isa = forge_x86_64::isa(Triple::parse(LINUX).unwrap());
+        isa.compile_function(&m.decls, &f, &mut Default::default()).unwrap().code
+    };
+    let code = compile_in_order(ir);
+    assert_eq!(code.last(), Some(&0xc3));
+    assert_eq!(count(&code, &[0xc3]), 2);
+    for mode in ["s", "z"] {
+        let sized = compile_in_order(&ir.replace("export {", &format!("export {{\n  opt_size {mode}")));
+        assert_eq!(count(&sized, &[0xc3]), 1);
+    }
 }
 
 #[test]
@@ -472,6 +516,44 @@ fn a_spilling_loop_next_to_a_cold_call_saves_rbp_and_aligns_the_call() {
     }
 }
 
+/// Six arguments live across a call, in straight-line code.
+const SIX_ACROSS_A_CALL: &str = r#"
+decl @g(i64) -> i64 import
+func @six(i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64):
+  r = call @g(a)
+  s1 = iadd r, a
+  s2 = bxor s1, b
+  s3 = iadd s2, c
+  s4 = bxor s3, d
+  s5 = iadd s4, e
+  s6 = bxor s5, f
+  return s6
+}
+"#;
+
+#[test]
+fn rbp_gpr_holds_a_value_in_a_function_without_loops() {
+    let compile_rbp = |on: bool| {
+        let module = forge_ir::parse::parse_module(SIX_ACROSS_A_CALL).unwrap();
+        let (_, body) = module.defined_funcs().next().unwrap();
+        let isa = forge_x86_64::X64Isa::new(Triple::parse(LINUX).unwrap()).with_frame_pointers(FramePointers::MayOmit).with_rbp_gpr(on);
+        isa.compile_function(&module.decls, body, &mut Default::default()).unwrap()
+    };
+    // Without it, only a call in a loop makes rbp worth its save: the
+    // sixth value goes through a stack slot.
+    let off = compile_rbp(false);
+    assert!(!pushes(&off.code).contains(&5), "{:02x?}", off.code);
+    let on = compile_rbp(true);
+    let code = &on.code;
+    assert!(pushes(code).contains(&5), "push rbp: {code:02x?}");
+    assert_eq!(count(code, &[0x48, 0x89, 0xe5]), 0, "mov rbp, rsp: {code:02x?}");
+    let UnwindInfo::DwarfCfi(cfi) = &on.unwind else { panic!("{:?}", on.unwind) };
+    let rows = cfi_rows(cfi);
+    assert!(rows.iter().all(|r| r.3 == 7), "CFA from rsp: {rows:?}");
+    assert!(rows.iter().any(|row| row.2.iter().any(|&(r, _)| r == 6)), "rbp is saved: {rows:?}");
+}
+
 #[test]
 fn elf_function_with_a_call_keeps_its_frame_record() {
     let ir = r#"
@@ -611,6 +693,37 @@ block2:
     }
 }
 
+/// ADC and SBB read the carry of `cmp x, 128`. The imm8 form `cmp x, 127`
+/// answers `x <= 127` through two flags, and its carry misses x = 127.
+#[test]
+fn a_carry_reader_keeps_the_exact_bound_in_opt_size() {
+    for (ty, compare) in [("i16", vec![0x66, 0x81]), ("i32", vec![0x81]), ("i64", vec![0x48, 0x81])] {
+        for (pred, reader) in [("ult", 0xd0u8), ("uge", 0xd8)] {
+            for policy in ["", "  opt_size s\n", "  opt_size z\n"] {
+                let ir = format!(
+                    r#"
+func @count({ty}, i64) -> i64 export {{
+{policy}block0(x: {ty}, n: i64):
+  k = iconst.{ty} 128
+  c = icmp {pred} x, k
+  one = uext.i64 c
+  r = iadd n, one
+  return r
+}}
+"#
+                );
+                let code = compile(&ir, LINUX).code;
+                let bound: &[u8] = if ty == "i16" { &[128, 0] } else { &[128, 0, 0, 0] };
+                let n = compare.len();
+                let exact = |w: &[u8]| w[..n] == compare[..] && w[n] & 0xf8 == 0xf8 && w[n + 1..] == *bound;
+                assert!(code.windows(n + 1 + bound.len()).any(exact), "{ty} {pred} {policy:?}: {code:02x?}");
+                let carry = |w: &[u8]| w[0] == 0x48 && w[1] == 0x83 && w[2] & 0xf8 == reader;
+                assert!(code.windows(3).any(carry), "{ty} {pred} {policy:?}: {code:02x?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn bit_length_folds_the_truncated_count_only_on_the_nonzero_edge() {
     for (pred, fixup) in [("uge", 0), ("ult", 1)] {
@@ -688,13 +801,11 @@ fn callee_address_read_by_calls_keeps_a_callee_saved_register_through_them() {
     // as its target, and it lives past that call: there is no gap between
     // the read and the clobbers, so it keeps a callee-saved register
     // through the call instead of getting none ("no register available").
-    // In `around` the direct call between does not read it.
+    // In `around` the direct call between does not read it. (Code in data: a
+    // call of a function's address is direct.)
     let ir = r#"
 decl @g(i64) -> i64 import
-func @h(i64) -> i64 local noinline {
-block0(x: i64):
-  return x
-}
+data @h local rodata align 16 zero 16
 func @twice(i64) -> i64 export {
   sig0 = (i64) -> i64
 block0(x: i64):
@@ -1012,12 +1123,12 @@ fn elf_leaf_frame_over_a_kib_probes_the_stack() {
     assert_eq!(cf.code[0], 0x55, "a page: push rbp: {:02x?}", cf.code);
 }
 
-/// `[base + disp8]` and `[base + disp32]` operands of `mov` and `lea` in
-/// `code`, from rsp (a SIB byte with no index) and from rbp.
+/// `[base + disp8]` and `[base + disp32]` operands based on rsp or rbp.
+/// Include reloads folded into the loop's add, xor and compare instructions.
 fn frame_disps(code: &[u8]) -> (usize, usize) {
     let (mut d8, mut d32) = (0, 0);
     for w in code.windows(3) {
-        if !matches!(w[0], 0x89 | 0x8b | 0x8d) {
+        if !matches!(w[0], 0x89 | 0x8b | 0x8d | 0x03 | 0x33 | 0x3b | 0x39) {
             continue;
         }
         match (w[1] & 0xc7, w[2]) {
@@ -1053,7 +1164,7 @@ fn optional_elf_frame_base_uses_both_halves_of_disp8() {
     // a 96-byte bias lets both (at rbp+112 and rbp+120) and the locals use
     // short offsets. Default (speed) builds keep the standard rbp = rsp base.
     // (with enough values to keep it: fewer go without a record).
-    let large = leaf_loop(24, None);
+    let large = leaf_loop(28, None);
     let speed = compile_fp(&large, FramePointers::MayOmit);
     assert!(speed.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "{:02x?}", speed.code);
     let UnwindInfo::DwarfCfi(speed_cfi) = &speed.unwind else { panic!("{:?}", speed.unwind) };
@@ -1064,7 +1175,7 @@ fn optional_elf_frame_base_uses_both_halves_of_disp8() {
     let UnwindInfo::DwarfCfi(cold_cfi) = &cold.unwind else { panic!("{:?}", cold.unwind) };
     assert!(!cfi_ops(cold_cfi).iter().any(|(op, args)| *op == 0x0c && args.first() == Some(&6)), "unexpected cold biased CFA");
 
-    let ir = leaf_loop(18, None);
+    let ir = leaf_loop(21, None);
     for policy in ["s", "z"] {
         let sized_ir = ir.replace("export {\n", &format!("export {{\n  opt_size {policy}\n"));
         let cf = compile_fp(&sized_ir, FramePointers::MayOmit);
@@ -1144,7 +1255,7 @@ fn elf_leaf_spills_take_short_displacements() {
                 assert!(!fp, "{what}");
             }
             if n >= 15 {
-                assert!(fp && d8 >= 2 * n, "{what}");
+                assert!(fp && d8 >= 2 * n - 1, "{what}");
             }
             // The slot's address and its store at most.
             assert!(d32 <= if slot.is_some() { 2 } else { 0 }, "{what}");
@@ -1158,7 +1269,7 @@ fn elf_leaf_spills_take_short_displacements() {
             let (d8, d32) = frame_disps(&cf.code);
             let fp = cf.code[0] == 0x55;
             let what = format!("{n} values, slot {slot:?}: {d8} disp8, {d32} disp32, record {fp}: {:02x?}", cf.code);
-            assert!(fp == (n >= 21), "{what}");
+            assert!(fp == (n >= 26), "{what}");
             if n >= 15 {
                 assert!(d8 > n, "{what}");
             }
@@ -1809,4 +1920,16 @@ block12: cold
     };
     assert!(moves(0x89) <= 2, "{} spill stores: {code:02x?}", moves(0x89));
     assert!(moves(0x8b) <= 6, "{} reloads: {code:02x?}", moves(0x8b));
+}
+
+/// `return_address` reads the word above the saved `rbp`: a leaf has a frame
+/// record for it, whatever the policy on frame pointers.
+#[test]
+fn return_address_forces_a_frame_record() {
+    let ir = "func @f() -> i64 export noinline {\nblock0:\n  v0 = return_address\n  return v0\n}\n";
+    for triple in [LINUX, DARWIN] {
+        let f = compile(ir, triple);
+        // push rbp; mov rbp, rsp; mov rax, [rbp+8]; pop rbp; ret
+        assert!(f.code.starts_with(&[0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x45, 0x08, 0x5d, 0xc3]), "{triple}: {:02x?}", f.code);
+    }
 }

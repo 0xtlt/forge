@@ -633,6 +633,9 @@ pub const RET: u32 = 0xD65F_03C0;
 pub const NOP: u32 = 0xD503_201F;
 /// `mrs x0, tpidr_el0`; OR the destination register number into bits 4..0.
 pub const MRS_TPIDR_EL0: u32 = 0xD53B_D040;
+/// `mov x29, x29`: does nothing. The Objective-C runtime looks for it at the
+/// return address of a call.
+pub const MOV_FP_FP: u32 = 0xAA1D_03FD;
 
 pub fn enc_brk(imm: u16) -> u32 {
     0xD420_0000 | ((imm as u32) << 5)
@@ -766,6 +769,10 @@ pub fn enc_vec_rrr(op: VecOp3, size: u8, rd: u32, rn: u32, rm: u32) -> u32 {
         Tbl => 0x4E00_0000 | (rm << 16) | (rn << 5) | rd,
         Sqdmulh => same(0, sz, 0b10110),
         Sqrdmulh => same(1, sz, 0b10110),
+        Saddw | Saddw2 | Uaddw | Uaddw2 => {
+            let (q, u) = (matches!(op, Saddw2 | Uaddw2) as u32, matches!(op, Uaddw | Uaddw2) as u32);
+            0x0E20_1000 | (q << 30) | (u << 29) | (sz << 22) | (rm << 16) | (rn << 5) | rd
+        }
     }
 }
 
@@ -827,6 +834,8 @@ pub fn enc_vec_rr(op: VecOp2, size: u8, rd: u32, rn: u32) -> u32 {
         Rev32 => misc(1, sz, 0b00000),
         Saddlp => misc(0, sz, 0b00010),
         Uaddlp => misc(1, sz, 0b00010),
+        // `sshll` by 0, whose lane width is the highest bit of the immediate.
+        Sxtl | Sxtl2 => 0x0F00_A400 | ((op == Sxtl2) as u32) << 30 | (8 << sz) << 16 | (rn << 5) | rd,
         // Q = 0: the result is a 64-bit vector.
         Xtn => misc(0, sz, 0b10010) & !(1 << 30),
         Cnt => misc(0, 0, 0b00101),
@@ -869,6 +878,7 @@ pub fn enc_vec_reduce(op: VecRedOp, size: u8, rd: u32, rn: u32) -> u32 {
     let pair = |u: u32, s: u32, opc: u32| 0x5E30_0800 | (u << 29) | (s << 22) | (opc << 12) | (rn << 5) | rd;
     match op {
         Addv => across(0, sz, 0b11011),
+        Uaddlv => across(1, sz, 0b00011),
         Smaxv => across(0, sz, 0b01010),
         Sminv => across(0, sz, 0b11010),
         Umaxv => across(1, sz, 0b01010),
@@ -886,13 +896,14 @@ pub fn enc_vec_reduce(op: VecRedOp, size: u8, rd: u32, rn: u32) -> u32 {
 /// bits for the right shifts).
 pub fn enc_vec_shift_imm(op: VecShiftOp, size: u8, rd: u32, rn: u32, amt: u8) -> u32 {
     let esize = 8u32 << size;
-    if op == VecShiftOp::Rshrn {
+    if matches!(op, VecShiftOp::Shrn | VecShiftOp::Rshrn) {
         debug_assert!(size < 3 && (1..=esize).contains(&u32::from(amt)));
         let immhb = 2 * esize - u32::from(amt);
-        return 0x0F00_8C00 | (immhb << 16) | (rn << 5) | rd;
+        let round = u32::from(op == VecShiftOp::Rshrn);
+        return 0x0F00_8400 | (round << 11) | (immhb << 16) | (rn << 5) | rd;
     }
     let (u, opc, immhb) = match op {
-        VecShiftOp::Rshrn => unreachable!(),
+        VecShiftOp::Shrn | VecShiftOp::Rshrn => unreachable!(),
         VecShiftOp::Shl => (0, 0b01010, esize + amt as u32),
         VecShiftOp::Ushr => (1, 0b00000, 2 * esize - amt as u32),
         VecShiftOp::Sshr => (0, 0b00000, 2 * esize - amt as u32),

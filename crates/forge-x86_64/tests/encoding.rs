@@ -525,6 +525,11 @@ fn cases() -> Vec<Case> {
     t.c(cmpm(B, rsi, mb(rdi, 0)), "cmp sil, byte ptr [rdi]");
     t.c(cmpm(B, rdx, mb(r9, -1)), "cmp dl, byte ptr [r9 - 1]");
     t.c(cmpm(B, rdi, mx(r13, rax, 0, 0)), "cmp dil, byte ptr [r13 + rax]");
+    let cmpl = |sz, mem, rm| MInst::CmpMemReg { sz, mem, rm };
+    t.c(cmpl(Q, mb(rsp, -128), r9), "cmp qword ptr [rsp - 128], r9");
+    t.c(cmpl(L, mb(rbp, 128), rdi), "cmp dword ptr [rbp + 128], edi");
+    t.c(cmpl(W, mx(rax, rcx, 2, 0), r8), "cmp word ptr [rax + rcx*4], r8w");
+    t.c(cmpl(B, mb(r13, 0), rsi), "cmp byte ptr [r13], sil");
 
     let test = |sz, rn, rm| MInst::Test { sz, rn, rm };
     t.c(test(Q, rax, rcx), "test rax, rcx");
@@ -1139,6 +1144,55 @@ fn cases() -> Vec<Case> {
         MInst::Sha256Rnds2 { rd: x(0), rn: x(1), rm: x(2) },
         "movaps xmm15, xmm1; sha256rnds2 xmm15, xmm2, xmm0; movaps xmm0, xmm15",
     );
+    // SSE4.1 pblendvb (implicit xmm0 mask)
+    t.c(
+        MInst::PBlendvb {
+            rd: x(1),
+            rn: x(1),
+            rm: x(2),
+        },
+        "pblendvb xmm1, xmm2, xmm0",
+    );
+    t.c(
+        MInst::PBlendvb {
+            rd: x(9),
+            rn: x(9),
+            rm: x(10),
+        },
+        "pblendvb xmm9, xmm10, xmm0",
+    );
+    t.c(
+        MInst::PBlendvb {
+            rd: x(0),
+            rn: x(0),
+            rm: x(3),
+        },
+        "pblendvb xmm0, xmm3, xmm0",
+    );
+    t.c(
+        MInst::PBlendvb {
+            rd: x(3),
+            rn: x(1),
+            rm: x(2),
+        },
+        "movaps xmm3, xmm1; pblendvb xmm3, xmm2, xmm0",
+    );
+    t.c(
+        MInst::PBlendvb {
+            rd: x(2),
+            rn: x(1),
+            rm: x(2),
+        },
+        "movaps xmm15, xmm1; pblendvb xmm15, xmm2, xmm0; movaps xmm2, xmm15",
+    );
+    t.c(
+        MInst::PBlendvb {
+            rd: x(0),
+            rn: x(1),
+            rm: x(2),
+        },
+        "movaps xmm15, xmm1; pblendvb xmm15, xmm2, xmm0; movaps xmm0, xmm15",
+    );
     // SSE4.2 CRC32C: 8/16/32/64-bit source widths, high regs, spl/bpl/sil/dil REX rule,
     // and two-address conflict fix-ups.
     t.c(MInst::Crc32 { sz: Sz::B, rd: rax, rn: rax, rm: rcx }, "crc32 eax, cl");
@@ -1177,6 +1231,28 @@ fn cases() -> Vec<Case> {
         MInst::Crc32 { sz: Sz::Q, rd: rax, rn: rcx, rm: rax },
         "mov r11, rcx; crc32 r11, rax; mov rax, r11",
     );
+    // SSE4.2 packed string compares (`pcmp{e,i}str{m,i}`): low, high, and mixed XMM operands.
+    for (explicit, mask, mn) in [
+        (true, true, "pcmpestrm"),
+        (true, false, "pcmpestri"),
+        (false, true, "pcmpistrm"),
+        (false, false, "pcmpistri"),
+    ] {
+        for (a, b, imm) in [
+            (0u8, 1u8, 0x00u8),
+            (1, 2, 0x0c),
+            (8, 1, 0x1a),
+            (1, 9, 0x35),
+            (8, 9, 0x4f),
+            (14, 15, 0x7f),
+            (12, 12, 0xff),
+        ] {
+            t.c(
+                MInst::Pcmpstr { explicit, mask, rn: x(a), rm: x(b), imm },
+                format!("{mn} xmm{a}, xmm{b}, {imm:#x}"),
+            );
+        }
+    }
 
     // --------------------------------------------------------- BMI1 / BMI2
     for (op, m) in [
@@ -2050,6 +2126,90 @@ block0:
     assert!(alloc_bytes >= 8192 + 32, "expected frame >= 8224, got {alloc_bytes}");
 }
 
+/// MSVC's `__chkstk` probes below rsp and returns with rsp unchanged.
+/// The caller must allocate the same number of bytes it passed in rax.
+#[test]
+fn win64_msvc_stack_probe_allocates_after_chkstk() {
+    let ir = r#"
+decl @touch(ptr) import
+func @big() -> i32 export {
+  ss0 = slot 8192 align 16
+block0:
+  p = stack_addr ss0
+  call @touch(p)
+  v = load.i32 p
+  return v
+}
+"#;
+    let msvc = compile(ir, WIN64_MSVC);
+    let code = &msvc.code;
+    let at = msvc
+        .relocs
+        .iter()
+        .find(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinChkstkMsvc))
+        .unwrap_or_else(|| panic!("no __chkstk call: {msvc:?}"))
+        .offset as usize;
+    // `offset` names the imm32 operand of the `call rel32`.
+    assert_eq!(code[at - 1], 0xE8, "the probe is a direct call: {code:02x?}");
+    assert_eq!(code[at..at + 4], [0, 0, 0, 0], "the call's rel32 is the object writer's: {code:02x?}");
+
+    // The allocation right behind it, with the size the probe was given.
+    assert_eq!(&code[at + 4..at + 7], [0x48, 0x81, 0xEC], "expected `sub rsp, imm32`: {code:02x?}");
+    let allocated = u32::from_le_bytes(code[at + 7..at + 11].try_into().unwrap());
+    assert!(allocated >= 8192, "the frame is the slot plus the home space, got {allocated}");
+
+    // The size in rax, in the instruction right before the call: `mov eax,
+    // imm32` (what `cl.exe` writes, zero-extended into rax), `mov rax, imm32`
+    // or `mov rax, imm64`.
+    let before = &code[..at - 1];
+    let probed = if let Some((prefix, size)) = before.split_last_chunk::<4>()
+        && (prefix.ends_with(&[0xB8]) || prefix.ends_with(&[0x48, 0xC7, 0xC0]))
+    {
+        u32::from_le_bytes(*size)
+    } else if let Some((prefix, size)) = before.split_last_chunk::<8>()
+        && prefix.ends_with(&[0x48, 0xB8])
+    {
+        // `mov rax, imm64` must encode the same size, including its high bits.
+        u32::try_from(u64::from_le_bytes(*size)).unwrap()
+    } else {
+        panic!("expected `mov rax, <frame>` before the probe: {code:02x?}");
+    };
+    assert_eq!(probed, allocated, "__chkstk probes the frame the caller then allocates: {code:02x?}");
+
+    // A frame below one page needs no probe at all: 4000 bytes of slot plus
+    // the 32-byte home space of a function that calls makes 4032.
+    let small = r#"
+decl @touch(ptr) import
+func @small() -> i32 export {
+  ss0 = slot 4000 align 16
+block0:
+  p = stack_addr ss0
+  call @touch(p)
+  v = load.i32 p
+  return v
+}
+"#;
+    let without = compile(small, WIN64_MSVC);
+    assert!(
+        !without
+            .relocs
+            .iter()
+            .any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinChkstkMsvc)),
+        "a frame of 4032 bytes stays inside the page it starts in: {:?}",
+        without.relocs
+    );
+    // Growing the slot from 4000 to 4064 bytes brings the frame to 4096.
+    let exactly = compile(&small.replace("slot 4000", "slot 4064"), WIN64_MSVC);
+    assert!(
+        exactly
+            .relocs
+            .iter()
+            .any(|r| r.target == forge_codegen::RelocTarget::LibCall(forge_codegen::LibCall::WinChkstkMsvc)),
+        "a frame of one page probes: {:?}",
+        exactly.relocs
+    );
+}
+
 #[test]
 fn win64_msvc_abi_tls_and_i128_libcall() {
     let tls_ir = r#"
@@ -2160,6 +2320,30 @@ fn aesni_shani_crc32_exact_bytes_and_full_pipeline() {
     assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA1MSG1, comm: false, rd: Reg::preg(xmm(1)), rn: Reg::preg(xmm(1)), rm: Reg::preg(xmm(2)) }, false).unwrap(), [0x0f, 0x38, 0xc9, 0xca]);
     assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA1MSG2, comm: false, rd: Reg::preg(xmm(11)), rn: Reg::preg(xmm(11)), rm: Reg::preg(xmm(12)) }, false).unwrap(), [0x45, 0x0f, 0x38, 0xca, 0xdc]);
     assert_eq!(encode_inst(&MInst::Sha256Rnds2 { rd: Reg::preg(xmm(9)), rn: Reg::preg(xmm(9)), rm: Reg::preg(xmm(10)) }, false).unwrap(), [0x45, 0x0f, 0x38, 0xcb, 0xca]);
+    assert_eq!(
+        encode_inst(
+            &MInst::PBlendvb {
+                rd: Reg::preg(xmm(1)),
+                rn: Reg::preg(xmm(1)),
+                rm: Reg::preg(xmm(2))
+            },
+            false
+        )
+        .unwrap(),
+        [0x66, 0x0f, 0x38, 0x10, 0xca]
+    );
+    assert_eq!(
+        encode_inst(
+            &MInst::PBlendvb {
+                rd: Reg::preg(xmm(9)),
+                rn: Reg::preg(xmm(9)),
+                rm: Reg::preg(xmm(10))
+            },
+            false
+        )
+        .unwrap(),
+        [0x66, 0x45, 0x0f, 0x38, 0x10, 0xca]
+    );
     assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA256MSG1, comm: false, rd: Reg::preg(xmm(5)), rn: Reg::preg(xmm(5)), rm: Reg::preg(xmm(6)) }, false).unwrap(), [0x0f, 0x38, 0xcc, 0xee]);
     assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA256MSG2, comm: false, rd: Reg::preg(xmm(14)), rn: Reg::preg(xmm(14)), rm: Reg::preg(xmm(0)) }, false).unwrap(), [0x44, 0x0f, 0x38, 0xcd, 0xf0]);
     assert_eq!(encode_inst(&MInst::VAluImm { op: sse::SHA1RNDS4, rd: Reg::preg(xmm(10)), rn: Reg::preg(xmm(10)), rm: Reg::preg(xmm(11)), imm: 3 }, false).unwrap(), [0x45, 0x0f, 0x3a, 0xcc, 0xd3, 0x03]);
@@ -2812,6 +2996,19 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     push(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 7, rd: x(8), rn: x(9), amt: 4 }, true, true, "vpslldq ymm8, ymm9, 4");
     push(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 3, rd: x(1), rn: x(2), amt: 6 }, true, true, "vpsrldq ymm1, ymm2, 6");
     push(MInst::VexBlendv256 { op: sse::VPBLENDVB, rd: x(8), rn: x(9), rm: x(10), mask: x(11) }, true, true, "vpblendvb ymm8, ymm9, ymm10, ymm11");
+    push(
+        MInst::VexBlendv {
+            op: sse::VPBLENDVB,
+            wide: false,
+            rd: x(8),
+            rn: x(9),
+            rm: x(10),
+            mask: x(11),
+        },
+        false,
+        false,
+        "vpblendvb xmm8, xmm9, xmm10, xmm11",
+    );
     push(MInst::VexMovmsk256 { op: sse::PMOVMSKB, rd: r10, rn: x(8) }, true, true, "vpmovmskb r10d, ymm8");
     push(MInst::VexMovmsk256 { op: sse::MOVMSKPS, rd: rax, rn: x(1) }, false, true, "vmovmskps eax, ymm1");
     push(MInst::VexMovmsk256 { op: sse::MOVMSKPD, rd: r8, rn: x(9) }, false, true, "vmovmskpd r8d, ymm9");
@@ -2902,6 +3099,29 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     push(MInst::VAlu { op: sse::SHA256MSG1, comm: false, rd: x(8), rn: x(8), rm: x(9) }, false, false, "sha256msg1 xmm8, xmm9");
     push(MInst::VAluImm { op: sse::SHA1RNDS4, rd: x(8), rn: x(8), rm: x(9), imm: 1 }, false, false, "sha1rnds4 xmm8, xmm9, 1");
     push(MInst::Sha256Rnds2 { rd: x(8), rn: x(8), rm: x(9) }, false, false, "sha256rnds2 xmm8, xmm9, xmm0");
+
+    // SSE4.2 packed string compares re-encode as VEX.128 (`L=0, W=0, vvvv=1111`) in AVX functions.
+    for (explicit, mask, mn) in [
+        (true, true, "vpcmpestrm"),
+        (true, false, "vpcmpestri"),
+        (false, true, "vpcmpistrm"),
+        (false, false, "vpcmpistri"),
+    ] {
+        for (a, b, imm) in [
+            (0u8, 1u8, 0x08u8),
+            (8, 1, 0x1a),
+            (1, 9, 0x4c),
+            (8, 9, 0x7f),
+            (14, 15, 0xff),
+        ] {
+            push(
+                MInst::Pcmpstr { explicit, mask, rn: x(a), rm: x(b), imm },
+                false,
+                false,
+                &format!("{mn} xmm{a}, xmm{b}, {imm:#x}"),
+            );
+        }
+    }
 
     check_bytes("avx-ymm-vex128", &cases);
 }

@@ -32,7 +32,7 @@ pub(super) fn pairwise_op(op: BinaryOp, shape: VecShape) -> Option<VecOp3> {
         BinaryOp::Umin if narrow => VecOp3::Uminp,
         BinaryOp::Smax if narrow => VecOp3::Smaxp,
         BinaryOp::Smin if narrow => VecOp3::Sminp,
-        BinaryOp::Fadd if matches!(shape, VecShape::F32x4 | VecShape::F64x2) => VecOp3::Faddp,
+        BinaryOp::Fadd | BinaryOp::FaddFast if matches!(shape, VecShape::F32x4 | VecShape::F64x2) => VecOp3::Faddp,
         _ => return None,
     })
 }
@@ -70,6 +70,17 @@ struct LongArg {
     fuse: SmallVec<[Inst; 3]>,
     /// Operands of the fused instructions that are no longer read.
     unread: SmallVec<[Value; 3]>,
+}
+
+/// The lanes, half as wide as those of `shape`, of the low or high half of one
+/// operand of a shuffle that puts them at byte `at` of each lane of `shape`:
+/// (operand, high half).
+fn half_lanes(shape: VecShape, idx: &[u8; 16], at: usize) -> Option<(usize, bool)> {
+    let (wb, n) = ((shape.lane_bits() / 16) as usize, shape.lanes() as usize);
+    let first = idx[at] as usize;
+    let hi = first % 16 >= 8;
+    let ok = (0..n).all(|j| (0..wb).all(|t| idx[j * 2 * wb + at + t] as usize == (first & !15) + (hi as usize * n + j) * wb + t));
+    ok.then_some((first / 16, hi))
 }
 
 struct NeonLaneSplat {
@@ -128,9 +139,17 @@ impl<'a> Lower<'a> {
         use BinaryOp as B;
         use UnaryOp as U;
         match *self.f.value_inst_data(self.f.resolve(v)).unwrap_or(&InstData::Trap { code: TrapCode(0) }) {
-            InstData::Binary { op: B::Fadd | B::Fsub | B::Fmul | B::Fdiv | B::Fmin | B::Fmax, .. }
-            | InstData::VBinary { op: B::Fadd | B::Fsub | B::Fmul | B::Fdiv | B::Fmin | B::Fmax, .. }
-            | InstData::VReduce { op: B::Fadd | B::Fmin | B::Fmax, .. } => true,
+            InstData::Binary {
+                op: B::Fadd | B::FaddFast | B::Fsub | B::FsubFast | B::Fmul | B::FmulFast | B::Fdiv | B::Fmin | B::Fmax,
+                ..
+            }
+            | InstData::VBinary {
+                op: B::Fadd | B::FaddFast | B::Fsub | B::FsubFast | B::Fmul | B::FmulFast | B::Fdiv | B::Fmin | B::Fmax,
+                ..
+            }
+            | InstData::Fma { .. }
+            | InstData::VFma { .. }
+            | InstData::VReduce { op: B::Fadd | B::FaddFast | B::Fmin | B::Fmax, .. } => true,
             InstData::Unary {
                 op: U::Sqrt | U::Floor | U::Ceil | U::FTrunc | U::Nearest | U::Round | U::SToF | U::UToF | U::FPromote | U::FDemote,
                 ..
@@ -260,6 +279,7 @@ impl<'a> Lower<'a> {
             InstData::InsertLane { shape, lane, args } => self.lower_insert(inst, shape, lane, args[0], args[1], res),
             InstData::VUnary { op, shape, arg } => self.lower_vunary(op, shape, arg, res)?,
             InstData::VBinary { op, shape, args } => self.lower_vbinary(inst, op, shape, args[0], args[1], res)?,
+            InstData::VFma { shape, args } => self.lower_vfma(inst, shape, args, res)?,
             InstData::VIcmp { cc, shape, args } => {
                 let rd = self.vreg(res);
                 self.vicmp_into(inst, cc, shape, args[0], args[1], rd);
@@ -270,10 +290,66 @@ impl<'a> Lower<'a> {
             }
             InstData::VSelect { args } => self.lower_vselect(inst, args, res),
             InstData::Shuffle { args, idx } => self.lower_shuffle(inst, args[0], args[1], idx, res),
-            InstData::VReduce { op, shape, arg } => self.lower_vreduce(op, shape, arg, res)?,
+            InstData::VReduce { op, shape, arg } => self.lower_vreduce(inst, op, shape, arg, res)?,
             InstData::VBitmask { shape, arg } => self.lower_vbitmask(shape, arg, res),
             _ => unreachable!(),
         }
+        Ok(())
+    }
+
+    /// Lowers lane-wise `vfma(a, b, c) = a * b + c` to NEON `fmla`/`fmls`
+    /// (or the by-element form when `b` is a single-use lane splat), fusing
+    /// single-use `vfneg` on multiplicands into `fmls`.
+    fn lower_vfma(&mut self, inst: Inst, shape: VecShape, args: [Value; 3], res: Value) -> R<()> {
+        if !matches!(shape, VecShape::F32x4 | VecShape::F64x2) {
+            return unsupported(format!("vfma.{shape}"));
+        }
+        let (mut a, mut b, c) = (args[0], args[1], args[2]);
+        let mut neg_prod = false;
+        let strip_vfneg = |me: &mut Self, v: Value| -> Option<Value> {
+            let d = me.fusable(v, inst)?;
+            let InstData::VUnary { op: UnaryOp::Fneg, shape: s, arg } = *me.f.inst(d) else { return None };
+            if s != shape {
+                return None;
+            }
+            me.fuse(d);
+            Some(arg)
+        };
+        if let Some(inner) = strip_vfneg(self, a) {
+            a = inner;
+            neg_prod = !neg_prod;
+        }
+        if let Some(inner) = strip_vfneg(self, b) {
+            b = inner;
+            neg_prod = !neg_prod;
+        }
+        let rd = self.vreg(res);
+        if let Some(NeonLaneSplat { src, lane, defs, unread }) = self.neon_lane_splat(inst, b, shape) {
+            for d in defs {
+                self.fuse(d);
+            }
+            if let Some(v) = unread {
+                self.consume(v);
+            }
+            let rn = self.reg(a);
+            let rm = self.reg(src);
+            let acc = self.reg(c);
+            let enc = 0x4F80_1000
+                | (u32::from(neg_prod) << 14)
+                | if shape == VecShape::F64x2 {
+                    (1 << 22) | (u32::from(lane) << 11)
+                } else {
+                    (u32::from(lane & 1) << 21) | (u32::from(lane >> 1) << 11)
+                };
+            self.emit(MInst::Neon { enc, rd, rn, rm: Some(rm), acc: Some(acc) });
+            return Ok(());
+        }
+        let rn = self.reg(a);
+        let rm = self.reg(b);
+        let acc = self.reg(c);
+        // FMLA.4S = 0x4E20_CC00, FMLA.2D = 0x4E60_CC00; bit 23 selects FMLS.
+        let enc = 0x4E20_CC00 | (u32::from(neg_prod) << 23) | (u32::from(shape == VecShape::F64x2) << 22);
+        self.emit(MInst::Neon { enc, rd, rn, rm: Some(rm), acc: Some(acc) });
         Ok(())
     }
 
@@ -455,6 +531,27 @@ impl<'a> Lower<'a> {
     fn lower_insert(&mut self, inst: Inst, shape: VecShape, lane: u8, v: Value, x: Value, res: Value) {
         let rd = self.vreg(res);
         let size = esize(shape);
+        // A scalar SIMD load zeroes the remaining bits of the register.
+        // Partial vectorizer loads use exactly this zero-base insertion.
+        if lane == 0
+            && shape.bits() == 128
+            && self.vconst_bits(v) == Some(0)
+            && let Some(d) = self.fusable(x, inst)
+            && let InstData::Load { ty, addr, offset, .. } = *self.f.inst(d)
+            && ty == shape.lane_ty()
+            && let Some(op) = match ty {
+                Type::I16 => Some(LoadOp::F16),
+                Type::I32 => Some(LoadOp::F32),
+                Type::I64 => Some(LoadOp::F64),
+                _ => None,
+            }
+        {
+            self.fuse(d);
+            self.consume(v);
+            let mem = self.amode(addr, offset as i64, ty.bytes(), d);
+            self.emit(MInst::Load { op, rd, mem });
+            return;
+        }
         // The lane comes from another vector's lane of the same width.
         if let Some(d) = self.fusable(x, inst)
             && let InstData::ExtractLane { shape: s2, lane: l2, arg: w } = *self.f.inst(d)
@@ -847,14 +944,7 @@ impl<'a> Lower<'a> {
             return Some(LongArg { src: LongSrc::Const(lanes), fuse: SmallVec::new(), unread: SmallVec::from_slice(&[v]) });
         }
         let by = |c: Value| self.vconst_bits(c) == Some(splat_bits(lb, w as u64));
-        // The lanes of the low or high half of one operand of a shuffle, at
-        // byte `at` of each wide lane: (operand, high half).
-        let lanes_of = |idx: &[u8; 16], at: usize| {
-            let first = idx[at] as usize;
-            let hi = first % 16 >= 8;
-            let ok = (0..n).all(|j| (0..wb).all(|t| idx[j * 2 * wb + at + t] as usize == (first & !15) + (hi as usize * n + j) * wb + t));
-            ok.then_some((first / 16, hi))
-        };
+        let lanes_of = |idx: &[u8; 16], at: usize| half_lanes(shape, idx, at);
         let d = self.fusable_used(v, user, uses);
         // The match, and how often its shuffle reads the operand with the lanes.
         let mut arg = None;
@@ -1048,6 +1138,29 @@ impl<'a> Lower<'a> {
             self.emit(MInst::VecRR { op, size: size - 1, rd, rn });
             return true;
         }
+        // The lanes of one half of a vector, extended: `saddw`, `uaddw`.
+        for (acc, p) in [(a, b), (b, a)] {
+            for signed in [true, false] {
+                let Some(la) = self.long_arg(p, inst, shape, signed) else { continue };
+                let LongSrc::Half(x, hi) = la.src else { continue };
+                for &d in &la.fuse {
+                    self.fuse(d);
+                }
+                for &v in &la.unread {
+                    self.consume(v);
+                }
+                let rn = self.reg(acc);
+                let rm = self.reg(x);
+                let op = match (signed, hi) {
+                    (true, false) => VecOp3::Saddw,
+                    (true, true) => VecOp3::Saddw2,
+                    (false, false) => VecOp3::Uaddw,
+                    (false, true) => VecOp3::Uaddw2,
+                };
+                self.emit(MInst::VecRRR { op, size: size - 1, rd, rn, rm });
+                return true;
+            }
+        }
         false
     }
 
@@ -1195,7 +1308,15 @@ impl<'a> Lower<'a> {
         true
     }
 
-    fn lower_vbinary(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, a: Value, b: Value, res: Value) -> R<()> {
+    fn lower_vbinary(
+        &mut self,
+        inst: Inst,
+        op: BinaryOp,
+        shape: VecShape,
+        a: Value,
+        b: Value,
+        res: Value,
+    ) -> R<()> {
         use BinaryOp::*;
         let size = esize(shape);
         let rd = self.vreg(res);
@@ -1247,6 +1368,22 @@ impl<'a> Lower<'a> {
             self.emit(MInst::VecMull { signed, size: size - 1, hi, rd, rn, rm });
             return Ok(());
         }
+        // The lanes of one half of a vector, sign-extended by a shuffle to the
+        // top of wider lanes and this shift back down: `sxtl`.
+        if op == Sshr
+            && size >= 1
+            && self.vconst_bits(b) == Some(splat_bits(shape.lane_bits(), u64::from(shape.lane_bits() / 2)))
+            && let Some(ds) = self.fusable(a, inst)
+            && let InstData::Shuffle { args, idx } = *self.f.inst(ds)
+            && let Some((k, hi)) = half_lanes(shape, &idx, shape.lane_bits() as usize / 16)
+        {
+            self.fuse(ds);
+            self.consume(b);
+            self.consume(args[1 - k]);
+            let rn = self.reg(args[k]);
+            self.emit(MInst::VecRR { op: if hi { VecOp2::Sxtl2 } else { VecOp2::Sxtl }, size: size - 1, rd, rn });
+            return Ok(());
+        }
         // acc +/- x * y: mla / mls.
         if matches!(op, Iadd | Isub) && size < 3 {
             let cands: &[(Value, Value)] = if op == Iadd { &[(a, b), (b, a)] } else { &[(a, b)] };
@@ -1265,6 +1402,53 @@ impl<'a> Lower<'a> {
                         self.reg(y)
                     };
                     self.emit(MInst::VecMla { sub: op == Isub, size, rd, acc: racc, rn, rm });
+                    return Ok(());
+                }
+            }
+        }
+        // Algebraic FP acc +/- x * y: NEON `fmla.4s`/`fmla.2d` and `fmls.4s`/`fmls.2d`.
+        // Contraction is gated on BOTH the multiply (`FmulFast`) and add/sub
+        // (`FaddFast`/`FsubFast`) being algebraic/fast.
+        if matches!(op, FaddFast | FsubFast) && matches!(shape, VecShape::F32x4 | VecShape::F64x2) {
+            let cands: &[(Value, Value)] = if op == FaddFast {
+                &[(a, b), (b, a)]
+            } else {
+                &[(a, b)]
+            };
+            for &(acc, p) in cands {
+                if let Some(d) = self.fusable(p, inst)
+                    && let InstData::VBinary {
+                        op: FmulFast,
+                        shape: ms,
+                        args: [x, y],
+                    } = *self.f.inst(d)
+                    && ms == shape
+                {
+                    self.fuse(d);
+                    let racc = self.reg(acc);
+                    let rn = self.reg(x);
+                    let rm = if self.f.resolve(x) == self.f.resolve(y) {
+                        self.consume(y);
+                        rn
+                    } else {
+                        self.reg(y)
+                    };
+                    // FMLA.4S = 0x4E20_CC00, FMLA.2D = 0x4E60_CC00,
+                    // FMLS.4S = 0x4EA0_CC00, FMLS.2D = 0x4EE0_CC00.
+                    let enc = match (op == FsubFast, shape) {
+                        (false, VecShape::F32x4) => 0x4E20_CC00,
+                        (false, VecShape::F64x2) => 0x4E60_CC00,
+                        (true, VecShape::F32x4) => 0x4EA0_CC00,
+                        (true, VecShape::F64x2) => 0x4EE0_CC00,
+                        _ => unreachable!(),
+                    };
+                    self.emit(MInst::Neon {
+                        enc,
+                        rd,
+                        rn,
+                        rm: Some(rm),
+                        acc: Some(racc),
+                    });
                     return Ok(());
                 }
             }
@@ -1316,11 +1500,11 @@ impl<'a> Lower<'a> {
         }
         // x * splat(s): FMUL by element, with no DUP. Match the exact float
         // shape, since the scalar in an integer splat lives in a GPR.
-        if op == Fmul && matches!(shape, VecShape::F32x4 | VecShape::F64x2) {
+        if matches!(op, Fmul | FmulFast) && matches!(shape, VecShape::F32x4 | VecShape::F64x2) {
             for (swapped, (x, s)) in [(a, b), (b, a)].into_iter().enumerate() {
-                // Keep operand NaN priority for strict f32 IR. The existing
-                // f64 selector accepts either orientation.
-                if shape == VecShape::F32x4 && swapped != 0 && !self.decls.commute_float_nans {
+                // Keep operand NaN priority for strict f32 IR. Algebraic `fmul_fast`
+                // and the existing f64 selector accept either orientation.
+                if op == Fmul && shape == VecShape::F32x4 && swapped != 0 && !self.decls.commute_float_nans {
                     break;
                 }
                 let Some(d) = self.fusable(s, inst) else { continue };
@@ -1429,9 +1613,9 @@ impl<'a> Lower<'a> {
             Smax if size < 3 => VecOp3::Smax,
             Umin if size < 3 => VecOp3::Umin,
             Umax if size < 3 => VecOp3::Umax,
-            Fadd => VecOp3::Fadd,
-            Fsub => VecOp3::Fsub,
-            Fmul => VecOp3::Fmul,
+            Fadd | FaddFast => VecOp3::Fadd,
+            Fsub | FsubFast => VecOp3::Fsub,
+            Fmul | FmulFast => VecOp3::Fmul,
             Fdiv => VecOp3::Fdiv,
             Fmin | Fmax => {
                 let vop = if op == Fmin { VecOp3::Fminnm } else { VecOp3::Fmaxnm };
@@ -1449,6 +1633,10 @@ impl<'a> Lower<'a> {
             }
             Ishl | Ushr | Sshr => {
                 self.lower_vshift(op, shape, a, b, rd);
+                return Ok(());
+            }
+            Rotl | Rotr => {
+                self.lower_vrotate(op, shape, a, b, rd);
                 return Ok(());
             }
             Smin | Smax | Umin | Umax => {
@@ -1537,11 +1725,25 @@ impl<'a> Lower<'a> {
             self.emit(MInst::VecRRR { op: sop, size, rd, rn, rm: m });
             return;
         }
-        let mask = self.vec_const_reg(splat_bits(lb, lb as u64 - 1));
+        let modulo_mask = splat_bits(lb, lb as u64 - 1);
+        // A bitwise AND with a constant that clears every out-of-range
+        // count bit already implements the modulo reduction.
+        let bounded = match self.f.value_inst_data(self.f.resolve(b)) {
+            Some(InstData::VBinary { op: BinaryOp::Band, args, .. }) => {
+                args.iter().any(|&v| self.vconst_bits(v).is_some_and(|bits| bits & !modulo_mask == 0))
+            }
+            _ => false,
+        };
+        let mask = (!bounded).then(|| self.vec_const_reg(modulo_mask));
         let rn = self.reg(a);
         let rb = self.reg(b);
-        let t = self.new_vreg(RegClass::Vector);
-        self.emit(MInst::VecRRR { op: VecOp3::And, size: 0, rd: t, rn: rb, rm: mask });
+        let t = if let Some(mask) = mask {
+            let t = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRRR { op: VecOp3::And, size: 0, rd: t, rn: rb, rm: mask });
+            t
+        } else {
+            rb
+        };
         let amt = if op == BinaryOp::Ishl {
             t
         } else {
@@ -1551,6 +1753,73 @@ impl<'a> Lower<'a> {
         };
         let sop = if op == BinaryOp::Sshr { VecOp3::Sshl } else { VecOp3::Ushl };
         self.emit(MInst::VecRRR { op: sop, size, rd, rn, rm: amt });
+    }
+
+    /// Lane-wise rotates; amounts are taken modulo the lane width.
+    fn lower_vrotate(&mut self, op: BinaryOp, shape: VecShape, a: Value, b: Value, rd: Reg) {
+        let size = esize(shape);
+        let lb = shape.lane_bits();
+        let n = shape.lanes();
+        if let Some(c) = self.vconst_bits(b) {
+            self.consume(b);
+            let mask = lb as u64 - 1;
+            let lefts: SmallVec<[u64; 16]> = (0..n)
+                .map(|i| {
+                    let amt = lane_of(c, lb, i) & mask;
+                    if op == BinaryOp::Rotl { amt } else { (lb as u64 - amt) & mask }
+                })
+                .collect();
+            let rn = self.reg(a);
+            if lefts.iter().all(|&k| k == lefts[0]) {
+                let k = lefts[0] as u8;
+                if k == 0 {
+                    self.emit(MInst::VMov { rd, rn });
+                } else {
+                    let hi = self.new_vreg(RegClass::Vector);
+                    let lo = self.new_vreg(RegClass::Vector);
+                    self.emit(MInst::VecShiftImm { op: VecShiftOp::Shl, size, rd: hi, rn, amt: k });
+                    self.emit(MInst::VecShiftImm { op: VecShiftOp::Ushr, size, rd: lo, rn, amt: lb as u8 - k });
+                    self.emit(MInst::VecRRR { op: VecOp3::Orr, size: 0, rd, rn: hi, rm: lo });
+                }
+                return;
+            }
+            // Per-lane constant amounts: NEON `ushl` takes signed 8-bit shifts
+            // and shifts out to 0 for `+-lb`, so `l = 0` yields `a | 0 = a`.
+            let lane_mask = u128::MAX >> (128 - lb);
+            let pack = |f: &dyn Fn(u64) -> u64| {
+                (0..n).fold(0u128, |acc, i| acc | ((f(lefts[i as usize]) as u128 & lane_mask) << (i * lb)))
+            };
+            let lm = self.vec_const_reg(pack(&|l| l));
+            let rm = self.vec_const_reg(pack(&|l| l.wrapping_sub(lb as u64)));
+            let hi = self.new_vreg(RegClass::Vector);
+            let lo = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: hi, rn, rm: lm });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: lo, rn, rm });
+            self.emit(MInst::VecRRR { op: VecOp3::Orr, size: 0, rd, rn: hi, rm: lo });
+            return;
+        }
+        let mask = self.vec_const_reg(splat_bits(lb, lb as u64 - 1));
+        let width = self.vec_const_reg(splat_bits(lb, lb as u64));
+        let rn = self.reg(a);
+        let rb = self.reg(b);
+        let amt = self.new_vreg(RegClass::Vector);
+        self.emit(MInst::VecRRR { op: VecOp3::And, size: 0, rd: amt, rn: rb, rm: mask });
+        let hi = self.new_vreg(RegClass::Vector);
+        let lo = self.new_vreg(RegClass::Vector);
+        if op == BinaryOp::Rotl {
+            let opp = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRRR { op: VecOp3::Sub, size, rd: opp, rn: amt, rm: width });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: hi, rn, rm: amt });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: lo, rn, rm: opp });
+        } else {
+            let neg_amt = self.new_vreg(RegClass::Vector);
+            let opp = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRR { op: VecOp2::Neg, size, rd: neg_amt, rn: amt });
+            self.emit(MInst::VecRRR { op: VecOp3::Sub, size, rd: opp, rn: width, rm: amt });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: lo, rn, rm: neg_amt });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: hi, rn, rm: opp });
+        }
+        self.emit(MInst::VecRRR { op: VecOp3::Orr, size: 0, rd, rn: hi, rm: lo });
     }
 
     // ------------------------------------------------------- compares
@@ -1940,16 +2209,16 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------- shuffles
 
-    /// Fold a per-lane rounding bias, right shift and truncation. Adding
-    /// the bias may wrap, but the removed carry is above the narrow lane
-    /// after any shift encodable by RSHRN (at most the narrow lane size).
-    fn lower_rounding_narrow(&mut self, inst: Inst, args: [Value; 2], idx: [u8; 16], rd: Reg) -> bool {
+    /// Shift each lane and keep its low half. With shifts no larger than
+    /// that half, sign fill and any carry from a rounding bias are above
+    /// the selected bits, even when the addition wraps.
+    fn lower_shift_narrow(&mut self, inst: Inst, args: [Value; 2], idx: [u8; 16], rd: Reg) -> bool {
         for (src, zero) in [(0, 1), (1, 0)] {
             if self.vconst_bits(args[zero]) != Some(0) || !idx[8..].iter().all(|&b| usize::from(b / 16) == zero) {
                 continue;
             }
             let Some(shift) = self.fusable(args[src], inst) else { continue };
-            let InstData::VBinary { op: BinaryOp::Ushr, shape, args: [biased, count] } = *self.f.inst(shift) else { continue };
+            let InstData::VBinary { op: BinaryOp::Ushr | BinaryOp::Sshr, shape, args: [biased, count] } = *self.f.inst(shift) else { continue };
             let size = match shape {
                 VecShape::I16x8 => 0,
                 VecShape::I32x4 => 1,
@@ -1961,26 +2230,26 @@ impl<'a> Lower<'a> {
                 continue;
             }
             let Some(amt) = self.packed_shift_amount(count, shape).filter(|&n| usize::from(n) <= 8 * narrow_bytes) else { continue };
-            let Some(add) = self.fusable(biased, shift) else { continue };
-            let InstData::VBinary { op: BinaryOp::Iadd, shape: s, args: [x, y] } = *self.f.inst(add) else { continue };
-            if s != shape {
-                continue;
-            }
             let bias = Some(splat_bits(shape.lane_bits(), 1 << (amt - 1)));
-            let (input, k) = if self.vconst_bits(y) == bias {
-                (x, y)
-            } else if self.vconst_bits(x) == bias {
-                (y, x)
+            let rounded = self.fusable(biased, shift).and_then(|add| {
+                let InstData::VBinary { op: BinaryOp::Iadd, shape: s, args: [x, y] } = *self.f.inst(add) else { return None };
+                if s != shape {
+                    return None;
+                }
+                [(x, y), (y, x)].into_iter().find(|&(_, k)| self.vconst_bits(k) == bias).map(|(input, k)| (add, input, k))
+            });
+            let (op, input) = if let Some((add, input, k)) = rounded {
+                self.fuse(add);
+                self.consume(k);
+                (VecShiftOp::Rshrn, input)
             } else {
-                continue;
+                (VecShiftOp::Shrn, biased)
             };
             self.fuse(shift);
-            self.fuse(add);
             self.consume(args[zero]);
-            self.consume(k);
             self.consume(count);
             let rn = self.reg(input);
-            self.emit(MInst::VecShiftImm { op: VecShiftOp::Rshrn, size, rd, rn, amt });
+            self.emit(MInst::VecShiftImm { op, size, rd, rn, amt });
             return true;
         }
         false
@@ -2182,7 +2451,7 @@ impl<'a> Lower<'a> {
         }
         let rd = self.vreg(res);
         let (a, b) = (self.f.resolve(a), self.f.resolve(b));
-        if self.lower_rounding_narrow(inst, [a, b], idx, rd) {
+        if self.lower_shift_narrow(inst, [a, b], idx, rd) {
             return;
         }
         let mut idx = idx;
@@ -2384,20 +2653,48 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------- reductions
 
-    fn lower_vreduce(&mut self, op: BinaryOp, shape: VecShape, arg: Value, res: Value) -> R<()> {
+    /// Return the integer reduction in its SIMD register, before any GPR transfer.
+    pub(super) fn int_reduce_reg(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, arg: Value) -> Option<Reg> {
+        use BinaryOp::*;
+        // Sum all 16 unsigned bytes directly when the pair sums have no
+        // other users. The widened sum and the i16 reduction agree exactly.
+        let (arg, size, red) = if op == Iadd && shape == VecShape::I16x8
+            && let Some(d) = self.fusable(arg, inst)
+            && let InstData::VBinary { op: Iadd, shape: VecShape::I16x8, args: [x, y] } = *self.f.inst(d)
+            && let Some((fused, bytes, false)) = self.pairwise_ext(d, x, y, shape)
+        {
+            self.fuse(d);
+            self.fuse_pairwise(&fused, bytes);
+            (bytes, 0, VecRedOp::Uaddlv)
+        } else {
+            let red = match (op, shape) {
+                (Iadd, VecShape::I64x2) => VecRedOp::Addp,
+                (Iadd, _) => VecRedOp::Addv,
+                (_, VecShape::I64x2) => return None,
+                (Smin, _) => VecRedOp::Sminv,
+                (Smax, _) => VecRedOp::Smaxv,
+                (Umin, _) => VecRedOp::Uminv,
+                (Umax, _) => VecRedOp::Umaxv,
+                _ => return None,
+            };
+            (arg, esize(shape), red)
+        };
+        let rn = self.reg(arg);
+        let rd = self.new_vreg(RegClass::Float);
+        self.emit(MInst::VecReduce { op: red, size, rd, rn });
+        Some(rd)
+    }
+
+    fn lower_vreduce(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, arg: Value, res: Value) -> R<()> {
         use BinaryOp::*;
         let rd = self.vreg(res);
-        let size = esize(shape);
+        if let Some(rn) = self.int_reduce_reg(inst, op, shape, arg) {
+            let sz = if shape == VecShape::I64x2 { FSize::D } else { FSize::S };
+            self.emit(MInst::MovFromFpu { sz, rd, rn });
+            return Ok(());
+        }
         let rn = if matches!(op, Fmin | Fmax) { self.quiet_vec(arg, shape) } else { self.reg(arg) };
-        let to_gpr = |me: &mut Self, rop: VecRedOp| {
-            let t = me.new_vreg(RegClass::Float);
-            me.emit(MInst::VecReduce { op: rop, size, rd: t, rn });
-            let sz = if size == 3 { FSize::D } else { FSize::S };
-            me.emit(MInst::MovFromFpu { sz, rd, rn: t });
-        };
         match (op, shape) {
-            (Iadd, VecShape::I64x2) => to_gpr(self, VecRedOp::Addp),
-            (Iadd, _) => to_gpr(self, VecRedOp::Addv),
             (Smin | Smax | Umin | Umax, VecShape::I64x2) => {
                 let (lo, hi) = (self.new_int(), self.new_int());
                 self.emit(MInst::MovFromFpu { sz: FSize::D, rd: lo, rn });
@@ -2411,15 +2708,17 @@ impl<'a> Lower<'a> {
                 };
                 self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::X, cond, rd, rn: lo, rm: hi });
             }
-            (Smin, _) => to_gpr(self, VecRedOp::Sminv),
-            (Smax, _) => to_gpr(self, VecRedOp::Smaxv),
-            (Umin, _) => to_gpr(self, VecRedOp::Uminv),
-            (Umax, _) => to_gpr(self, VecRedOp::Umaxv),
-            (Fadd, VecShape::F64x2) => self.emit(MInst::VecReduce { op: VecRedOp::Faddp, size: 3, rd, rn }),
+            (Fadd | FaddFast, VecShape::F64x2) => self.emit(MInst::VecReduce { op: VecRedOp::Faddp, size: 3, rd, rn }),
             (Fmin, VecShape::F64x2) => self.emit(MInst::VecReduce { op: VecRedOp::Fminnmp, size: 3, rd, rn }),
             (Fmax, VecShape::F64x2) => self.emit(MInst::VecReduce { op: VecRedOp::Fmaxnmp, size: 3, rd, rn }),
             (Fmin, VecShape::F32x4) => self.emit(MInst::VecReduce { op: VecRedOp::Fminnmv, size: 2, rd, rn }),
             (Fmax, VecShape::F32x4) => self.emit(MInst::VecReduce { op: VecRedOp::Fmaxnmv, size: 2, rd, rn }),
+            (FaddFast, VecShape::F32x4) => {
+                // Fast pairwise reduction: `(l0 + l1) + (l2 + l3)` in two `faddp`s.
+                let pair = self.new_vreg(RegClass::Vector);
+                self.emit(MInst::VecRRR { op: VecOp3::Faddp, size: 2, rd: pair, rn, rm: rn });
+                self.emit(MInst::VecReduce { op: VecRedOp::Faddp, size: 2, rd, rn: pair });
+            }
             (Fadd, VecShape::F32x4) => {
                 // Strictly in lane order: ((l0 + l1) + l2) + l3.
                 let s01 = self.new_vreg(RegClass::Float);

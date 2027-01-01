@@ -621,26 +621,23 @@ impl SpanWalk {
         joined_dirty.clear();
         if rpo.len() > 1 {
             guard_preds.resize(f.blocks.len(), 0);
-            guard_ub.resize(f.blocks.len(), None);
-            let mut any_guard = false;
-            let branch_ub = |cc: IntCC, x: Value, y: Value, taken: bool| -> Option<(Value, u128)> {
-                if let Some((_, k)) = iconst_of(f, y) {
-                    let max = match (cc, taken) {
-                        (IntCC::Ult, true) | (IntCC::Uge, false) if k > 0 => k - 1,
-                        (IntCC::Ule, true) | (IntCC::Ugt, false) => k,
-                        _ => return None,
-                    };
-                    Some((f.resolve(x), max))
-                } else if let Some((_, k)) = iconst_of(f, x) {
-                    let max = match (cc, taken) {
-                        (IntCC::Ugt, true) | (IntCC::Ule, false) if k > 0 => k - 1,
-                        (IntCC::Uge, true) | (IntCC::Ult, false) => k,
-                        _ => return None,
-                    };
-                    Some((f.resolve(y), max))
-                } else {
-                    None
+            // At most one edge gives an unsigned upper bound. Normalize
+            // the constant to the right once, then select that edge.
+            let branch_ub = |cc: IntCC, x: Value, y: Value| {
+                if !matches!(cc, IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge) {
+                    return None;
                 }
+                let (cc, value, limit) = if let Some((_, k)) = iconst_of(f, y) {
+                    (cc, x, k)
+                } else {
+                    (cc.swap(), y, iconst_of(f, x)?.1)
+                };
+                let max = if matches!(cc, IntCC::Ult | IntCC::Uge) {
+                    limit.checked_sub(1)?
+                } else {
+                    limit
+                };
+                Some((matches!(cc, IntCC::Ult | IntCC::Ule), (f.resolve(value), max)))
             };
             for &b in rpo {
                 let Some(t) = f.terminator(b) else { continue };
@@ -655,18 +652,15 @@ impl SpanWalk {
                         inc(else_dest.block);
                         if then_dest.block != else_dest.block
                             && let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(f.resolve(cond))
+                            && let Some((taken, ub)) = branch_ub(cc, x, y)
                         {
-                            if Some(then_dest.block) != entry
-                                && let Some(ub) = branch_ub(cc, x, y, true)
-                            {
-                                guard_ub[then_dest.block.index()] = Some(ub);
-                                any_guard = true;
-                            }
-                            if Some(else_dest.block) != entry
-                                && let Some(ub) = branch_ub(cc, x, y, false)
-                            {
-                                guard_ub[else_dest.block.index()] = Some(ub);
-                                any_guard = true;
+                            let dest = if taken { then_dest.block } else { else_dest.block };
+                            if Some(dest) != entry {
+                                // Most functions have no applicable guard.
+                                if guard_ub.is_empty() {
+                                    guard_ub.resize(f.blocks.len(), None);
+                                }
+                                guard_ub[dest.index()] = Some(ub);
                             }
                         }
                     }
@@ -684,7 +678,7 @@ impl SpanWalk {
                     _ => {}
                 }
             }
-            if any_guard {
+            if !guard_ub.is_empty() {
                 for &b in rpo {
                     if guard_preds[b.index()] != 1 || Some(b) == entry {
                         guard_ub[b.index()] = None;
@@ -701,8 +695,6 @@ impl SpanWalk {
                         guard_ub[dest.block.index()] = Some(ub);
                     }
                 }
-            } else {
-                guard_ub.clear();
             }
         }
         if rpo.iter().any(|&b| Self::carries(f, entry, b)) {
@@ -1327,6 +1319,7 @@ impl<'a> TaintWalk<'a> {
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::VariadicStart
+            | InstData::ReturnAddress
             | InstData::Fence { .. }
             | InstData::Trap { .. }
             | InstData::Return { .. } => {}
@@ -1656,6 +1649,7 @@ impl<'a> TaintWalk<'a> {
                             | InstData::SymbolAddr { .. }
                             | InstData::TlsAddr { .. }
                             | InstData::VariadicStart
+                            | InstData::ReturnAddress
                             | InstData::LandingPad
                             | InstData::Fence { .. }
                             | InstData::Trap { .. }
@@ -1936,6 +1930,7 @@ fn compute_slot_flow<const RESOLVED: bool>(
                     | InstData::SymbolAddr { .. }
                     | InstData::TlsAddr { .. }
                     | InstData::VariadicStart
+                    | InstData::ReturnAddress
                     | InstData::Fence { .. }
                     | InstData::Trap { .. }
                     | InstData::Return { .. } => {}
@@ -2276,6 +2271,7 @@ fn slot_flow_caps<const RESOLVED: bool>(
                         | InstData::SymbolAddr { .. }
                         | InstData::TlsAddr { .. }
                         | InstData::VariadicStart
+                        | InstData::ReturnAddress
                         | InstData::LandingPad
                         | InstData::Fence { .. }
                         | InstData::Trap { .. }
@@ -2416,6 +2412,7 @@ fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Ve
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::VariadicStart
+            | InstData::ReturnAddress
             | InstData::LandingPad
             | InstData::Fence { .. }
             | InstData::Trap { .. }
@@ -2691,6 +2688,7 @@ impl<'a> SlotWalk<'a> {
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::VariadicStart
+            | InstData::ReturnAddress
             | InstData::LandingPad
             | InstData::Fence { .. }
             | InstData::Trap { .. }
@@ -2973,22 +2971,45 @@ impl AliasInfo {
         (escaped, slot_of)
     }
 
-    /// [`Self::slots`] and the slots that are not [`Self::is_private`] in
-    /// [`Self::compute_cx`]: the same facts from the slot walk alone, for a
-    /// pass that asks nothing else when no shared facts are at hand.
-    pub(crate) fn slots_captured(f: &Function, cx: &crate::PassCtx) -> (BitSet, BitSet, Vec<StackSlot>) {
+    /// [`Self::slots`] and what [`Self::is_private`] and
+    /// [`Self::private_slot_of`] say in [`Self::compute_cx`]: the same facts
+    /// from the slot walk alone, for a pass that asks nothing else when no
+    /// shared facts are at hand. All the others are missing.
+    pub(crate) fn slots_captured(f: &Function, cx: &crate::PassCtx) -> SharedAlias {
         let ana = crate::util::analyses_rpo(f);
-        let SlotFacts { escaped, captured, slot_of, .. } =
+        let SlotFacts { escaped, captured, slot_of, object, .. } =
             slot_facts(f, ana.rpo(), Some(cx).filter(|c| c.attrs.is_some()), true);
         if crate::options().verify_each {
             let full = Self::compute_with_order_cx(f, ana.rpo(), Some(cx));
             assert!(
-                full.escaped == escaped && full.captured == captured && full.slot_of == slot_of,
+                full.escaped == escaped && full.captured == captured && full.slot_of == slot_of && full.object == object,
                 "forge-opt: slot walk facts differ from the alias facts of {}",
                 f.name
             );
         }
-        (escaped, captured, slot_of)
+        SharedAlias(std::rc::Rc::new(AliasInfo {
+            ptr_32: f.ptr_32,
+            escaped,
+            captured,
+            slot_of,
+            object,
+            spans: Spans::default(),
+            root: Vec::new(),
+            taint: Vec::new(),
+            kept: u32::MAX,
+            leaked: u32::MAX,
+            call_cap: Vec::new(),
+            root_bit: Vec::new(),
+            slot_cap_bit: Vec::new(),
+            slot_taint: Vec::new(),
+            slot_block_cap: Vec::new(),
+            slot_mid_cap: Vec::new(),
+            slot_call_cap: Vec::new(),
+            fresh: Vec::new(),
+            seq: Vec::new(),
+            entry: ana.rpo().first().copied().unwrap_or(Block::INVALID),
+            lb: LowerBounds::default(),
+        }))
     }
 
     /// Reuse the slot subset of a preceding pass's alias facts until the
@@ -3155,6 +3176,7 @@ impl AliasInfo {
                             | InstData::SymbolAddr { .. }
                             | InstData::TlsAddr { .. }
                             | InstData::VariadicStart
+                            | InstData::ReturnAddress
                             | InstData::Fence { .. }
                             | InstData::Trap { .. }
                             | InstData::Fcmp { .. }
@@ -3836,8 +3858,9 @@ impl AliasInfo {
                     return false;
                 }
                 let d = cx.decls.data(id);
-                matches!(d.linkage, Linkage::Local | Linkage::Hidden)
-                    || (d.linkage == Linkage::Export && d.name != "errno")
+                d.linkage == Linkage::Local
+                    || d.linkage.is_hidden()
+                    || ((d.linkage == Linkage::Export || d.linkage.is_odr()) && d.name != "errno")
             }
             Base::Val(v) => {
                 if self.fresh_of(v).is_some()
@@ -3884,7 +3907,7 @@ impl AliasInfo {
             if crate::util::is_pure_math_libcall(cx.decls, callee) && self.cannot_be_errno(f, cx, l) {
                 return false;
             }
-            if crate::util::is_pure_backend_intrinsic(cx.decls.func(callee)) {
+            if crate::util::preserves_memory(cx.decls.func(callee)) {
                 return false;
             }
         }
@@ -3904,7 +3927,7 @@ impl AliasInfo {
     pub fn call_may_read(&self, f: &Function, cx: &crate::PassCtx, call: Inst, l: &Loc) -> bool {
         if let InstData::Call { callee, .. } = *f.inst(call)
             && (crate::util::is_pure_math_libcall(cx.decls, callee)
-                || crate::util::is_pure_backend_intrinsic(cx.decls.func(callee)))
+                || crate::util::preserves_memory(cx.decls.func(callee)))
         {
             return false;
         }
@@ -6239,7 +6262,26 @@ block2:
   return z
 }
 "#;
-        assert!(!first_two_alias(guarded), "vi < 16 keeps v+32 inside [s+32, s+636), disjoint from s+640");
+        // A maximum of 15 keeps both accesses disjoint. Exercise both
+        // operand orders and either successor as the guarded one.
+        for (cmp, k, taken) in [
+            ("ult vi, k16", 16, true), ("uge vi, k16", 16, false),
+            ("ule vi, k16", 15, true), ("ugt vi, k16", 15, false),
+            ("ugt k16, vi", 16, true), ("ule k16, vi", 16, false),
+            ("uge k16, vi", 15, true), ("ult k16, vi", 15, false),
+        ] {
+            let mut src = guarded.replace("ult vi, k16", cmp).replace("iconst.i64 16", &format!("iconst.i64 {k}"));
+            if !taken {
+                src = src.replace("brif ok, block1, block2", "brif ok, block2, block1");
+            }
+            assert!(!first_two_alias(&src), "{src}");
+        }
+        for cmp in ["slt vi, k16", "ne vi, k16", "uge vi, k16", "ule vi, k16"] {
+            let src = guarded.replace("ult vi, k16", cmp);
+            assert!(first_two_alias(&src), "{src}");
+        }
+        let empty = guarded.replace("iconst.i64 16", "iconst.i64 0");
+        assert!(first_two_alias(&empty));
 
         // Negative: a second unguarded predecessor reaching block1 invalidates the guard.
         let unguarded = r#"

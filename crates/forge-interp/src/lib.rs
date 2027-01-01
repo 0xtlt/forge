@@ -21,14 +21,15 @@
 //! access) is reported as a [`Trap`] with [`Trap::is_ub`] = true; differential
 //! tests must skip such runs because the optimizer may change their outcome.
 
-// `f16` values are computed as binary16, not decoded as something wider.
-#![feature(f16)]
+// Evaluate the arithmetic at the precision of the IR.
+#![feature(f16, f128)]
 
 pub mod eval;
 pub mod progen;
 
 use std::fmt;
 
+use forge_ir::x86_intrinsic::{X86_COMPARE_MOVE_PREFIX, lookup_x86_intrinsic};
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 
@@ -215,6 +216,10 @@ pub const DATA_BASE: u64 = 0x1_0000_0000;
 pub const STACK_BASE: u64 = 0x2_0000_0000;
 pub const HEAP_BASE: u64 = 0x3_0000_0000;
 pub const FUNC_BASE: u64 = 0x4_0000_0000;
+/// What every `return_address` gives: interpreted calls have no code address
+/// to return to, and a value that named the call would change with each
+/// optimization.
+pub const RETURN_ADDRESS: u64 = 0x5245_5400;
 /// Region width of the 32-bit pointer layout: 256 MiB regions keep every
 /// address in an `i32`, so a pointer survives a round trip through a
 /// 32-bit argument.
@@ -504,6 +509,11 @@ pub struct Interpreter<'m> {
     import_counter: u64,
     /// Exception pointer of the unwind edge taken last.
     exception: u64,
+    /// The type information object of the exception unwinding
+    /// (`__forge_test_throw_typed`; 0: untyped, which only catch-alls
+    /// and cleanups take), and the selector of the edge taken last.
+    exception_type: u64,
+    selector: i32,
     /// Per function body (by address): its scoped slots, those with
     /// [`InstData::Lifetime`] markers.
     scoped: FxHashMap<usize, std::rc::Rc<[u32]>>,
@@ -564,13 +574,16 @@ impl<'m> Interpreter<'m> {
             depth: 0,
             import_counter: 0,
             exception: 0,
+            exception_type: 0,
+            selector: 0,
             scoped: FxHashMap::default(),
         };
         for (i, d) in module.decls.datas.iter().enumerate() {
             for r in &d.relocs {
                 let target = it.symbol_addr(r.target).wrapping_add(r.addend as u64);
-                let bytes = it.mem.ptr_bytes();
-                let _ = it.mem.write_uint(it.data_addr[i] + r.offset as u64, bytes, target as u128);
+                let at = it.data_addr[i] + r.offset as u64;
+                let (bytes, value) = if r.rel32 { (4, target.wrapping_sub(at)) } else { (it.mem.ptr_bytes(), target) };
+                let _ = it.mem.write_uint(at, bytes, value as u128);
             }
         }
         it
@@ -663,9 +676,18 @@ impl<'m> Interpreter<'m> {
         if let Some(h) = self.hosts.get_mut(name) {
             return h(&mut self.mem, args);
         }
+        if name.starts_with(X86_COMPARE_MOVE_PREFIX)
+            && let (Some((_, Some(cc))), &[a, b, x, y]) = (lookup_x86_intrinsic(name), args)
+        {
+            return Ok(vec![if eval::icmp(IntCC::ALL[usize::from(cc)], a.ty, a.bits, b.bits) { x } else { y }]);
+        }
         let arg = |i: usize| args.get(i).copied().map_or(0, |v| v.bits as u64);
         let ret_ptr = |v: u64| vec![Val::u64(v)];
         match name {
+            // Hints evaluate their arguments but never dereference the address.
+            "__forge_a64_prefetch" | "__forge_x86_prefetch" if args.len() == 4 && decl.sig.returns.is_empty() => {
+                return Ok(Vec::new());
+            }
             "malloc" => return self.mem.malloc(arg(0)).map(ret_ptr),
             "calloc" => {
                 // libc returns a null pointer when count * size overflows.
@@ -713,7 +735,16 @@ impl<'m> Interpreter<'m> {
                 return Ok(vec![Val::i32(r)]);
             }
             "abort" => return Err(Trap::Abort),
-            "_Unwind_Resume" | "__forge_test_throw" => return Err(Trap::Unwind(arg(0))),
+            "_Unwind_Resume" | forge_ir::EH_RESUME => return Err(Trap::Unwind(arg(0))),
+            "__forge_test_throw" => {
+                self.exception_type = 0;
+                return Err(Trap::Unwind(arg(0)));
+            }
+            // An exception of a type: `(exception, &type info)`.
+            "__forge_test_throw_typed" => {
+                self.exception_type = arg(1);
+                return Err(Trap::Unwind(arg(0)));
+            }
             "sink_mem" => {
                 // A zero length touches no memory, so the pointer need not
                 // name a region (as for memcpy, memmove, memset and memcmp).
@@ -949,6 +980,9 @@ impl<'m> Interpreter<'m> {
                     InstData::VBinary { op, shape, args } => {
                         set_wide!(0, eval::vbinary_wide(op, shape, get_wide!(args[0]), get_wide!(args[1])))
                     }
+                    InstData::VFma { shape, args } => {
+                        set_wide!(0, eval::vfma_wide(shape, get_wide!(args[0]), get_wide!(args[1]), get_wide!(args[2])))
+                    }
                     InstData::VIcmp { cc, shape, args } => {
                         set_wide!(0, eval::vicmp_wide(cc, shape, get_wide!(args[0]), get_wide!(args[1])))
                     }
@@ -982,6 +1016,9 @@ impl<'m> Interpreter<'m> {
                     InstData::Binary { op, args } => {
                         set!(0, eval::binary(op, ty!(args[0]), get!(args[0]), get!(args[1]))?)
                     }
+                    InstData::Fma { args } => {
+                        set!(0, eval::fma(ty!(args[0]), get!(args[0]), get!(args[1]), get!(args[2])))
+                    }
                     InstData::Overflow { op, args } => {
                         let (v, o) = eval::overflow(op, ty!(args[0]), get!(args[0]), get!(args[1]));
                         set!(0, v);
@@ -1007,6 +1044,7 @@ impl<'m> Interpreter<'m> {
                         self.mem.store(Val::from_words(ty!(value), get_wide!(value)), a)?;
                     }
                     InstData::VariadicStart => set!(0, variadic_start as u128),
+                    InstData::ReturnAddress => set!(0, u128::from(RETURN_ADDRESS)),
                     InstData::StackAddr { slot, offset } => {
                         set!(0, slots[slot.index()].wrapping_add(offset as i64 as u64) as u128)
                     }
@@ -1109,7 +1147,13 @@ impl<'m> Interpreter<'m> {
                         return Ok(f.list(args).iter().map(|&v| Val::from_words(ty!(v), get_wide!(v))).collect());
                     }
                     InstData::Trap { code } => return Err(Trap::User(code.0)),
-                    InstData::LandingPad => set!(0, self.exception as u128),
+                    InstData::LandingPad => {
+                        set!(0, self.exception as u128);
+                        if f.num_results(inst) == 2 {
+                            set!(1, self.selector as u32 as u128);
+                        }
+                    }
+                    InstData::EhTypeId { ty } => set!(0, forge_ir::EhLayout::type_selector(ty) as u32 as u128),
                     // The invoking call returned.
                     InstData::Invoke { normal, .. } => {
                         next = Some(self.take_edge(f, &normal, &mut regs, &mut tmp));
@@ -1120,13 +1164,37 @@ impl<'m> Interpreter<'m> {
         }
     }
 
-    /// The unwind edge of `call`, if it is the invoking call of `block`.
-    fn unwind_edge(&self, f: &Function, block: Block, call: Inst) -> Option<BlockCall> {
+    /// The unwind edge of `call`, if it is the invoking call of `block` and
+    /// its landing pad takes the exception unwinding: a clause matches its
+    /// type (in order: `catch` of that type, a catch-all, a filter that
+    /// does not list it) or the pad is a cleanup. Sets the selector the pad
+    /// receives.
+    fn unwind_edge(&mut self, f: &Function, block: Block, call: Inst) -> Option<BlockCall> {
         let insts = f.block_insts(block);
-        match *f.inst(*insts.last()?) {
-            InstData::Invoke { unwind, .. } if f.invoking_call(block) == Some(call) => Some(unwind),
-            _ => None,
+        let InstData::Invoke { unwind, action, .. } = *f.inst(*insts.last()?) else { return None };
+        if f.invoking_call(block) != Some(call) {
+            return None;
         }
+        let a = f.eh_action(action)?;
+        let layout = forge_ir::EhLayout::of(f);
+        let type_addr = |t: u32| f.eh.as_ref().and_then(|eh| eh.types.get(t as usize)).map(|d| self.data_addr[d.index()]);
+        let is = |t: u32| self.exception_type != 0 && type_addr(t) == Some(self.exception_type);
+        for c in &a.clauses {
+            let matches = match c {
+                forge_ir::EhClause::Catch(t) => is(*t),
+                forge_ir::EhClause::CatchAll => true,
+                forge_ir::EhClause::Filter(list) => !list.iter().any(|&t| is(t)),
+            };
+            if matches {
+                self.selector = layout.selector(c);
+                return Some(unwind);
+            }
+        }
+        if a.cleanup {
+            self.selector = 0;
+            return Some(unwind);
+        }
+        None
     }
 
     fn write_results(&self, f: &Function, inst: Inst, r: &[Val], regs: &mut [Words]) -> Result<(), Trap> {

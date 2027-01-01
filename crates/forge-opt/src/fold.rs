@@ -52,8 +52,19 @@ fn mulhi_u128(a: u128, b: u128) -> u128 {
 }
 
 pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
-    if from == Type::F16 || to == Type::F16 { return None; }
     use UnaryOp::*;
+    if from == Type::F128 || to == Type::F128 {
+        // Never reinterpret one half as an f64 or round via binary64.
+        return match op {
+            Bitcast => Some(x),
+            Fabs => Some(x & (u128::MAX >> 1)),
+            Fneg => Some(x ^ (1 << 127)),
+            _ => None,
+        };
+    }
+    if from == Type::F16 || to == Type::F16 {
+        return None;
+    }
     let w = from.bits();
     let x = if from.is_int() { mask(from, x) } else { x };
     // The NaN of an invalid operation is the target's (see `binary`).
@@ -151,28 +162,32 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
     if matches!(op, Fmin | Fmax) {
         return Some(float_minmax_bits(ty, a, b, op == Fmax));
     }
+    if ty == Type::F128 {
+        let sign = 1 << 127;
+        return (op == Fcopysign).then_some((a & !sign) | (b & sign));
+    }
     if op.is_float() {
         // A NaN an arithmetic operation makes is the target's, not the
         // host's: an invalid operation (`0/0`, `inf - inf`) gives the
         // default NaN with the sign clear on AArch64 and set on x86, and of
         // two different NaN operands they do not return the same one. Left
         // to run time (the sign is observable: `fcopysign`, `bitcast`).
-        if matches!(op, Fadd | Fsub | Fmul | Fdiv) {
+        if matches!(op, Fadd | FaddFast | Fsub | FsubFast | Fmul | FmulFast | Fdiv) {
             let (nx, ny, nr) = if ty == Type::F32 {
                 let (x, y) = (f32b(a), f32b(b));
                 let r = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     _ => x / y,
                 };
                 (x.is_nan(), y.is_nan(), r.is_nan())
             } else {
                 let (x, y) = (f64b(a), f64b(b));
                 let r = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     _ => x / y,
                 };
                 (x.is_nan(), y.is_nan(), r.is_nan())
@@ -184,9 +199,9 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         let r = if ty == Type::F32 {
             let (x, y) = (f32b(a), f32b(b));
             (match op {
-                Fadd => x + y,
-                Fsub => x - y,
-                Fmul => x * y,
+                Fadd | FaddFast => x + y,
+                Fsub | FsubFast => x - y,
+                Fmul | FmulFast => x * y,
                 Fdiv => x / y,
                 _ => x.copysign(y),
             })
@@ -194,9 +209,9 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         } else {
             let (x, y) = (f64b(a), f64b(b));
             (match op {
-                Fadd => x + y,
-                Fsub => x - y,
-                Fmul => x * y,
+                Fadd | FaddFast => x + y,
+                Fsub | FsubFast => x - y,
+                Fmul | FmulFast => x * y,
                 Fdiv => x / y,
                 _ => x.copysign(y),
             })
@@ -288,6 +303,23 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         }
         _ => unreachable!(),
     })
+}
+
+/// Folds a single-rounded fused multiply-add `a * b + c` for `f32`/`f64`.
+/// Returns `None` when the result is NaN because invalid-operation NaN signs
+/// and multi-NaN payload selection are target-dependent.
+pub fn fma(ty: Type, a: u128, b: u128, c: u128) -> Option<u128> {
+    match ty {
+        Type::F32 => {
+            let r = f32b(a).mul_add(f32b(b), f32b(c));
+            (!r.is_nan()).then_some(r.to_bits() as u128)
+        }
+        Type::F64 => {
+            let r = f64b(a).mul_add(f64b(b), f64b(c));
+            (!r.is_nan()).then_some(r.to_bits() as u128)
+        }
+        _ => None,
+    }
 }
 
 /// `(value, overflowed)`.
@@ -392,6 +424,26 @@ pub(crate) fn inclusive_bounds(
 }
 
 pub fn fcmp(cc: FloatCC, ty: Type, a: u128, b: u128) -> bool {
+    if ty == Type::F128 {
+        let sign = 1 << 127;
+        let nan = |bits: u128| (bits & !sign) > (0x7fff << 112);
+        if nan(a) || nan(b) {
+            return matches!(cc, FloatCC::Ne | FloatCC::Uno);
+        }
+        // Both zeros compare equal. Reverse the order of negative encodings.
+        let key = |bits: u128| if bits & sign == 0 { bits | sign } else { (!bits) + 1 };
+        let (x, y) = (key(a), key(b));
+        return match cc {
+            FloatCC::Eq => x == y,
+            FloatCC::Ne => x != y,
+            FloatCC::Lt => x < y,
+            FloatCC::Le => x <= y,
+            FloatCC::Gt => x > y,
+            FloatCC::Ge => x >= y,
+            FloatCC::Ord => true,
+            FloatCC::Uno => false,
+        };
+    }
     // Decode binary16 numerically; its raw bits are not a binary64 value.
     let half = |v: u128| {
         let b = v as u16;
@@ -493,6 +545,11 @@ pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> Option<u128> 
         });
     }
     lanewise(shape, |i| binary(op, shape.lane_ty(), lane(shape, a, i), lane(shape, b, i)))
+}
+
+pub fn vfma(shape: VecShape, a: u128, b: u128, c: u128) -> Option<u128> {
+    debug_assert!(shape.bits() == 128);
+    lanewise(shape, |i| fma(shape.lane_ty(), lane(shape, a, i), lane(shape, b, i), lane(shape, c, i)))
 }
 
 pub fn vicmp(cc: IntCC, shape: VecShape, a: u128, b: u128) -> u128 {
@@ -601,6 +658,24 @@ mod tests {
             assert_eq!(inclusive_bounds(ty, (Ne, 0), (Ult, umax)), Some((1, umax - 1, false)));
             assert_eq!(inclusive_bounds(ty, (Sge, 0), (Ule, umax)), None);
         }
+    }
+
+    #[test]
+    fn binary128_payloads_and_order() {
+        let ty = Type::F128;
+        let sign = 1u128 << 127;
+        let nan = (0x7fffu128 << 112) | 1;
+        let quiet = nan | (1 << 111);
+        assert_eq!(unary(UnaryOp::Fneg, ty, ty, nan), Some(sign | nan));
+        assert_eq!(binary(BinaryOp::Fadd, ty, 1, 2), None);
+        assert_eq!(binary(BinaryOp::Fmin, ty, 0, sign), Some(sign));
+        assert_eq!(binary(BinaryOp::Fmax, ty, sign, 0), Some(0));
+        assert_eq!(binary(BinaryOp::Fmax, ty, nan, sign | nan), Some(quiet));
+        assert_eq!(binary(BinaryOp::Fcopysign, ty, nan, sign), Some(sign | nan));
+        assert!(fcmp(FloatCC::Lt, ty, sign | 2, sign | 1));
+        assert!(fcmp(FloatCC::Eq, ty, 0, sign));
+        assert!(fcmp(FloatCC::Uno, ty, 0, nan));
+        assert!(!fcmp(FloatCC::Le, ty, nan, nan));
     }
 
     #[test]

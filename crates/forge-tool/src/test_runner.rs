@@ -19,12 +19,12 @@
 //! with the library directories of the build scripts in the dynamic
 //! linker's path.
 //!
-//! Plain `forge test` is cargo's own runner, untouched. Doctests have no
-//! binary to list, and are not run here.
+//! Plain `forge test` normally uses Cargo's runner. With verdict caching
+//! enabled, Forge runs whole test binaries and leaves doctests to Cargo.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,7 +32,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::child;
+use crate::{child, store, test_cache};
 
 /// The exit code when tests fail (cargo-nextest's): 101 is a build failure.
 pub const FAILED_CODE: i32 = 100;
@@ -71,6 +71,16 @@ usage: forge test --fast [runner options] [cargo test options] [TESTNAME] [-- ha
 exit code: 0 when every test passed, 100 when one failed, cargo's when the build failed.
 doctests are not run: use `forge test --doc`.";
 
+const CACHE_HELP: &str = "\
+Experimental test cache (off by default)
+  FORGE_EXPERIMENTAL_TEST_CACHE=1 reuses first-attempt passes, per binary or
+  per test with --fast. Unset it, set it to 0 or use --no-store to bypass it.
+  FORGE_EXPERIMENTAL_TEST_CACHE_EXCLUDE accepts comma-separated substrings or
+  * globs matching binary IDs and filters, or individual test names with --fast.
+  FORGE_EXPERIMENTAL_TEST_CACHE_MAX_BYTES limits store usage (default 256 MiB).
+  Use only for deterministic tests. Cache hits skip side effects. The network,
+  clock, files outside the package and some system libraries are untracked.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ignored {
     /// Ignored tests are not run.
@@ -98,6 +108,9 @@ pub struct Options {
     pub ignored: Ignored,
     pub list: bool,
     pub no_capture: bool,
+    pub no_store: bool,
+    pub show_output: bool,
+    pub quiet: bool,
     /// `forge <these>` compiles the tests.
     pub cargo: Vec<String>,
     /// What libtest gets after `--exact <name> --nocapture`.
@@ -113,7 +126,7 @@ pub struct Options {
 /// The options of cargo (and forge) whose value is the next argument.
 const CARGO_VALUES: &[&str] = &[
     "-p", "--package", "--exclude", "--bin", "--example", "--test", "--bench", "-F", "--features", "--profile", "--target", "--target-dir", "-m", "--manifest-path", "--color", "--config",
-    "-Z", "-C", "--lockfile-path", "--jobs", "--power", "--explain",
+    "-Z", "-C", "--lockfile-path", "--jobs", "--power", "--allocator", "--explain",
 ];
 
 /// The options of the test harness whose value is the next argument.
@@ -195,6 +208,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         ignored: Ignored::Skip,
         list: false,
         no_capture: false,
+        no_store: false,
+        show_output: false,
+        quiet: false,
         cargo: Vec::new(),
         harness: Vec::new(),
         whole_args: Vec::new(),
@@ -228,7 +244,19 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
         };
         if attached.is_some()
-            && matches!(flag, "--fast" | "--fail-fast" | "--no-fail-fast" | "--ignored" | "--include-ignored" | "--list" | "--no-capture" | "--nocapture" | "-h" | "--help")
+            && matches!(
+                flag,
+                "--fast"
+                    | "--fail-fast"
+                    | "--no-fail-fast"
+                    | "--ignored"
+                    | "--include-ignored"
+                    | "--list"
+                    | "--no-capture"
+                    | "--nocapture"
+                    | "-h"
+                    | "--help"
+            )
         {
             return Err(format!("{flag} does not take a value"));
         }
@@ -260,6 +288,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 subcommand |= !arg.starts_with('-');
                 o.no_run |= arg == "--no-run";
                 o.doc |= arg == "--doc";
+                o.no_store |= arg == "--no-store";
                 o.cargo.push(arg.to_string());
                 if attached.is_none() && CARGO_VALUES.contains(&arg) {
                     o.cargo.push(value()?);
@@ -298,8 +327,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--list" => o.list = true,
             "--nocapture" | "--no-capture" => o.no_capture = true,
             "--test-threads" => o.jobs = Some(number(flag, &value()?)?),
-            // Every test is alone in its process: nothing to show or hide.
-            "--show-output" | "-q" | "--quiet" => {}
+            // Every test is alone in its process: record for cache keying.
+            "--show-output" => o.show_output = true,
+            "-q" | "--quiet" => o.quiet = true,
             _ if !arg.starts_with('-') => o.filters.push(arg.to_string()),
             _ => {
                 o.harness.push(arg.to_string());
@@ -394,7 +424,7 @@ fn profile_dir_of_out_dir(out_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Profile directory (`target[/<triple>]/<profile>`) for a compiled binary path.
-fn profile_dir_of_exe(exe: &Path) -> Option<PathBuf> {
+pub(crate) fn profile_dir_of_exe(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
     let artifacts = if dir.ends_with("out") {
         [2, 3].into_iter().filter_map(|n| dir.ancestors().nth(n)).find(|p| p.ends_with("build"))
@@ -720,6 +750,7 @@ fn list_tests(binary: &Binary) -> Discovery {
             _ if ended.timed_out && binary.custom_harness => Err(ProbeErr::CustomHarness(format!("{asked} did not end in {}s", LIST_TIMEOUT.as_secs()))),
             _ if ended.timed_out => Err(ProbeErr::Failed(format!("{asked} did not end in {}s", LIST_TIMEOUT.as_secs()))),
             _ if ended.interrupted => Err(ProbeErr::Failed("interrupted".to_string())),
+            _ if !ended.output_complete => Err(ProbeErr::Failed(format!("{asked} returned incomplete output"))),
             Some(status) if status.success() => parse_list(&String::from_utf8_lossy(&ended.output))
                 .ok_or_else(|| ProbeErr::CustomHarness(format!("{asked} did not print a list of tests"))),
             Some(status) => Err(ProbeErr::CustomHarness(format!(
@@ -809,9 +840,16 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attempt {
     pub outcome: Outcome,
+    pub exit_code: Option<i32>,
     pub duration: Duration,
-    /// What it wrote, standard output and error together.
+    /// What it wrote, standard output and error together (or stdout when split).
     pub output: Vec<u8>,
+    /// Standard error when captured separately from standard output.
+    pub stderr: Vec<u8>,
+    /// False if a pipe was cut short or a capture limit was exceeded.
+    pub output_complete: bool,
+    /// True when this passing result was replayed from the verdict cache.
+    pub cached: bool,
 }
 
 fn describe(status: ExitStatus) -> String {
@@ -844,6 +882,9 @@ enum Capture {
     Together,
     /// Standard output and standard error, each on its own.
     Apart,
+    /// Standard output and standard error streamed live to this process's
+    /// stdout/stderr while capturing up to `max_bytes` bytes per stream.
+    TeeApart { max_bytes: usize },
 }
 
 /// A command that runs, in its own process group.
@@ -851,7 +892,7 @@ struct Running {
     group: child::Group,
     start: Instant,
     /// What was read from each pipe (by index), once it ended.
-    outputs: mpsc::Receiver<(usize, Vec<u8>)>,
+    outputs: mpsc::Receiver<(usize, Vec<u8>, bool)>,
     pipes: usize,
 }
 
@@ -866,6 +907,7 @@ struct Ended {
     output: Vec<u8>,
     /// Standard error with [`Capture::Apart`].
     errors: Vec<u8>,
+    output_complete: bool,
 }
 
 /// Starts `cmd`. An error says what kept it from starting.
@@ -874,6 +916,7 @@ fn start(mut cmd: Command, capture: Capture) -> Result<Running, String> {
     cmd.stdin(Stdio::null());
     let mut readers = Vec::new();
     let pipes = || std::io::pipe().map_err(|e| format!("cannot create a pipe: {e}"));
+    let mut tee_limit: Option<usize> = None;
     match capture {
         Capture::No => {}
         Capture::Together => {
@@ -886,6 +929,12 @@ fn start(mut cmd: Command, capture: Capture) -> Result<Running, String> {
             cmd.stdout(out).stderr(err);
             readers.extend([out_reader, err_reader]);
         }
+        Capture::TeeApart { max_bytes } => {
+            let ((out_reader, out), (err_reader, err)) = (pipes()?, pipes()?);
+            cmd.stdout(out).stderr(err);
+            readers.extend([out_reader, err_reader]);
+            tee_limit = Some(max_bytes);
+        }
     }
     let spawned = child::Group::spawn(&mut cmd);
     // The command holds the pipes' other ends: the output would never end.
@@ -897,8 +946,38 @@ fn start(mut cmd: Command, capture: Capture) -> Result<Running, String> {
         let sender = sender.clone();
         std::thread::spawn(move || {
             let mut output = Vec::new();
-            let _ = reader.read_to_end(&mut output);
-            let _ = sender.send((index, output));
+            let mut complete = true;
+            if let Some(limit) = tee_limit {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let slice = &chunk[..n];
+                            if index == 0 {
+                                let mut out = std::io::stdout().lock();
+                                let _ = out.write_all(slice);
+                                let _ = out.flush();
+                            } else {
+                                let mut err = std::io::stderr().lock();
+                                let _ = err.write_all(slice);
+                                let _ = err.flush();
+                            }
+                            let take = (limit - output.len()).min(n);
+                            output.extend_from_slice(&slice[..take]);
+                            complete &= take == n;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                complete = reader.read_to_end(&mut output).is_ok();
+            }
+            let _ = sender.send((index, output, complete));
         });
     }
     Ok(Running { group, start, outputs, pipes })
@@ -911,6 +990,7 @@ impl Running {
     fn wait(mut self, timeout: Option<Duration>, slow_after: Duration, slow: &mut dyn FnMut(Duration)) -> Ended {
         let mut outputs: [Option<Vec<u8>>; 2] = [None, None];
         let mut missing = self.pipes;
+        let mut output_complete = true;
         let mut slow_due = Some(slow_after);
         let mut pause = Duration::from_micros(100);
         let (mut timed_out, mut interrupted) = (false, false);
@@ -932,12 +1012,16 @@ impl Running {
             if missing > 0 {
                 // The output ends when the command does: no need to poll for it.
                 match self.outputs.recv_timeout(wait) {
-                    Ok((index, bytes)) => {
+                    Ok((index, bytes, complete)) => {
                         outputs[index] = Some(bytes);
+                        output_complete &= complete;
                         missing -= 1;
                     }
                     Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => missing = 0,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        output_complete = false;
+                        missing = 0;
+                    }
                 }
             } else {
                 std::thread::sleep(pause.min(wait));
@@ -949,8 +1033,9 @@ impl Running {
             let deadline = Instant::now() + patience;
             while *missing > 0 {
                 match self.outputs.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok((index, bytes)) => {
+                    Ok((index, bytes, complete)) => {
                         outputs[index] = Some(bytes);
+                        output_complete &= complete;
                         *missing -= 1;
                     }
                     Err(_) => break,
@@ -960,12 +1045,15 @@ impl Running {
         // The command is over, its output may not be: something it started
         // still holds the pipe, and gets a moment to finish.
         receive(&mut missing, LEAK_GRACE);
+        // Stopping a descendant may force EOF. Such a stream is unsafe to replay.
+        let drained = missing == 0;
         // The build runs separately. A test binary owns even quiet children
         // it leaked on success, unlike a watch step that can start a linker.
         let status = if timed_out || interrupted { None } else { self.group.stop(LEAK_GRACE).ok() };
         receive(&mut missing, Duration::from_secs(2));
+        output_complete &= drained;
         let [output, errors] = outputs.map(Option::unwrap_or_default);
-        Ended { status, timed_out, interrupted, duration, output, errors }
+        Ended { status, timed_out, interrupted, duration, output, errors, output_complete }
     }
 
     fn attempt(self, timeout: Option<Duration>, slow_after: Duration, slow: &mut dyn FnMut(Duration)) -> Attempt {
@@ -977,7 +1065,15 @@ impl Running {
             Some(status) => Outcome::Failed(describe(status)),
             None => Outcome::Failed("its exit status was lost".to_string()),
         };
-        Attempt { outcome, duration: ended.duration, output: ended.output }
+        Attempt {
+            outcome,
+            exit_code: ended.status.and_then(|status| status.code()),
+            duration: ended.duration,
+            output: ended.output,
+            stderr: ended.errors,
+            output_complete: ended.output_complete,
+            cached: false,
+        }
     }
 }
 
@@ -985,7 +1081,15 @@ impl Running {
 fn finish(started: Result<Running, String>, timeout: Option<Duration>, slow_after: Duration, slow: &mut dyn FnMut(Duration)) -> Attempt {
     match started {
         Ok(running) => running.attempt(timeout, slow_after, slow),
-        Err(why) => Attempt { outcome: Outcome::Failed(why), duration: Duration::ZERO, output: Vec::new() },
+        Err(why) => Attempt {
+            outcome: Outcome::Failed(why),
+            exit_code: None,
+            duration: Duration::ZERO,
+            output: Vec::new(),
+            stderr: Vec::new(),
+            output_complete: false,
+            cached: false,
+        },
     }
 }
 
@@ -1022,10 +1126,42 @@ fn test_command(binary: &Binary, case: &Case, opts: &Options) -> Command {
     cmd
 }
 
+struct FastCacheCtx<'a> {
+    store: &'a test_cache::VerdictStore,
+    states: &'a [test_cache::BinaryCacheState],
+    skip: &'a test_cache::SkipMatcher,
+    pending_custom_discovery: &'a [Option<String>],
+}
+
+fn replay_streams(stdout: &[u8], stderr: &[u8]) {
+    if !stdout.is_empty() {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(stdout);
+        let _ = out.flush();
+    }
+    if !stderr.is_empty() {
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(stderr);
+        let _ = err.flush();
+    }
+}
+
 /// Runs `cases`, `jobs` at a time. `report` sees every event as it
 /// happens, on the calling thread. Returns the runs of each case: none for
 /// a test that was not started (a failure with `--fail-fast`, an interrupt).
+#[cfg(test)]
 pub fn execute(binaries: &[Binary], cases: &[Case], opts: &Options, jobs: usize, report: &mut dyn FnMut(&Event)) -> Vec<Vec<Attempt>> {
+    execute_with_cache(binaries, cases, opts, jobs, None, report)
+}
+
+fn execute_with_cache(
+    binaries: &[Binary],
+    cases: &[Case],
+    opts: &Options,
+    jobs: usize,
+    cache: Option<&FastCacheCtx<'_>>,
+    report: &mut dyn FnMut(&Event),
+) -> Vec<Vec<Attempt>> {
     let next = AtomicUsize::new(0);
     // Whether the run is over (`--fail-fast`). A test or a retry is only
     // started with this lock held, and a failure only ends the run with it
@@ -1038,29 +1174,128 @@ pub fn execute(binaries: &[Binary], cases: &[Case], opts: &Options, jobs: usize,
             let events = events.clone();
             let (next, stopped) = (&next, &stopped);
             scope.spawn(move || {
-                let capture = if opts.no_capture { Capture::No } else { Capture::Together };
-                let begin = |case: &Case| start(test_command(&binaries[case.binary], case, opts), capture);
+                let begin = |case: &Case, cacheable: bool| {
+                    let capture = if opts.no_capture {
+                        if cacheable {
+                            Capture::TeeApart {
+                                max_bytes: test_cache::MAX_RECORD_COMBINED_BYTES,
+                            }
+                        } else {
+                            Capture::No
+                        }
+                    } else {
+                        Capture::Together
+                    };
+                    start(test_command(&binaries[case.binary], case, opts), capture)
+                };
                 loop {
-                    let (index, case, mut started) = {
+                    let (index, case) = {
                         let stopped = stopped.lock().unwrap_or_else(PoisonError::into_inner);
                         if *stopped || child::interrupted() {
                             return;
                         }
                         let index = next.fetch_add(1, Ordering::SeqCst);
                         let Some(case) = cases.get(index) else { return };
-                        (index, case, begin(case))
+                        (index, case)
+                    };
+
+                    // Compute verdict cache key (fails closed if ineligible).
+                    let cache_key = cache.and_then(|ctx| {
+                        let test_cache::BinaryCacheState::Eligible(prep) = &ctx.states[case.binary] else {
+                            return None;
+                        };
+                        if ctx.skip.matches_case(&binaries[case.binary].id, &case.name) {
+                            return None;
+                        }
+                        let key = if case.whole {
+                            test_cache::fast_whole_key(prep, &opts.whole_args, opts.no_capture)
+                        } else {
+                            test_cache::fast_case_key(
+                                prep,
+                                &case.name,
+                                case.ignored,
+                                opts.no_capture,
+                                opts.show_output,
+                                opts.quiet,
+                                &opts.harness,
+                            )
+                        };
+                        Some((prep, key))
+                    });
+
+                    // Cache lookup: never spawn the test binary on a verified PASS hit.
+                    // Fail closed if `--timeout` is tighter than the recorded run duration
+                    // so a tighter timeout cannot be bypassed by an older slower pass.
+                    if let (Some(ctx), Some((prep, key))) = (cache, &cache_key) {
+                        let hit_start = Instant::now();
+                        if let Some(rec) = ctx.store.get_verdict(key)
+                            && opts.timeout.is_none_or(|limit| Duration::from_nanos(rec.duration_ns) < limit)
+                            && prep.unchanged()
+                        {
+                            let attempt = Attempt {
+                                outcome: Outcome::Passed,
+                                exit_code: Some(0),
+                                duration: hit_start.elapsed(),
+                                output: rec.stdout,
+                                stderr: rec.stderr,
+                                output_complete: true,
+                                cached: true,
+                            };
+                            let _ = events.send(Event::Ran {
+                                case: index,
+                                run: 1,
+                                attempt,
+                                retrying: false,
+                            });
+                            continue;
+                        }
+                    }
+
+                    // Re-check stop state right before spawning on a miss.
+                    let mut started = {
+                        let stopped = stopped.lock().unwrap_or_else(PoisonError::into_inner);
+                        if *stopped || child::interrupted() {
+                            return;
+                        }
+                        begin(case, cache_key.is_some())
                     };
                     for run in 0..=opts.retries {
                         let attempt = finish(started, opts.timeout, opts.slow, &mut |elapsed| drop(events.send(Event::Slow(index, elapsed))));
                         if child::interrupted() {
                             return;
                         }
+                        // Cache ONLY clean first-attempt PASS verdicts (never failures,
+                        // timeouts, or flaky passes after a retry).
+                        if run == 0
+                            && attempt.outcome == Outcome::Passed
+                            && attempt.output_complete
+                            && let (Some(ctx), Some((prep, key))) = (cache, &cache_key)
+                            && prep.unchanged()
+                        {
+                            let rec = test_cache::VerdictRecord {
+                                duration_ns: attempt.duration.as_nanos().min(u64::MAX as u128) as u64,
+                                created_secs: store::now_secs(),
+                                stdout: attempt.output.clone(),
+                                stderr: attempt.stderr.clone(),
+                            };
+                            ctx.store.put_verdict(key, &rec);
+                            if case.whole
+                                && let Some(why) = &ctx.pending_custom_discovery[case.binary]
+                                && prep.unchanged()
+                            {
+                                let dkey = test_cache::discovery_key(prep);
+                                ctx.store.put_discovery(
+                                    &dkey,
+                                    &test_cache::CachedDiscovery::CustomHarness(why.clone()),
+                                );
+                            }
+                        }
                         let again = if attempt.outcome == Outcome::Passed {
                             None
                         } else {
                             let mut stopped = stopped.lock().unwrap_or_else(PoisonError::into_inner);
                             if run < opts.retries && !*stopped {
-                                Some(begin(case))
+                                Some(begin(case, false))
                             } else {
                                 *stopped |= opts.fail_fast;
                                 None
@@ -1132,6 +1367,7 @@ impl Printer {
 const GREEN: &str = "1;32";
 const RED: &str = "1;31";
 const YELLOW: &str = "1;33";
+const CYAN: &str = "1;36";
 
 fn bracket(duration: Duration) -> String {
     format!("[{:>8.3}s] ", duration.as_secs_f64())
@@ -1139,6 +1375,7 @@ fn bracket(duration: Duration) -> String {
 
 fn attempt_label(attempt: &Attempt) -> (&'static str, &'static str) {
     match attempt.outcome {
+        Outcome::Passed if attempt.cached => ("CACHED", CYAN),
         Outcome::Passed => ("PASS", GREEN),
         Outcome::Failed(_) => ("FAIL", RED),
         Outcome::TimedOut => ("TIMEOUT", RED),
@@ -1163,6 +1400,7 @@ fn failure_text(what: &str, attempt: &Attempt) -> String {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Tally {
     pub passed: usize,
+    pub cached: usize,
     pub flaky: usize,
     pub failed: usize,
     pub timed_out: usize,
@@ -1174,7 +1412,12 @@ impl Tally {
         let mut tally = Tally::default();
         for runs in runs {
             match verdict(runs) {
-                Verdict::Passed => tally.passed += 1,
+                Verdict::Passed => {
+                    tally.passed += 1;
+                    if runs.last().is_some_and(|a| a.cached) {
+                        tally.cached += 1;
+                    }
+                }
                 Verdict::Flaky => {
                     tally.passed += 1;
                     tally.flaky += 1;
@@ -1190,12 +1433,19 @@ impl Tally {
         tally
     }
 
-    /// `5 tests run: 4 passed (1 flaky), 1 failed (1 timed out), 2 not run, 3 skipped`.
+    /// `5 tests run: 4 passed (1 flaky, 2 cached), 1 failed (1 timed out), 2 not run, 3 skipped`.
     pub fn summary(&self, skipped: usize) -> String {
         let run = self.passed + self.failed;
         let mut text = format!("{run} test{} run: {} passed", if run == 1 { "" } else { "s" }, self.passed);
+        let mut passed_notes = Vec::new();
         if self.flaky > 0 {
-            text += &format!(" ({} flaky)", self.flaky);
+            passed_notes.push(format!("{} flaky", self.flaky));
+        }
+        if self.cached > 0 {
+            passed_notes.push(format!("{} cached", self.cached));
+        }
+        if !passed_notes.is_empty() {
+            text += &format!(" ({})", passed_notes.join(", "));
         }
         if self.failed > 0 {
             text += &format!(", {} failed", self.failed);
@@ -1299,10 +1549,14 @@ pub fn junit(binaries: &[Binary], cases: &[Case], runs: &[Vec<Attempt>], skipped
 
 /// Builds the test binaries. Cargo's JSON messages, or the exit code of a
 /// build that failed.
-fn compile(opts: &Options) -> Result<String, i32> {
+fn compile_cargo(cargo_args: &[String], label: &str) -> Result<String, i32> {
     let run = || -> std::io::Result<(ExitStatus, String)> {
         let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.args(&opts.cargo).args(["--no-run", "--message-format=json-render-diagnostics"]).stdout(Stdio::piped());
+        // Disable verdict cache inside the `--no-run` build subprocess to prevent recursion.
+        cmd.env_remove(test_cache::ENABLE_ENV)
+            .args(cargo_args)
+            .args(["--no-run", "--message-format=json-render-diagnostics"])
+            .stdout(Stdio::piped());
         let mut child = cmd.spawn()?;
         let mut stdout = Vec::new();
         if let Some(mut pipe) = child.stdout.take() {
@@ -1314,10 +1568,89 @@ fn compile(opts: &Options) -> Result<String, i32> {
         Ok((status, stdout)) if status.success() => Ok(stdout),
         Ok((status, _)) => Err(status.code().unwrap_or(101)),
         Err(e) => {
-            eprintln!("forge test --fast: cannot build the tests: {e}");
+            eprintln!("{label}: cannot build the tests: {e}");
             Err(101)
         }
     }
+}
+
+/// Populates each compiled test binary's runtime environment (`[env]`, `CARGO`,
+/// `CARGO_PKG_*`, dynamic library search path) and target runner, returning
+/// each binary's resolved target triple and the workspace metadata used
+/// to select doctests.
+fn hydrate_binaries(
+    binaries: &mut [Binary],
+    linked: &[PathBuf],
+    parsed: &crate::front::CargoArgs,
+    toolchain: Option<&crate::front::Toolchain>,
+    label: &str,
+) -> (Vec<String>, Option<serde_json::Value>) {
+    let targets = toolchain.map_or_else(
+        || parsed.targets.clone(),
+        |tc| crate::front::build_targets(parsed, tc),
+    );
+    let host = toolchain.map_or("", |tc| tc.host());
+    let mut runners: HashMap<&str, Vec<String>> = HashMap::new();
+    // Cargo's `[env]`: like cargo, only what is not set already, unless forced.
+    let config_env: Vec<(OsString, OsString)> = match crate::front::config_env(parsed, toolchain) {
+        Ok(vars) => vars
+            .into_iter()
+            .filter(|(name, _, force)| *force || std::env::var_os(name).is_none())
+            .map(|(name, value, _)| (name.into(), value.into()))
+            .collect(),
+        Err(e) => {
+            eprintln!("{label}: cannot read cargo's [env], tests run without it: {e}");
+            Vec::new()
+        }
+    };
+    let metadata = toolchain.and_then(|tc| crate::front::test_metadata(parsed, tc, None));
+    let mut package_env = metadata.as_ref().map(crate::front::package_env_of).unwrap_or_default();
+    let mut binary_triples = Vec::with_capacity(binaries.len());
+    for binary in binaries {
+        // First: what cargo sets itself wins over the configuration.
+        binary.env.splice(0..0, config_env.iter().cloned());
+        if let Some(tc) = toolchain {
+            binary.env.push(("CARGO".into(), tc.cargo_path().as_os_str().to_owned()));
+            // An explicit package spec can also select a dependency.
+            if !package_env.contains_key(&binary.manifest)
+                && let Some(other) = crate::front::test_metadata(parsed, tc, Some(&binary.manifest))
+            {
+                package_env.extend(crate::front::package_env_of(&other));
+            }
+            let vars = package_env.entry(binary.manifest.clone()).or_default();
+            binary.env.extend(vars.iter().map(|(k, v)| (k.into(), v.into())));
+        }
+        let triple = triple_of(binary, &targets, host);
+        binary_triples.push(triple.to_string());
+        let (var, value) = library_path(
+            binary,
+            binary.target_dir().as_deref(),
+            linked,
+            toolchain.map(|tc| tc.sysroot()),
+            triple,
+        );
+        binary.env.push((var.into(), value));
+        binary.runner = match runners.get(triple) {
+            Some(runner) => runner.clone(),
+            None => {
+                let runner = match crate::front::target_runner(parsed, toolchain, triple) {
+                    Ok(runner) => runner.unwrap_or_default(),
+                    Err(e) => {
+                        eprintln!("{label}: cannot read the runner of {triple}, its tests run without one: {e}");
+                        Vec::new()
+                    }
+                };
+                runners.entry(triple).or_insert(runner).clone()
+            }
+        };
+    }
+    (binary_triples, metadata)
+}
+
+/// Check the flags supplied to the test process in both modes, before
+/// the fast runner splits off its own filters and options.
+fn test_flags(args: &[String]) -> &[String] {
+    args.splitn(2, |arg| arg == "--").nth(1).unwrap_or_default()
 }
 
 /// `forge <args>`, a `test --fast` command line. Returns the exit code.
@@ -1330,7 +1663,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     if opts.help {
-        println!("{HELP}");
+        println!("{HELP}\n\n{CACHE_HELP}");
         return 0;
     }
     if opts.doc {
@@ -1346,68 +1679,66 @@ pub fn run(args: &[String]) -> i32 {
     let start = Instant::now();
     let (built, toolchain) = std::thread::scope(|scope| {
         let toolchain = scope.spawn(|| crate::front::find_toolchain_in(opts.toolchain.as_deref(), &cwd).ok());
-        (compile(&opts), toolchain.join().ok().flatten())
+        (compile_cargo(&opts.cargo, "forge test --fast"), toolchain.join().ok().flatten())
     });
     let (mut binaries, linked) = match built {
         Ok(stdout) => (parse_artifacts(&stdout), parse_linked_paths(&stdout)),
         Err(code) => return code,
     };
-    // As cargo runs them: with the libraries of their target, and through
-    // its runner.
-    let targets = toolchain.as_ref().map_or_else(|| parsed.targets.clone(), |tc| crate::front::build_targets(&parsed, tc));
-    let host = toolchain.as_ref().map_or("", |tc| tc.host());
-    let mut runners: HashMap<&str, Vec<String>> = HashMap::new();
-    // Cargo's `[env]`: like cargo, only what is not set already, unless forced.
-    let config_env: Vec<(OsString, OsString)> = match crate::front::config_env(&parsed, toolchain.as_ref()) {
-        Ok(vars) => vars.into_iter().filter(|(name, _, force)| *force || std::env::var_os(name).is_none()).map(|(name, value, _)| (name.into(), value.into())).collect(),
-        Err(e) => {
-            eprintln!("forge test --fast: cannot read cargo's [env], tests run without it: {e}");
-            Vec::new()
-        }
-    };
-    // `CARGO` and the package's metadata (`CARGO_PKG_AUTHORS`, ...), as cargo sets them.
-    let mut package_env = HashMap::new();
-    for binary in &mut binaries {
-        // First: what cargo sets itself wins over the configuration.
-        binary.env.splice(0..0, config_env.iter().cloned());
-        if let Some(tc) = &toolchain {
-            binary.env.push(("CARGO".into(), tc.cargo_path().as_os_str().to_owned()));
-            // One metadata query covers every member of this binary's workspace.
-            if !package_env.contains_key(&binary.manifest) {
-                package_env.extend(crate::front::package_env(&parsed, tc, &binary.manifest));
-            }
-            let vars = package_env.entry(binary.manifest.clone()).or_default();
-            binary.env.extend(vars.iter().map(|(k, v)| (k.into(), v.into())));
-        }
-        let triple = triple_of(binary, &targets, host);
-        let (var, value) = library_path(binary, binary.target_dir().as_deref(), &linked, toolchain.as_ref().map(|tc| tc.sysroot()), triple);
-        binary.env.push((var.into(), value));
-        binary.runner = match runners.get(triple) {
-            Some(runner) => runner.clone(),
-            None => {
-                let runner = match crate::front::target_runner(&parsed, toolchain.as_ref(), triple) {
-                    Ok(runner) => runner.unwrap_or_default(),
-                    Err(e) => {
-                        eprintln!("forge test --fast: cannot read the runner of {triple}, its tests run without one: {e}");
-                        Vec::new()
-                    }
-                };
-                runners.entry(triple).or_insert(runner).clone()
-            }
-        };
-    }
+    let (binary_triples, _) = hydrate_binaries(&mut binaries, &linked, &parsed, toolchain.as_ref(), "forge test --fast");
+
     let printer = Printer::new();
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let jobs = if opts.no_capture { 1 } else { opts.jobs.unwrap_or(cores) };
     child::catch_interrupts();
     child::set_busy(true);
 
+    let cache_enabled = !opts.list && !opts.no_store && test_cache::env_cache_enabled();
+    let verdict_store = cache_enabled.then(|| test_cache::VerdictStore::open_default(&cwd));
+    let skip_matcher = cache_enabled.then(test_cache::SkipMatcher::from_env);
+    let dep_memo = test_cache::DepHashMemo::new();
+    let binary_states: Vec<test_cache::BinaryCacheState> = if let Some(skip) = &skip_matcher {
+        let indices: Vec<usize> = (0..binaries.len()).collect();
+        parallel(&indices, opts.jobs.unwrap_or(cores), |&idx| {
+            test_cache::prepare_binary(&binaries[idx], &binary_triples[idx], &parsed.profile, skip, &dep_memo, test_flags(args))
+        })
+    } else {
+        Vec::new()
+    };
+
     let mut cases = Vec::new();
     let mut skipped = Vec::new();
     let mut discovery_failed = false;
-    for (index, listed) in parallel(&binaries, opts.jobs.unwrap_or(cores), list_tests).into_iter().enumerate() {
+    let mut pending_custom_discovery: Vec<Option<String>> = vec![None; binaries.len()];
+    let indices: Vec<usize> = (0..binaries.len()).collect();
+    let discovered = parallel(&indices, opts.jobs.unwrap_or(cores), |&index| {
+        if let (Some(vstore), Some(test_cache::BinaryCacheState::Eligible(prep))) =
+            (verdict_store.as_ref(), binary_states.get(index))
+        {
+            let dkey = test_cache::discovery_key(prep);
+            if let Some(cached) = vstore.get_discovery(&dkey) && prep.unchanged() {
+                return (
+                    match cached {
+                        test_cache::CachedDiscovery::Tests(tests) => Discovery::Tests(tests),
+                        test_cache::CachedDiscovery::CustomHarness(why) => Discovery::CustomHarness(why),
+                    },
+                    true,
+                );
+            }
+        }
+        (list_tests(&binaries[index]), false)
+    });
+    for (index, (listed, from_cache)) in discovered.into_iter().enumerate() {
         match listed {
             Discovery::Tests(tests) => {
+                if !from_cache
+                    && let (Some(vstore), Some(test_cache::BinaryCacheState::Eligible(prep))) =
+                        (verdict_store.as_ref(), binary_states.get(index))
+                    && prep.unchanged()
+                {
+                    let dkey = test_cache::discovery_key(prep);
+                    vstore.put_discovery(&dkey, &test_cache::CachedDiscovery::Tests(tests.clone()));
+                }
                 for (name, ignored) in tests {
                     if selected(&name, ignored, &opts) {
                         cases.push(Case { binary: index, name, ignored, whole: false });
@@ -1421,6 +1752,9 @@ pub fn run(args: &[String]) -> i32 {
             // as arguments and decides itself (see `test_command`).
             Discovery::CustomHarness(e) => {
                 eprintln!("forge test --fast: {} is run as one test, it does not list its own: {e}", binaries[index].id);
+                if !from_cache {
+                    pending_custom_discovery[index] = Some(e);
+                }
                 cases.push(Case { binary: index, name: WHOLE.to_string(), ignored: false, whole: true });
             }
             Discovery::Failed(e) => {
@@ -1454,12 +1788,21 @@ pub fn run(args: &[String]) -> i32 {
 
     let run_start = Instant::now();
     let mut slow = HashSet::new();
-    let runs = execute(&binaries, &cases, &opts, jobs, &mut |event| match event {
+    let cache_ctx = verdict_store.as_ref().zip(skip_matcher.as_ref()).map(|(store, skip)| FastCacheCtx {
+        store,
+        states: &binary_states,
+        skip,
+        pending_custom_discovery: &pending_custom_discovery,
+    });
+    let runs = execute_with_cache(&binaries, &cases, &opts, jobs, cache_ctx.as_ref(), &mut |event| match event {
         Event::Slow(case, elapsed) => {
             slow.insert(*case);
             printer.line("SLOW", YELLOW, &format!("[>{:>7.3}s] ", elapsed.as_secs_f64()), &name(&cases[*case]));
         }
         Event::Ran { case, run, attempt, retrying } => {
+            if opts.no_capture && attempt.cached {
+                replay_streams(&attempt.output, &attempt.stderr);
+            }
             let what = name(&cases[*case]);
             let (label, color) = attempt_label(attempt);
             let (label, color) = match &attempt.outcome {
@@ -1475,6 +1818,9 @@ pub fn run(args: &[String]) -> i32 {
         }
     });
     child::set_busy(false);
+    if let Some(store) = &verdict_store {
+        store.flush_budget();
+    }
 
     let tally = Tally::of(&runs);
     eprintln!("------------");
@@ -1506,6 +1852,345 @@ pub fn run(args: &[String]) -> i32 {
     } else {
         0
     }
+}
+
+// ---------------------------------------------------------------------
+// Plain `forge test` whole-binary verdict caching.
+
+/// Plain tests normally go directly to Cargo. Append the experimental
+/// settings to its help even when the cache is disabled.
+pub fn plain_wanted(args: &[String]) -> bool {
+    (test_cache::env_cache_enabled() || plain_help(args))
+        && !wanted(args)
+        && matches!(crate::front::parse_cargo_args(args).subcommand.as_deref(), Some("test" | "t"))
+}
+
+fn plain_help(args: &[String]) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| matches!(a.as_str(), "-h" | "--help"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlainOptions {
+    /// Args forwarded to `forge <cargo_build> --no-run --message-format=json-render-diagnostics`.
+    cargo_build: Vec<String>,
+    toolchain: Option<String>,
+    testname: Option<String>,
+    harness: Vec<String>,
+    quiet: bool,
+    no_fail_fast: bool,
+    has_target_selector: bool,
+    workspace: bool,
+    packages: Vec<String>,
+    excludes: Vec<String>,
+}
+
+/// Known boolean flags accepted by `forge test` / `cargo test` before `--`.
+const PLAIN_BOOL_FLAGS: &[&str] = &[
+    "--llvm", "--unwind", "--explain-misses", "--host-macros", "--no-host-macros", "--no-llvm-fallback",
+    "--no-fail-fast", "--future-incompat-report", "-q", "--quiet", "-v", "--verbose",
+    "--workspace", "--all", "--lib", "--bins", "--examples", "--tests", "--benches", "--all-targets",
+    "--all-features", "--no-default-features", "-r", "--release",
+    "--ignore-rust-version", "--locked", "--offline", "--frozen",
+];
+
+/// Value-taking options accepted by `forge test` / `cargo test` before `--`.
+const PLAIN_VALUE_FLAGS: &[&str] = &[
+    "-p", "--package", "--exclude", "--bin", "--example", "--test", "--bench",
+    "-F", "--features", "--profile", "--target", "--target-dir", "-m", "--manifest-path",
+    "--color", "--config", "-Z", "-C", "--lockfile-path", "-j", "--jobs",
+    "--power", "--allocator", "--explain",
+];
+
+/// Options whose value in `cargo test` is optional (when omitted, Cargo lists targets).
+const PLAIN_OPTIONAL_VALUE_FLAGS: &[&str] = &["-p", "--package", "--bin", "--example", "--test", "--bench", "--target"];
+
+/// Return None for invocations that Cargo must handle unchanged.
+fn parse_plain(args: &[String]) -> Option<PlainOptions> {
+    let expanded = expand_short_options(args);
+    let mut cargo_build = Vec::new();
+    let mut toolchain = None;
+    let mut testname: Option<String> = None;
+    let mut harness = Vec::new();
+    let mut quiet = false;
+    let mut no_fail_fast = false;
+    let mut has_target_selector = false;
+    let mut workspace = false;
+    let mut packages = Vec::new();
+    let mut excludes = Vec::new();
+    let mut subcommand = false;
+
+    let mut i = 0;
+    while i < expanded.len() {
+        let start = i;
+        let arg = expanded[i].as_str();
+        i += 1;
+        if arg == "--" {
+            harness.extend(expanded[i..].iter().cloned());
+            break;
+        }
+        let (flag, attached) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v)),
+            // Read attached short values (such as `-papp` or `-F=check`) without
+            // changing the original spelling forwarded to Cargo.
+            _ if arg.len() > 2 && arg.get(..2).is_some_and(|f| PLAIN_VALUE_FLAGS.contains(&f)) => {
+                let (flag, value) = arg.split_at(2);
+                (flag, Some(value.strip_prefix('=').unwrap_or(value)))
+            }
+            _ => (arg, None),
+        };
+        // Fail closed to `front::cargo` on flags that are not standard test runs.
+        if matches!(
+            flag,
+            "-h" | "--help" | "--no-store" | "--no-run" | "--doc" | "--message-format" | "--unit-graph" | "--timings"
+        ) {
+            return None;
+        }
+        if matches!(
+            flag,
+            "--lib" | "--bins" | "--bin" | "--examples" | "--example" | "--tests" | "--test" | "--benches" | "--bench" | "--all-targets"
+        ) {
+            has_target_selector = true;
+        }
+        if start == 0 && arg.len() > 1 && arg.starts_with('+') {
+            toolchain = Some(arg[1..].to_string());
+        } else if !arg.starts_with('-') {
+            if !subcommand {
+                subcommand = true;
+            } else if testname.is_none() {
+                testname = Some(arg.to_string());
+                continue;
+            } else {
+                // Multiple positional filters before `--`: let Cargo diagnose.
+                return None;
+            }
+        } else if attached.is_none() && PLAIN_BOOL_FLAGS.contains(&flag) {
+            quiet |= matches!(flag, "-q" | "--quiet");
+            no_fail_fast |= flag == "--no-fail-fast";
+            workspace |= matches!(flag, "--workspace" | "--all");
+        } else if PLAIN_VALUE_FLAGS.contains(&flag) {
+            let value = if let Some(value) = attached {
+                value
+            } else {
+                let next = expanded.get(i)?;
+                if PLAIN_OPTIONAL_VALUE_FLAGS.contains(&flag)
+                    && (next == "--" || next.starts_with('-'))
+                {
+                    return None;
+                }
+                i += 1;
+                next.as_str()
+            };
+            match flag {
+                "-p" | "--package" => packages.push(value.to_string()),
+                "--exclude" => excludes.push(value.to_string()),
+                _ => {}
+            }
+        } else {
+            // Let Cargo handle unrecognized flags before `--`.
+            return None;
+        }
+        cargo_build.extend_from_slice(&expanded[start..i]);
+    }
+
+    if harness.iter().any(|a| matches!(a.as_str(), "--list" | "-h" | "--help")) {
+        return None;
+    }
+
+    Some(PlainOptions {
+        cargo_build,
+        toolchain,
+        testname,
+        harness,
+        quiet,
+        no_fail_fast,
+        has_target_selector,
+        workspace,
+        packages,
+        excludes,
+    })
+}
+
+/// A library with `test = false` can still have doctests. Check the selected
+/// members in Cargo's metadata, including those without a test binary.
+/// Return `None` if Cargo must handle the original test command as a whole.
+fn needs_doctests(metadata: &serde_json::Value, opts: &PlainOptions) -> Option<bool> {
+    let members = metadata["packages"].as_array()?;
+    let defaults = metadata["workspace_default_members"].as_array()?;
+    let mut unmatched_specs: HashSet<_> = opts.packages.iter().chain(&opts.excludes).map(String::as_str).collect();
+    let mut enabled = false;
+    let mut disabled = false;
+    for package in members {
+        let name = package["name"].as_str()?;
+        let qualified = format!("{name}@{}", package["version"].as_str()?);
+        unmatched_specs.remove(name);
+        unmatched_specs.remove(qualified.as_str());
+        let matches = |spec: &String| spec == name || spec == &qualified;
+        let selected = opts.workspace || if opts.packages.is_empty() {
+            defaults.contains(&package["id"])
+        } else {
+            opts.packages.iter().any(matches)
+        };
+        if !selected || opts.excludes.iter().any(matches) {
+            continue;
+        }
+        for target in package["targets"].as_array()? {
+            if target["doctest"].as_bool()? {
+                enabled = true;
+            } else if target["kind"].as_array()?.iter().any(|kind| {
+                matches!(kind.as_str(), Some("lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"))
+            }) {
+                disabled = true;
+            }
+        }
+    }
+    // Explicit `--doc` overrides `doctest = false`. Dropping those packages
+    // would change feature unification for the remaining libraries.
+    if !unmatched_specs.is_empty() || (enabled && disabled) {
+        return None;
+    }
+    Some(enabled)
+}
+
+/// Keep Cargo's original package selection. Even a binary-only member can
+/// enable features on a library whose doctests depend on them.
+fn doctest_args(args: &[String]) -> Vec<String> {
+    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let mut doc_args = args.to_vec();
+    doc_args.insert(end, "--doc".into());
+    doc_args
+}
+
+/// Runs plain `forge test` (without `--fast`) with whole-binary verdict caching
+/// when enabled, or forwards cleanly to `front::cargo` when bypassed/ineligible.
+pub fn run_plain(args: &[String]) -> i32 {
+    let Some(opts) = parse_plain(args) else {
+        let code = crate::front::cargo(args);
+        if code == 0 && plain_help(args) {
+            println!("\n{CACHE_HELP}");
+        }
+        return code;
+    };
+
+    let parsed = crate::front::parse_cargo_args(&opts.cargo_build);
+    let cwd = crate::front::invocation_dir(&parsed);
+    let (built, toolchain) = std::thread::scope(|scope| {
+        let toolchain = scope.spawn(|| crate::front::find_toolchain_in(opts.toolchain.as_deref(), &cwd).ok());
+        (compile_cargo(&opts.cargo_build, "forge test"), toolchain.join().ok().flatten())
+    });
+    let build_stdout = match built {
+        Ok(stdout) => stdout,
+        Err(code) => return code,
+    };
+    let mut binaries = parse_artifacts(&build_stdout);
+    let linked = parse_linked_paths(&build_stdout);
+    let (binary_triples, metadata) = hydrate_binaries(&mut binaries, &linked, &parsed, toolchain.as_ref(), "forge test");
+    let run_doctests = if opts.has_target_selector {
+        false
+    } else if let Some(needed) = metadata.as_ref().and_then(|m| needs_doctests(m, &opts)) {
+        needed
+    } else {
+        return crate::front::cargo(args);
+    };
+    let verdict_store = test_cache::VerdictStore::open_default(&cwd);
+    let skip_matcher = test_cache::SkipMatcher::from_env();
+    let dep_memo = test_cache::DepHashMemo::new();
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let indices: Vec<usize> = (0..binaries.len()).collect();
+    let binary_states: Vec<test_cache::BinaryCacheState> = parallel(&indices, cores, |&idx| {
+        test_cache::prepare_binary(&binaries[idx], &binary_triples[idx], &parsed.profile, &skip_matcher, &dep_memo, test_flags(args))
+    });
+
+    child::catch_interrupts();
+    child::set_busy(true);
+    let mut failure_code = None;
+
+    for (index, binary) in binaries.iter().enumerate() {
+        if child::interrupted() {
+            break;
+        }
+        let mut bin_args: Vec<String> = Vec::new();
+        if let Some(name) = &opts.testname {
+            bin_args.push(name.clone());
+        }
+        if opts.quiet
+            && !binary.custom_harness
+            && !opts.harness.iter().any(|a| matches!(a.as_str(), "-q" | "--quiet") || a == "--format" || a.starts_with("--format="))
+        {
+            bin_args.push("--quiet".into());
+        }
+        bin_args.extend(opts.harness.iter().cloned());
+
+        let cache_key = match &binary_states[index] {
+            test_cache::BinaryCacheState::Eligible(prep) if !skip_matcher.matches_plain(&binary.id, &bin_args) => {
+                Some((prep, test_cache::plain_binary_key(prep, &bin_args)))
+            }
+            _ => None,
+        };
+
+        if let Some((prep, key)) = &cache_key
+            && let Some(rec) = verdict_store.get_verdict(key)
+            && prep.unchanged()
+        {
+            if !opts.quiet {
+                eprintln!("      Cached {} ({})", binary.id, binary.exe.display());
+            }
+            replay_streams(&rec.stdout, &rec.stderr);
+            continue;
+        }
+
+        if !opts.quiet {
+            eprintln!("     Running {} ({})", binary.id, binary.exe.display());
+        }
+        let mut cmd = binary.command();
+        cmd.args(&bin_args);
+        let capture = if cache_key.is_some() {
+            Capture::TeeApart {
+                max_bytes: test_cache::MAX_RECORD_COMBINED_BYTES,
+            }
+        } else {
+            Capture::No
+        };
+        let attempt = finish(start(cmd, capture), None, Duration::from_secs(u64::MAX / 2), &mut |_| {});
+        if child::interrupted() {
+            break;
+        }
+        if attempt.outcome == Outcome::Passed {
+            if attempt.output_complete && let Some((prep, key)) = &cache_key && prep.unchanged() {
+                let rec = test_cache::VerdictRecord {
+                    duration_ns: attempt.duration.as_nanos().min(u64::MAX as u128) as u64,
+                    created_secs: store::now_secs(),
+                    stdout: attempt.output,
+                    stderr: attempt.stderr,
+                };
+                verdict_store.put_verdict(key, &rec);
+            }
+        } else {
+            failure_code = Some(attempt.exit_code.unwrap_or(101));
+            if let Outcome::Failed(why) = &attempt.outcome {
+                eprintln!("error: test failed ({} ended with {why})", binary.id);
+            }
+            if !opts.no_fail_fast {
+                break;
+            }
+        }
+    }
+
+    child::set_busy(false);
+    verdict_store.flush_budget();
+
+    if child::interrupted() {
+        return child::interrupted_code();
+    }
+    if !opts.no_fail_fast && let Some(code) = failure_code {
+        return code;
+    }
+    if run_doctests {
+        let doc_code = crate::front::cargo(&doctest_args(args));
+        if doc_code != 0 {
+            return doc_code;
+        }
+    }
+    if failure_code.is_some() { 101 } else { 0 }
 }
 
 #[cfg(test)]
@@ -1627,6 +2312,71 @@ mod tests {
         let o = options(&["test", "--fast", "--retries=2", "--filter=adds", "--", "--skip=slow", "--test-threads=3"]);
         assert_eq!((o.retries, o.jobs), (2, Some(3)));
         assert_eq!((o.filters, o.skips), (args(&["adds"]), args(&["slow"])));
+        assert!(options(&["test", "--fast", "--no-store"]).no_store);
+    }
+
+    #[test]
+    fn plain_test_cache_parsing_respects_flags_and_passthroughs() {
+        for passthrough in [
+            &["test", "--doc"][..],
+            &["test", "--no-run"],
+            &["test", "--", "--list"],
+            &["test", "--help"],
+            &["test", "--message-format=json"],
+            &["test", "--no-store"],
+        ] {
+            assert!(parse_plain(&args(passthrough)).is_none(), "{passthrough:?}");
+        }
+        let p = parse_plain(&args(&["test", "--test", "it", "my_filter", "--", "--nocapture"])).unwrap();
+        assert_eq!(p.cargo_build, ["test", "--test", "it"]);
+        assert_eq!(p.testname.as_deref(), Some("my_filter"));
+        assert_eq!(p.harness, ["--nocapture"]);
+        assert!(p.has_target_selector);
+    }
+
+    #[test]
+    fn doctest_options_preserve_package_selectors_features_and_filters() {
+        let common = args(&["+nightly", "test", "--manifest-path", "ws/Cargo.toml", "--features=check", "-Fextra", "--all-features"]);
+        for selectors in [
+            &["--workspace", "--exclude", "b", "--exclude=c"][..],
+            &["--all"],
+            &["-p", "a", "-pb", "-p=c", "--package", "d", "--package=e"],
+        ] {
+            let mut build = common.clone();
+            build.extend(args(selectors));
+            let mut command = build.clone();
+            command.extend(args(&["filter", "--", "--skip", "other"]));
+            let opts = parse_plain(&command).unwrap();
+            assert_eq!(opts.cargo_build, build);
+            build.extend(args(&["filter", "--doc", "--", "--skip", "other"]));
+            assert_eq!(doctest_args(&command), build);
+        }
+        assert_eq!(doctest_args(&args(&["test", "-qpfoo@1.2.3"])), ["test", "-qpfoo@1.2.3", "--doc"]);
+    }
+
+    #[test]
+    fn doctests_depend_on_selected_library_targets() {
+        let metadata = serde_json::json!({
+            "workspace_default_members": ["a", "cli"],
+            "packages": [
+                {"id": "a", "name": "a", "version": "1.0.0", "targets": [
+                    {"kind": ["lib"], "doctest": true, "test": false},
+                    {"kind": ["test"], "doctest": false}
+                ]},
+                {"id": "b", "name": "b", "version": "2.0.0", "targets": [{"kind": ["rlib", "cdylib"], "doctest": false}]},
+                {"id": "cli", "name": "cli", "version": "1.0.0", "targets": [{"kind": ["bin"], "doctest": false}]}
+            ]
+        });
+        let select = |argv: &[&str]| needs_doctests(&metadata, &parse_plain(&args(argv)).unwrap());
+        assert_eq!(select(&["test"]), Some(true));
+        assert_eq!(select(&["test", "--all", "--exclude=b"]), Some(true));
+        assert_eq!(select(&["test", "-pa@1.0.0", "--package=cli"]), Some(true));
+        assert_eq!(select(&["test", "-p", "cli"]), Some(false));
+        assert_eq!(select(&["test", "--workspace", "--exclude", "a"]), Some(false));
+        assert_eq!(select(&["test", "-p", "b@2.0.0"]), Some(false));
+        assert!(select(&["test", "--workspace"]).is_none());
+        assert!(select(&["test", "-pa", "--package=b"]).is_none());
+        assert!(select(&["test", "-p", "a*"]).is_none());
     }
 
     #[test]
@@ -1879,7 +2629,7 @@ mod tests {
     }
 
     fn attempt(outcome: Outcome, millis: u64, output: &str) -> Attempt {
-        Attempt { outcome, duration: Duration::from_millis(millis), output: output.as_bytes().to_vec() }
+        Attempt { outcome, exit_code: None, duration: Duration::from_millis(millis), output: output.as_bytes().to_vec(), stderr: Vec::new(), output_complete: true, cached: false }
     }
 
     fn failed() -> Outcome {
@@ -1897,9 +2647,22 @@ mod tests {
         ];
         assert_eq!(runs.iter().map(|r| verdict(r)).collect::<Vec<_>>(), [Verdict::Passed, Verdict::Flaky, Verdict::Failed, Verdict::TimedOut, Verdict::NotRun]);
         let tally = Tally::of(&runs);
-        assert_eq!(tally, Tally { passed: 2, flaky: 1, failed: 2, timed_out: 1, not_run: 1 });
+        assert_eq!(tally, Tally { passed: 2, cached: 0, flaky: 1, failed: 2, timed_out: 1, not_run: 1 });
         assert_eq!(tally.summary(3), "4 tests run: 2 passed (1 flaky), 2 failed (1 timed out), 1 not run, 3 skipped");
         assert_eq!(Tally::of(&runs[..1]).summary(0), "1 test run: 1 passed");
+
+        // Cached passes are counted and shown in summary without affecting non-cached formatting.
+        let mut cached_pass = attempt(Outcome::Passed, 0, "");
+        cached_pass.cached = true;
+        assert_eq!(attempt_label(&cached_pass).0, "CACHED");
+        let cached_runs = vec![
+            vec![cached_pass.clone()],
+            vec![cached_pass],
+            vec![attempt(failed(), 1, ""), attempt(Outcome::Passed, 1, "")],
+        ];
+        let cached_tally = Tally::of(&cached_runs);
+        assert_eq!(cached_tally, Tally { passed: 3, cached: 2, flaky: 1, failed: 0, timed_out: 0, not_run: 0 });
+        assert_eq!(cached_tally.summary(1), "3 tests run: 3 passed (1 flaky, 2 cached), 1 skipped");
     }
 
     #[test]
@@ -2408,6 +3171,7 @@ mod tests {
         cmd.args(["-c", "echo started; sleep 60 & exit 0"]);
         let start = Instant::now();
         let attempt = run_once(cmd, true, None, Duration::from_secs(60), &mut |_| {});
+        assert!(!attempt.output_complete);
         assert_eq!((attempt.outcome, String::from_utf8_lossy(&attempt.output).trim()), (Outcome::Passed, "started"));
         assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
 

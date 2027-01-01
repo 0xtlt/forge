@@ -1052,3 +1052,99 @@ block0(a: v128, b: v128):
         assert!(asm.contains("vshufps"), "expected `vshufps` in disassembly:\n{asm}");
     }
 }
+
+#[test]
+fn ir_fma_and_vfma_strict_gating_and_fneg_fusion() {
+    let cases = [
+        (
+            "ir-fma-f32",
+            r#"
+func @f(f32, f32, f32) -> f32 export{feat} {
+block0(a: f32, b: f32, c: f32):
+  r = fma a, b, c
+  return r
+}
+"#,
+            "vfmadd",
+        ),
+        (
+            "ir-fma-f64-fmsub",
+            r#"
+func @f(f64, f64, f64) -> f64 export{feat} {
+block0(a: f64, b: f64, c: f64):
+  nc = fneg.f64 c
+  r = fma a, b, nc
+  return r
+}
+"#,
+            "vfmsub",
+        ),
+        (
+            "ir-vfma-f32x4-fnmadd",
+            r#"
+func @f(v128, v128, v128) -> v128 export{feat} {
+block0(a: v128, b: v128, c: v128):
+  na = vfneg.f32x4 a
+  r = vfma.f32x4 na, b, c
+  return r
+}
+"#,
+            "vfnmadd",
+        ),
+        (
+            "ir-vfma-f64x2",
+            r#"
+func @f(v128, v128, v128) -> v128 export{feat} {
+block0(a: v128, b: v128, c: v128):
+  r = vfma.f64x2 a, b, c
+  return r
+}
+"#,
+            "vfmadd",
+        ),
+        (
+            "ir-vfma-f32x8",
+            r#"
+func @f(v256, v256, v256) -> v256 export{feat} {
+block0(a: v256, b: v256, c: v256):
+  r = vfma.f32x8 a, b, c
+  return r
+}
+"#,
+            "vfmadd",
+        ),
+        (
+            "ir-vfma-f64x4-fnmsub",
+            r#"
+func @f(v256, v256, v256) -> v256 export{feat} {
+block0(a: v256, b: v256, c: v256):
+  na = vfneg.f64x4 a
+  nc = vfneg.f64x4 c
+  r = vfma.f64x4 na, b, nc
+  return r
+}
+"#,
+            "vfnmsub",
+        ),
+    ];
+
+    for (tag, tmpl, want_mnem) in cases {
+        for bad_feat in ["", " target_features \"avx\"", " target_features \"avx2\""] {
+            let ir = tmpl.replace("{feat}", bad_feat);
+            let err = compile("x86_64-unknown-linux-gnu", &ir).unwrap_err();
+            assert!(
+                matches!(err, CodegenError::Unsupported(_)),
+                "{tag} with `{bad_feat}` must fail with Unsupported, got {err:?}"
+            );
+        }
+        for good_feat in [" target_features \"fma\"", " target_features \"avx2,fma\""] {
+            let ok_ir = tmpl.replace("{feat}", good_feat);
+            let cf = compile("x86_64-unknown-linux-gnu", &ok_ir)
+                .unwrap_or_else(|e| panic!("{tag} with `{good_feat}` failed: {e:?}"));
+            if let Some(asm) = disasm_x86_64(tag, &cf.code) {
+                assert!(!asm.contains("<bad>"), "{tag}: invalid instruction:\n{asm}");
+                assert!(asm.contains(want_mnem), "{tag}: expected `{want_mnem}` in:\n{asm}");
+            }
+        }
+    }
+}

@@ -113,9 +113,62 @@ block0(a: i64, b: i64, c: i64, d: i64, e: i64, g: i64, h: i64, i: i64, j: i64):
         assert!(has_add_fp(&words(&cf), darwin), "darwin: expected fp+{darwin}: {:08x?}", words(&cf));
         let cf = compile(ir, "aarch64-pc-windows-msvc").unwrap();
         assert!(has_add_fp(&words(&cf), windows), "windows: expected fp+{windows}: {:08x?}", words(&cf));
-        // AAPCS64 variadic definitions still need the register save area.
-        let e = compile(ir, "aarch64-unknown-linux-gnu").unwrap_err();
-        assert!(e.contains("variadic"), "linux: {e}");
+    }
+}
+
+/// The argument registers (x0 to x7, then v0 to v7 whole) that `ws` stores,
+/// alone or in pairs.
+fn saved_arguments(ws: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let (mut gprs, mut fprs) = (Vec::new(), Vec::new());
+    for &w in ws {
+        let (rt, rt2) = (w & 31, w >> 10 & 31);
+        match (w >> 22, w >> 21) {
+            (0x3e4, _) => gprs.push(rt),           // str x, [base, #imm]
+            (0x0f6, _) => fprs.push(rt),           // str q, [base, #imm]
+            (0x2a4, _) => gprs.extend([rt, rt2]),  // stp x, x, [base, #imm]
+            (0x2b4, _) => fprs.extend([rt, rt2]),  // stp q, q, [base, #imm]
+            (_, 0x7c0) if w >> 10 & 3 == 0 => gprs.push(rt), // stur x
+            (_, 0x1e4) if w >> 10 & 3 == 0 => fprs.push(rt), // stur q
+            _ => {}
+        }
+    }
+    for regs in [&mut gprs, &mut fprs] {
+        regs.retain(|&r| r < 8);
+        regs.sort_unstable();
+    }
+    (gprs, fprs)
+}
+
+/// Some instruction in `ws` is `mov w?, #v` for a small negative `v`.
+fn has_mov_negative(ws: &[u32], v: i32) -> bool {
+    ws.iter().any(|&w| w & !0x1f == 0x1280_0000 | (!v as u32) << 5)
+}
+
+/// AAPCS64: the prologue saves the argument registers that the named
+/// parameters leave free, and `__gr_offs` and `__vr_offs` start at minus the
+/// bytes saved, `__stack` after the named stack arguments.
+#[test]
+fn aapcs_variadic_definition_saves_the_free_argument_registers() {
+    let define = |params: &[&str], start: &str| {
+        let types = params.join(", ");
+        let named: Vec<String> = params.iter().enumerate().map(|(i, t)| format!("p{i}: {t}")).collect();
+        format!("func @v({types}, ...) -> i64 export {{\nblock0({}):\n  p = {start}\n  return p\n}}\n", named.join(", "))
+    };
+    let linux = "aarch64-unknown-linux-gnu";
+    let int9 = ["i64"; 9];
+    let mixed = ["i32", "f64", "f32", "i64", "v128"];
+    let full = ["f64"; 10];
+    for (params, gprs, fprs, stack) in [(&["i64"][..], 1, 0, 0), (&int9, 8, 0, 8), (&mixed, 2, 3, 0), (&full, 0, 8, 16)] {
+        let ws = words(&compile(&define(params, "variadic_start"), linux).unwrap());
+        let what = format!("{params:?}: {ws:08x?}");
+        assert_eq!(saved_arguments(&ws), ((gprs..8).collect(), (fprs..8).collect()), "{what}");
+        assert!(has_add_fp(&ws, 16 + stack), "__stack of {what}");
+        assert!(gprs == 8 || has_mov_negative(&ws, 8 * (gprs as i32 - 8)), "__gr_offs of {what}");
+        assert!(fprs == 8 || has_mov_negative(&ws, 16 * (fprs as i32 - 8)), "__vr_offs of {what}");
+
+        // Without `va_start` nothing is saved.
+        let ws = words(&compile(&define(params, "iconst.i64 0"), linux).unwrap());
+        assert_eq!(saved_arguments(&ws), (Vec::new(), Vec::new()), "{params:?}: {ws:08x?}");
     }
 }
 

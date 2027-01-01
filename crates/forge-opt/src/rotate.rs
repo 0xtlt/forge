@@ -18,11 +18,11 @@
 //! and the loop has its test at the bottom without the entry jumping over
 //! the body to reach it.
 //!
-//! Requirements: the loop is left only from the test chain, has one latch
-//! ending in a plain jump, and the body uses no instruction of the chain
-//! (it may use the header's params, which stay). Uses of the chain's values
-//! past the loop become the latch's values: the exits are now only reached
-//! through the copy of the test.
+//! The loop has one latch ending in a plain jump. The body uses no
+//! instruction of the chain (it may use the header's params, which stay).
+//! If only the test can leave the loop, its copy at the latch supplies
+//! all uses past the loop. With side exits we rotate a single comparison
+//! only when no such use needs repair.
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -36,13 +36,43 @@ const MAX_CHAIN: usize = 3;
 /// Instructions in the test chain.
 const MAX_CHAIN_INSTS: usize = 12;
 const MAX_ROUNDS: usize = 8;
+const MAX_PARAMS: usize = 64;
+const MAX_USE_WALKS: usize = 16;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+/// Reuse the membership set for disjoint loops. Bound both overlapping
+/// regions and whole-function use walks, including unsuccessful attempts.
+struct Search<'a> {
+    members: BitSet,
+    marked: &'a [Block],
+    visits: usize,
+}
+
+impl<'a> Search<'a> {
+    fn new(f: &Function) -> Self {
+        let n = f.blocks.len();
+        Self { members: BitSet::new(n), marked: &[], visits: n.saturating_mul(16) }
+    }
+
+    fn region(&mut self, blocks: &'a [Block], extra_edges: usize) -> Option<&BitSet> {
+        self.visits = self.visits.checked_sub(blocks.len().saturating_add(extra_edges))?;
+        for b in self.marked {
+            self.members.remove(b.index());
+        }
+        for &b in blocks {
+            self.members.insert(b.index());
+        }
+        self.marked = blocks;
+        Some(&self.members)
+    }
+}
+
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
         return false;
     }
     let mut changed = false;
-    let mut skip: Vec<Block> = Vec::new();
+    // Each successful round adds at most one block per extra chain test.
+    let mut skip = BitSet::new(f.blocks.len() + MAX_ROUNDS * (MAX_CHAIN - 1));
     for _ in 0..MAX_ROUNDS {
         if !rotate_one(f, &mut skip) {
             break;
@@ -61,7 +91,147 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         }
         changed = true;
     }
+    // The loop optimizers have already decided whether to unroll. Remove
+    // a redundant latch test without creating additional copies of the loop.
+    if cx.level == crate::OptLevel::O3 && cx.decls.x86_64 && f.opt_size == OptSize::None {
+        for _ in 0..MAX_ROUNDS {
+            if !fuse_final_update_guard(f) {
+                break;
+            }
+            changed = true;
+        }
+    }
     changed
+}
+
+/// A counted loop may conditionally update an iteration-only value before
+/// advancing its induction variable. Rotation exposes that both the update
+/// guard and the latch decide exactly the same condition:
+///
+/// ```text
+///     body: brif i < N-1, update, latch(old)
+///     update: ...; jump latch(new)
+///     latch(k): next = i + 1; brif next < N, header(next,k), exit
+/// ```
+///
+/// Header entry establishes i < N, and subsequent iterations get it from
+/// the latch. Thus the false update edge exits and the true edge continues.
+/// Jump directly to exit on the false edge, keeping the update conditional,
+/// and remove the duplicate latch branch. The latch must be pure and none
+/// of its values may escape on the exit edge. Ordinary CFG cleanup then
+/// exposes the unconditional packed-lane backedge to the existing splitter.
+fn fuse_final_update_guard(f: &mut Function) -> bool {
+    let ana = analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    for l in &li.loops {
+        let h = l.header;
+        let preds = cfg.preds(h);
+        if preds.len() != 2 {
+            continue;
+        }
+        let Some(&latch) = preds.iter().find(|&&b| dt.dominates(h, b)) else { continue };
+        let Some(&pre) = preds.iter().find(|&&b| !dt.dominates(h, b)) else { continue };
+        if latch == h {
+            continue;
+        }
+        let Some(lt) = f.terminator(latch) else { continue };
+        let InstData::Brif { cond, then_dest: stay, else_dest: exit } = *f.inst(lt) else { continue };
+        if stay.block != h || l.blocks.contains(&exit.block) {
+            continue;
+        }
+        let Some(&InstData::Icmp { cc: cc @ (IntCC::Slt | IntCC::Ult), args: [next, bound] }) = f.value_inst_data(cond) else { continue };
+        let next = f.resolve(next);
+        let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [iv, one] }) = f.value_inst_data(next) else { continue };
+        let iv = f.resolve(iv);
+        let ValueDef::Param(ih, idx) = f.value_def(iv) else { continue };
+        if ih != h || f.resolve(f.list(stay.args)[idx as usize]) != next {
+            continue;
+        }
+        let ty = f.value_type(iv);
+        let Some((bt, n)) = iconst_of(f, bound) else { continue };
+        if bt != ty || iconst_of(f, one) != Some((ty, 1)) || n == 0 {
+            continue;
+        }
+        // Signed minimum would make N-1 wrap. Limit the transformation to
+        // positive signed bounds, and ordinary nonzero unsigned bounds.
+        if cc == IntCC::Slt && !fold::icmp(IntCC::Sgt, ty, n, 0) {
+            continue;
+        }
+        let Some(pt) = f.terminator(pre) else { continue };
+        let InstData::Jump { dest: entry } = *f.inst(pt) else { continue };
+        if entry.block != h {
+            continue;
+        }
+        let Some((it, start)) = iconst_of(f, f.list(entry.args)[idx as usize]) else { continue };
+        if it != ty || !fold::icmp(cc, ty, start, n) {
+            continue;
+        }
+
+        let jp = cfg.preds(latch);
+        if jp.len() != 2 || f.block_params(latch).is_empty() {
+            continue;
+        }
+        let mut plan = None;
+        for &body in jp {
+            let update = jp.iter().copied().find(|&b| b != body).unwrap();
+            if body == latch || update == latch || body == update || !dt.dominates(h, body) || cfg.preds(update) != [body] {
+                continue;
+            }
+            let (Some(t), Some(u)) = (f.terminator(body), f.terminator(update)) else { continue };
+            let InstData::Brif { cond: guard, then_dest: yes, else_dest: no } = *f.inst(t) else { continue };
+            if yes.block != update || no.block != latch {
+                continue;
+            }
+            if !matches!(*f.inst(u), InstData::Jump { dest } if dest.block == latch) {
+                continue;
+            }
+            if !matches!(f.value_inst_data(guard), Some(&InstData::Icmp { cc: gc, args: [v, b] }) if gc == cc && f.resolve(v) == iv && iconst_of(f,b) == Some((ty,n-1))) {
+                continue;
+            }
+            plan = Some((t, guard, yes, update));
+            break;
+        }
+        let Some((t, guard, yes, update)) = plan else { continue };
+        // No local calculation or parameter of the latch can be observed
+        // on the new bypass edge. Reject effects, trapping operations,
+        // escaping SSA definitions, and even exit arguments using them.
+        let mut locals: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(latch));
+        let mut pure = true;
+        for &i in f.block_insts(latch) {
+            if i != lt && !matches!(*f.inst(i), InstData::Iconst { .. } | InstData::Icmp { .. } | InstData::Binary { op: BinaryOp::Iadd, .. }) {
+                pure = false;
+                break;
+            }
+            locals.extend(f.inst_results(i));
+        }
+        if !pure || f.list(exit.args).iter().any(|&v| locals.contains(&f.resolve(v))) {
+            continue;
+        }
+        let mut escaped = false;
+        for &b in &f.layout {
+            if b == latch {
+                continue;
+            }
+            for &i in f.block_insts(b) {
+                f.for_each_arg(i, |v| escaped |= locals.contains(&f.resolve(v)));
+            }
+        }
+        if escaped {
+            continue;
+        }
+        f.insts[t.index()] = InstData::Brif { cond: guard, then_dest: yes, else_dest: exit };
+        f.insts[lt.index()] = InstData::Jump { dest: stay };
+        // The latch is no longer reached by the final-round bypass. Its
+        // sole predecessor is the update block; carry that exact count,
+        // including zero and unknown, instead of preserving the old sum.
+        if !f.pgo_block_counts.is_empty() {
+            f.pgo_block_counts.resize(f.blocks.len(), crate::pgo::PGO_COUNT_UNKNOWN);
+            f.pgo_block_counts[latch.index()] = f.pgo_block_counts[update.index()];
+            f.blocks[latch.index()].pgo_trust = f.blocks[update.index()].pgo_trust;
+        }
+        return true;
+    }
+    false
 }
 
 type Known = SmallVec<[(Value, Type, u128); 12]>;
@@ -231,16 +401,17 @@ fn guard_of(f: &Function, cfg: &forge_ir::analysis::Cfg, p: Block) -> Option<(Va
     }
 }
 
-fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
+fn rotate_one(f: &mut Function, skip: &mut BitSet) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     let ana = crate::util::analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let mut search = Search::new(f);
+    let mut walks = MAX_USE_WALKS;
     for l in &li.loops {
         let h = l.header;
-        if h == entry || skip.contains(&h) {
+        if h == entry || !skip.insert(h.index()) || f.block_params(h).len() > MAX_PARAMS {
             continue;
         }
-        skip.push(h);
         // One latch ending in a jump, one block entering.
         let mut latches = cfg.preds(h).iter().copied().filter(|&p| dt.dominates(h, p));
         let (Some(latch), None) = (latches.next(), latches.next()) else { continue };
@@ -252,10 +423,7 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
         let Some(lterm) = f.terminator(latch) else { continue };
         let InstData::Jump { dest: latch_call } = *f.inst(lterm) else { continue };
         let Some(pterm) = f.terminator(p) else { continue };
-        let mut in_loop = BitSet::new(f.blocks.len());
-        for &b in &l.blocks {
-            in_loop.insert(b.index());
-        }
+        let Some(in_loop) = search.region(&l.blocks, num_edges(f, pterm)) else { continue };
         // The chain decided on every entry edge.
         let mut chain: Option<SmallVec<[(Block, bool); 3]>> = None;
         let pred_guard = guard_of(f, cfg, p);
@@ -269,7 +437,7 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
                 InstData::Brif { cond, then_dest, else_dest } if then_dest.block != else_dest.block => Some((cond, e == 0)),
                 _ => None,
             };
-            let c = decided_chain(f, cfg, &in_loop, h, &args, [edge_guard, pred_guard]);
+            let c = decided_chain(f, cfg, in_loop, h, &args, [edge_guard, pred_guard]);
             chain = Some(match chain {
                 Some(prev) if prev.len() <= c.len() => prev,
                 _ => c,
@@ -290,8 +458,12 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
         if in_chain(latch) || in_chain(b) {
             continue;
         }
-        // The loop is left only from the chain.
-        if l.blocks.iter().any(|&x| !in_chain(x) && f.successors(x).iter().any(|s| !in_loop.contains(s.index()))) {
+        if walks == 0 {
+            break;
+        }
+        walks -= 1;
+        let side_exit = l.blocks.iter().any(|&x| !in_chain(x) && cfg.succs(x).iter().any(|s| !in_loop.contains(s.index())));
+        if side_exit && !(chain.len() == 1 && rinsts.len() == 1 && matches!(f.inst(rinsts[0]), InstData::Icmp { .. })) {
             continue;
         }
         let is_param = |f: &Function, v: Value| matches!(f.values[v.index()].def, ValueDef::Param(pb, _) if pb == h);
@@ -310,7 +482,7 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
                     let v = f.resolve(v);
                     if inside {
                         bad |= is_chain_inst(f, v);
-                    } else if (is_param(f, v) || is_chain_inst(f, v)) && !past.contains(&x) {
+                    } else if past.last() != Some(&x) && (is_param(f, v) || is_chain_inst(f, v)) {
                         past.push(x);
                     }
                 });
@@ -319,7 +491,9 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
                 break;
             }
         }
-        if bad {
+        // A side exit can bypass the copy at the latch. Explicit edge
+        // arguments keep their original definitions on such paths.
+        if bad || (side_exit && !past.is_empty()) {
             continue;
         }
 
@@ -397,7 +571,103 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
     false
 }
 
-/// Rotates a nested loop (`depth >= 2`) whose header is a bare `brif` (a single
+/// The loop tests a mask and its latch clears one set bit. These scans
+/// can take zero or very few trips even outside a surrounding loop.
+fn clears_low_bit(f: &Function, header: Block, cond: Value, back: BlockCall) -> bool {
+    let mask = f.resolve(cond);
+    let ValueDef::Param(b, index) = f.value_def(mask) else { return false };
+    if b != header {
+        return false;
+    }
+    let next = f.list(back.args)[index as usize];
+    let Some(&InstData::Binary { op: BinaryOp::Band, args: [a, b] }) = f.value_inst_data(f.resolve(next)) else { return false };
+    let other = if f.resolve(a) == mask { b } else if f.resolve(b) == mask { a } else { return false };
+    match f.value_inst_data(f.resolve(other)) {
+        Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) =>
+            (f.resolve(x) == mask && iconst_sext(f, y) == Some(-1)) || (f.resolve(y) == mask && iconst_sext(f, x) == Some(-1)),
+        Some(&InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) =>
+            f.resolve(x) == mask && iconst_sext(f, y) == Some(1),
+        _ => false,
+    }
+}
+
+/// A duplicated test can bypass the header. Merge live header params at
+/// the exit only if every use outside the loop is dominated by that exit.
+/// The entry, the latch and each break supply their own iteration's values.
+fn pass_live_outs(
+    f: &mut Function,
+    ana: &Analyses,
+    l: &analysis::Loop,
+    in_loop: &BitSet,
+    exit: Block,
+    repair: bool,
+    exit_args: &mut SmallVec<[Value; 8]>,
+) -> bool {
+    let mut live: SmallVec<[Value; 4]> = SmallVec::new();
+    let mut users: SmallVec<[Inst; 8]> = SmallVec::new();
+    let dt = ana.dt();
+    for &b in &f.layout {
+        if in_loop.contains(b.index()) || !dt.is_reachable(b) {
+            continue;
+        }
+        for &i in f.block_insts(b) {
+            let mut used = false;
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                if matches!(f.value_def(v), ValueDef::Param(h, _) if h == l.header) {
+                    used = true;
+                    if !live.contains(&v) {
+                        live.push(v);
+                    }
+                }
+            });
+            if used {
+                if !repair || live.len() > 4 || !dt.dominates(exit, b) || matches!(f.inst(i), InstData::Switch { .. }) {
+                    return false;
+                }
+                users.push(i);
+            }
+        }
+    }
+    if live.is_empty() {
+        return true;
+    }
+    // Apply the header's parameter budget to a growing exit too. Block
+    // parameter indices must fit in u16, even for an already wide join.
+    if exit_args.len() + live.len() > MAX_PARAMS || ana.cfg.preds(exit).iter().any(|b| !in_loop.contains(b.index())) {
+        return false;
+    }
+    let mut breaks = SmallVec::<[(Inst, usize); 4]>::new();
+    for &b in &l.blocks {
+        if b == l.header || !ana.cfg.succs(b).contains(&exit) {
+            continue;
+        }
+        let t = f.terminator(b).unwrap();
+        if !matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. }) {
+            return false;
+        }
+        for e in 0..num_edges(f, t) {
+            if edge(f, t, e).block == exit {
+                breaks.push((t, e));
+            }
+        }
+    }
+    let merged: SmallVec<[Value; 4]> = live.iter().map(|&v| f.append_block_param(exit, f.value_type(v))).collect();
+    for (t, e) in breaks {
+        append_edge_args(f, t, e, &live);
+    }
+    exit_args.extend_from_slice(&live);
+    for i in users {
+        if f.inst(i).is_terminator() || f.inst(i).is_call() {
+            crate::thread::clone_lists(f, i);
+        }
+        resolve_args(f, i);
+        f.map_args(i, |v| live.iter().position(|&x| x == v).map_or(v, |k| merged[k]));
+    }
+    true
+}
+
+/// Rotates a nested loop or bit scan whose header is a bare `brif` (a single
 /// instruction, e.g. `while mask != 0 { ... mask &= mask - 1; }` inside a SIMD
 /// scan or hash-table probe loop) by duplicating that single `brif` into its
 /// unconditional-jump predecessors (entry and latch).
@@ -408,13 +678,12 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
 fn rotate_trivial_nested_brif(f: &mut Function) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     let ana = analyses_loops(f);
-    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let (cfg, li) = (&ana.cfg, ana.li());
+    let mut search = Search::new(f);
+    let mut walks = MAX_USE_WALKS;
     for l in &li.loops {
-        if l.depth < 2 {
-            continue;
-        }
         let h = l.header;
-        if h == entry {
+        if h == entry || f.block_params(h).len() > MAX_PARAMS {
             continue;
         }
         let &[term] = f.block_insts(h) else { continue };
@@ -422,10 +691,7 @@ fn rotate_trivial_nested_brif(f: &mut Function) -> bool {
         if then_dest.block == else_dest.block {
             continue;
         }
-        let mut in_loop = BitSet::new(f.blocks.len());
-        for &b in &l.blocks {
-            in_loop.insert(b.index());
-        }
+        let Some(in_loop) = search.region(&l.blocks, 0) else { continue };
         let then_in = in_loop.contains(then_dest.block.index());
         let else_in = in_loop.contains(else_dest.block.index());
         if then_in == else_in {
@@ -435,7 +701,7 @@ fn rotate_trivial_nested_brif(f: &mut Function) -> bool {
         if stay.block == h {
             continue;
         }
-        let preds: SmallVec<[Block; 4]> = cfg.preds(h).iter().copied().collect();
+        let preds = cfg.preds(h);
         if preds.len() < 2 || preds.len() > 4 {
             continue;
         }
@@ -444,57 +710,41 @@ fn rotate_trivial_nested_brif(f: &mut Function) -> bool {
         let mut has_entry = false;
         let mut has_latch = false;
         let mut all_jumps = true;
-        for &p in &preds {
+        let mut bit_scan = true;
+        for &p in preds {
+            let Some(InstData::Jump { dest }) = f.terminator(p).map(|t| f.inst(t)) else {
+                all_jumps = false;
+                break;
+            };
             if in_loop.contains(p.index()) {
                 has_latch = true;
+                bit_scan &= clears_low_bit(f, h, cond, *dest);
             } else {
                 has_entry = true;
             }
-            if !matches!(f.terminator(p).map(|t| f.inst(t)), Some(InstData::Jump { dest }) if dest.block == h) {
-                all_jumps = false;
-                break;
-            }
         }
-        if !all_jumps || !has_entry || !has_latch {
+        if !all_jumps || !has_entry || !has_latch || (l.depth < 2 && !bit_scan) {
             continue;
         }
-        // No block outside `l` may directly reference `h`'s block parameters
-        // (once entries can jump straight to `exit`, `h` no longer dominates `exit`).
         let params: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(h));
+        let mut exit_args: SmallVec<[Value; 8]> = f.list(exit.args).iter().map(|&v| f.resolve(v)).collect();
         if !params.is_empty() {
-            let mut escapes = false;
-            for &b in &f.layout {
-                if in_loop.contains(b.index()) || !dt.is_reachable(b) {
-                    continue;
-                }
-                for &i in f.block_insts(b) {
-                    f.for_each_arg(i, |v| {
-                        let v = f.resolve(v);
-                        if params.contains(&v) {
-                            escapes = true;
-                        }
-                    });
-                    if escapes {
-                        break;
-                    }
-                }
-                if escapes {
-                    break;
-                }
+            if walks == 0 {
+                break;
             }
-            if escapes {
+            walks -= 1;
+            if !pass_live_outs(f, &ana, l, in_loop, exit.block, bit_scan, &mut exit_args) {
                 continue;
             }
         }
         let cond = f.resolve(cond);
-        let exit_args: SmallVec<[Value; 8]> = f.list(exit.args).iter().map(|&v| f.resolve(v)).collect();
         let exit_block = exit.block;
         let stay_args: SmallVec<[Value; 8]> = f.list(stay.args).iter().map(|&v| f.resolve(v)).collect();
         let stay_block = stay.block;
         let subst_val = |v: Value, pargs: &[Value]| -> Value {
             params.iter().position(|&p| p == v).map_or(v, |idx| pargs[idx])
         };
-        for &p in &preds {
+        for &p in preds {
             let pt = f.terminator(p).unwrap();
             let InstData::Jump { dest } = *f.inst(pt) else { unreachable!() };
             let pargs: SmallVec<[Value; 8]> = f.list(dest.args).iter().map(|&v| f.resolve(v)).collect();
@@ -1070,6 +1320,229 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn final_update_guard_fuses_only_when_latch_is_unobservable() {
+        let text = r#"
+func @rounds(i32) -> i32 export {
+block0(seed: i32):
+  z = iconst.i32 0
+  jump block1(z, seed)
+block1(i: i32, key: i32):
+  result = bxor key, i
+  nine = iconst.i32 9
+  g = icmp slt i, nine
+  brif g, block2, block3(key)
+block2:
+  bump = iconst.i32 13
+  updated = iadd key, bump
+  jump block3(updated)
+block3(k: i32):
+  one = iconst.i32 1
+  next = iadd i, one
+  ten = iconst.i32 10
+  more = icmp slt next, ten
+  brif more, block1(next, k), block4(result)
+block4(out: i32):
+  return out
+}
+"#;
+        let orig = parse_module(text).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("rounds").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(fuse_final_update_guard(f));
+        assert!(!fuse_final_update_guard(f));
+        verify_module(&m).unwrap();
+        assert_eq!(m.body(id).unwrap().layout_insts().filter(|&(_, i)| matches!(m.body(id).unwrap().inst(i), InstData::Brif { .. })).count(), 1);
+        for x in [0, 1, -1, i32::MIN, i32::MAX, 0x1357_2468] {
+            let args = [Val::i32(x)];
+            check_refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&m, id, &args, 5000)).unwrap();
+        }
+
+        // The proof also applies in unsigned order, including a bound at
+        // the maximum representable value. Check signed and unsigned
+        // near-boundary entries without ever speculating a wrapped step.
+        for variant in [
+            text.replace("icmp slt", "icmp ult"),
+            text.replace("z = iconst.i32 0", "z = iconst.i32 2147483645")
+                .replace("nine = iconst.i32 9", "nine = iconst.i32 2147483646")
+                .replace("ten = iconst.i32 10", "ten = iconst.i32 2147483647"),
+            text.replace("icmp slt", "icmp ult")
+                .replace("z = iconst.i32 0", "z = iconst.i32 4294967293")
+                .replace("nine = iconst.i32 9", "nine = iconst.i32 4294967294")
+                .replace("ten = iconst.i32 10", "ten = iconst.i32 4294967295"),
+        ] {
+            let before = parse_module(&variant).unwrap();
+            verify_module(&before).unwrap();
+            let mut after = before.clone();
+            let f = after.bodies[id.index()].as_mut().unwrap();
+            assert!(fuse_final_update_guard(f), "{variant}");
+            verify_module(&after).unwrap();
+            for x in [0, -1, i32::MIN, i32::MAX] {
+                let args = [Val::i32(x)];
+                check_refines(&run_outcome(&before, id, &args, 5000), &run_outcome(&after, id, &args, 5000)).unwrap();
+            }
+        }
+
+        // Profiled latch counts must reflect only its remaining incoming
+        // edge, without discarding a known cold count or unknown count.
+        for update_count in [9, 0, crate::pgo::PGO_COUNT_UNKNOWN] {
+            let mut profiled = orig.clone();
+            let f = profiled.bodies[id.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(1);
+            let update = f.layout[2];
+            let latch = f.layout[3];
+            f.pgo_block_counts = vec![1, 10, update_count, 10, 1];
+            let mut expected = f.pgo_block_counts.clone();
+            expected[latch.index()] = update_count;
+            assert_eq!(f.pgo_block_counts[update.index()], update_count);
+            f.blocks[update.index()].pgo_trust = PgoTrust::Rounded;
+            assert!(fuse_final_update_guard(f));
+            assert_eq!(f.pgo_block_counts, expected);
+            assert_eq!(f.blocks[latch.index()].pgo_trust, PgoTrust::Rounded);
+            verify_module(&profiled).unwrap();
+        }
+        let mut partial_profile = orig.clone();
+        let f = partial_profile.bodies[id.index()].as_mut().unwrap();
+        f.pgo_entry_count = Some(1);
+        f.pgo_block_counts = vec![1, 10];
+        let latch = f.layout[3];
+        assert!(fuse_final_update_guard(f));
+        assert_eq!(f.pgo_block_counts[latch.index()], crate::pgo::PGO_COUNT_UNKNOWN);
+        verify_module(&partial_profile).unwrap();
+
+        // The tempting rewrite is not valid if the exit observes the old
+        // carried key or the induction increment, or if the strict bounds
+        // do not differ by exactly one.
+        for bad in [
+            text.replace("block4(result)", "block4(k)"),
+            text.replace("block4(result)", "block4(next)"),
+            text.replace("nine = iconst.i32 9", "nine = iconst.i32 8"),
+            text.replace("z = iconst.i32 0", "z = iconst.i32 2147483647"),
+            text.replace("one = iconst.i32 1", "one = iconst.i32 2"),
+            text.replace("ten = iconst.i32 10", "ten = iconst.i32 0"),
+            text.replace("jump block1(z, seed)", "brif seed, block1(z, seed), block5")
+                .replace("block4(out: i32):\n  return out", "block4(out: i32):\n  return out\nblock5:\n  jump block1(z, seed)"),
+            text.replace("func @rounds(i32)", "func @rounds(i32, i64)")
+                .replace("block0(seed: i32):", "block0(seed: i32, ptr: i64):")
+                .replace("one = iconst.i32 1", "store k, ptr\n  one = iconst.i32 1"),
+        ] {
+            let mut m = parse_module(&bad).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("rounds").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert!(!fuse_final_update_guard(f), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_side_exit_keeps_its_own_iteration_and_cannot_use_the_latch_copy() {
+        let src = r#"
+func @skip(i64) -> i64 export {
+block0(stop: i64):
+  z = iconst.i64 0
+  end = iconst.i64 7
+  jump block1(z)
+block1(i: i64):
+  more = icmp ult i, end
+  brif more, block2, block4(i)
+block2:
+  stop_here = icmp eq i, stop
+  brif stop_here, block4(i), block3
+block3:
+  one = iconst.i64 1
+  j = iadd i, one
+  jump block1(j)
+block4(result: i64):
+  return result
+}
+"#;
+        for (replacement, expected) in [("return result", true), ("return i", false), ("v = uext.i64 more\n  return v", false)] {
+            let orig = parse_module(&src.replace("return result", replacement)).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("skip").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let mut skip = BitSet::new(f.blocks.len());
+            assert_eq!(rotate_one(f, &mut skip), expected, "{m}");
+            verify_module(&m).unwrap();
+            for stop in (0..10).chain([u64::MAX]) {
+                let args = [Val::u64(stop)];
+                check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_search_clears_previous_members_and_charges_repeated_edges() {
+        let blocks = [Block(0), Block(1), Block(2)];
+        let mut search = Search { members: BitSet::new(3), marked: &[], visits: 6 };
+        assert!(search.region(&blocks[..2], 1).unwrap().contains(0));
+        let nested = search.region(&blocks[1..], 1).unwrap();
+        assert!(!nested.contains(0) && nested.contains(1) && nested.contains(2));
+        assert!(search.region(&blocks[..1], 0).is_none());
+    }
+
+    #[test]
+    fn bit_scans_merge_live_values_only_at_a_dominating_exit() {
+        let src = r#"
+func @bits(i64, i64) -> i64 export {
+block0(input: i64, stop: i64):
+  one = iconst.i64 1
+  zero = iconst.i64 0
+  jump block1(input, zero, one)
+block1(m: i64, i: i64, a: i64):
+  brif m, block2, block4(zero)
+block2:
+  stop_here = icmp eq i, stop
+  brif stop_here, block4(one), block3
+block3:
+  dec = isub m, one
+  next = band dec, m
+  j = iadd i, one
+  update = bxor a, m
+  jump block1(next, j, update)
+block4(early: i64):
+  x = iadd i, a
+  y = isub m, x
+  r = bxor y, early
+  return r
+}
+"#;
+        let bypass = src.replace("block4(one), block3", "block5, block3").replace("block4(early:", "block5:\n  return a\nblock4(early:");
+        let countdown = src.replace("band dec, m", "iadd dec, zero");
+        // The exit already takes one value and needs three live parameters.
+        for extra in [MAX_PARAMS - 4, MAX_PARAMS - 3] {
+            let args = ", zero".repeat(extra);
+            let params: String = (0..extra).map(|i| format!(", unused{i}: i64")).collect();
+            let wide = src.replace("block4(early: i64)", &format!("block4(early: i64{params})"))
+                .replace("block4(zero)", &format!("block4(zero{args})"))
+                .replace("block4(one)", &format!("block4(one{args})"));
+            let mut m = parse_module(&wide).unwrap();
+            verify_module(&m).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            assert_eq!(rotate_trivial_nested_brif(f), extra + 4 <= MAX_PARAMS);
+            verify_module(&m).unwrap();
+        }
+        for (src, expected) in [(src, true), (bypass.as_str(), false), (countdown.as_str(), false)] {
+            let orig = parse_module(src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("bits").unwrap();
+            assert_eq!(rotate_trivial_nested_brif(m.bodies[id.index()].as_mut().unwrap()), expected, "{m}");
+            verify_module(&m).unwrap();
+            if expected {
+                for input in (0..256).chain([1 << 63, u64::MAX]) {
+                    for stop in [0, 1, 3, 63, 64, u64::MAX] {
+                        let args = [Val::u64(input), Val::u64(stop)];
+                        check_refines(&run_outcome(&orig, id, &args, 2000), &run_outcome(&m, id, &args, 2000)).unwrap();
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn rotates_trivial_nested_brif_header() {

@@ -4,11 +4,13 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use forge_ir::builder::{FunctionBuilder, SsaState};
+use forge_ir::verify::MAX_SLOT_ALIGN;
 use forge_ir::{
     AbiParam, Block, DataId, FuncId, InlineHint, IntCC, LifetimeKind, Linkage, MemFlags, MemOpKind, Signature,
     StackSlot, Symbol as IrSym, Type, UnaryOp, Value,
 };
 use rustc_abi::{BackendRepr, FieldIdx, Primitive, Scalar, Size, TagEncoding, VariantIdx, Variants};
+use rustc_attr_ir::OptimizeAttr;
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexSet};
 use rustc_index::{Idx, IndexVec};
@@ -21,7 +23,7 @@ use rustc_middle::ty::layout::{
     self, FnAbiError, FnAbiOf, FnAbiOfHelpers, FnAbiRequest, HasTypingEnv, LayoutError, LayoutOf, LayoutOfHelpers,
     TyAndLayout,
 };
-#[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+#[cfg(all(forge_rustc_1_100, not(forge_rustc_1_101)))]
 use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypeFoldable, TypeVisitableExt};
 use rustc_span::{BytePos, SourceFile, Span, Spanned, Symbol};
@@ -60,19 +62,40 @@ pub(crate) fn target_features<'tcx>(
     tcx.sess.internal_target_features.iter().map(Symbol::as_str).chain(local)
 }
 
-/// IR declarations carry features beyond the baseline and the session x86
-/// features that the x86 backend needs even on unannotated functions.
+/// IR declarations carry features beyond the baseline and the session codegen
+/// features that the backend needs even on unannotated functions.
 fn declaration_target_features(
     baseline: &FxIndexSet<Symbol>,
     features: impl Iterator<Item = Symbol>,
-    session_x86: Option<&forge_ir::TargetFeatures>,
+    session_codegen: Option<&forge_ir::TargetFeatures>,
 ) -> Option<Box<forge_ir::TargetFeatures>> {
     let list = features
         .filter(|f| !baseline.contains(f))
         .map(|f| f.as_str().to_string())
-        .chain(session_x86.into_iter().flat_map(|tf| tf.as_slice().iter().cloned()))
+        .chain(session_codegen.into_iter().flat_map(|tf| tf.as_slice().iter().cloned()))
         .collect();
     forge_ir::TargetFeatures::new(list)
+}
+
+/// Updates `decl`'s `target_features` and `explicit_target_features` when
+/// declaring a symbol with `linkage`. A definition always settles the symbol's
+/// features; a later import must not overwrite an existing definition's (or an
+/// explicit import's) features with unannotated session features.
+fn apply_decl_target_features(
+    decl: &mut forge_ir::FuncDecl,
+    linkage: Linkage,
+    target_features: Option<Box<forge_ir::TargetFeatures>>,
+    has_explicit_target_features: bool,
+) {
+    let has_def = decl.linkage.is_definition();
+    if linkage.is_definition()
+        || (!has_def
+            && target_features.is_some()
+            && (!decl.explicit_target_features || has_explicit_target_features))
+    {
+        decl.target_features = target_features;
+        decl.explicit_target_features = has_explicit_target_features && decl.target_features.is_some();
+    }
 }
 
 /// Per-CGU state: the Forge module being built plus caches.
@@ -86,6 +109,9 @@ pub(crate) struct ModuleCx<'tcx> {
     pub todo: Vec<TodoItem>,
     pub done: FxHashSet<TodoItem>,
     pub ssa: SsaState,
+    local_scratch: LocalScratch<'tcx>,
+    /// The tables of the function being built, see [`codegen_fn`].
+    func_scratch: forge_ir::Function,
     pub dump_ir: Option<String>,
     /// Source file start in rustc's source map to file index in this CGU's line table.
     debug_files: FxHashMap<BytePos, u32>,
@@ -103,9 +129,11 @@ pub(crate) struct ModuleCx<'tcx> {
     target_feature_defs: FxHashMap<rustc_hir::def_id::DefId, Option<Box<forge_ir::TargetFeatures>>>,
     /// Cached MIR cold-return analysis for imported functions, keyed by `DefId`.
     cold_return_defs: FxHashMap<rustc_hir::def_id::DefId, bool>,
-    /// Session-wide x86 features used by instruction selection, so the backend
-    /// sees them even on functions without `#[target_feature]`.
-    sess_x86_codegen_feats: Option<Box<forge_ir::TargetFeatures>>,
+    pub infer_import_cold: bool,
+    /// Session-wide target features used by instruction selection (x86-64, and
+    /// non-Apple-Silicon AArch64 `crc`/`dotprod`/`fp16`/`lse`), so the backend
+    /// and optimizer see them even on functions without `#[target_feature]`.
+    sess_codegen_feats: Option<Box<forge_ir::TargetFeatures>>,
     /// Cached bitmask of `std_detect` x86 `Feature` discriminants kept by `codegen_cpuid`.
     pub(crate) x86_detect_kept_mask: Option<Option<u128>>,
     /// Per-CGU caches for rustc's `layout_of` and `fn_abi_of_instance` queries.
@@ -113,6 +141,8 @@ pub(crate) struct ModuleCx<'tcx> {
     fn_abis: RefCell<FxHashMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>>,
     /// Hoisted `+fp16` / `-fp16` from `-C target-feature` (AArch64 only).
     explicit_fp16: Option<bool>,
+    /// Native 16-byte chunks for small, constant-size copies at O0.
+    vector_copies: bool,
     /// `-Z stack-protector`, given to every function (the backend decides
     /// from the optimized body which ones get a canary).
     stack_protector: forge_ir::StackProtector,
@@ -211,26 +241,46 @@ impl<'tcx> ModuleCx<'tcx> {
                 }));
             }
         }
-        let sess_x86_codegen_feats = if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
-            let mut list: Vec<String> = tcx.sess.internal_target_features
-                .iter()
-                .map(|f| f.as_str())
-                .filter(|f| {
-                    matches!(
-                        *f,
-                        "bmi1" | "bmi2" | "lzcnt" | "popcnt" | "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma"
-                        | "avx512vpopcntdq" | "avx512bf16"
-                    )
-                })
-                .map(str::to_string)
-                .collect();
-            if crate::simd::x86_cd_cli(tcx.sess) {
-                list.push("avx512cd".to_string());
+        let sess_codegen_feats = match tcx.sess.target.arch {
+            rustc_target::spec::Arch::X86_64 => {
+                let mut list: Vec<String> = tcx.sess.internal_target_features
+                    .iter()
+                    .map(|f| f.as_str())
+                    .filter(|f| {
+                        matches!(
+                            *f,
+                            "bmi1" | "bmi2" | "lzcnt" | "popcnt" | "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "gfni" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma"
+                            | "avx512vpopcntdq" | "avx512bf16"
+                        )
+                    })
+                    .map(str::to_string)
+                    .collect();
+                if crate::simd::x86_cd_cli(tcx.sess) {
+                    list.push("avx512cd".to_string());
+                }
+                forge_ir::TargetFeatures::new(list)
             }
-            forge_ir::TargetFeatures::new(list)
-        } else {
-            None
+            rustc_target::spec::Arch::AArch64 => {
+                let list: Vec<String> = crate::aarch64_session_codegen_features(tcx.sess)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                forge_ir::TargetFeatures::new(list)
+            }
+            _ => None,
         };
+        // The optimized pipeline can promote scalar pieces independently.
+        // At O0 let the native selector copy full chunks and any tail.
+        let vector_copies = tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
+            && match tcx.sess.target.arch {
+                rustc_target::spec::Arch::AArch64 => {
+                    tcx.sess.internal_target_features.contains(&Symbol::intern("neon"))
+                        && !tcx.sess.target.features.contains("+strict-align")
+                        && !tcx.sess.opts.cg.target_feature.contains("+strict-align")
+                }
+                rustc_target::spec::Arch::X86_64 => tcx.sess.internal_target_features.contains(&Symbol::intern("sse2")),
+                _ => false,
+            };
         ModuleCx {
             tcx,
             unwind,
@@ -246,6 +296,8 @@ impl<'tcx> ModuleCx<'tcx> {
             todo: Vec::new(),
             done: FxHashSet::default(),
             ssa: SsaState::default(),
+            local_scratch: LocalScratch::default(),
+            func_scratch: forge_ir::Function::default(),
             dump_ir,
             debug_files: FxHashMap::default(),
             debug_file_names: FxHashMap::default(),
@@ -255,11 +307,13 @@ impl<'tcx> ModuleCx<'tcx> {
             fp16_defs: FxHashMap::default(),
             target_feature_defs: FxHashMap::default(),
             cold_return_defs: FxHashMap::default(),
-            sess_x86_codegen_feats,
+            infer_import_cold: true,
+            sess_codegen_feats,
             x86_detect_kept_mask: None,
             layouts: RefCell::new(FxHashMap::default()),
             fn_abis: RefCell::new(FxHashMap::default()),
             explicit_fp16,
+            vector_copies,
             stack_protector,
         }
     }
@@ -318,7 +372,9 @@ impl<'tcx> ModuleCx<'tcx> {
         let fn_abi = self.fn_abi(instance);
         let sig = crate::abi::sig_from_fn_abi(tcx, fn_abi);
         let declared = self.module.decls.funcs.len();
-        let id = self.module.declare_func(name, sig, linkage);
+        // Definitions get a body slot in define_func. Imports discovered
+        // during lowering can stay declaration-only until CGU linking.
+        let id = self.module.decls.declare_func(name, sig, linkage);
         let has_explicit_target_features = !attrs.target_features.is_empty();
         let target_features = if has_explicit_target_features {
             self.target_feature_defs
@@ -327,12 +383,12 @@ impl<'tcx> ModuleCx<'tcx> {
                     declaration_target_features(
                         &tcx.sess.internal_target_features,
                         attrs.target_features.iter().map(|f| f.name),
-                        self.sess_x86_codegen_feats.as_deref(),
+                        self.sess_codegen_feats.as_deref(),
                     )
                 })
                 .clone()
         } else {
-            self.sess_x86_codegen_feats.clone()
+            self.sess_codegen_feats.clone()
         };
         let decl = &mut self.module.decls.funcs[id.index()];
         if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
@@ -360,6 +416,7 @@ impl<'tcx> ModuleCx<'tcx> {
         };
         let mut is_cold = attrs.flags.contains(CodegenFnAttrFlags::COLD);
         if !is_cold
+            && self.infer_import_cold
             && linkage == Linkage::Import
             && let ty::InstanceKind::Item(def_id) = instance.def
         {
@@ -379,10 +436,7 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(align) = attrs.alignment {
             decl.align = decl.align.max(align.bytes() as u32);
         }
-        if target_features.is_some() || linkage.is_definition() {
-            decl.target_features = target_features;
-            decl.explicit_target_features = has_explicit_target_features && decl.target_features.is_some();
-        }
+        apply_decl_target_features(decl, linkage, target_features, has_explicit_target_features);
         if self.unwind {
             // A diverging function may still unwind into its caller's
             // landing pads: `noreturn` (nothing of the caller runs after
@@ -408,6 +462,17 @@ impl<'tcx> ModuleCx<'tcx> {
         self.declare_instance(instance, Linkage::Import)
     }
 
+    /// Declares a synthesized shim definition (`main`, allocator wrappers)
+    /// carrying the session codegen features so session-stamped callees can
+    /// inline into it.
+    pub(crate) fn declare_shim_func(&mut self, name: &str, sig: Signature, linkage: Linkage) -> FuncId {
+        let id = self.module.declare_func(name, sig, linkage);
+        let decl = &mut self.module.decls.funcs[id.index()];
+        decl.target_features = self.sess_codegen_feats.clone();
+        decl.explicit_target_features = false;
+        id
+    }
+
     /// Declares an external C function by name.
     pub fn lib_func(&mut self, name: &str, params: &[Type], returns: &[Type]) -> FuncId {
         if let Some(id) = self.module.decls.func_by_name(name)
@@ -422,9 +487,9 @@ impl<'tcx> ModuleCx<'tcx> {
                 p.ext = forge_ir::ArgExt::Zext;
             }
         }
-        let id = self.module.declare_func(name, sig, Linkage::Import);
+        let id = self.module.decls.declare_func(name, sig, Linkage::Import);
         // C functions do not unwind (the unwinder's own entry point aside).
-        self.module.decls.funcs[id.index()].nounwind = name != "_Unwind_Resume";
+        self.module.decls.funcs[id.index()].nounwind = !forge_ir::unwind::is_resume_name(name);
         id
     }
 
@@ -435,6 +500,13 @@ impl<'tcx> ModuleCx<'tcx> {
 
 // ============================================================ function context
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DebugLocals {
+    Off,
+    Pinned,
+    Optimized,
+}
+
 pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub mcx: &'m mut ModuleCx<'tcx>,
     pub tcx: TyCtxt<'tcx>,
@@ -442,11 +514,13 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub mir: &'tcx Body<'tcx>,
     pub fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>,
     pub bcx: FunctionBuilder<'f>,
-    pub block_map: IndexVec<BasicBlock, Block>,
     pub local_map: IndexVec<Local, CPlace<'tcx>>,
     pub caller_location: Option<CValue<'tcx>>,
     /// Emit `nonnull` markers (only when optimizing).
     pub emit_nonnull: bool,
+    /// Last explicit MIR assume in the current MIR block, normalized to
+    /// an SSA value being nonzero (or zero). Never carries across blocks.
+    assumed_condition: Option<(Value, bool)>,
     /// Where a call of the terminator being translated unwinds to.
     pub unwind_dest: Option<Block>,
     /// Landing pad per MIR cleanup block.
@@ -462,10 +536,9 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub storage_slots: IndexVec<Local, Option<StackSlot>>,
     /// Most recently resolved `(span, packed_loc)` for debug line stamping.
     last_debug_span: Option<(Span, u64)>,
-    /// Named arguments and locals live in stack slots (full debug info at
-    /// `-Copt-level=0` on targets emitting variable debug info), so their
-    /// debug locations are frame offsets.
-    pub debug_locals: bool,
+    /// Collect named stack locations. Only unoptimized code forces named
+    /// values into memory. Optimized DWARF tracks existing slots.
+    pub debug_locals: DebugLocals,
     /// The x86 widen, compute and narrow chains of the body, lowered to one
     /// packed instruction each (`crate::simd::find_chains`).
     pub widening: Option<Box<crate::simd::WideningChains>>,
@@ -699,7 +772,9 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
 
     #[inline]
     pub fn get_block(&self, bb: BasicBlock) -> Block {
-        self.block_map[bb]
+        // The MIR blocks are the initial, densely numbered prefix of the
+        // function. Any extra continuations and landing pads follow it.
+        Block::new(bb.index())
     }
 
     /// How a field of `parent` maps onto parent's SSA components:
@@ -738,12 +813,13 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         // The x86-64 backend aligns surviving slots inside a fixed frame on
         // Win64 (for SEH), and realigns the frame on System V. AArch64
         // realigns the frame on every target (Windows ARM64 SEH restores sp
-        // from x29) up to the IR's 2^29 alignment limit.
+        // from x29). Wasm32 saves the incoming shadow stack pointer and
+        // aligns the frame once, up to the same IR limit as AArch64.
         let native_slot = match self.tcx.sess.target.arch {
             rustc_target::spec::Arch::X86_64 => {
-                align <= 4096 || (!self.tcx.sess.target.is_like_windows && align <= (1 << 29))
+                align <= 4096 || (!self.tcx.sess.target.is_like_windows && align <= MAX_SLOT_ALIGN)
             }
-            rustc_target::spec::Arch::AArch64 => align <= (1 << 29),
+            rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::Wasm32 => align <= MAX_SLOT_ALIGN,
             _ => false,
         };
         if align <= 16 || native_slot {
@@ -818,8 +894,18 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         let stack_copy = matches!((dst.base, src.base), (crate::place::PointerBase::Stack(_), crate::place::PointerBase::Stack(_)));
         let speed = matches!(self.tcx.sess.opts.optimize, OptLevel::More | OptLevel::Aggressive);
         let widest = if self.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 && stack_copy && speed { align.clamp(4, 8) } else { 8 };
-        if size <= 64 {
+        // At O0 keep larger copies together for the selector (e.g. a
+        // pair of Q registers on AArch64). For 16 to 31 bytes give it
+        // one vector followed by an exact scalar tail. Each pointer
+        // supplies its own alignment, including for packed fields.
+        let expand_limit = if self.mcx.vector_copies { 31 } else { 64 };
+        if size <= expand_limit {
             let mut off = 0;
+            if self.mcx.vector_copies && size >= 16 {
+                let v = src.load(self, Type::V128, MemFlags::default());
+                dst.store(self, v, MemFlags::default());
+                off = 16;
+            }
             while off < size {
                 let rem = size - off;
                 let unit = [8u64, 4, 2, 1]
@@ -827,12 +913,10 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
                     .find(|&u| u <= widest && u <= rem && (unaligned_ok || (align >= u && off % u == 0)))
                     .unwrap_or(1);
                 let ty = Type::int((unit * 8) as u32).unwrap();
-                let mut flags = if align >= unit { MemFlags::ALIGNED } else { MemFlags::default() };
-                if align >= 16 && off % 16 == 0 {
-                    flags = flags.with(MemFlags::ALIGN16);
-                }
-                let v = src.offset_i64(self, off as i64).load(self, ty, flags);
-                dst.offset_i64(self, off as i64).store(self, v, flags);
+                // A packed field may be less aligned than its type. Let
+                // each offset pointer supply its own alignment flags.
+                let v = src.offset_i64(self, off as i64).load(self, ty, MemFlags::default());
+                dst.offset_i64(self, off as i64).store(self, v, MemFlags::default());
                 off += unit;
             }
             return;
@@ -869,9 +953,18 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
 
 // ================================================================ SSA analysis
 
+/// Per-function local tables. Retain the allocations for the next body
+/// in this CGU, never the places or stack slot numbers of its predecessor.
+#[derive(Default)]
+struct LocalScratch<'tcx> {
+    info: IndexVec<Local, LocalInfo<'tcx>>,
+    places: IndexVec<Local, CPlace<'tcx>>,
+    slots: IndexVec<Local, Option<StackSlot>>,
+}
+
 struct SsaAnalysis<'a, 'm, 'f, 'tcx> {
     fx: &'a FunctionCx<'m, 'f, 'tcx>,
-    locals: IndexVec<Local, LocalInfo<'tcx>>,
+    locals: &'a mut IndexVec<Local, LocalInfo<'tcx>>,
 }
 
 #[derive(Copy, Clone)]
@@ -881,16 +974,46 @@ pub(crate) struct LocalInfo<'tcx> {
 }
 
 impl<'tcx> LocalInfo<'tcx> {
-    fn new(layout: TyAndLayout<'tcx>) -> Self {
-        let needs_address = !matches!(layout.backend_repr, BackendRepr::Scalar(_) | BackendRepr::ScalarPair { .. });
+    fn new(tcx: TyCtxt<'tcx>, layout: TyAndLayout<'tcx>) -> Self {
+        use rustc_target::spec::Arch;
+        let needs_address = match layout.backend_repr {
+            BackendRepr::Scalar(_) | BackendRepr::ScalarPair { .. } => false,
+            // At O0 whole native vectors have no later promotion pass. Keep
+            // the same carrier used by SIMD operands and direct results.
+            BackendRepr::SimdVector { element, count }
+                if tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
+                    && matches!(tcx.sess.target.arch, Arch::AArch64 | Arch::X86_64)
+                    && layout.ty.is_simd()
+                    && matches!(layout.size.bytes(), 8 | 16)
+                    && element.size(&tcx.data_layout).bytes() * count.as_u64() == layout.size.bytes() => false,
+            _ => true,
+        };
         Self { layout, needs_address }
     }
 }
 
 impl<'tcx> Visitor<'tcx> for SsaAnalysis<'_, '_, '_, 'tcx> {
+    fn visit_assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, location: Location) {
+        // Aggregate construction writes individual fields, even when the MIR
+        // destination itself has no projections.
+        if matches!(rvalue, Rvalue::Aggregate(..) | Rvalue::Repeat(..))
+            && place.projection.is_empty()
+            && matches!(self.locals[place.local].layout.backend_repr, BackendRepr::SimdVector { .. })
+        {
+            self.locals[place.local].needs_address = true;
+        }
+        self.super_assign(place, rvalue, location);
+    }
+
     fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _location: Location) {
         let local = &mut self.locals[place.local];
-        if local.needs_address {
+        // At O0 there is no later promotion pass to undo a spill. A borrow,
+        // drop or asm output through a pointer only needs the address of
+        // the pointee, so the pointer itself can stay in SSA.
+        if local.needs_address
+            || (matches!(place.projection.first(), Some(PlaceElem::Deref))
+                && self.fx.tcx.sess.opts.optimize == rustc_session::config::OptLevel::No)
+        {
             return;
         }
         match context {
@@ -909,6 +1032,10 @@ impl<'tcx> Visitor<'tcx> for SsaAnalysis<'_, '_, '_, 'tcx> {
             _ => {}
         }
         if place.projection.is_empty() || matches!(place.projection.first(), Some(PlaceElem::Deref)) {
+            return;
+        }
+        if matches!(local.layout.backend_repr, BackendRepr::SimdVector { .. }) {
+            local.needs_address = true;
             return;
         }
         // Projections must stay within the SSA components of the local.
@@ -1009,13 +1136,34 @@ pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32,
 }
 
 /// Stamps instructions in `[before..after)` with the packed source location
-/// of `span` (only called when `after > before`).
+/// of `source` (only called when `after > before`).
 #[inline]
-fn stamp_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, before: usize, after: usize, span: Span) {
-    if fx.bcx.func.locs.len() < before {
-        fx.bcx.func.locs.resize(before, 0);
+fn stamp_debug_loc(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    before: usize,
+    after: usize,
+    source: SourceInfo,
+    entered: &mut FxHashSet<SourceScope>,
+) {
+    let loc = packed_debug_loc(fx, source.span);
+    fx.bcx.func.locs.resize(before, 0);
+    fx.bcx.func.locs.resize(after, loc);
+    // Only the entry of an inlined scope may borrow the caller's line.
+    let scope = &fx.mir.source_scopes[source.scope];
+    if fx.debug_locals == DebugLocals::Optimized
+        && let Some((_, call)) = scope.inlined
+        && entered.insert(source.scope)
+        && let Some(i) = fx.bcx.func.inline_entry_store(before..after)
+    {
+        let call_loc = packed_debug_loc(fx, call);
+        if call_loc != 0 {
+            fx.bcx.func.locs[i] = call_loc;
+        }
     }
-    let loc = if let Some((prev_span, prev_loc)) = fx.last_debug_span
+}
+
+fn packed_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, span: Span) -> u64 {
+    if let Some((prev_span, prev_loc)) = fx.last_debug_span
         && prev_span == span
     {
         prev_loc
@@ -1033,8 +1181,7 @@ fn stamp_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, before: usize, after: usize,
         };
         fx.last_debug_span = Some((span, loc));
         loc
-    };
-    fx.bcx.func.locs.resize(after, loc);
+    }
 }
 
 /// A function's name as LLVM's CodeView has it: its scope's path, its
@@ -1101,23 +1248,89 @@ fn debug_type_kind(ty: Ty<'_>, size: u32, ptr_bytes: u32) -> forge_ir::DebugType
     }
 }
 
+/// Only describe single-assignment places. A second assignment, a mutable
+/// borrow or a partial definition could leave a stale copy in the slot.
+struct DebugDefinitions(IndexVec<Local, u8>);
+
+impl<'tcx> Visitor<'tcx> for DebugDefinitions {
+    fn visit_local(&mut self, local: Local, context: PlaceContext, location: Location) {
+        let count = &mut self.0[local];
+        match context {
+            PlaceContext::MutatingUse(MutatingUseContext::Store)
+                if location.block == START_BLOCK =>
+            {
+                *count = count.saturating_add(1);
+            }
+            PlaceContext::MutatingUse(_)
+            | PlaceContext::NonMutatingUse(NonMutatingUseContext::RawBorrow) => *count = 2,
+            PlaceContext::NonUse(visit::NonUseContext::StorageDead)
+                if location.block == START_BLOCK =>
+            {
+                *count = 2
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Collects named arguments and locals of `fx` that live in stack slots
 /// (see [`FunctionCx::debug_locals`]).
 fn collect_debug_vars(fx: &mut FunctionCx<'_, '_, '_>, func: FuncId) -> Vec<forge_ir::DebugVar> {
-    if !fx.debug_locals || fx.local_map.is_empty() {
+    if fx.debug_locals == DebugLocals::Off
+        || fx.local_map.is_empty()
+        || fx.mir.var_debug_info.is_empty()
+    {
         return Vec::new();
     }
+    let optimized = fx.debug_locals == DebugLocals::Optimized;
+    let bindings = fx.mir.var_debug_info.iter().filter(|var| {
+        !optimized
+            || var
+                .source_info
+                .scope
+                .inlined_instance(&fx.mir.source_scopes)
+                .is_none()
+    });
+    let mut unique = FxHashMap::default();
+    let definitions = optimized.then(|| {
+        // DWARF children are flat. Even a constant or register-only binding
+        // can hide a stack variable, so count names before filtering places.
+        for var in bindings.clone() {
+            unique
+                .entry(var.name)
+                .and_modify(|one| *one = false)
+                .or_insert(true);
+        }
+        let mut defs = DebugDefinitions(IndexVec::from_elem_n(0, fx.mir.local_decls.len()));
+        for arg in fx.mir.args_iter() {
+            defs.0[arg] = 1;
+        }
+        defs.visit_body(fx.mir);
+        defs
+    });
     let ptr_bytes = fx.tcx.data_layout.pointer_size().bytes() as u32;
     let mut vars = Vec::new();
-    for var in &fx.mir.var_debug_info {
+    for var in bindings {
         let VarDebugInfoContents::Place(place) = &var.value else { continue };
         if !place.projection.is_empty() {
             continue;
         }
         let Some(ptr) = fx.local_map.get(place.local).and_then(|p| p.try_to_ptr()) else { continue };
         let PointerBase::Stack(slot) = ptr.base else { continue };
+        if let Some(defs) = &definitions
+            && (defs.0[place.local] != 1 || var.composite.is_some() || !unique[&var.name])
+        {
+            continue;
+        }
         let span = var.source_info.span;
         let layout = fx.layout_of(fx.monomorphize(fx.mir.local_decls[place.local].ty));
+        if optimized
+            && (ptr.offset != 0
+                || !matches!(layout.backend_repr, BackendRepr::Scalar(_))
+                || !layout.ty.is_freeze(fx.tcx, fx.typing_env()))
+        {
+            continue;
+        }
         let Ok(type_size) = u32::try_from(layout.size.bytes()) else { continue };
         let Some((file, line, _)) = debug_loc(fx.mcx, span) else { continue };
         let type_name = rustc_codegen_ssa::debuginfo::type_names::compute_debuginfo_type_name(fx.tcx, layout.ty, true);
@@ -1160,23 +1373,32 @@ fn record_debug_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, fun
     });
 }
 
-pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) {
+pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, optimize: OptimizeAttr) {
     let tcx = mcx.tcx;
     let func_id = mcx.get_func(instance);
     let mir = tcx.instance_mir(instance.def);
     let fn_abi = mcx.fn_abi(instance);
     let decl = mcx.module.decls.func(func_id);
 
-    let mut func = forge_ir::Function::new_with_ptr(decl.name.clone(), decl.sig.clone(), mcx.module.decls.ptr_32);
+    let mut func = std::mem::take(&mut mcx.func_scratch);
+    func.name.clone_from(&decl.name);
+    func.sig.clone_from(&decl.sig);
+    func.ptr_32 = mcx.module.decls.ptr_32;
     let blocks = mir.basic_blocks.len();
-    let est_stmts: usize = mir.basic_blocks.iter().map(|bb| bb.statements.len() + 1).sum();
-    let est_insts = (est_stmts * 2).max(16);
+    // Account for terminators separately: calls and their arguments use
+    // more instructions than the typical MIR statement. Reserving twice
+    // the statement count for every array overallocates on bodies with
+    // many storage markers, and all these bodies coexist until emission.
+    let statements: usize = mir.basic_blocks.iter().map(|bb| bb.statements.len()).sum();
+    let est_insts = (statements + statements / 4 + 4 * blocks).max(12);
     func.blocks.reserve(blocks);
     func.layout.reserve(blocks);
     func.insts.reserve(est_insts);
     func.results.reserve(est_insts);
-    func.values.reserve(est_insts);
-    func.pool.reserve(est_insts);
+    // Stores and branches have no results. Only variable-length
+    // operand lists (call and edge arguments, returns) use the pool.
+    func.values.reserve((statements + 3 * blocks).max(8));
+    func.pool.reserve(statements / 2 + blocks);
     if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
         let fp16 = match mcx.explicit_fp16 {
             Some(v) => v,
@@ -1188,6 +1410,13 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
         func.aarch64_fp16 = Some(fp16);
     }
     func.stack_protector = mcx.stack_protector;
+    // Match rustc_codegen_llvm: size selects both optsize and minsize.
+    // Speed cancels a crate's size preference without raising its level.
+    match optimize {
+        OptimizeAttr::Size => func.opt_size = forge_ir::OptSize::MinSize,
+        OptimizeAttr::Speed => func.opt_speed = true,
+        OptimizeAttr::Default | OptimizeAttr::DoNotOptimize => {}
+    }
     if mcx.module.decls.debug.is_some() {
         func.locs.reserve(est_insts);
         record_debug_fn(mcx, instance, func_id, &func.name, mir.span);
@@ -1195,19 +1424,34 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     let target_supports_debug_vars = matches!(
         tcx.sess.target.arch,
         rustc_target::spec::Arch::X86_64 | rustc_target::spec::Arch::AArch64
-    ) && (!tcx.sess.target.is_like_windows || tcx.sess.target.is_like_msvc);
-    let debug_locals = mcx.module.decls.debug.is_some()
-        && tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::Full
-        && tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
-        && target_supports_debug_vars;
+    ) && (!tcx.sess.target.is_like_windows
+        || tcx.sess.target.is_like_msvc);
+    let debug_locals = if mcx.module.decls.debug.is_none()
+        || tcx.sess.opts.debuginfo != rustc_session::config::DebugInfo::Full
+        || !target_supports_debug_vars
+    {
+        DebugLocals::Off
+    } else if tcx.sess.opts.optimize == rustc_session::config::OptLevel::No {
+        DebugLocals::Pinned
+    } else if tcx.sess.target.is_like_windows {
+        DebugLocals::Off
+    } else {
+        DebugLocals::Optimized
+    };
     let mut ssa = std::mem::take(&mut mcx.ssa);
+    let mut locals = std::mem::take(&mut mcx.local_scratch);
+    locals.info.raw.reserve(mir.local_decls.len());
+    locals.places.raw.reserve(mir.local_decls.len());
     let debug_vars;
     {
         let mut bcx = FunctionBuilder::new(&mut func, &mut ssa);
-        let block_map: IndexVec<BasicBlock, Block> = mir.basic_blocks.indices().map(|_| bcx.create_block()).collect();
+        for bb in mir.basic_blocks.indices() {
+            let block = bcx.create_block();
+            debug_assert_eq!(block.index(), bb.index());
+        }
         // MIR's start block has no predecessors. Define the ABI parameters
         // there so even a leaf function needs just one Forge block.
-        let start_block = block_map[START_BLOCK];
+        let start_block = Block::new(START_BLOCK.index());
         let mut fx = FunctionCx {
             mcx: &mut *mcx,
             tcx,
@@ -1215,26 +1459,39 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             mir,
             fn_abi,
             bcx,
-            block_map,
-            local_map: IndexVec::with_capacity(mir.local_decls.len()),
+            local_map: locals.places,
             caller_location: None,
             emit_nonnull: tcx.sess.opts.optimize != rustc_session::config::OptLevel::No,
+            assumed_condition: None,
             unwind_dest: None,
             landing_pads: FxHashMap::default(),
             terminate_pads: Vec::new(),
             exc_var: None,
-            storage_slots: IndexVec::new(),
+            storage_slots: locals.slots,
             last_debug_span: None,
             debug_locals,
             widening: None,
         };
-        codegen_fn_body(&mut fx, start_block);
+        codegen_fn_body(&mut fx, start_block, &mut locals.info);
         debug_vars = collect_debug_vars(&mut fx, func_id);
         fx.bcx.finalize();
+        locals.places = fx.local_map;
+        locals.slots = fx.storage_slots;
+    }
+    // A very large generated body should not pin its scratch space
+    // through the rest of the compilation unit.
+    if locals.info.raw.capacity() <= 4096 {
+        locals.info.raw.clear();
+        locals.places.raw.clear();
+        locals.slots.raw.clear();
+        mcx.local_scratch = locals;
     }
     if !debug_vars.is_empty()
         && let Some(dbg) = mcx.module.decls.debug.as_mut()
     {
+        if debug_locals == DebugLocals::Optimized {
+            func.debug_slot_map = (0..func.slots.len()).map(StackSlot::new).collect();
+        }
         dbg.vars.extend(debug_vars);
     }
     if mcx.unwind {
@@ -1261,7 +1518,16 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
         eprintln!("{}", forge_ir::print::function_to_string(&func, Some(&mcx.module.decls)));
         tcx.dcx().fatal(format!("{e}"));
     }
-    mcx.module.define_func(func_id, func);
+    if tcx.sess.opts.optimize == rustc_session::config::OptLevel::No {
+        // Compiled as soon as its unit is lowered: it does not wait.
+        mcx.module.define_func(func_id, func);
+        return;
+    }
+    mcx.module.define_func(func_id, func.take_exact());
+    // As for the tables of MIR locals: not the room of a very large body.
+    if func.insts.capacity() <= 1 << 14 {
+        mcx.func_scratch = func;
+    }
 }
 
 /// Records what rustc guarantees about the memory behind each pointer
@@ -1289,6 +1555,29 @@ fn mark_pointer_params<'tcx>(
             }
         }
     });
+    // An argument that the prelude marks `nonnull` (`NonZero*`, `Box`, ..) is
+    // nonzero for the whole call. Record it now: once passes have moved such
+    // markers above guards, their place proves nothing. (Only as far as every
+    // call gets: a marker below something that may not return is no promise.)
+    use forge_ir::{InstData, ValueDef};
+    let nonzero: smallvec::SmallVec<[u32; 4]> = func
+        .block_insts(entry)
+        .iter()
+        .map(|&i| func.inst(i))
+        .take_while(|d| d.is_removable_if_unused() || matches!(d, InstData::Store { flags, .. } if !flags.contains(MemFlags::VOLATILE)))
+        .filter_map(|d| match *d {
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => match func.value_def(arg) {
+                ValueDef::Param(b, idx) if b == entry => Some(u32::from(idx)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    for idx in nonzero {
+        if !func.deref_args.iter().any(|&(k, _)| k == idx) {
+            func.deref_args.push((idx, 0));
+        }
+    }
 }
 
 /// Returns true when `def_id`'s optimized MIR is small (`<= 32` blocks) and
@@ -1653,7 +1942,49 @@ fn assumes_false<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>) ->
     }
 }
 
-fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) {
+/// True only for integer SSA expressions known to represent 0 or 1.
+fn is_boolean_ssa(f: &forge_ir::Function, value: Value, budget: u8) -> bool {
+    use forge_ir::InstData;
+    if budget == 0 { return false; }
+    match f.value_inst_data(value) {
+        Some(InstData::Icmp { .. } | InstData::Fcmp { .. }) => true,
+        Some(InstData::Iconst { imm: 0 | 1, .. }) => true,
+        Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) => is_boolean_ssa(f, *arg, budget - 1),
+        _ => false,
+    }
+}
+
+/// A boolean test expressed in terms of whether an SSA value is nonzero.
+/// Strip only predicates with equivalent truth, never arbitrary equality
+/// against 1: that is equivalent to a nonzero test only for a boolean.
+fn condition_truth(f: &forge_ir::Function, mut value: Value, mut nonzero: bool) -> (Value, bool) {
+    use forge_ir::InstData;
+    for _ in 0..8 {
+        value = f.resolve(value);
+        match f.value_inst_data(value) {
+            Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) => value = *arg,
+            Some(InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a,b] }) => {
+                let (inner, constant) = if let Some(k) = f.iconst_value(*b) {
+                    (*a, k)
+                } else if let Some(k) = f.iconst_value(*a) {
+                    (*b, k)
+                } else { break; };
+                if constant == 0 {
+                    nonzero ^= *cc == IntCC::Eq;
+                } else if constant == 1 && is_boolean_ssa(f, inner, 8) {
+                    nonzero ^= *cc == IntCC::Ne;
+                } else {
+                    break;
+                }
+                value = inner;
+            }
+            _ => break,
+        }
+    }
+    (f.resolve(value), nonzero)
+}
+
+fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, locals: &mut IndexVec<Local, LocalInfo<'tcx>>) {
     // Entry block params = function params.
     for i in 0..fx.bcx.func.sig.params.len() {
         let ty = fx.bcx.func.sig.params[i].ty;
@@ -1663,25 +1994,24 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     fx.bcx.seal_block(start_block);
     // Compute each local's layout once for both SSA analysis and the
     // prelude. Stop before querying any temporary of an uncallable body.
-    let mut locals = IndexVec::with_capacity(fx.mir.local_decls.len());
-    locals.push(LocalInfo::new(fx.fn_abi.ret.layout));
+    locals.push(LocalInfo::new(fx.tcx, fx.fn_abi.ret.layout));
     for (local, decl) in fx.mir.local_decls.iter_enumerated().skip(1) {
         let layout = fx.spanned_layout_of(fx.monomorphize(decl.ty), decl.source_info.span);
         if local.index() <= fx.mir.arg_count && layout.is_uninhabited() {
             fx.bcx.trap(1);
             return;
         }
-        locals.push(LocalInfo::new(layout));
+        locals.push(LocalInfo::new(fx.tcx, layout));
     }
-    let mut analysis = SsaAnalysis { fx, locals };
-    analysis.visit_body(fx.mir);
-    let locals = analysis.locals;
+    SsaAnalysis { fx, locals }.visit_body(fx.mir);
     crate::abi::codegen_fn_prelude(fx, start_block, locals);
 
     fx.widening = crate::simd::find_chains(fx);
     let reachable = traversal::mono_reachable_as_bitset(fx.mir, fx.tcx, fx.instance);
     let predecessors = fx.mir.basic_blocks.predecessors();
+    let mut entered = FxHashSet::default();
     for (bb, bb_data) in fx.mir.basic_blocks.iter_enumerated() {
+        fx.assumed_condition = None;
         let block = fx.get_block(bb);
         fx.bcx.switch_to_block(block);
         // Lowering an incoming MIR edge can introduce intermediate Forge
@@ -1715,14 +2045,14 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
                 codegen_stmt(fx, stmt);
                 let after = fx.bcx.func.insts.len();
                 if after > before {
-                    stamp_debug_loc(fx, before, after, stmt.source_info.span);
+                    stamp_debug_loc(fx, before, after, stmt.source_info, &mut entered);
                 }
             }
             let before = fx.bcx.func.insts.len();
             codegen_terminator(fx, bb, bb_data);
             let after = fx.bcx.func.insts.len();
             if after > before {
-                stamp_debug_loc(fx, before, after, bb_data.terminator().source_info.span);
+                stamp_debug_loc(fx, before, after, bb_data.terminator().source_info, &mut entered);
             }
         } else {
             for stmt in &bb_data.statements {
@@ -1752,7 +2082,7 @@ pub(crate) fn declare_personality(fx: &mut FunctionCx<'_, '_, '_>) {
     }
     let id = match fx.tcx.lang_items().eh_personality() {
         Some(def_id) => fx.mcx.get_func(Instance::mono(fx.tcx, def_id)),
-        None => fx.mcx.module.declare_func("rust_eh_personality", Signature::default(), Linkage::Import),
+        None => fx.mcx.module.decls.declare_func("rust_eh_personality", Signature::default(), Linkage::Import),
     };
     fx.mcx.module.decls.personality = Some(id);
 }
@@ -1816,7 +2146,7 @@ pub(crate) fn define_msvc_catch_typeinfo(mcx: &mut ModuleCx<'_>) {
     let d = &mut mcx.module.decls.datas[id.index()];
     d.align = 8;
     d.bytes = [&[0u8; 16][..], b"rust_panic\0"].concat();
-    d.relocs = vec![DataReloc { offset: 0, target: Symbol::Data(vtable), addend: 0 }];
+    d.relocs = vec![DataReloc { offset: 0, target: Symbol::Data(vtable), addend: 0, rel32: false }];
 }
 
 /// Ends the current block after a call that may unwind to the current
@@ -1947,9 +2277,40 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
             let discr = codegen_operand(fx, discr);
             let switch_ty = discr.layout().ty;
             let discr = discr.load_scalar(fx);
+            // Rust's NonZero::new_unchecked emits assume(discriminant ==
+            // Some) followed by a second discriminant switch. Since both
+            // refer to the same SSA value in this block, the switch already
+            // has a known result. Do not add a runtime assertion.
+            if let Some((assumed, assumed_nonzero)) = fx.assumed_condition
+                && (switch_ty == fx.tcx.types.bool || is_boolean_ssa(fx.bcx.func, discr, 8))
+            {
+                let (source, nonzero) = condition_truth(fx.bcx.func, discr, true);
+                if source == assumed {
+                    let known = u128::from(nonzero == assumed_nonzero);
+                    let target = targets.iter().find_map(|(v, b)| (v == known).then_some(b)).unwrap_or(targets.otherwise());
+                    let target = fx.get_block(target);
+                    fx.bcx.jump(target, &[]);
+                    return;
+                }
+            }
             let otherwise = fx.get_block(targets.otherwise());
             let n = targets.iter().count();
-            if n == 1 {
+            // The tag of a niche-encoded Option can be an integer
+            // extension of a comparison. Only two outcomes are reachable
+            // then, even if the MIR also has an otherwise edge.
+            // Optimized builds keep the switch for the regular CFG passes.
+            if n == 2
+                && fx.tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
+                && is_boolean_ssa(fx.bcx.func, discr, 8)
+            {
+                let mut dest = [otherwise; 2];
+                for (value, target) in targets.iter() {
+                    if value <= 1 {
+                        dest[value as usize] = fx.get_block(target);
+                    }
+                }
+                fx.bcx.brif(discr, dest[1], &[], dest[0], &[]);
+            } else if n == 1 {
                 let (val, b) = targets.iter().next().unwrap();
                 let b = fx.get_block(b);
                 if val == 0 {
@@ -2082,7 +2443,17 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>)
         | StatementKind::AscribeUserType(..)
         | StatementKind::Coverage(..) => {}
         StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
-            NonDivergingIntrinsic::Assume(_) => {}
+            NonDivergingIntrinsic::Assume(operand) => {
+                // Only record a direct by-value local. A later reread of
+                // mutable memory is not the same assumption, and should not
+                // acquire an extra load solely for this optimization.
+                if fx.emit_nonnull
+                    && matches!(operand, Operand::Move(p) | Operand::Copy(p) if p.as_local().is_some())
+                    && let Some(value) = codegen_operand(fx, operand).try_scalar()
+                {
+                    fx.assumed_condition = Some(condition_truth(fx.bcx.func, value, true));
+                }
+            }
             NonDivergingIntrinsic::CopyNonOverlapping(mir::CopyNonOverlapping { src, dst, count }) => {
                 let dst = codegen_operand(fx, dst);
                 let pointee = dst.layout().ty.builtin_deref(true).unwrap();
@@ -2469,7 +2840,18 @@ pub(crate) fn codegen_operand<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operand: 
     match operand {
         Operand::Move(place) | Operand::Copy(place) => {
             let cplace = codegen_place(fx, *place);
-            cplace.to_cvalue(fx)
+            let value = cplace.to_cvalue(fx);
+            // Preserve nonzero validity on a computed 32-bit handle as it
+            // crosses a typed by-value wrapper. Avoid marking every copied
+            // pointer (which inflates the inliner's instruction budget).
+            if let Some(v) = value.try_scalar()
+                && fx.bcx.ty(v) == Type::I32
+                && matches!(fx.bcx.func.value_inst_data(v), Some(forge_ir::InstData::Binary { op: forge_ir::BinaryOp::Iadd, .. }))
+            {
+                fx.mark_value(value)
+            } else {
+                value
+            }
         }
         Operand::Constant(const_) => crate::constant::codegen_constant_operand(fx, const_),
         Operand::RuntimeChecks(checks) => {
@@ -2507,7 +2889,7 @@ pub(crate) fn codegen_panic_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lang_
         returns: vec![],
         ..Default::default()
     };
-    let id = fx.mcx.module.declare_func(symbol_name, sig, Linkage::Import);
+    let id = fx.mcx.module.decls.declare_func(symbol_name, sig, Linkage::Import);
     fx.mcx.module.decls.funcs[id.index()].cold = true;
     if fx.mcx.unwind {
         let can_unwind = fx.mcx.fn_abi(instance).can_unwind;
@@ -3016,6 +3398,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn assume_truth_only_strips_tests_of_zero_or_boolean_one() {
+        let m = forge_ir::parse::parse_module(r#"
+func @f(i32) -> i8 export {
+block0(x: i32):
+  z = iconst.i32 0
+  c = icmp ne x, z
+  d = uext.i64 c
+  one = iconst.i64 1
+  assumed = icmp eq d, one
+  invert = icmp eq x, z
+  arbitrary = iconst.i32 1
+  exact = icmp eq x, arbitrary
+  return assumed
+}
+"#).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let block = f.entry_block().unwrap();
+        let x = f.block_params(block)[0];
+        let insts = f.block_insts(block);
+        let d = f.first_result(insts[2]);
+        let assumed = f.first_result(insts[4]);
+        let invert = f.first_result(insts[5]);
+        let exact = f.first_result(insts[7]);
+        assert!(is_boolean_ssa(f, d, 8));
+        assert!(!is_boolean_ssa(f, x, 8));
+        assert_eq!(condition_truth(f, assumed, true), (x, true));
+        assert_eq!(condition_truth(f, d, true), (x, true));
+        assert_eq!(condition_truth(f, invert, true), (x, false));
+        assert_eq!(condition_truth(f, exact, true), (exact, true));
+    }
+
+    #[test]
     fn declaration_features_keep_function_additions_and_session_x86() {
         rustc_span::create_default_session_globals_then(|| {
             let baseline = FxIndexSet::from_iter(["neon", "fp16"].map(Symbol::intern));
@@ -3035,6 +3449,94 @@ mod tests {
             let local = ["bmi1", "bmi2", "lzcnt"].map(Symbol::intern);
             let result = declaration_target_features(&baseline, local.into_iter(), session.as_deref()).unwrap();
             assert_eq!(result.as_slice(), ["avx", "bmi1", "bmi2", "lzcnt", "popcnt"]);
+
+            // AArch64 session codegen features (e.g. `-C target-cpu=neoverse-n1` on Linux)
+            // propagate onto both unannotated and annotated declarations without blocking
+            // intra-crate inlining or baseline cross-crate inlining.
+            let a64_baseline = FxIndexSet::from_iter(["neon", "fp-armv8", "crc", "fp16", "lse"].map(Symbol::intern));
+            let a64_session = forge_ir::TargetFeatures::new(vec![
+                "crc".into(),
+                "dotprod".into(),
+                "fp16".into(),
+                "lse".into(),
+            ]);
+            let plain_tf = declaration_target_features(&a64_baseline, std::iter::empty(), a64_session.as_deref());
+            let lse_tf = declaration_target_features(&a64_baseline, [Symbol::intern("lse")].into_iter(), a64_session.as_deref());
+            let sha3_tf = declaration_target_features(&a64_baseline, [Symbol::intern("sha3")].into_iter(), a64_session.as_deref());
+            assert_eq!(plain_tf.as_deref().unwrap().as_slice(), ["crc", "dotprod", "fp16", "lse"]);
+            assert_eq!(lse_tf, plain_tf);
+            assert_eq!(sha3_tf.as_deref().unwrap().as_slice(), ["crc", "dotprod", "fp16", "lse", "sha3"]);
+
+            let mut m = forge_ir::Module::new();
+            let plain_a = m.declare_func("plain_a", Signature::new(&[], &[]), Linkage::Local);
+            let plain_b = m.declare_func("plain_b", Signature::new(&[], &[]), Linkage::Export);
+            let sha3_fn = m.declare_func("sha3_fn", Signature::new(&[], &[]), Linkage::Local);
+            let dep_base = m.declare_func("dep_base", Signature::new(&[], &[]), Linkage::Local);
+            m.decls.funcs[plain_a.index()].target_features = plain_tf.clone();
+            m.decls.funcs[plain_b.index()].target_features = plain_tf;
+            m.decls.funcs[sha3_fn.index()].target_features = sha3_tf;
+            m.decls.funcs[sha3_fn.index()].explicit_target_features = true;
+            let arch = Some(forge_ir::TargetArch::AArch64);
+            assert!(m.decls.func(plain_a).target_features_compatible_with_arch(m.decls.func(plain_b), arch));
+            assert!(m.decls.func(plain_a).target_features_compatible_with_arch(m.decls.func(sha3_fn), arch));
+            assert!(!m.decls.func(sha3_fn).target_features_compatible_with_arch(m.decls.func(plain_b), arch));
+            assert!(m.decls.func(dep_base).target_features_compatible_with_arch(m.decls.func(plain_b), arch));
+            assert!(!m.decls.func(plain_a).target_features_compatible_with_arch(m.decls.func(dep_base), arch));
         });
+    }
+
+    #[test]
+    fn definition_explicit_target_features_survive_later_unannotated_import() {
+        let session = forge_ir::TargetFeatures::new(vec![
+            "crc".into(),
+            "dotprod".into(),
+            "fp16".into(),
+            "lse".into(),
+        ]);
+        let explicit = forge_ir::TargetFeatures::new(vec![
+            "crc".into(),
+            "dotprod".into(),
+            "fp16".into(),
+            "lse".into(),
+            "sha3".into(),
+        ]);
+
+        // 1) Defined with explicit `#[target_feature(enable = "sha3")]` first,
+        //    then re-declared via unannotated `extern "C" { fn foo(); }` import.
+        let mut m = forge_ir::Module::new();
+        let id = m.declare_func("foo", Signature::new(&[], &[]), Linkage::Export);
+        apply_decl_target_features(&mut m.decls.funcs[id.index()], Linkage::Export, explicit.clone(), true);
+        let id2 = m.declare_func("foo", Signature::new(&[], &[]), Linkage::Import);
+        assert_eq!(id, id2);
+        apply_decl_target_features(&mut m.decls.funcs[id2.index()], Linkage::Import, session.clone(), false);
+        assert_eq!(m.decls.func(id).target_features(), ["crc", "dotprod", "fp16", "lse", "sha3"]);
+        assert!(m.decls.func(id).explicit_target_features);
+
+        // 2) Reverse order: unannotated import first, then definition with explicit features.
+        let id = m.declare_func("bar", Signature::new(&[], &[]), Linkage::Import);
+        apply_decl_target_features(&mut m.decls.funcs[id.index()], Linkage::Import, session.clone(), false);
+        let id2 = m.declare_func("bar", Signature::new(&[], &[]), Linkage::Export);
+        assert_eq!(id, id2);
+        apply_decl_target_features(&mut m.decls.funcs[id2.index()], Linkage::Export, explicit.clone(), true);
+        assert_eq!(m.decls.func(id).target_features(), ["crc", "dotprod", "fp16", "lse", "sha3"]);
+        assert!(m.decls.func(id).explicit_target_features);
+
+        // 3) Unannotated import first, then baseline definition (`None`) settles features to `None`.
+        let id = m.declare_func("baz", Signature::new(&[], &[]), Linkage::Import);
+        apply_decl_target_features(&mut m.decls.funcs[id.index()], Linkage::Import, session.clone(), false);
+        let id2 = m.declare_func("baz", Signature::new(&[], &[]), Linkage::Export);
+        assert_eq!(id, id2);
+        apply_decl_target_features(&mut m.decls.funcs[id2.index()], Linkage::Export, None, false);
+        assert!(m.decls.func(id).target_features().is_empty());
+        assert!(!m.decls.func(id).explicit_target_features);
+
+        // 4) Explicit import first, then unannotated import keeps explicit features.
+        let id = m.declare_func("ext", Signature::new(&[], &[]), Linkage::Import);
+        apply_decl_target_features(&mut m.decls.funcs[id.index()], Linkage::Import, explicit, true);
+        let id2 = m.declare_func("ext", Signature::new(&[], &[]), Linkage::Import);
+        assert_eq!(id, id2);
+        apply_decl_target_features(&mut m.decls.funcs[id2.index()], Linkage::Import, session, false);
+        assert_eq!(m.decls.func(id).target_features(), ["crc", "dotprod", "fp16", "lse", "sha3"]);
+        assert!(m.decls.func(id).explicit_target_features);
     }
 }

@@ -1,0 +1,886 @@
+forge-go-codegen 4
+func c.QuickSort
+goos darwin
+goarch arm64 0 1
+param slice 8 0 1 2
+result -
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 8 1 Const64 i64 12 - -
+v 23 1 Const64 i64 0 - -
+v 37 1 Const64 i64 1 - -
+v 180 1 Const64 i64 -1 - -
+v 151 1 ArgIntReg ptr 0 aux -
+v 150 1 ArgIntReg i64 1 aux -
+v 111 1 ArgIntReg i64 2 aux -
+block 2 If+ 3,5 1,4 9
+v 175 2 Phi mem 0 - 1,176
+v 9 2 Less64 bool 0 - 8,130
+v 132 2 Phi ptr 0 - 151,162
+v 130 2 Phi i64 0 - 150,126
+v 129 2 Phi i64 0 - 111,125
+block 3 If 7,17 2 17
+v 12 3 StaticCall results 24 call:s:pii:i:1 132,130,129,175
+v 13 3 SelectN mem 1 - 12
+v 14 3 SelectN i64 0 - 12
+v 16 3 Sub64 i64 0 - 130,14
+v 17 3 Less64 bool 0 - 14,16
+block 4 Plain 2 15,23 -
+v 176 4 Phi mem 0 - 35,78
+v 162 4 Phi ptr 0 - 55,132
+v 126 4 Phi i64 0 - 49,14
+v 125 4 Phi i64 0 - 50,129
+block 5 Plain 25 2 -
+block 7 If+ 13,10 3 24
+v 24 7 IsSliceInBounds bool 0 - 14,129
+block 10 Exit - 7 26
+v 26 10 PanicBounds mem 4 - 14,129,13
+block 13 If+ 15,16 7 46
+v 38 13 Add64 i64 0 - 37,14
+v 34 13 StaticCall results 24 call:s:pii:-:1 132,14,129,13
+v 35 13 SelectN mem 0 - 34
+v 46 13 IsSliceInBounds bool 0 - 38,130
+block 15 Plain 4 13 -
+v 49 15 Add64 i64 0 - 180,16
+v 52 15 Lsh64x64 i64 1 - 38,114
+v 148 15 Sub64 i64 0 - 129,14
+v 50 15 Add64 i64 0 - 180,148
+v 53 15 Slicemask i64 0 - 50
+v 54 15 And64 i64 0 - 53,52
+v 55 15 AddPtr ptr 0 - 132,54
+v 114 15 Const64 u64 3 - -
+block 16 Exit - 13 48
+v 48 16 PanicBounds mem 6 - 38,130,35
+block 17 If+ 19,20 3 66
+v 58 17 Add64 i64 0 - 37,14
+v 66 17 IsSliceInBounds bool 0 - 58,130
+block 19 If+ 23,22 17 84
+v 69 19 Add64 i64 0 - 180,16
+v 71 19 Lsh64x64 i64 1 - 58,103
+v 84 19 IsSliceInBounds bool 0 - 14,129
+v 156 19 Sub64 i64 0 - 129,14
+v 70 19 Add64 i64 0 - 180,156
+v 72 19 Slicemask i64 0 - 70
+v 73 19 And64 i64 0 - 72,71
+v 74 19 AddPtr ptr 0 - 132,73
+v 77 19 StaticCall results 24 call:s:pii:-:1 74,69,70,13
+v 78 19 SelectN mem 0 - 77
+v 103 19 Const64 u64 3 - -
+block 20 Exit - 17 68
+v 68 20 PanicBounds mem 6 - 58,130,13
+block 22 Exit - 19 86
+v 86 22 PanicBounds mem 4 - 14,129,78
+block 23 Plain 4 19 -
+block 25 If+ 26,28 5,27 96
+v 95 25 Phi i64 0 - 37,169
+v 174 25 Phi mem 0 - 175,173
+v 96 25 Less64 bool 0 - 95,130
+block 26 Plain 29 25 -
+block 27 Plain 25 33,29 -
+v 169 27 Add64 i64 0 - 95,37
+block 28 Ret - 25 171
+v 171 28 MakeResult results 0 - 174
+block 29 If 33,27 26,31 99
+v 98 29 Phi i64 0 - 95,112
+v 173 29 Phi mem 0 - 174,165
+v 99 29 Less64 bool 0 - 23,98
+block 31 Plain 29 33 -
+v 153 31 Store mem 0 type:i64 107,120,173
+v 165 31 Store mem 0 type:i64 118,109,153
+block 33 If+ 31,27 29 121
+v 112 33 Add64 i64 0 - 180,98
+v 134 33 Lsh64x64 i64 1 - 98,159
+v 107 33 AddPtr ptr 0 - 132,134
+v 109 33 Load i64 0 - 107,173
+v 159 33 Const64 u64 3 - -
+v 142 33 Lsh64x64 i64 1 - 112,108
+v 118 33 AddPtr ptr 0 - 132,142
+v 120 33 Load i64 0 - 118,173
+v 121 33 Less64 bool 0 - 109,120
+v 108 33 Const64 u64 3 - -
+end
+forge-go-codegen 4
+func c.QuickSort
+goos darwin
+goarch amd64 1 1
+param slice 8 0 1 2
+result -
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 8 1 Const64 i64 12 - -
+v 23 1 Const64 i64 0 - -
+v 37 1 Const64 i64 1 - -
+v 180 1 Const64 i64 -1 - -
+v 151 1 ArgIntReg ptr 0 aux -
+v 150 1 ArgIntReg i64 1 aux -
+v 111 1 ArgIntReg i64 2 aux -
+block 2 If+ 3,5 1,4 9
+v 175 2 Phi mem 0 - 1,176
+v 9 2 Less64 bool 0 - 8,130
+v 132 2 Phi ptr 0 - 151,162
+v 130 2 Phi i64 0 - 150,126
+v 129 2 Phi i64 0 - 111,125
+block 3 If 7,17 2 17
+v 12 3 StaticCall results 24 call:s:pii:i:1 132,130,129,175
+v 13 3 SelectN mem 1 - 12
+v 14 3 SelectN i64 0 - 12
+v 16 3 Sub64 i64 0 - 130,14
+v 17 3 Less64 bool 0 - 14,16
+block 4 Plain 2 15,23 -
+v 176 4 Phi mem 0 - 35,78
+v 162 4 Phi ptr 0 - 55,132
+v 126 4 Phi i64 0 - 49,14
+v 125 4 Phi i64 0 - 50,129
+block 5 Plain 25 2 -
+block 7 If+ 13,10 3 24
+v 24 7 IsSliceInBounds bool 0 - 14,129
+block 10 Exit - 7 26
+v 26 10 PanicBounds mem 4 - 14,129,13
+block 13 If+ 15,16 7 46
+v 38 13 Add64 i64 0 - 37,14
+v 34 13 StaticCall results 24 call:s:pii:-:1 132,14,129,13
+v 35 13 SelectN mem 0 - 34
+v 46 13 IsSliceInBounds bool 0 - 38,130
+block 15 Plain 4 13 -
+v 49 15 Add64 i64 0 - 180,16
+v 52 15 Lsh64x64 i64 1 - 38,114
+v 148 15 Sub64 i64 0 - 129,14
+v 50 15 Add64 i64 0 - 180,148
+v 53 15 Slicemask i64 0 - 50
+v 54 15 And64 i64 0 - 53,52
+v 55 15 AddPtr ptr 0 - 132,54
+v 114 15 Const64 u64 3 - -
+block 16 Exit - 13 48
+v 48 16 PanicBounds mem 6 - 38,130,35
+block 17 If+ 19,20 3 66
+v 58 17 Add64 i64 0 - 37,14
+v 66 17 IsSliceInBounds bool 0 - 58,130
+block 19 If+ 23,22 17 84
+v 69 19 Add64 i64 0 - 180,16
+v 71 19 Lsh64x64 i64 1 - 58,103
+v 84 19 IsSliceInBounds bool 0 - 14,129
+v 156 19 Sub64 i64 0 - 129,14
+v 70 19 Add64 i64 0 - 180,156
+v 72 19 Slicemask i64 0 - 70
+v 73 19 And64 i64 0 - 72,71
+v 74 19 AddPtr ptr 0 - 132,73
+v 77 19 StaticCall results 24 call:s:pii:-:1 74,69,70,13
+v 78 19 SelectN mem 0 - 77
+v 103 19 Const64 u64 3 - -
+block 20 Exit - 17 68
+v 68 20 PanicBounds mem 6 - 58,130,13
+block 22 Exit - 19 86
+v 86 22 PanicBounds mem 4 - 14,129,78
+block 23 Plain 4 19 -
+block 25 If+ 26,28 5,27 96
+v 95 25 Phi i64 0 - 37,169
+v 174 25 Phi mem 0 - 175,173
+v 96 25 Less64 bool 0 - 95,130
+block 26 Plain 29 25 -
+block 27 Plain 25 33,29 -
+v 169 27 Add64 i64 0 - 95,37
+block 28 Ret - 25 171
+v 171 28 MakeResult results 0 - 174
+block 29 If 33,27 26,31 99
+v 98 29 Phi i64 0 - 95,112
+v 173 29 Phi mem 0 - 174,165
+v 99 29 Less64 bool 0 - 23,98
+block 31 Plain 29 33 -
+v 153 31 Store mem 0 type:i64 107,120,173
+v 165 31 Store mem 0 type:i64 118,109,153
+block 33 If+ 31,27 29 121
+v 112 33 Add64 i64 0 - 180,98
+v 134 33 Lsh64x64 i64 1 - 98,159
+v 107 33 AddPtr ptr 0 - 132,134
+v 109 33 Load i64 0 - 107,173
+v 159 33 Const64 u64 3 - -
+v 142 33 Lsh64x64 i64 1 - 112,108
+v 118 33 AddPtr ptr 0 - 132,142
+v 120 33 Load i64 0 - 118,173
+v 121 33 Less64 bool 0 - 109,120
+v 108 33 Const64 u64 3 - -
+end
+forge-go-codegen 4
+func c.Turn
+goos darwin
+goarch arm64 0 1
+param slice 8 0 1 2
+result -
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 7 1 Const64 i64 0 - -
+v 8 1 Const64 i64 1 - -
+v 48 1 Const64 i64 -1 - -
+v 9 1 Add64 i64 0 - 48,40
+v 46 1 ArgIntReg ptr 0 aux -
+v 40 1 ArgIntReg i64 1 aux -
+v 49 1 SB u64 0 - -
+v 28 1 Addr ptr 0 aux 49
+v 18 1 Const32 u32 0 - -
+block 2 If+ 4,5 1,11 12
+v 10 2 Phi i64 0 - 7,55
+v 11 2 Phi i64 0 - 9,57
+v 60 2 Phi mem 0 - 1,53
+v 12 2 Less64 bool 0 - 10,11
+block 4 If- 13,11 2 47
+v 44 4 Lsh64x64 i64 1 - 10,26
+v 20 4 AddPtr ptr 0 - 46,44
+v 22 4 Load ptr 0 - 20,60
+v 26 4 Const64 u64 3 - -
+v 41 4 Lsh64x64 i64 1 - 11,16
+v 30 4 AddPtr ptr 0 - 46,41
+v 32 4 Load ptr 0 - 30,60
+v 16 4 Const64 u64 3 - -
+v 55 4 Add64 i64 0 - 8,10
+v 57 4 Add64 i64 0 - 48,11
+v 39 4 Load u32 0 - 28,60
+v 47 4 Neq32 bool 0 - 39,18
+block 5 Ret - 2 59
+v 59 5 MakeResult results 0 - 60
+block 13 Plain 11 4 -
+v 34 13 Load u64 0 - 20,60
+v 37 13 Load u64 0 - 30,60
+v 5 13 WB tuple 4 - 60
+v 19 13 Select0 ptr 0 - 5
+v 6 13 Select1 mem 0 - 5
+v 36 13 OffPtr ptr 0 - 19
+v 35 13 Store mem 0 type:u64 36,32,6
+v 29 13 OffPtr ptr 8 - 19
+v 25 13 Store mem 0 type:u64 29,34,35
+v 52 13 OffPtr ptr 16 - 19
+v 51 13 Store mem 0 type:u64 52,22,25
+v 50 13 OffPtr ptr 24 - 19
+v 15 13 Store mem 0 type:u64 50,37,51
+block 11 Plain 2 4,13 -
+v 33 11 Phi mem 0 - 60,15
+v 27 11 Store mem 0 type:ptr 20,32,33
+v 43 11 Store mem 0 type:ptr 30,22,27
+v 53 11 WBend mem 0 - 43
+end
+forge-go-codegen 4
+func c.Turn
+goos darwin
+goarch amd64 1 1
+param slice 8 0 1 2
+result -
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 7 1 Const64 i64 0 - -
+v 8 1 Const64 i64 1 - -
+v 48 1 Const64 i64 -1 - -
+v 9 1 Add64 i64 0 - 48,40
+v 46 1 ArgIntReg ptr 0 aux -
+v 40 1 ArgIntReg i64 1 aux -
+v 49 1 SB u64 0 - -
+v 28 1 Addr ptr 0 aux 49
+v 18 1 Const32 u32 0 - -
+block 2 If+ 4,5 1,11 12
+v 10 2 Phi i64 0 - 7,55
+v 11 2 Phi i64 0 - 9,57
+v 60 2 Phi mem 0 - 1,53
+v 12 2 Less64 bool 0 - 10,11
+block 4 If- 13,11 2 47
+v 44 4 Lsh64x64 i64 1 - 10,26
+v 20 4 AddPtr ptr 0 - 46,44
+v 22 4 Load ptr 0 - 20,60
+v 26 4 Const64 u64 3 - -
+v 41 4 Lsh64x64 i64 1 - 11,16
+v 30 4 AddPtr ptr 0 - 46,41
+v 32 4 Load ptr 0 - 30,60
+v 16 4 Const64 u64 3 - -
+v 55 4 Add64 i64 0 - 8,10
+v 57 4 Add64 i64 0 - 48,11
+v 39 4 Load u32 0 - 28,60
+v 47 4 Neq32 bool 0 - 39,18
+block 5 Ret - 2 59
+v 59 5 MakeResult results 0 - 60
+block 13 Plain 11 4 -
+v 34 13 Load u64 0 - 20,60
+v 37 13 Load u64 0 - 30,60
+v 5 13 WB tuple 4 - 60
+v 19 13 Select0 ptr 0 - 5
+v 6 13 Select1 mem 0 - 5
+v 36 13 OffPtr ptr 0 - 19
+v 35 13 Store mem 0 type:u64 36,32,6
+v 29 13 OffPtr ptr 8 - 19
+v 25 13 Store mem 0 type:u64 29,34,35
+v 52 13 OffPtr ptr 16 - 19
+v 51 13 Store mem 0 type:u64 52,22,25
+v 50 13 OffPtr ptr 24 - 19
+v 15 13 Store mem 0 type:u64 50,37,51
+block 11 Plain 2 4,13 -
+v 33 11 Phi mem 0 - 60,15
+v 27 11 Store mem 0 type:ptr 20,32,33
+v 43 11 Store mem 0 type:ptr 30,22,27
+v 53 11 WBend mem 0 - 43
+end
+forge-go-codegen 4
+func c.Insert
+goos darwin
+goarch arm64 0 1
+param other 0
+param i64 1
+param other 2
+result other
+general 1
+entry 1
+block 1 If 2,3 - 93
+v 1 1 InitMem mem 0 - -
+v 3 1 SB u64 0 - -
+v 8 1 ArgIntReg ptr 0 aux -
+v 9 1 ArgIntReg i64 1 aux -
+v 10 1 ArgIntReg ptr 2 aux -
+v 14 1 Const64 u64 32 - -
+v 15 1 ConstBool bool 1 - -
+v 13 1 Addr ptr 0 aux 3
+v 93 1 IsNonNil bool 0 - 8
+v 67 1 Addr ptr 0 aux 3
+v 75 1 Const32 u32 0 - -
+block 2 If 7,5 1 57
+v 55 2 OffPtr ptr 16 - 8
+v 56 2 Load i64 0 - 55,1
+v 57 2 Less64 bool 0 - 9,56
+block 3 If- 9,8 1 88
+v 17 3 StaticCall results 40 call:s:ipi:p:1 14,13,15,1
+v 19 3 SelectN ptr 0 - 17
+v 44 3 OffPtr ptr 16 - 19
+v 48 3 OffPtr ptr 24 - 19
+v 18 3 SelectN mem 1 - 17
+v 45 3 Store mem 0 type:i64 44,9,18
+v 80 3 Load u32 0 - 67,45
+v 88 3 Neq32 bool 0 - 80,75
+block 4 Ret - 12,14,16 99
+v 98 4 Phi mem 0 - 77,90,96
+v 99 4 MakeResult results 0 - 8,98
+block 5 If 10,11 2 64
+v 64 5 Less64 bool 0 - 56,9
+block 7 If- 6,12 2 39
+v 68 7 OffPtr ptr 0 - 8
+v 69 7 Load ptr 0 - 68,1
+v 76 7 OffPtr ptr 0 - 8
+v 72 7 StaticCall results 24 call:s:pip:p:1 69,9,10,1
+v 74 7 SelectN ptr 0 - 72
+v 73 7 SelectN mem 1 - 72
+v 40 7 Load u32 0 - 67,73
+v 39 7 Neq32 bool 0 - 40,75
+block 10 If- 13,14 5 21
+v 81 10 OffPtr ptr 8 - 8
+v 82 10 Load ptr 0 - 81,1
+v 89 10 OffPtr ptr 8 - 8
+v 85 10 StaticCall results 24 call:s:pip:p:1 82,9,10,1
+v 87 10 SelectN ptr 0 - 85
+v 86 10 SelectN mem 1 - 85
+v 22 10 Load u32 0 - 67,86
+v 21 10 Neq32 bool 0 - 22,75
+block 11 If- 15,16 5 66
+v 95 11 OffPtr ptr 24 - 8
+v 70 11 Load u32 0 - 67,1
+v 66 11 Neq32 bool 0 - 70,75
+block 9 Plain 8 3 -
+v 94 9 WB tuple 1 - 45
+v 54 9 Select0 ptr 0 - 94
+v 63 9 Select1 mem 0 - 94
+v 62 9 OffPtr ptr 0 - 54
+v 47 9 Store mem 0 type:u64 62,10,63
+block 8 Ret - 3,9 50
+v 43 8 Phi mem 0 - 45,47
+v 41 8 Store mem 0 type:ptr 48,10,43
+v 49 8 WBend mem 0 - 41
+v 50 8 MakeResult results 0 - 19,49
+block 6 Plain 12 7 -
+v 38 6 Load u64 0 - 76,73
+v 37 6 WB tuple 2 - 73
+v 36 6 Select0 ptr 0 - 37
+v 35 6 Select1 mem 0 - 37
+v 34 6 OffPtr ptr 0 - 36
+v 33 6 Store mem 0 type:u64 34,74,35
+v 30 6 OffPtr ptr 8 - 36
+v 29 6 Store mem 0 type:u64 30,38,33
+block 12 Plain 4 7,6 -
+v 28 12 Phi mem 0 - 73,29
+v 23 12 Store mem 0 type:ptr 76,74,28
+v 77 12 WBend mem 0 - 23
+block 13 Plain 14 10 -
+v 20 13 Load u64 0 - 89,86
+v 12 13 WB tuple 2 - 86
+v 11 13 Select0 ptr 0 - 12
+v 92 13 Select1 mem 0 - 12
+v 91 13 OffPtr ptr 0 - 11
+v 84 13 Store mem 0 type:u64 91,87,92
+v 83 13 OffPtr ptr 8 - 11
+v 79 13 Store mem 0 type:u64 83,20,84
+block 14 Plain 4 10,13 -
+v 78 14 Phi mem 0 - 86,79
+v 71 14 Store mem 0 type:ptr 89,87,78
+v 90 14 WBend mem 0 - 71
+block 15 Plain 16 11 -
+v 65 15 Load u64 0 - 95,1
+v 60 15 WB tuple 2 - 1
+v 59 15 Select0 ptr 0 - 60
+v 58 15 Select1 mem 0 - 60
+v 97 15 OffPtr ptr 0 - 59
+v 46 15 Store mem 0 type:u64 97,10,58
+v 42 15 OffPtr ptr 8 - 59
+v 32 15 Store mem 0 type:u64 42,65,46
+block 16 Plain 4 11,15 -
+v 31 16 Phi mem 0 - 1,32
+v 27 16 Store mem 0 type:ptr 95,10,31
+v 96 16 WBend mem 0 - 27
+end
+forge-go-codegen 4
+func c.Insert
+goos darwin
+goarch amd64 1 1
+param other 0
+param i64 1
+param other 2
+result other
+general 1
+entry 1
+block 1 If 2,3 - 93
+v 1 1 InitMem mem 0 - -
+v 3 1 SB u64 0 - -
+v 8 1 ArgIntReg ptr 0 aux -
+v 9 1 ArgIntReg i64 1 aux -
+v 10 1 ArgIntReg ptr 2 aux -
+v 14 1 Const64 u64 32 - -
+v 15 1 ConstBool bool 1 - -
+v 13 1 Addr ptr 0 aux 3
+v 93 1 IsNonNil bool 0 - 8
+v 67 1 Addr ptr 0 aux 3
+v 75 1 Const32 u32 0 - -
+block 2 If 7,5 1 57
+v 55 2 OffPtr ptr 16 - 8
+v 56 2 Load i64 0 - 55,1
+v 57 2 Less64 bool 0 - 9,56
+block 3 If- 9,8 1 88
+v 17 3 StaticCall results 32 call:s:ipi:p:1 14,13,15,1
+v 19 3 SelectN ptr 0 - 17
+v 44 3 OffPtr ptr 16 - 19
+v 48 3 OffPtr ptr 24 - 19
+v 18 3 SelectN mem 1 - 17
+v 45 3 Store mem 0 type:i64 44,9,18
+v 80 3 Load u32 0 - 67,45
+v 88 3 Neq32 bool 0 - 80,75
+block 4 Ret - 12,14,16 99
+v 98 4 Phi mem 0 - 77,90,96
+v 99 4 MakeResult results 0 - 8,98
+block 5 If 10,11 2 64
+v 64 5 Less64 bool 0 - 56,9
+block 7 If- 6,12 2 39
+v 68 7 OffPtr ptr 0 - 8
+v 69 7 Load ptr 0 - 68,1
+v 76 7 OffPtr ptr 0 - 8
+v 72 7 StaticCall results 24 call:s:pip:p:1 69,9,10,1
+v 74 7 SelectN ptr 0 - 72
+v 73 7 SelectN mem 1 - 72
+v 40 7 Load u32 0 - 67,73
+v 39 7 Neq32 bool 0 - 40,75
+block 10 If- 13,14 5 21
+v 81 10 OffPtr ptr 8 - 8
+v 82 10 Load ptr 0 - 81,1
+v 89 10 OffPtr ptr 8 - 8
+v 85 10 StaticCall results 24 call:s:pip:p:1 82,9,10,1
+v 87 10 SelectN ptr 0 - 85
+v 86 10 SelectN mem 1 - 85
+v 22 10 Load u32 0 - 67,86
+v 21 10 Neq32 bool 0 - 22,75
+block 11 If- 15,16 5 66
+v 95 11 OffPtr ptr 24 - 8
+v 70 11 Load u32 0 - 67,1
+v 66 11 Neq32 bool 0 - 70,75
+block 9 Plain 8 3 -
+v 94 9 WB tuple 1 - 45
+v 54 9 Select0 ptr 0 - 94
+v 63 9 Select1 mem 0 - 94
+v 62 9 OffPtr ptr 0 - 54
+v 47 9 Store mem 0 type:u64 62,10,63
+block 8 Ret - 3,9 50
+v 43 8 Phi mem 0 - 45,47
+v 41 8 Store mem 0 type:ptr 48,10,43
+v 49 8 WBend mem 0 - 41
+v 50 8 MakeResult results 0 - 19,49
+block 6 Plain 12 7 -
+v 38 6 Load u64 0 - 76,73
+v 37 6 WB tuple 2 - 73
+v 36 6 Select0 ptr 0 - 37
+v 35 6 Select1 mem 0 - 37
+v 34 6 OffPtr ptr 0 - 36
+v 33 6 Store mem 0 type:u64 34,74,35
+v 30 6 OffPtr ptr 8 - 36
+v 29 6 Store mem 0 type:u64 30,38,33
+block 12 Plain 4 7,6 -
+v 28 12 Phi mem 0 - 73,29
+v 23 12 Store mem 0 type:ptr 76,74,28
+v 77 12 WBend mem 0 - 23
+block 13 Plain 14 10 -
+v 20 13 Load u64 0 - 89,86
+v 12 13 WB tuple 2 - 86
+v 11 13 Select0 ptr 0 - 12
+v 92 13 Select1 mem 0 - 12
+v 91 13 OffPtr ptr 0 - 11
+v 84 13 Store mem 0 type:u64 91,87,92
+v 83 13 OffPtr ptr 8 - 11
+v 79 13 Store mem 0 type:u64 83,20,84
+block 14 Plain 4 10,13 -
+v 78 14 Phi mem 0 - 86,79
+v 71 14 Store mem 0 type:ptr 89,87,78
+v 90 14 WBend mem 0 - 71
+block 15 Plain 16 11 -
+v 65 15 Load u64 0 - 95,1
+v 60 15 WB tuple 2 - 1
+v 59 15 Select0 ptr 0 - 60
+v 58 15 Select1 mem 0 - 60
+v 97 15 OffPtr ptr 0 - 59
+v 46 15 Store mem 0 type:u64 97,10,58
+v 42 15 OffPtr ptr 8 - 59
+v 32 15 Store mem 0 type:u64 42,65,46
+block 16 Plain 4 11,15 -
+v 31 16 Phi mem 0 - 1,32
+v 27 16 Store mem 0 type:ptr 95,10,31
+v 96 16 WBend mem 0 - 27
+end
+forge-go-codegen 4
+func c.Apply
+goos darwin
+goarch arm64 0 1
+param slice 8 0 1 2
+param other 3
+result i64
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 8 1 ArgIntReg ptr 3 aux -
+v 9 1 Const64 i64 0 - -
+v 48 1 Const64 i64 1 - -
+v 39 1 ArgIntReg ptr 0 aux -
+v 38 1 ArgIntReg i64 1 aux -
+block 2 If+ 4,5 1,4 13
+v 11 2 Phi i64 0 - 9,49
+v 53 2 Phi i64 0 - 9,46
+v 54 2 Phi mem 0 - 1,34
+v 13 2 Less64 bool 0 - 11,38
+block 4 Plain 2 2 -
+v 22 4 Load u64 0 - 8,54
+v 40 4 Lsh64x64 i64 1 - 11,28
+v 18 4 AddPtr ptr 0 - 39,40
+v 20 4 Load i64 0 - 18,54
+v 23 4 ClosureCall results 8 call:c:i:i:1 22,8,20,54
+v 24 4 SelectN mem 1 - 23
+v 25 4 SelectN i64 0 - 23
+v 28 4 Const64 u64 3 - -
+v 34 4 Store mem 0 type:i64 18,25,24
+v 49 4 Add64 i64 0 - 48,11
+v 46 4 Add64 i64 0 - 53,25
+block 5 Ret - 2 52
+v 52 5 MakeResult results 0 - 53,54
+end
+forge-go-codegen 4
+func c.Apply
+goos darwin
+goarch amd64 1 1
+param slice 8 0 1 2
+param other 3
+result i64
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 8 1 ArgIntReg ptr 3 aux -
+v 9 1 Const64 i64 0 - -
+v 48 1 Const64 i64 1 - -
+v 39 1 ArgIntReg ptr 0 aux -
+v 38 1 ArgIntReg i64 1 aux -
+block 2 If+ 4,5 1,4 13
+v 11 2 Phi i64 0 - 9,49
+v 53 2 Phi i64 0 - 9,46
+v 54 2 Phi mem 0 - 1,34
+v 13 2 Less64 bool 0 - 11,38
+block 4 Plain 2 2 -
+v 22 4 Load u64 0 - 8,54
+v 40 4 Lsh64x64 i64 1 - 11,28
+v 18 4 AddPtr ptr 0 - 39,40
+v 20 4 Load i64 0 - 18,54
+v 23 4 ClosureCall results 8 call:c:i:i:1 22,8,20,54
+v 24 4 SelectN mem 1 - 23
+v 25 4 SelectN i64 0 - 23
+v 28 4 Const64 u64 3 - -
+v 34 4 Store mem 0 type:i64 18,25,24
+v 49 4 Add64 i64 0 - 48,11
+v 46 4 Add64 i64 0 - 53,25
+block 5 Ret - 2 52
+v 52 5 MakeResult results 0 - 53,54
+end
+forge-go-codegen 4
+func c.Areas
+goos darwin
+goarch arm64 0 1
+param slice 16 0 1 2
+param f64 f0
+result other
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 9 1 ArgFloatReg f64 0 aux -
+v 10 1 Const64F f64 0 - -
+v 12 1 Const64 i64 0 - -
+v 52 1 Const64 u64 16 - -
+v 55 1 ConstNil ptr 0 - -
+v 56 1 ConstNil u64 0 - -
+v 16 1 Convert u64 0 - 48,1
+v 48 1 ArgIntReg ptr 0 aux -
+v 45 1 ArgIntReg i64 1 aux -
+block 2 If+ 4,5 1,4 19
+v 17 2 Phi i64 0 - 45,47
+v 58 2 Phi mem 0 - 1,41
+v 60 2 Phi f64 0 - 10,44
+v 62 2 Phi u64 0 - 16,53
+v 19 2 Less64 bool 0 - 12,17
+v 15 2 Phi ptr 0 - 56,24
+v 7 2 Phi ptr 0 - 55,23
+block 4 Plain 2 2 -
+v 22 4 Convert ptr 0 - 62,58
+v 47 4 Add64 i64 0 - 54,17
+v 27 4 NilCheck u64 0 - 2,58
+v 28 4 OffPtr ptr 32 - 2
+v 30 4 Load u64 0 - 28,58
+v 32 4 InterCall results 16 call:i:pd:pp:1 30,63,9,58
+v 33 4 SelectN mem 2 - 32
+v 36 4 NilCheck u64 0 - 24,33
+v 37 4 OffPtr ptr 24 - 24
+v 39 4 Load u64 0 - 37,33
+v 40 4 InterCall results 8 call:i:p:d:1 39,23,33
+v 41 4 SelectN mem 1 - 40
+v 42 4 SelectN f64 0 - 40
+v 44 4 Add64F f64 0 - 60,42
+v 51 4 Convert u64 0 - 22,41
+v 53 4 Add64 u64 0 - 51,52
+v 54 4 Const64 i64 -1 - -
+v 24 4 SelectN ptr 0 - 32
+v 23 4 SelectN ptr 1 - 32
+v 2 4 Load ptr 0 - 22,58
+v 63 4 Load ptr 0 - 64,58
+v 64 4 OffPtr ptr 8 - 22
+block 5 Ret - 2 57
+v 57 5 MakeResult results 0 - 60,15,7,58
+end
+forge-go-codegen 4
+func c.Areas
+goos darwin
+goarch amd64 1 1
+param slice 16 0 1 2
+param f64 f0
+result other
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 9 1 ArgFloatReg f64 0 aux -
+v 10 1 Const64F f64 0 - -
+v 12 1 Const64 i64 0 - -
+v 52 1 Const64 u64 16 - -
+v 55 1 ConstNil ptr 0 - -
+v 56 1 ConstNil u64 0 - -
+v 16 1 Convert u64 0 - 48,1
+v 48 1 ArgIntReg ptr 0 aux -
+v 45 1 ArgIntReg i64 1 aux -
+block 2 If+ 4,5 1,4 19
+v 17 2 Phi i64 0 - 45,47
+v 58 2 Phi mem 0 - 1,41
+v 60 2 Phi f64 0 - 10,44
+v 62 2 Phi u64 0 - 16,53
+v 19 2 Less64 bool 0 - 12,17
+v 15 2 Phi ptr 0 - 56,24
+v 7 2 Phi ptr 0 - 55,23
+block 4 Plain 2 2 -
+v 22 4 Convert ptr 0 - 62,58
+v 47 4 Add64 i64 0 - 54,17
+v 27 4 NilCheck u64 0 - 2,58
+v 28 4 OffPtr ptr 32 - 2
+v 30 4 Load u64 0 - 28,58
+v 32 4 InterCall results 16 call:i:pd:pp:1 30,63,9,58
+v 33 4 SelectN mem 2 - 32
+v 36 4 NilCheck u64 0 - 24,33
+v 37 4 OffPtr ptr 24 - 24
+v 39 4 Load u64 0 - 37,33
+v 40 4 InterCall results 8 call:i:p:d:1 39,23,33
+v 41 4 SelectN mem 1 - 40
+v 42 4 SelectN f64 0 - 40
+v 44 4 Add64F f64 0 - 60,42
+v 51 4 Convert u64 0 - 22,41
+v 53 4 Add64 u64 0 - 51,52
+v 54 4 Const64 i64 -1 - -
+v 24 4 SelectN ptr 0 - 32
+v 23 4 SelectN ptr 1 - 32
+v 2 4 Load ptr 0 - 22,58
+v 63 4 Load ptr 0 - 64,58
+v 64 4 OffPtr ptr 8 - 22
+block 5 Ret - 2 57
+v 57 5 MakeResult results 0 - 60,15,7,58
+end
+forge-go-codegen 4
+func c.Wraps8
+goos darwin
+goarch arm64 0 1
+param other 0
+result i64
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 6 1 ArgIntReg ptr 0 aux -
+v 7 1 Const64 i64 0 - -
+v 8 1 Const8 i8 0 - -
+v 10 1 Const8 i8 120 - -
+v 13 1 Const64 i64 1 - -
+v 16 1 Const8 i8 16 - -
+v 18 1 ConstBool bool 1 - -
+block 2 If 4,5 1,4 11
+v 9 2 Phi i8 0 - 8,17
+v 25 2 Phi i64 0 - 7,14
+v 11 2 Less8 bool 0 - 9,10
+block 4 Plain 2 2 -
+v 14 4 Add64 i64 0 - 25,13
+v 17 4 Add8 i8 0 - 9,16
+block 5 Ret - 2 24
+v 21 5 NilCheck ptr 0 - 6,1
+v 22 5 Store mem 0 type:bool 21,18,1
+v 24 5 MakeResult results 0 - 25,22
+end
+forge-go-codegen 4
+func c.Wraps8
+goos darwin
+goarch amd64 1 1
+param other 0
+result i64
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 6 1 ArgIntReg ptr 0 aux -
+v 7 1 Const64 i64 0 - -
+v 8 1 Const8 i8 0 - -
+v 10 1 Const8 i8 120 - -
+v 13 1 Const64 i64 1 - -
+v 16 1 Const8 i8 16 - -
+v 18 1 ConstBool bool 1 - -
+block 2 If 4,5 1,4 11
+v 9 2 Phi i8 0 - 8,17
+v 25 2 Phi i64 0 - 7,14
+v 11 2 Less8 bool 0 - 9,10
+block 4 Plain 2 2 -
+v 14 4 Add64 i64 0 - 25,13
+v 17 4 Add8 i8 0 - 9,16
+block 5 Ret - 2 24
+v 21 5 NilCheck ptr 0 - 6,1
+v 22 5 Store mem 0 type:bool 21,18,1
+v 24 5 MakeResult results 0 - 25,22
+end
+forge-go-codegen 4
+func c.Wraps32
+goos darwin
+goarch arm64 0 1
+param i32 0
+result i64
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 6 1 ArgIntReg i32 0 aux -
+v 7 1 Const64 i64 0 - -
+v 8 1 Const32 i32 0 - -
+v 13 1 Const64 i64 1 - -
+v 16 1 Const32 i32 2 - -
+block 2 If 4,5 1,4 11
+v 9 2 Phi i32 0 - 8,17
+v 22 2 Phi i64 0 - 7,14
+v 11 2 Leq32 bool 0 - 9,6
+block 4 Plain 2 2 -
+v 14 4 Add64 i64 0 - 22,13
+v 17 4 Add32 i32 0 - 9,16
+block 5 Ret - 2 20
+v 20 5 MakeResult results 0 - 22,1
+end
+forge-go-codegen 4
+func c.Wraps32
+goos darwin
+goarch amd64 1 1
+param i32 0
+result i64
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 6 1 ArgIntReg i32 0 aux -
+v 7 1 Const64 i64 0 - -
+v 8 1 Const32 i32 0 - -
+v 13 1 Const64 i64 1 - -
+v 16 1 Const32 i32 2 - -
+block 2 If 4,5 1,4 11
+v 9 2 Phi i32 0 - 8,17
+v 22 2 Phi i64 0 - 7,14
+v 11 2 Leq32 bool 0 - 9,6
+block 4 Plain 2 2 -
+v 14 4 Add64 i64 0 - 22,13
+v 17 4 Add32 i32 0 - 9,16
+block 5 Ret - 2 20
+v 20 5 MakeResult results 0 - 22,1
+end
+forge-go-codegen 4
+func c.Wraps64
+goos darwin
+goarch arm64 0 1
+param i64 0
+result u64
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 6 1 ArgIntReg i64 0 aux -
+v 7 1 Const64 u64 0 - -
+v 8 1 Const64 i64 0 - -
+v 20 1 Const64 i64 -3 - -
+block 2 If 4,5 1,4 11
+v 9 2 Phi i64 0 - 8,18
+v 23 2 Phi u64 0 - 7,15
+v 11 2 Leq64 bool 0 - 6,9
+block 4 Plain 2 2 -
+v 15 4 Add64 u64 0 - 23,9
+v 18 4 Add64 i64 0 - 20,9
+block 5 Ret - 2 21
+v 21 5 MakeResult results 0 - 23,1
+end
+forge-go-codegen 4
+func c.Wraps64
+goos darwin
+goarch amd64 1 1
+param i64 0
+result u64
+general 1
+entry 1
+block 1 Plain 2 - -
+v 1 1 InitMem mem 0 - -
+v 6 1 ArgIntReg i64 0 aux -
+v 7 1 Const64 u64 0 - -
+v 8 1 Const64 i64 0 - -
+v 20 1 Const64 i64 -3 - -
+block 2 If 4,5 1,4 11
+v 9 2 Phi i64 0 - 8,18
+v 23 2 Phi u64 0 - 7,15
+v 11 2 Leq64 bool 0 - 6,9
+block 4 Plain 2 2 -
+v 15 4 Add64 u64 0 - 23,9
+v 18 4 Add64 i64 0 - 20,9
+block 5 Ret - 2 21
+v 21 5 MakeResult results 0 - 23,1
+end

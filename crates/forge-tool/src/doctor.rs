@@ -134,6 +134,47 @@ pub fn ccache() -> Option<Check> {
     })
 }
 
+/// The C and C++ front ends (see `forge_cc.rs`).
+#[cfg(not(unix))]
+fn forge_cc() -> Vec<Check> {
+    Vec::new()
+}
+
+#[cfg(unix)]
+fn forge_cc() -> Vec<Check> {
+    use crate::native_objects::forge_cc::{Lang, doctor};
+    let check = |(name, lang)| {
+        let (wrong, found, fix) = doctor(lang);
+        let check = Check::new(if wrong { Level::Warn } else { Level::Pass }, name, found);
+        match fix {
+            Some(fix) => check.fix(fix),
+            None => check,
+        }
+    };
+    [("forge cc", Lang::C), ("forge c++", Lang::Cxx)].map(check).into()
+}
+
+/// Report the tools available for Android builds, including optional ones.
+/// A host without an NDK can still compile for other targets.
+fn android_ndk() -> Check {
+    const WHAT: &str = "Android NDK";
+    let ndk = match crate::android_ndk::AndroidNdk::discover() {
+        Ok(ndk) => ndk,
+        Err(why) => {
+            let explicit = ["ANDROID_NDK_BIN", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "FORGE_ANDROID_API"]
+                .iter().any(|key| std::env::var_os(key).is_some());
+            let level = if explicit { Level::Warn } else { Level::Pass };
+            return Check::new(level, WHAT, format!("{why} (only needed for android-arm64)"));
+        }
+    };
+    let tool = |name| ndk.tool(name).map_or_else(|| "not found".to_owned(), |path| path.display().to_string());
+    let size = forge_aarch64::ANDROID_MAX_PAGE_SIZE;
+    Check::new(Level::Pass, WHAT, format!(
+        "API {} clang {}\n           ar {}   strip {}\n           for {} KiB pages use `-C link-arg=-Wl,-z,max-page-size={size}`",
+        ndk.api, ndk.clang.display(), tool("llvm-ar"), tool("llvm-strip"), size / 1024,
+    ))
+}
+
 fn first_line(version: &str) -> &str {
     version.lines().next().unwrap_or("?")
 }
@@ -614,7 +655,10 @@ pub fn run_with_toolchain(explicit: Option<&str>, args: &[String]) -> i32 {
     if let Ok(tc) = &tc
         && std::env::var_os("FORGE_CARGO").is_none_or(|v| v.is_empty())
     {
-        checks.extend(cargo(tc.cargo(), &front::proxy("cargo"), &front::proxy("rustup")));
+        checks.extend(match front::real_cargo(front::proxy("cargo")) {
+            Ok(pass_through) => cargo(tc.cargo(), &pass_through, &front::proxy("rustup")),
+            Err(why) => Some(Check::new(Level::Warn, "cargo", why)),
+        });
     }
     checks.push(plugin(&tc, found.as_deref(), marker.as_ref(), &others));
     checks.extend(windows(HOST_TARGET, wrapper::supported_target(HOST_TARGET)));
@@ -630,6 +674,8 @@ pub fn run_with_toolchain(explicit: Option<&str>, args: &[String]) -> i32 {
         checks.extend(wasip2(tc.name().as_deref(), &wasm_stds(tc.sysroot()), on_path("wasmtime").as_deref()));
     }
     checks.extend(ccache());
+    checks.extend(forge_cc());
+    checks.push(android_ndk());
     let cwd = std::env::current_dir().unwrap_or_default();
     let resolved = Store::resolve_root(&cwd);
     let target = front::project_target_dir(&cwd);
@@ -808,6 +854,58 @@ mod tests {
         fs::write(&tmp, "").unwrap();
         assert_eq!(store_check(&resolved, None).level, Level::Fail);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_store_on_another_btrfs_subvolume_need_not_move() {
+        const NAME: &str = "doctor::tests::a_store_on_another_btrfs_subvolume_need_not_move";
+        const FLAG: &str = "__FORGE_TEST_DOCTOR_SUBVOLUMES";
+        if std::env::var_os(FLAG).is_none() {
+            // `assume_reflinks` is process-wide.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env(FLAG, "1")
+                .env_remove("FORGE_STORE_LINK_MODE")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let check = |store: &Path, project: &Path| {
+            let resolved = ResolvedStore { path: store.join("store"), source: store::StoreSource::Default };
+            store_check(&resolved, Some(&project.join("target")))
+        };
+        if let Some([one, two]) = store::test_subvolumes("doctor-subvolumes") {
+            // A project that takes no file to try a clone on is no reason to
+            // move the store either.
+            use std::os::unix::fs::PermissionsExt;
+            let unwritable = two.join("project");
+            fs::create_dir(&unwritable).unwrap();
+            fs::set_permissions(&unwritable, fs::Permissions::from_mode(0o555)).unwrap();
+            for project in [&unwritable, &two] {
+                let found = check(&one, project);
+                assert_eq!(found.level, Level::Pass, "{found}");
+                assert!(!found.to_string().contains("different filesystems"), "{found}");
+            }
+            let _ = fs::remove_dir_all(one.parent().unwrap());
+        }
+        let Some(other) = store::test_dir_elsewhere("doctor-filesystems") else { return };
+        let dir = store::test_dir("doctor-filesystems");
+        let apart = check(&other, &dir);
+        assert_eq!(apart.level, Level::Warn, "{apart}");
+        let text = apart.to_string();
+        assert!(text.contains("are on different filesystems (reflinks disabled)"), "{text}");
+        assert!(text.contains("forge store config set --project <path>"), "{text}");
+        // The same two, if they were subvolumes of one btrfs.
+        store::assume_reflinks(&other, &dir, true);
+        let found = check(&other, &dir);
+        assert_eq!(found.level, Level::Pass, "{found}");
+        assert!(!found.to_string().contains("different filesystems"), "{found}");
+        fs::remove_dir_all(other).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

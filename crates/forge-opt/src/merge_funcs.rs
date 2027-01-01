@@ -4,7 +4,8 @@
 //! keeping only bodies whose `opt_cap`, `opt_size`, `pre_opt` and argument
 //! facts agree while summing PGO counts into the representative, so duplicates
 //! are optimized and codegen'd once; `run_sized` merges them again after that
-//! pipeline, where those facts no longer block a match.
+//! pipeline, where those facts no longer block a match and the shared body
+//! keeps the argument facts all its members have.
 //! `FORGE_NO_ICF` turns both off. Direct-only duplicates can share an entry
 //! point. A body specialized on one callee can also be shared through
 //! wrappers that bind that callee to an extra pointer argument (on wasm32
@@ -33,17 +34,27 @@ use smallvec::SmallVec;
 /// or be linked into a module without it.) So these functions keep their
 /// bodies, and a shared body never holds a marker, whose callee stays the
 /// literal `symbol_addr` the backend needs for a `return_call`.
+///
+/// The same holds of a function that reads its return address
+/// ([`InstData::ReturnAddress`]): behind another entry point, it would
+/// return there.
 #[derive(Clone, Copy)]
-struct MustTail(Option<FuncId>);
+struct MustTail {
+    marker: Option<FuncId>,
+    frame_address: Option<FuncId>,
+}
 
 impl MustTail {
     fn new(decls: &ModuleDecls) -> Self {
-        Self(decls.func_by_name(forge_ir::wasm_intrinsic::MUSTTAIL).filter(|&id| decls.func(id).linkage == Linkage::Import))
+        let marker = decls.func_by_name(forge_ir::wasm_intrinsic::MUSTTAIL).filter(|&id| decls.func(id).linkage == Linkage::Import);
+        Self { marker, frame_address: decls.frame_address() }
     }
 
-    /// Whether `f` holds a guaranteed tail call.
-    fn in_body(self, f: &Function) -> bool {
-        self.0.is_some_and(|marker| f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == marker)))
+    /// Whether `f`, declared as `decl`, holds a guaranteed tail call or reads
+    /// its own frame (only a `noinline` function does).
+    fn in_body(self, f: &Function, decl: &FuncDecl) -> bool {
+        (decl.inline == InlineHint::Never && f.reads_frame(self.frame_address))
+            || self.marker.is_some_and(|marker| f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == marker)))
     }
 }
 
@@ -51,8 +62,11 @@ impl MustTail {
 /// optimized at a higher level (no function is merged in an O1 module).
 /// Such a function keeps its own body, so that backtraces name it, as they
 /// do without LTO.
-fn keeps_identity(f: &Function) -> bool {
-    f.opt_cap == 1
+fn keeps_identity(f: &Function, decl: &FuncDecl) -> bool {
+    // A second return resumes this exact frame. Even two such functions
+    // must not be replaced by forwarding thunks to a shared body.
+    // A used entry can be named outside the visible call graph.
+    f.opt_cap == 1 || f.has_returns_twice || decl.used
 }
 
 /// Deduplicate identical local anonymous read-only data allocations
@@ -74,7 +88,7 @@ pub(crate) fn dedup_anon_data(m: &mut Module) {
     };
     let mut canon: Vec<u32> = (0..nd as u32).collect();
     let mut any = false;
-    type DataKey<'a> = (&'a [u8], u32, SmallVec<[(u32, Symbol, i64); 4]>);
+    type DataKey<'a> = (&'a [u8], u32, SmallVec<[(u32, Symbol, i64, bool); 4]>);
     // Iterate to a fixed point (usually 2 rounds: leaf strings, then Location/slices referencing them).
     for _ in 0..4 {
         let mut seen: FxHashMap<DataKey<'_>, u32> =
@@ -88,7 +102,7 @@ pub(crate) fn dedup_anon_data(m: &mut Module) {
             if !is_anon(d) {
                 continue;
             }
-            let relocs: SmallVec<[(u32, Symbol, i64); 4]> = d
+            let relocs: SmallVec<[(u32, Symbol, i64, bool); 4]> = d
                 .relocs
                 .iter()
                 .map(|r| {
@@ -96,7 +110,7 @@ pub(crate) fn dedup_anon_data(m: &mut Module) {
                         Symbol::Data(t) => Symbol::Data(DataId::new(canon[t.index()] as usize)),
                         other => other,
                     };
-                    (r.offset, sym, r.addend)
+                    (r.offset, sym, r.addend, r.rel32)
                 })
                 .collect();
             match seen.entry((&d.bytes[..], d.align, relocs)) {
@@ -154,6 +168,7 @@ fn canonical_inst(mut d: InstData) -> InstData {
 
 fn same_tables(f: &Function, g: &Function) -> bool {
     f.sig == g.sig
+        && f.eh == g.eh
         && f.aarch64_fp16 == g.aarch64_fp16
         && f.stack_protector == g.stack_protector
         && f.insts.len() == g.insts.len()
@@ -174,10 +189,31 @@ fn same_tables(f: &Function, g: &Function) -> bool {
 fn same_pre_late_facts(f: &Function, g: &Function) -> bool {
     f.opt_cap == g.opt_cap
         && f.opt_size == g.opt_size
+        && f.opt_speed == g.opt_speed
         && f.pre_opt == g.pre_opt
         && f.ro_args == g.ro_args
         && f.noalias_args == g.noalias_args
         && f.deref_args == g.deref_args
+        && f.entry_deref_args == g.entry_deref_args
+        && f.entry_read_args == g.entry_read_args
+}
+
+/// Keeps in `f` only the argument facts `g` has too: a body the callers of
+/// both share may not rely on what only the callers of one promise. Later
+/// passes (`sret_promote`'s cleanup on wasm32) and the backends read them.
+fn keep_shared_arg_facts(f: &mut Function, g: &Function) {
+    let keep = |facts: &mut Vec<(u32, u32)>, other: &[(u32, u32)]| {
+        facts.retain_mut(|(arg, bytes)| {
+            let shared = other.iter().find(|o| o.0 == *arg);
+            *bytes = shared.map_or(0, |o| o.1.min(*bytes));
+            shared.is_some()
+        });
+    };
+    keep(&mut f.ro_args, &g.ro_args);
+    keep(&mut f.deref_args, &g.deref_args);
+    keep(&mut f.entry_deref_args, &g.entry_deref_args);
+    keep(&mut f.entry_read_args, &g.entry_read_args);
+    f.noalias_args.retain(|arg| g.noalias_args.contains(arg));
 }
 
 /// Deterministic DFS preorder of `f`'s blocks starting from `entry_block()`,
@@ -290,9 +326,9 @@ fn coarse_inst_hash(f: &Function, i: Inst, is_cand: &[bool]) -> u64 {
         InstData::AtomicStore { order, .. } => order.hash(&mut h),
         InstData::AtomicRmw { op, ty, order, .. } => (op, ty, order).hash(&mut h),
         InstData::AtomicCas { ty, order, .. } => (ty, order).hash(&mut h),
-        InstData::Fence { order } => order.hash(&mut h),
+        InstData::Fence { order, singlethread } => (order, singlethread).hash(&mut h),
         InstData::Vconst { bits } => bits.hash(&mut h),
-        InstData::Splat { shape, .. } | InstData::VBitmask { shape, .. } => shape.hash(&mut h),
+        InstData::Splat { shape, .. } | InstData::VFma { shape, .. } | InstData::VBitmask { shape, .. } => shape.hash(&mut h),
         InstData::ExtractLane { shape, lane, .. } | InstData::InsertLane { shape, lane, .. } => {
             (shape, lane).hash(&mut h);
         }
@@ -313,9 +349,14 @@ fn coarse_inst_hash(f: &Function, i: Inst, is_cand: &[bool]) -> u64 {
         }
         InstData::Return { args } => args.len.hash(&mut h),
         InstData::Trap { code } => code.hash(&mut h),
-        InstData::Invoke { normal, unwind, catch } => (normal.args.len, unwind.args.len, catch).hash(&mut h),
-        InstData::Select { .. }
+        // (Bodies with unwind tables merge only with equal tables:
+        // `same_tables`.)
+        InstData::Invoke { normal, unwind, action } => (normal.args.len, unwind.args.len, action).hash(&mut h),
+        InstData::EhTypeId { ty } => ty.hash(&mut h),
+        InstData::Fma { .. }
+        | InstData::Select { .. }
         | InstData::VariadicStart
+        | InstData::ReturnAddress
         | InstData::VSelect { .. }
         | InstData::VConcat { .. }
         | InstData::LandingPad => {}
@@ -342,10 +383,13 @@ fn coarse_pgo_fingerprint(
     if pre_late {
         f.opt_cap.hash(&mut h);
         f.opt_size.hash(&mut h);
+        f.opt_speed.hash(&mut h);
         f.pre_opt.hash(&mut h);
         f.ro_args.hash(&mut h);
         f.noalias_args.hash(&mut h);
         f.deref_args.hash(&mut h);
+        f.entry_deref_args.hash(&mut h);
+        f.entry_read_args.hash(&mut h);
     }
     f.layout.len().hash(&mut h);
     let mut total_params = 0usize;
@@ -422,6 +466,7 @@ fn merge_pgo_counts(
                     .copied()
                     .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
                 rep.pgo_block_counts[rb] = add_pgo_block_count(a, b);
+                rep.blocks[rb].pgo_trust = rep.blocks[rb].pgo_trust.max(dup.blocks[db].pgo_trust);
             }
         }
         (true, false) => {
@@ -437,6 +482,7 @@ fn merge_pgo_counts(
                         .get(db)
                         .copied()
                         .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+                    rep.blocks[rb].pgo_trust = dup.blocks[db].pgo_trust;
                 }
                 rep.pgo_block_counts = mapped;
             }
@@ -468,9 +514,12 @@ fn structural_fingerprint(f: &Function, decl: &FuncDecl, is_cand: &[bool], pre_l
     if pre_late {
         f.opt_cap.hash(&mut h);
         f.opt_size.hash(&mut h);
+        f.opt_speed.hash(&mut h);
         f.ro_args.hash(&mut h);
         f.noalias_args.hash(&mut h);
         f.deref_args.hash(&mut h);
+        f.entry_deref_args.hash(&mut h);
+        f.entry_read_args.hash(&mut h);
     }
     f.pool.hash(&mut h);
     f.insts.len().hash(&mut h);
@@ -786,6 +835,8 @@ fn trim_unused_trailing_params(m: &mut Module, candidates: &[FuncId]) {
         f.ro_args.retain(|&(k, _)| (k as usize) < keep);
         f.noalias_args.retain(|&k| (k as usize) < keep);
         f.deref_args.retain(|&(k, _)| (k as usize) < keep);
+        f.entry_deref_args.retain(|&(k, _)| (k as usize) < keep);
+        f.entry_read_args.retain(|&(k, _)| (k as usize) < keep);
         m.decls.funcs[id.index()].sig.params.truncate(keep);
         retained.insert(id, keep as u32);
     }
@@ -956,10 +1007,13 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
             // identical cross-crate monomorphizations (including vtable /
             // drop_glue entries) join the bisimulation: direct calls rewrite to
             // the canonical representative, and address-taken duplicates shrink
-            // to tiny forwarding thunks so their addresses stay distinct.
+            // to tiny forwarding thunks so their addresses stay distinct. That
+            // also serves `addr_significant` functions, which the object
+            // writer then never folds back onto one another: an entry point
+            // only disappears here when nothing in the program names it.
             && (allow_thunks || (!address_taken.contains(id.index()) && decl.inline != InlineHint::Never))
             && !decl.name.starts_with("__forge_")
-            && !keeps_identity(f)
+            && !keeps_identity(f, decl)
             && decl.sig == f.sig).then_some(id)
     }).collect();
     if candidates.len() < 2 {
@@ -1277,7 +1331,9 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
             // Do not let a size-optimized or capped duplicate (e.g. a cold `-Oz` copy)
             // downgrade a speed-optimized peer before `pgo_split` / codegen.
             if !pre_late {
-                (rep_body.opt_cap, rep_body.opt_size) = crate::util::combine_opt_meta([&rep_body, dup_body]);
+                (rep_body.opt_cap, rep_body.opt_size, rep_body.opt_speed) = crate::util::combine_opt_meta([&rep_body, dup_body]);
+                // (Before the late passes, members have the same facts.)
+                keep_shared_arg_facts(&mut rep_body, dup_body);
             }
             for k in 0..nb {
                 let c = dup_body.blocks[dup_block(k).index()].cold;
@@ -1312,7 +1368,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
                 && !dup_body.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
                 // Named by its address, a duplicate that leaves with a
                 // guaranteed tail call keeps its body.
-                && !musttail.in_body(dup_body)
+                && !musttail.in_body(dup_body, m.decls.func(dup))
             {
                 thunks.push((dup, rep));
             }
@@ -1348,6 +1404,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
         thunk.stack_protector = old.stack_protector;
         thunk.opt_cap = old.opt_cap;
         thunk.opt_size = old.opt_size;
+        thunk.opt_speed = old.opt_speed;
         thunk.pgo_entry_count = old.pgo_entry_count;
         if !old.pgo_block_counts.is_empty() {
             let entry_cnt = old
@@ -1363,6 +1420,8 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
             thunk.ro_args = old.ro_args.clone();
             thunk.noalias_args = old.noalias_args.clone();
             thunk.deref_args = old.deref_args.clone();
+            thunk.entry_deref_args = old.entry_deref_args.clone();
+            thunk.entry_read_args = old.entry_read_args.clone();
         }
         let b = thunk.append_block();
         let vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
@@ -1460,7 +1519,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         .defined_funcs()
         .filter_map(|(id, f)| {
             let decl = m.decls.func(id);
-            let size_opt = allow_warm || f.opt_size.level() >= 2;
+            let size_opt = (allow_warm && !f.opt_speed) || f.opt_size.level() >= 2;
             let warm_ok = size_opt && f.insts.len() >= 40;
             let is_cold = uses.cold_func[id.index()];
             let in_data = uses.in_data.contains(id.index());
@@ -1492,9 +1551,9 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
                 || f.sig.params.len() >= 7
                 || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
                 || decl.linkage != Linkage::Local
-                || keeps_identity(f)
+                || keeps_identity(f, decl)
                 // Every member becomes a thunk.
-                || musttail.in_body(f)
+                || musttail.in_body(f, decl)
             {
                 return None;
             }
@@ -1700,10 +1759,12 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         let rep = skels[group_si[0]].0;
         let rep_sk = &skels[group_si[0]].1;
         let mut body = m.body(rep).unwrap().clone();
-        (body.opt_cap, body.opt_size) = crate::util::combine_opt_meta(group_si.iter().filter_map(|&si| m.body(skels[si].0)));
+        (body.opt_cap, body.opt_size, body.opt_speed) = crate::util::combine_opt_meta(group_si.iter().filter_map(|&si| m.body(skels[si].0)));
         body.ro_args.clear();
         body.noalias_args.clear();
         body.deref_args.clear();
+        body.entry_deref_args.clear();
+        body.entry_read_args.clear();
         body.name = merged_name(m, "forge.shared.", rep);
         let entry = body.entry_block().unwrap();
         // Reserve callee parameters first to match the thunk argument order.
@@ -1779,6 +1840,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
             if let Some(old) = m.body(id) {
                 thunk.opt_cap = old.opt_cap;
                 thunk.opt_size = old.opt_size;
+                thunk.opt_speed = old.opt_speed;
             }
             let b = thunk.append_block();
             let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
@@ -2228,6 +2290,7 @@ impl Skeleton {
 
     fn same_structure(&self, other: &Self, f: &Function, g: &Function) -> bool {
         f.sig == g.sig
+            && f.eh == g.eh
             && f.aarch64_fp16 == g.aarch64_fp16
             && f.stack_protector == g.stack_protector
             && f.slots == g.slots
@@ -2418,7 +2481,7 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
         .defined_funcs()
         .filter_map(|(id, f)| {
             let decl = m.decls.func(id);
-            let warm_ok = allow_warm || f.opt_size.level() >= 1;
+            let warm_ok = (allow_warm && !f.opt_speed) || f.opt_size.level() >= 1;
             let hot_table = !warm_ok && !uses.cold_func[id.index()] && uses.in_data.contains(id.index());
             if decl.linkage != Linkage::Local
                 || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
@@ -2438,9 +2501,9 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
                 || f.sig.call_conv != CallConv::default()
                 || f.sig.params.len() >= MAX_REG_ARGS
                 || f.entry_block().is_none()
-                || keeps_identity(f)
+                || keeps_identity(f, decl)
                 // A member whose address escapes becomes a thunk.
-                || musttail.in_body(f)
+                || musttail.in_body(f, decl)
             {
                 return None;
             }
@@ -2664,7 +2727,7 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
         let d = m.decls.func(id);
         let mut thunk = Function::new_with_ptr(d.name.clone(), d.sig.clone(), m.decls.ptr_32);
         (thunk.aarch64_fp16, thunk.stack_protector) = fp16;
-        (thunk.opt_cap, thunk.opt_size) = opt_meta;
+        (thunk.opt_cap, thunk.opt_size, thunk.opt_speed) = opt_meta;
         let b = thunk.append_block();
         let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
         for &(a, ty) in &extra_args {
@@ -2699,7 +2762,7 @@ fn merged_name(m: &Module, prefix: &str, rep: FuncId) -> String {
 }
 
 type ParamArgs = SmallVec<[(InstData, Type); MAX_EXTRA]>;
-type DeferredThunk = (FuncId, FuncId, ParamArgs, Vec<Type>, (Option<bool>, forge_ir::StackProtector), (u8, OptSize));
+type DeferredThunk = (FuncId, FuncId, ParamArgs, Vec<Type>, (Option<bool>, forge_ir::StackProtector), (u8, OptSize, bool));
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_parameterized(
@@ -2723,11 +2786,13 @@ fn prepare_parameterized(
         })
         .collect();
     let mut body = m.body(rep).unwrap().clone();
-    (body.opt_cap, body.opt_size) = crate::util::combine_opt_meta(group.iter().filter_map(|&id| m.body(id)));
+    (body.opt_cap, body.opt_size, body.opt_speed) = crate::util::combine_opt_meta(group.iter().filter_map(|&id| m.body(id)));
     // Facts about one member's arguments need not hold for the others'.
     body.ro_args.clear();
     body.noalias_args.clear();
     body.deref_args.clear();
+    body.entry_deref_args.clear();
+    body.entry_read_args.clear();
     body.name = merged_name(m, "forge.param.", rep);
     let entry = body.entry_block().unwrap();
     // Map `(inst, arg_idx_within_inst) -> new block param`.
@@ -2768,7 +2833,7 @@ fn prepare_parameterized(
     m.define_func(helper, body);
     for (&id, extra_args) in group.iter().zip(args) {
         if referenced.contains(id.index()) {
-            let opt_meta = m.body(id).map_or((0, OptSize::None), |old| (old.opt_cap, old.opt_size));
+            let opt_meta = m.body(id).map_or((0, OptSize::None, false), |old| (old.opt_cap, old.opt_size, old.opt_speed));
             deferred_thunks.push((id, helper, extra_args.clone(), returns.clone(), fp16, opt_meta));
         } else {
             m.bodies[id.index()] = None;
@@ -2872,6 +2937,28 @@ block0(x: i64):
     }
 
     #[test]
+    fn returns_twice_bodies_never_share_an_entry() {
+        let mut src = String::new();
+        for name in ["plain", "other", "save", "resume"] {
+            src += &format!("func @{name}(i64) -> i64 local {{\nblock0(x: i64):\n  return x\n}}\n");
+        }
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        for name in ["save", "resume"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            m.bodies[id.index()].as_mut().unwrap().has_returns_twice = true;
+        }
+        merge_direct_duplicates(&mut m);
+        assert_eq!(m.defined_funcs().count(), 3);
+        for name in ["save", "resume"] {
+            assert!(
+                m.body(m.decls.func_by_name(name).unwrap())
+                    .unwrap()
+                    .has_returns_twice
+            );
+        }
+    }
+
+    #[test]
     fn observable_entries_and_distinct_target_features_keep_their_bodies() {
         let names = [
             ("direct", "local"),
@@ -2894,7 +2981,7 @@ block0(x: i64):
         let fid = |m: &Module, name| m.decls.func_by_name(name).unwrap();
         let cell = m.declare_data("cell", Linkage::Export, DataKind::ReadOnly);
         let target = Symbol::Func(fid(&m, "relocated"));
-        m.decls.define_data(cell, 8, vec![0; 8], vec![DataReloc { offset: 0, target, addend: 0 }]);
+        m.decls.define_data(cell, 8, vec![0; 8], vec![DataReloc { offset: 0, target, addend: 0, rel32: false }]);
         m.decls.personality = Some(fid(&m, "personality"));
         let feature = fid(&m, "feature");
         m.bodies[feature.index()].as_mut().unwrap().aarch64_fp16 = Some(true);
@@ -3145,6 +3232,48 @@ block0(x: i64):
         forge_ir::verify::verify_module(&m).unwrap();
         assert!(live_size(&m) < old && shared_bodies(&m).is_empty(), "{m}");
         assert_eq!(effect_trace(&m, 17), before);
+    }
+
+    /// Merging keeps one entry point per address-significant function whose
+    /// address is taken, with the flag the object writer needs to keep them
+    /// apart; one that is only called is deleted like any other duplicate.
+    #[test]
+    fn address_significant_duplicates_keep_distinct_entries() {
+        let twin = |name: &str, ops: usize| {
+            let mut s = format!("func @{name}(i64) -> i64 local addr_significant {{\nblock0(x: i64):\n  v0 = iadd x, x\n");
+            for k in 0..ops {
+                s += &format!("  v{} = imul v{k}, x\n", k + 1);
+            }
+            s + &format!("  return v{ops}\n}}\n")
+        };
+        let mut src: String = [("big_a", 14), ("big_b", 14), ("big_c", 14), ("called", 14), ("small_a", 2), ("small_b", 2)]
+            .iter()
+            .map(|&(n, ops)| twin(n, ops))
+            .collect();
+        src += "data @table export rodata align 8 zero 16 reloc 0 @big_c reloc 8 @small_b\n";
+        src += "func @driver(i64) -> i64 export {\nblock0(x: i64):\n  a = symbol_addr @big_a\n  b = symbol_addr @big_b\n  s = symbol_addr @small_a\n  \
+                ab = icmp eq a, b\n  sa = icmp eq a, s\n  t = symbol_addr @table\n  c = load.i64 t\n  bc = icmp eq b, c\n  \
+                o = bor ab, sa\n  p = bor o, bc\n  w = uext.i64 p\n  r = call @called(x)\n  q = iadd r, w\n  return q\n}\n";
+        for pre_late in [false, true] {
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            m.decls.whole_program = true;
+            let before = Interpreter::new(&m).call("driver", &[Val::i64(3)]).unwrap();
+            if pre_late {
+                merge_direct_duplicates_pre_late(&mut m);
+            } else {
+                run(&mut m);
+            }
+            forge_ir::verify::verify_module(&m).unwrap();
+            let body = |n: &str| m.body(m.decls.func_by_name(n).unwrap());
+            for n in ["big_a", "big_b", "big_c", "small_a", "small_b"] {
+                assert!(body(n).is_some(), "@{n} lost its entry\n{m}");
+                assert!(m.decls.func(m.decls.func_by_name(n).unwrap()).addr_significant);
+            }
+            assert!(body("called").is_none(), "{m}");
+            let thunks = ["big_a", "big_b", "big_c"].iter().filter(|n| body(n).unwrap().num_live_insts() <= 2).count();
+            assert_eq!(thunks, 2, "{m}");
+            assert_eq!(Interpreter::new(&m).call("driver", &[Val::i64(3)]).unwrap(), before);
+        }
     }
 
     #[test]
@@ -3875,6 +4004,124 @@ block0(x: i64):
         assert!(m.body(f2).is_none(), "post-late should merge identical bodies across opt_cap");
         assert!(m.body(f3).is_none(), "post-late should merge identical bodies across pre-late arg facts");
         assert_eq!(Interpreter::new(&m).call("driver", &[Val::i64(10)]).unwrap(), before);
+    }
+
+    /// Every pass and backend after the merge may rely on the facts of the
+    /// body it keeps, so they must hold for the callers of each member,
+    /// whichever one is kept.
+    #[test]
+    fn a_late_merge_keeps_only_the_argument_facts_all_members_share() {
+        let body = |name: &str, facts: &str| format!(r#"
+func @{name}(i64, i64, i64) -> i64 local {{
+{facts}
+block0(x: i64, y: i64, z: i64):
+  a = imul x, y
+  b = iadd a, z
+  return b
+}}
+"#);
+        let members = [
+            "  ro_args 0 16 1 8\n  deref_args 0 16 1 8 2 0\n  noalias_args 0 1 2",
+            "  ro_args 1 8 0 4\n  deref_args 2 24 1 8 0 4\n  noalias_args 2 0",
+            "  ro_args 0 8\n  deref_args 0 8 2 8\n  noalias_args 1 2",
+        ];
+        let sorted = |v: &[(u32, u32)]| {
+            let mut v = v.to_vec();
+            v.sort_unstable();
+            v
+        };
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut src: String = order.iter().map(|&k| body(&format!("f{k}"), members[k])).collect();
+            src.push_str("func @driver(i64) -> i64 export {\nblock0(x: i64):\n  a = call @f0(x, x, x)\n  b = call @f1(a, x, x)\n  c = call @f2(b, x, x)\n  return c\n}\n");
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            merge_direct_duplicates_pre_late(&mut m);
+            assert_eq!(m.defined_funcs().count(), 4, "members with different facts merged before the late passes");
+            merge_direct_duplicates(&mut m);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let kept: Vec<_> = m.defined_funcs().filter(|(_, f)| f.name != "driver").map(|(_, f)| f).collect();
+            assert_eq!(kept.len(), 1, "{m}");
+            assert_eq!(sorted(&kept[0].ro_args), [(0, 4)], "{order:?}\n{m}");
+            // Zero bytes still says that the argument is never zero.
+            assert_eq!(sorted(&kept[0].deref_args), [(0, 4), (2, 0)], "{order:?}\n{m}");
+            assert_eq!(kept[0].noalias_args, [2], "{order:?}\n{m}");
+        }
+    }
+
+    /// `x != null && x == p`, with a first store to the result between the
+    /// two tests, for a `p` declared nonzero (`@by_ref`) and one that is not
+    /// (`@by_ptr`). The final merge shares one body. On wasm32,
+    /// `sret_promote` then removes the store and `cfg_simplify` runs again:
+    /// it must not drop the zero test, which `@by_ptr(0, 0)` needs.
+    #[test]
+    fn a_merged_body_keeps_the_zero_test_that_one_member_needs() {
+        let body = |name: &str, facts: &str| format!(r#"
+func @{name}(i32 sret, i32, i32) local noinline {{
+{facts}
+block0(out: i32, x: i32, p: i32):
+  brif x, block1, block2
+block1:
+  one = iconst.i32 1
+  store notrap aligned one, out
+  c = icmp eq x, p
+  brif c, block3, block2
+block2:
+  two = iconst.i32 2
+  store notrap aligned two, out
+  three = iconst.i32 3
+  store notrap aligned three, out+4
+  five = iconst.i32 5
+  store notrap aligned five, out+8
+  return
+block3:
+  zero = iconst.i32 0
+  store notrap aligned zero, out+4
+  store notrap aligned zero, out+8
+  return
+}}
+"#);
+        let by_ref = body("by_ref", "  ro_args 2 4\n  deref_args 0 12 2 4\n  noalias_args 0 2");
+        let by_ptr = body("by_ptr", "  deref_args 0 12\n  noalias_args 0");
+        let entry = |name: &str| format!(r#"
+func @call_{name}(i32, i32) -> i32 export {{
+  ss0 = slot 12 align 4
+block0(x: i32, p: i32):
+  out = stack_addr ss0
+  call @{name}(out, x, p)
+  tag = load.i32 notrap stack out
+  a = load.i32 notrap stack out+4
+  b = load.i32 notrap stack out+8
+  ten = iconst.i32 10
+  t = imul tag, ten
+  u = iadd t, a
+  v = imul u, ten
+  w = iadd v, b
+  return w
+}}
+"#);
+        for bodies in [[&by_ref, &by_ptr], [&by_ptr, &by_ref]] {
+            let src = format!("ptr32\n{}{}{}{}", bodies[0], bodies[1], entry("by_ref"), entry("by_ptr"));
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let mut m = forge_ir::parse::parse_module(&src).unwrap();
+                m.decls.whole_program = true;
+                crate::optimize_module(&mut m, level);
+                forge_ir::verify::verify_module(&m).unwrap();
+                let kept: Vec<_> = m.defined_funcs().filter(|(_, f)| f.name.starts_with("by_")).map(|(_, f)| f).collect();
+                assert_eq!(kept.len(), 1, "the two bodies no longer merge\n{m}");
+                assert_eq!(kept[0].sig.returns.len(), 3, "the result is no longer promoted\n{m}");
+                // (`@by_ref` is never called with a zero `p`.)
+                for (name, x, p, want) in [
+                    ("call_by_ptr", 0, 0, 235),
+                    ("call_by_ptr", 0, 64, 235),
+                    ("call_by_ptr", 64, 0, 235),
+                    ("call_by_ptr", 64, 64, 100),
+                    ("call_by_ref", 0, 64, 235),
+                    ("call_by_ref", 64, 64, 100),
+                ] {
+                    let got = Interpreter::new(&m).call(name, &[Val::i32(x), Val::i32(p)]).unwrap();
+                    assert_eq!(got, [Val::i32(want)], "{level:?}: {name}({x}, {p})\n{m}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -5582,6 +5829,8 @@ block0(x: i64):
                 let fb = m.bodies[b.index()].as_mut().unwrap();
                 fb.pgo_entry_count = Some(300);
                 fb.pgo_block_counts = vec![300, 50, 250];
+                fb.blocks[2].pgo_trust = PgoTrust::Guess;
+                m.bodies[a.index()].as_mut().unwrap().blocks[1].pgo_trust = PgoTrust::Rounded;
             }
             let before = [0, 5, 9].map(|x| eval(&m, x));
             if pre_late {
@@ -5595,6 +5844,8 @@ block0(x: i64):
             let rep = m.body(surviving[0]).unwrap();
             assert_eq!(rep.pgo_entry_count, Some(1000), "pre_late={pre_late}");
             assert_eq!(rep.pgo_block_counts, vec![1000, 650, 350], "pre_late={pre_late}");
+            let trust: Vec<_> = rep.blocks.iter().map(|b| b.pgo_trust).collect();
+            assert_eq!(trust, [PgoTrust::Exact, PgoTrust::Rounded, PgoTrust::Guess], "pre_late={pre_late}");
             assert_eq!([0, 5, 9].map(|x| eval(&m, x)), before);
         }
 
@@ -5689,6 +5940,7 @@ block0(x: i64):
             crate::compact::compact(fb);
             fb.pgo_entry_count = Some(400);
             fb.pgo_block_counts = vec![400, 120, 280];
+            fb.blocks[1].pgo_trust = PgoTrust::Guess;
             merge_direct_duplicates_pre_late(&mut m);
             forge_ir::verify::verify_module(&m).unwrap();
             let rep_id = [a, b].into_iter().find(|&id| m.body(id).is_some()).unwrap();
@@ -5698,6 +5950,9 @@ block0(x: i64):
                 assert_eq!(rep.pgo_block_counts, vec![400, 120, 280]);
             } else {
                 assert_eq!(rep.pgo_block_counts, vec![400, 280, 120]);
+            }
+            for (b, &count) in rep.blocks.iter().zip(&rep.pgo_block_counts) {
+                assert_eq!(b.pgo_trust == PgoTrust::Guess, count == 120);
             }
         }
     }

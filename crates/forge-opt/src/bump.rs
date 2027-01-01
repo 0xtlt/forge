@@ -128,7 +128,7 @@ fn exit_counts(f: &mut Function, cx: &PassCtx) -> bool {
     let (cfg, dt) = (&a.cfg, a.dt());
     let li = a.li();
     let homes = crate::util::inst_blocks(f);
-    let incoming = crate::util::incoming_edges(f);
+    let incoming = a.incoming(f);
     let ty = f.ptr_ty();
     // One loop per function, preferring innermost loops. Keep compile work
     // bounded even when inlining creates a very large loop nest.

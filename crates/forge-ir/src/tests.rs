@@ -165,6 +165,54 @@ fn ssa_builder_loop() {
 }
 
 #[test]
+fn sealing_many_parameters_preserves_explicit_arguments_in_linear_space() {
+    const N: usize = 64;
+    let mut f = Function::new("many_params", Signature::new(&[Type::I64], &[Type::I64]));
+    let mut ssa = SsaState::default();
+    let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+    let entry = b.create_block();
+    let other = b.create_block();
+    let join = b.create_block();
+    let x = b.append_block_param(entry, Type::I64);
+    let mut sum = b.append_block_param(join, Type::I64);
+    let vars: Vec<_> = (0..N).map(|_| b.declare_var(Type::I64)).collect();
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let zero = b.iconst(Type::I64, 0);
+    let cond = b.icmp(IntCC::Eq, x, zero);
+    for &var in &vars {
+        b.def_var(var, x);
+    }
+    b.brif(cond, join, &[zero], other, &[]);
+    b.switch_to_block(other);
+    b.seal_block(other);
+    let mut second = vec![x];
+    for (i, &var) in vars.iter().enumerate() {
+        let v = b.iconst(Type::I64, i as i64 + 1);
+        b.def_var(var, v);
+        second.push(v);
+    }
+    b.jump(join, &[x]);
+    b.switch_to_block(join);
+    for &var in &vars {
+        let v = b.use_var(var);
+        sum = b.iadd(sum, v);
+    }
+    b.ret(&[sum]);
+    b.finalize();
+    crate::verify::verify_function(&f, None).unwrap();
+    assert_eq!(f.block_params(join).len(), N + 1);
+    f.for_each_dest(f.terminator(entry).unwrap(), |edge| {
+        if edge.block == join {
+            assert_eq!(f.list(edge.args)[0], zero);
+            assert_eq!(f.list(edge.args)[1..], [x; N]);
+        }
+    });
+    f.for_each_dest(f.terminator(other).unwrap(), |edge| assert_eq!(f.list(edge.args), second));
+    assert!(f.pool.len() <= 2 * N + 5, "pool length {}", f.pool.len());
+}
+
+#[test]
 fn repeated_switch_edges_keep_their_own_ssa_arguments() {
     let mut f = Function::new("switch_args", Signature::new(&[Type::I64], &[Type::I64]));
     let mut ssa = SsaState::default();
@@ -292,6 +340,28 @@ fn numbered_ssa_names_remain_distinct_from_sparse_and_named_values() {
     let printed = m.to_string();
     assert!(printed.contains("isub v0, v1"));
     assert!(parse_module(&src.replace("v01: i64", "v1: i64")).unwrap_err().msg.contains("defined twice"));
+}
+
+#[test]
+fn merge_modules_accepts_omitted_trailing_import_slots() {
+    let mut imports = Module::new();
+    for i in 0..256 {
+        imports.decls.declare_func(&format!("callee{i}"), Signature::default(), Linkage::Import);
+    }
+    assert!(imports.bodies.is_empty());
+    let mut defs = parse_module("func @callee137() export {\nblock0:\n  return\n}\n").unwrap();
+    defs.decls.declare_func("other", Signature::default(), Linkage::Import);
+    let mut padded = vec![imports.clone(), defs.clone()];
+    for m in &mut padded {
+        m.bodies.resize_with(m.decls.funcs.len(), || None);
+    }
+    let merged = try_merge_modules(vec![imports, defs]).unwrap();
+    let expected = try_merge_modules(padded).unwrap();
+    verify_module(&merged).unwrap();
+    assert_eq!(module_to_string(&merged), module_to_string(&expected));
+    assert_eq!(merged.bodies.len(), 257);
+    assert_eq!(merged.defined_funcs().next().unwrap().0, FuncId::new(137));
+    assert_eq!(merged.defined_funcs().count(), 1);
 }
 
 #[test]
@@ -428,6 +498,54 @@ data @__forge_alloc.3 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 
     assert_eq!(crate::merge_identical_consts(&mut m), 2);
     assert_eq!(m.decls.datas.len(), 2);
     assert!(m.decls.datas.iter().all(|d| d.used && d.is_root()), "{m}");
+}
+
+/// What Swift's modules have and C's do not, in the text and in the binary
+/// form: its registers, distances, places inside objects, and functions the
+/// linker keeps.
+#[test]
+fn swift_module_round_trip() {
+    let text = "decl @other(i64, i64 swiftself, i64 swifterror) -> i64, i64 swifterror import\n\
+                decl @large(i64 sret) swiftcc import\n\
+                decl @resume(i64, i64 swiftself, i64 swiftasync) swifttailcc import\n\
+                data @descriptor export rodata align 4 = \"Q\\00\\00\\00\\00\\00\\00\\00\" rel32 4 @body-4\n\
+                data @full local rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 8 @descriptor\n\
+                data_alias @metadata hidden @full+8\n\n\
+                func @body(i64, i64 swiftself, i64 swifterror) -> i64, i64 swifterror hidden used {\n\
+                block0(v0: i64, v1: i64, v2: i64):\n  v3, v4 = call @other(v0, v1, v2)\n  return v3, v4\n}\n";
+    let m = parse_module(text).unwrap();
+    verify_module(&m).unwrap();
+    assert_eq!(module_to_string(&m), text);
+    let wire = crate::sidecar::decode_wire_module(&crate::sidecar::encode_wire_module(&m).unwrap()).unwrap();
+    assert_eq!(module_to_string(&wire), text);
+    // (The format before it has no way to say all that.)
+    assert!(crate::sidecar::encode_binary_module(&m).is_err());
+    let d = &wire.decls;
+    let body = d.func(d.func_by_name("body").unwrap());
+    assert!(body.used && body.sig.uses_swift_regs() && d.data(d.data_by_name("descriptor").unwrap()).relocs[0].rel32);
+    assert_eq!((d.data_aliases[0].offset, d.func(d.func_by_name("large").unwrap()).sig.call_conv), (8, CallConv::Swift));
+    // Nothing folds a function the linker must keep, or an object that says
+    // how far it is from another.
+    let mut twice = parse_module(
+        "data @a local rodata align 4 = \"\\00\\00\\00\\00\" rel32 0 @x\ndata @b local rodata align 4 = \"\\00\\00\\00\\00\" rel32 0 @x\ndata @x export rodata align 4 = \"\\01\\00\\00\\00\"\n",
+    )
+    .unwrap();
+    assert_eq!(crate::merge_identical_consts(&mut twice), 0);
+
+    for (bad, why) in [
+        ("func @f(i64 swiftself, i64 swiftself) export {\nblock0(v0: i64, v1: i64):\n  return\n}\n", "more than one swiftself"),
+        ("func @f(i8 swiftself) export {\nblock0(v0: i8):\n  return\n}\n", "another size than a pointer"),
+        ("func @f() -> i64 swifterror export {\nblock0:\n  v0 = iconst.i64 0\n  return v0\n}\n", "without the result that goes with it"),
+        ("func @f(i64 swifterror) export {\nblock0(v0: i64):\n  return\n}\n", "without the result that goes with it"),
+        ("func @f(i64 swiftasync) export {\nblock0(v0: i64):\n  return\n}\n", "a swiftasync parameter outside swifttailcc"),
+        ("func @f(i64 swiftasync, i64 swiftasync) swifttailcc export {\nblock0(v0: i64, v1: i64):\n  return\n}\n", "or more than one"),
+        ("func @f() -> i64 swifttailcc export {\nblock0:\n  v0 = iconst.i64 0\n  return v0\n}\n", "a swifttailcc signature with a result"),
+        ("decl @f(i64, ...) swifttailcc import\n", "a swifttailcc signature with a result"),
+        ("data @a export rodata align 4 = \"\\00\\00\\00\\00\"\ndata_alias @b export @a+4\n", "past the end of @a"),
+    ] {
+        let e = verify_module(&parse_module(bad).unwrap()).expect_err(bad).to_string();
+        assert!(e.contains(why), "{e}");
+    }
 }
 
 /// Debug info goes through the text (a library's module for the
@@ -567,6 +685,16 @@ fn composite_parameter_layout_survives_text_serialization() {
     let module = parse_module(&format!("decl @c{text} import\n")).unwrap();
     assert_eq!(crate::print::sig_to_string(&module.decls.funcs[0].sig), text);
     assert!(parse_module("decl @c(f16 aggregate 2 3) import\n").is_err());
+    // One that starts elsewhere on the stack than its stride says.
+    let text = "decl @c(f32 aggregate 2 4 align 8, f32, f64 aggregate 1 8 align 1, i64 aggregate 2 8, i64) import\n";
+    let module = parse_module(text).unwrap();
+    let block = |members, stride, align| ArgPurpose::Aggregate { members, stride, align };
+    let purposes: Vec<_> = module.decls.funcs[0].sig.params.iter().map(|p| p.purpose).collect();
+    assert_eq!(purposes, [block(2, 4, 8), ArgPurpose::Normal, block(1, 8, 1), block(2, 8, 8), ArgPurpose::Normal]);
+    assert_eq!(module_to_string(&module).trim_end(), text.trim_end());
+    let wire = crate::sidecar::decode_wire_module(&crate::sidecar::encode_wire_module(&module).unwrap()).unwrap();
+    assert_eq!(wire.decls.funcs[0].sig, module.decls.funcs[0].sig);
+    assert!(parse_module("decl @c(f32 aggregate 2 4 align 3, f32) import\n").is_err());
 }
 
 /// Text written before columns: `loc` and one number, the file index (14
@@ -694,8 +822,8 @@ fn symbol_references_name_the_kind_when_a_function_and_data_share_a_name() {
         8,
         vec![0; 16],
         vec![
-            DataReloc { offset: 0, target: Symbol::Data(d), addend: 3 },
-            DataReloc { offset: 8, target: Symbol::Func(f), addend: -4 },
+            DataReloc { offset: 0, target: Symbol::Data(d), addend: 3, rel32: false },
+            DataReloc { offset: 8, target: Symbol::Func(f), addend: -4, rel32: false },
         ],
     );
     verify_module(&m).unwrap();
@@ -871,7 +999,7 @@ fn wasm_features_survive_text_wire_merge_and_cache_keys() {
 fn wire_module_decls_reject_malformed_wasm_features() {
     use crate::WasmFeatures;
     let mut m = parse_module("ptr32\nwasm_tail_call\nfunc @f() export {\nblock0:\n  return\n}\n").unwrap();
-    let read = |bytes: &[u8]| crate::wire::read_module_decls(&mut crate::wire::Reader::new(bytes)).map(|d| d.wasm_features);
+    let read = |bytes: &[u8]| crate::wire::read_module_decls(&mut crate::wire::Reader::new(bytes), true).map(|d| d.wasm_features);
     let mut bytes = Vec::new();
     crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut bytes), &m.decls);
     assert_eq!(read(&bytes).unwrap(), WasmFeatures::TAIL_CALL);
@@ -975,6 +1103,47 @@ fn win64_call_conv_round_trips_through_text_and_wire() {
 }
 
 #[test]
+fn go_call_conv_round_trips_through_text_and_wire() {
+    let src = "func @k(i64, f64) -> f64, i64 gocc export {\nblock0(v0: i64, v1: f64):\n  return v1, v0\n}\n";
+    let m = parse_module(src).unwrap();
+    let (_, f) = m.defined_funcs().next().unwrap();
+    assert_eq!(f.sig.call_conv, CallConv::Go);
+    let again = parse_module(&crate::print::module_to_string(&m)).unwrap();
+    assert_eq!(again.defined_funcs().next().unwrap().1.sig, f.sig);
+    let mut bytes = Vec::new();
+    crate::wire::write_signature(&mut crate::wire::Writer::new(&mut bytes), &f.sig);
+    assert_eq!(crate::wire::read_signature(&mut crate::wire::Reader::new(&bytes)).unwrap(), f.sig);
+}
+
+#[test]
+fn tight_probes_survive_ir_payloads_and_inlining_across_modules() {
+    let a = parse_module("probe_stack_4k\nfunc @f() export {\nblock0:\n  return\n}\n").unwrap();
+    let b = parse_module("func @g() export {\nblock0:\n  return\n}\n").unwrap();
+    assert!(
+        parse_module(&module_to_string(&a))
+            .unwrap()
+            .decls
+            .probe_stack_4k
+    );
+    assert!(!b.decls.probe_stack_4k);
+    assert!(crate::sidecar::encode_binary_module(&a).is_err());
+    let bytes = crate::sidecar::encode_wire_module(&a).unwrap();
+    let again = crate::sidecar::decode_wire_module(&bytes).unwrap();
+    assert!(
+        crate::try_merge_modules(vec![b.clone(), again])
+            .unwrap()
+            .decls
+            .probe_stack_4k
+    );
+    assert!(
+        crate::try_merge_modules(vec![a, b])
+            .unwrap()
+            .decls
+            .probe_stack_4k
+    );
+}
+
+#[test]
 fn commute_float_nans_roundtrips_through_text_wire_merge_and_cache() {
     assert!(!crate::ModuleDecls::default().commute_float_nans);
     let src = "commute_float_nans\nfunc @f(f64, f64) -> f64 export {\nblock0(a: f64, b: f64):\n  c = fadd a, b\n  return c\n}\n";
@@ -996,11 +1165,11 @@ fn commute_float_nans_roundtrips_through_text_wire_merge_and_cache() {
     // Reserved bits in `flags2` are rejected.
     let mut decl_bytes = Vec::new();
     crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut decl_bytes), &strict.decls);
-    assert!(crate::wire::read_module_decls(&mut crate::wire::Reader::new(&decl_bytes)).is_ok());
+    assert!(crate::wire::read_module_decls(&mut crate::wire::Reader::new(&decl_bytes), true).is_ok());
     // Last byte of an empty-home/no-debug decl is `home` len (0), preceded by `flags2`.
     let flags2_idx = decl_bytes.len() - 2;
     decl_bytes[flags2_idx] |= 0x02;
-    assert!(crate::wire::read_module_decls(&mut crate::wire::Reader::new(&decl_bytes)).is_err());
+    assert!(crate::wire::read_module_decls(&mut crate::wire::Reader::new(&decl_bytes), true).is_err());
 
     // Merge uses conservative AND for `commute_float_nans`.
     let other_strict = parse_module("func @g(f64) -> f64 export {\nblock0(a: f64):\n  return a\n}\n").unwrap();
@@ -1039,6 +1208,69 @@ fn unordered_float_zeros_roundtrips_through_text_wire_merge_and_cache() {
 
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&relaxed), digest(&strict));
+}
+
+#[test]
+fn join_loads_roundtrips_through_text_wire_merge_and_cache() {
+    use crate::sidecar::{decode_wire_module, encode_wire_module};
+    assert!(!crate::ModuleDecls::default().join_loads);
+    let src = "join_loads\nfunc @f() export {\nblock0:\n  return\n}\n";
+    let joins = parse_module(src).unwrap();
+    let strict = parse_module(&src.replace("join_loads\n", "")).unwrap();
+    // A flag of the module, next to one that `setjmp` sets on a body: neither
+    // stands for the other.
+    let resumes = |m: &crate::Module| {
+        parse_module(&module_to_string(m).replace("block0:", "  has_returns_twice\nblock0:"))
+            .unwrap()
+    };
+    for (m, want, twice) in [
+        (&joins, true, false),
+        (&strict, false, false),
+        (&resumes(&joins), true, true),
+        (&resumes(&strict), false, true),
+    ] {
+        let read = decode_wire_module(&encode_wire_module(m).unwrap()).unwrap();
+        for m in [m, &read, &parse_module(&module_to_string(m)).unwrap()] {
+            let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+            assert_eq!((m.decls.join_loads, f.has_returns_twice), (want, twice));
+            assert!(!m.decls.commute_float_nans && !m.decls.unordered_float_zeros);
+        }
+        assert_eq!(version(m), if want { "forge-lto 9" } else { "forge-lto 7" });
+    }
+    assert!(crate::sidecar::encode_binary_module(&joins).is_err());
+
+    // The third byte of flags, before the empty `home`. Its other bits are
+    // refused, and so is the whole byte under an older header.
+    let mut bytes = Vec::new();
+    crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut bytes), &joins.decls);
+    let read = |bytes: &[u8], wire_9| {
+        crate::wire::read_module_decls(&mut crate::wire::Reader::new(bytes), wire_9)
+    };
+    let at = bytes.len() - 2;
+    assert_eq!(bytes[at], 0x08);
+    assert!(read(&bytes, true).unwrap().join_loads && read(&bytes, false).is_err());
+    for bit in [0x10, 0x20, 0x40, 0x80] {
+        bytes[at] = 0x08 | bit;
+        assert!(read(&bytes, true).is_err(), "{bit:#x}");
+    }
+
+    // A merge only joins loads if every module does.
+    let g = parse_module(&src.replace("@f", "@g")).unwrap();
+    for (mods, want) in [
+        (vec![&joins, &g], true),
+        (vec![&strict, &g], false),
+        (vec![&g, &strict], false),
+        (vec![], false),
+    ] {
+        let mods = mods.into_iter().cloned().collect();
+        assert_eq!(
+            crate::try_merge_modules(mods).unwrap().decls.join_loads,
+            want
+        );
+    }
+
+    let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
+    assert_ne!(digest(&joins), digest(&strict));
 }
 
 #[test]
@@ -1446,6 +1678,76 @@ block0(v0: i64):
     assert_ne!(digest(&m), digest(&no_align));
 }
 
+/// `addr_significant` survives the text form, the wire format and every way
+/// `merge_modules` resolves two declarations of one symbol.
+#[test]
+fn func_addr_significance_roundtrip_wire_and_merge() {
+    use crate::parse::parse_module;
+
+    let src = r#"
+decl @ext() import addr_significant
+func @compared(i64) -> i64 export noinline align 64 addr_significant {
+block0(v0: i64):
+  return v0
+}
+func @plain(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+"#;
+    let m = parse_module(src).unwrap();
+    let flags = |m: &crate::Module| -> Vec<(String, bool)> {
+        m.decls.funcs.iter().map(|f| (f.name.clone(), f.addr_significant)).collect()
+    };
+    let want = [("ext".to_string(), true), ("compared".to_string(), true), ("plain".to_string(), false)];
+    assert_eq!(flags(&m), want);
+    assert_eq!(flags(&parse_module(&m.to_string()).unwrap()), want, "{m}");
+
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire).unwrap();
+    assert_eq!(flags(&decoded), want);
+    assert_eq!(decoded.to_string(), m.to_string());
+    // The other bits of the linkage byte are independent of it.
+    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("compared").unwrap()).align, 64);
+
+    // A module without the flag keeps the bytes it always had, and only the
+    // linkage byte of a declaration changes with it.
+    let without = parse_module(&src.replace(" addr_significant", "")).unwrap();
+    let plain_wire = crate::sidecar::encode_wire_module(&without).unwrap();
+    assert_eq!(plain_wire.len(), wire.len());
+    assert_eq!(plain_wire.iter().zip(&wire).filter(|(a, b)| a != b).map(|(a, b)| a ^ b).collect::<Vec<_>>(), [0x20, 0x20]);
+
+    // Legacy `forge-lto 3` cannot carry it and refuses rather than drop it.
+    assert!(crate::sidecar::encode_binary_module(&m).is_err());
+    let mut flagged = parse_module("func @f() local {\nblock0:\n  return\n}\n").unwrap();
+    assert!(crate::sidecar::encode_binary_module(&flagged).is_ok());
+    flagged.decls.funcs[0].addr_significant = true;
+    assert!(crate::sidecar::encode_binary_module(&flagged).is_err());
+    let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
+    assert_ne!(digest(&m), digest(&without));
+
+    let body = "{\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\n";
+    let cases = [
+        ("decl @f() -> i64 import addr_significant\n".to_string(), format!("func @f() -> i64 export {body}")),
+        ("decl @f() -> i64 import\n".to_string(), format!("func @f() -> i64 export addr_significant {body}")),
+        (format!("func @f() -> i64 weak addr_significant {body}"), format!("func @f() -> i64 export {body}")),
+        (format!("func @f() -> i64 weak addr_significant {body}"), format!("func @f() -> i64 weak {body}")),
+        ("decl @f() -> i64 weak addr_significant\n".to_string(), format!("func @f() -> i64 weak {body}")),
+    ];
+    for (a, b) in cases {
+        for pair in [[&a, &b], [&b, &a]] {
+            let merged = crate::try_merge_modules(pair.map(|s| parse_module(s).unwrap()).to_vec()).unwrap();
+            let id = merged.decls.func_by_name("f").unwrap();
+            assert!(merged.decls.func(id).addr_significant, "{a}{b}");
+            assert!(merged.body(id).is_some());
+        }
+    }
+    // A private function of one module says nothing about another one's.
+    let local = |attr: &str| parse_module(&format!("func @f() -> i64 local{attr} {body}")).unwrap();
+    let merged = crate::try_merge_modules(vec![local(""), local(" addr_significant")]).unwrap();
+    assert_eq!(merged.decls.funcs.iter().map(|f| f.addr_significant).collect::<Vec<_>>(), [false, true]);
+}
+
 #[test]
 fn merge_identical_consts_with_statics_redirects_anon_to_static() {
     use crate::parse::parse_module;
@@ -1584,7 +1886,8 @@ fn v256_types_shapes_and_text_wire_roundtrips() {
     assert_eq!(Type::V256.name(), "v256");
     assert_eq!(Type::from_name("v256"), Some(Type::V256));
     assert_eq!(Type::V256 as usize, 9);
-    const { assert!(Type::COUNT == 11) };
+    assert_eq!(Type::F128 as usize, 11);
+    const { assert!(Type::COUNT == 12) };
     const { assert!(std::mem::size_of::<InstData>() <= 32) };
 
     // VecShape::ALL stays 128-bit; VecShape::WIRE covers all 18 shapes.
@@ -2317,7 +2620,7 @@ fn debug_vars_wire_compat_i64_offsets_and_bounds_checks() {
     // stay byte-identical and backward-compatible.
     let mut no_vars_bytes = Vec::new();
     crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut no_vars_bytes), &m.decls);
-    let back = crate::wire::read_module_decls(&mut crate::wire::Reader::new(&no_vars_bytes)).unwrap();
+    let back = crate::wire::read_module_decls(&mut crate::wire::Reader::new(&no_vars_bytes), true).unwrap();
     assert!(back.debug.as_ref().unwrap().vars.is_empty());
 
     // Round-trip full signed i64 offsets without i32 truncation.
@@ -2363,7 +2666,7 @@ fn debug_vars_wire_compat_i64_offsets_and_bounds_checks() {
     assert!(verify_module(&bad).is_err());
     let mut bad_bytes = Vec::new();
     crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut bad_bytes), &bad.decls);
-    assert!(crate::wire::read_module_decls(&mut crate::wire::Reader::new(&bad_bytes)).is_err());
+    assert!(crate::wire::read_module_decls(&mut crate::wire::Reader::new(&bad_bytes), true).is_err());
     assert!(crate::try_merge_modules(vec![bad]).is_err());
 
     // Merging two modules remaps DebugVar func and file indices cleanly.
@@ -2616,4 +2919,812 @@ block0(v0: i32, v1: i32):
     assert!(!from_import.layout_insts().any(|(_, i)| matches!(from_import.inst(i), InstData::Call { .. })));
     assert!(from_def.layout_insts().any(|(_, i)| matches!(from_def.inst(i), InstData::Call { .. })));
     assert!(!from_def.layout_insts().any(|(_, i)| matches!(from_def.inst(i), InstData::CallIndirect { .. })));
+}
+
+/// What C++ adds to a module: definitions any object may have a copy of, their
+/// COMDAT groups, functions with two names, and symbols to ask the linker for.
+const CXX: &str = concat!(
+    "undefined @_ZSt21ios_base_library_initv\n",
+    "data @_ZTV1A once_odr rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @_ZN1AD2Ev\n",
+    "data @_ZZ3onevE1n once_odr_hidden data align 4 zero 4\n",
+    "data @_ZGVZ3onevE1n once_odr_hidden data align 8 zero 8 comdat @_ZZ3onevE1n\n",
+    "func @_ZN1AC2Ev() -> i32 weak_odr comdat @_ZN1AC5Ev {\nblock0:\n  v0 = iconst.i32 1\n  return v0\n}\n",
+    "func @_ZN1AD2Ev() -> i32 weak_odr_hidden {\nblock0:\n  v0 = iconst.i32 2\n  return v0\n}\n",
+    "func @_Z3onev() -> i32 weak_hidden {\nblock0:\n  v0 = iconst.i32 3\n  return v0\n}\n",
+    "func_alias @_ZN1AC1Ev weak_odr @_ZN1AC2Ev\n",
+);
+
+/// The format of the module in an object.
+fn version(m: &Module) -> String {
+    use crate::c_payload::{SourceLang, encode, read_module, sidecars};
+    let payload = encode(m, SourceLang::Cxx, 2, OptSize::None).unwrap();
+    let [(SourceLang::Cxx, sidecar)] = sidecars(&payload).unwrap()[..] else { panic!("one C++ module") };
+    assert_eq!(module_to_string(&read_module(sidecar).unwrap()), module_to_string(m));
+    String::from_utf8_lossy(&sidecar[..11]).into_owned()
+}
+
+#[test]
+fn cxx_linkages_groups_and_aliases_survive_text_and_wire() {
+    let m = parse_module(CXX).unwrap();
+    crate::verify::verify_module(&m).unwrap();
+    let printed = module_to_string(&m);
+    for line in ["undefined @_ZSt21ios_base_library_initv\n", "func_alias @_ZN1AC1Ev weak_odr @_ZN1AC2Ev\n", "comdat @_ZZ3onevE1n\n"] {
+        assert!(printed.contains(line), "{printed}");
+    }
+    assert_eq!(module_to_string(&parse_module(&printed).unwrap()), printed);
+    assert_eq!(version(&m), "forge-lto 9");
+    let bytes = crate::sidecar::encode_wire_module(&m).unwrap();
+    assert_eq!(module_to_string(&crate::sidecar::decode_wire_module(&bytes).unwrap()), printed);
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("forge-lto 3"));
+    for len in 0..bytes.len() {
+        let _ = crate::sidecar::decode_wire_module(&bytes[..len]);
+    }
+
+    let group = |name: &str| {
+        let func = m.decls.func_by_name(name).map(|f| m.decls.func(f).group());
+        func.or_else(|| m.decls.data_by_name(name).map(|d| m.decls.data(d).group())).unwrap()
+    };
+    assert_eq!(group("_ZN1AC2Ev"), Some("_ZN1AC5Ev"));
+    assert_eq!(group("_ZGVZ3onevE1n"), Some("_ZZ3onevE1n"));
+    assert_eq!((group("_ZTV1A"), group("_ZN1AD2Ev"), group("_Z3onev")), (Some("_ZTV1A"), Some("_ZN1AD2Ev"), None));
+    // Nothing outside the object counts on a copy it made for itself.
+    assert!(!m.decls.data(m.decls.data_by_name("_ZTV1A").unwrap()).is_root());
+    assert!(m.decls.func(m.decls.func_by_name("_ZN1AD2Ev").unwrap()).is_root());
+}
+
+/// Rust and C without any of it write what they always did.
+#[test]
+fn only_modules_with_something_of_cxx_s_have_the_new_format() {
+    let old = parse_module("decl @e() import\ndata @d weak data align 1 = \"x\"\nfunc @f() export {\nblock0:\n  return\n}\n").unwrap();
+    assert!(!old.decls.needs_wire_9());
+    assert_eq!(version(&old), "forge-lto 7");
+    for (from, to) in [("weak data", "weak_odr data"), ("weak data", "weak_hidden data"), ("@f() export", "@f() once_odr"), ("@f() export", "@f() export comdat @k"), ("decl", "undefined @x\ndecl"), ("decl", "func_alias @a export @f\ndecl")] {
+        let m = parse_module(&module_to_string(&old).replacen(from, to, 1)).unwrap();
+        crate::verify::verify_module(&m).unwrap();
+        assert!(m.decls.needs_wire_9(), "{to}");
+        assert_eq!(version(&m), "forge-lto 9");
+    }
+}
+
+#[test]
+fn copies_merge_into_what_holds_for_all_of_them() {
+    use Linkage::*;
+    let define = |linkage: Linkage, value: i32| {
+        let body = format!("{{\nblock0:\n  v0 = iconst.i32 {value}\n  return v0\n}}\n");
+        parse_module(&format!("data @d {} data align 1 = \"\\0{value}\"\nfunc @f() -> i32 {} {body}", linkage.name(), linkage.name())).unwrap()
+    };
+    for (a, b, both) in [
+        (OnceOdr, OnceOdr, OnceOdr),
+        (OnceOdr, WeakOdr, WeakOdr),
+        (OnceOdr, OnceOdrHidden, OnceOdr),
+        (OnceOdrHidden, WeakOdrHidden, WeakOdrHidden),
+        // One that may mean something else says nothing of the others.
+        (OnceOdr, Weak, Weak),
+        (WeakOdrHidden, WeakHidden, WeakHidden),
+        (WeakHidden, Weak, Weak),
+        (OnceOdr, Export, Export),
+        (WeakOdrHidden, Hidden, Hidden),
+    ] {
+        for (first, second) in [(a, b), (b, a)] {
+            let m = merge_modules(vec![define(first, 1), define(second, 2)]);
+            crate::verify::verify_module(&m).unwrap();
+            let f = m.decls.func_by_name("f").unwrap();
+            let d = m.decls.data(m.decls.data_by_name("d").unwrap());
+            assert_eq!((m.decls.func(f).linkage, d.linkage), (both, both), "{first:?} {second:?}");
+            // The first copy is the one that stays, unless another one is strong.
+            let value = if second.is_strong_definition() { 2 } else { 1 };
+            assert_eq!(d.bytes, [value]);
+            assert!(module_to_string(&m).contains(&format!("iconst.i32 {value}")));
+        }
+    }
+}
+
+/// One object has the two constructors of a class as one function, another
+/// one as two, a third one only calls them.
+#[test]
+fn constructor_aliases_merge_with_functions_and_declarations() {
+    let instantiates = "func @_ZN1AC2Ev() -> i32 weak_odr comdat @_ZN1AC5Ev {\nblock0:\n  v0 = iconst.i32 1\n  return v0\n}\nfunc_alias @_ZN1AC1Ev weak_odr @_ZN1AC2Ev\n";
+    let has_both = concat!(
+        "func @_ZN1AC2Ev() -> i32 once_odr {\nblock0:\n  v0 = iconst.i32 1\n  return v0\n}\n",
+        "func @_ZN1AC1Ev() -> i32 once_odr {\nblock0:\n  v0 = call @_ZN1AC2Ev()\n  return v0\n}\n",
+    );
+    let calls = "decl @_ZN1AC1Ev() -> i32 import\nfunc @user() -> i32 export {\nblock0:\n  v0 = call @_ZN1AC1Ev()\n  return v0\n}\n";
+    let sources = [instantiates, has_both, calls];
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let m = merge_modules(order.map(|i| parse_module(sources[i]).unwrap()).into());
+        crate::verify::verify_module(&m).unwrap();
+        let text = module_to_string(&m);
+        assert_eq!(m.decls.func_aliases.len(), 1, "{order:?}\n{text}");
+        let target = m.decls.func(m.decls.func_aliases[0].target);
+        assert_eq!((target.name.as_str(), target.linkage), ("_ZN1AC2Ev", Linkage::WeakOdr));
+        // With its alias, whichever body stays.
+        assert_eq!(target.group(), Some("_ZN1AC5Ev"), "{order:?}\n{text}");
+        assert_eq!(m.decls.func(m.decls.func_by_name("_ZN1AC1Ev").unwrap()).linkage, Linkage::Import);
+        assert!(text.contains("call @_ZN1AC2Ev()") && !text.contains("call @_ZN1AC1Ev()"), "{order:?}\n{text}");
+    }
+    // A strong function of that name is the program's, not the alias.
+    let strong = "func @_ZN1AC1Ev() -> i32 export {\nblock0:\n  v0 = iconst.i32 9\n  return v0\n}\n";
+    for reverse in [false, true] {
+        let mut mods = vec![parse_module(instantiates).unwrap(), parse_module(strong).unwrap(), parse_module(calls).unwrap()];
+        if reverse {
+            mods.reverse();
+        }
+        let m = merge_modules(mods);
+        crate::verify::verify_module(&m).unwrap();
+        assert!(m.decls.func_aliases.is_empty() && module_to_string(&m).contains("call @_ZN1AC1Ev()"));
+    }
+}
+
+/// A definition stays in the group of the copy every object keeps, or of the
+/// one with aliases: another object's group with the key of an inline copy
+/// can win at link time, and it has no alias.
+#[test]
+fn copies_stay_in_the_group_of_the_copy_objects_keep() {
+    let instantiates = "func @_ZN1AC2Ev() -> i32 weak_odr comdat @_ZN1AC5Ev {\nblock0:\n  v0 = iconst.i32 1\n  return v0\n}\nfunc_alias @_ZN1AC1Ev weak_odr @_ZN1AC2Ev\n";
+    let base = |linkage: &str| format!("func @_ZN1AC2Ev() -> i32 {linkage} {{\nblock0:\n  v0 = iconst.i32 1\n  return v0\n}}\n");
+    // An inline copy, and an explicit instantiation without the alias.
+    for other in [base("once_odr"), base("weak_odr")] {
+        for sources in [[other.as_str(), instantiates], [instantiates, other.as_str()]] {
+            let m = merge_modules(sources.map(|s| parse_module(s).unwrap()).into());
+            crate::verify::verify_module(&m).unwrap();
+            let c2 = m.decls.func(m.decls.func_by_name("_ZN1AC2Ev").unwrap());
+            assert_eq!((c2.linkage, c2.group()), (Linkage::WeakOdr, Some("_ZN1AC5Ev")), "{sources:?}");
+        }
+    }
+    // Two copies without aliases keep the group they had.
+    let m = merge_modules(vec![parse_module(&base("weak_odr")).unwrap(), parse_module(&base("weak_odr").replace("weak_odr", "weak_odr comdat @k")).unwrap()]);
+    assert_eq!(m.decls.func(m.decls.func_by_name("_ZN1AC2Ev").unwrap()).group(), Some("_ZN1AC2Ev"));
+
+    let data = |copy: &str| {
+        let (linkage, key) = copy.split_once(' ').map_or((copy, String::new()), |(l, k)| (l, format!(" comdat @{k}")));
+        parse_module(&format!("data @v {linkage} data align 4 zero 4{key}\n")).unwrap()
+    };
+    for (first, second, group) in [("once_odr", "weak_odr k", "k"), ("weak_odr k", "once_odr", "k"), ("once_odr k", "weak_odr", "v")] {
+        let m = merge_modules(vec![data(first), data(second)]);
+        crate::verify::verify_module(&m).unwrap();
+        let v = m.decls.data(m.decls.data_by_name("v").unwrap());
+        assert_eq!((v.linkage, v.group()), (Linkage::WeakOdr, Some(group)), "{first} {second}");
+    }
+}
+
+#[test]
+fn function_aliases_are_verified() {
+    let function = "func @f() once_odr {\nblock0:\n  return\n}\nfunc @g() export {\nblock0:\n  return\n}\ndecl @e() import\n";
+    for (alias, says) in [
+        ("func_alias @a export @f\n", "not a definition the object keeps"),
+        ("func_alias @a export @e\n", "not a definition the object keeps"),
+        ("func_alias @a import @g\n", "must have the linkage of a definition"),
+        ("func_alias @a local @g\n", "must have the linkage of a definition"),
+        ("func_alias @f export @g\n", "both a function and the alias"),
+        ("func_alias @a export @g\nfunc_alias @a weak_odr @g\n", "two function aliases"),
+    ] {
+        let m = parse_module(&format!("{function}{alias}")).unwrap();
+        let error = crate::verify::verify_module(&m).unwrap_err().to_string();
+        assert!(error.contains(says), "{alias}: {error}");
+    }
+    let m = parse_module(&format!("{function}func_alias @a export @g\nfunc_alias @e weak_odr @g\n")).unwrap();
+    crate::verify::verify_module(&m).unwrap();
+    assert!(parse_module(&format!("{function}func_alias @a export @absent\n")).is_err());
+}
+
+#[test]
+fn names_of_cxx_are_not_taken_for_rust_s() {
+    for name in ["_RNvC3foo3bar", "_ZN3foo3bar17h0123456789abcdefE", "_ZN3foo17h17h0123456789abcdefE", "_ZN3foo3bar17h0123456789abcdefE.llvm.12", "_ZN3foo3bar17h0123456789abcdefE$m1"] {
+        assert!(crate::is_rust_mangled(name), "{name}");
+    }
+    // (The last ones have something like a hash, or too little of one.)
+    for name in ["main", "_Z3foov", "_ZN3foo3barEv", "_ZNSt6vectorIiSaIiEE9push_backEOi", "_ZTVN3foo3barE", "_ZGVZN3foo3barEvE1n", "_ZN3foo17h0123456789abcdefEv", "_ZN3foo17h01234E", "_ZN3foo17h0123456789ABCDEFE"] {
+        assert!(!crate::is_rust_mangled(name), "{name}");
+    }
+}
+
+/// A C++ function: typed catch clauses, a selector, `eh_typeid`.
+const CXX_CATCHER: &str = r#"unwind
+data @_ZTIi import data align 8 zero 8
+data @_ZTI4Base import data align 8 zero 8
+data @_ZTI7Derived import data align 8 zero 8
+decl @may_throw(i64) import
+decl @__forge_eh_resume(ptr, i32) import cold
+decl @sink(i64) import nounwind
+func @catcher(i64) -> i64 export {
+  personality cxx
+  eh_type @_ZTIi
+  eh_type @_ZTI7Derived
+  eh_type @_ZTI4Base
+  eh_action catch 0 catch 1 catch 2 catch_all
+  eh_action cleanup catch 0
+  eh_action filter()
+block0(v0: i64):
+  call @may_throw(v0)
+  invoke block1, action 2 block2
+block1:
+  call @may_throw(v0)
+  invoke block5, action 3 block2
+block5:
+  call @may_throw(v0)
+  invoke block6, action 4 block7
+block6:
+  return v0
+block2: cold
+  v1, v2 = landingpad
+  v3 = eh_typeid 1
+  v4 = icmp eq v2, v3
+  brif v4, block3, block4
+block3:
+  v5 = iconst.i64 1
+  return v5
+block4:
+  call @sink(v0)
+  call @__forge_eh_resume(v1, v2)
+  trap 1
+block7: cold
+  v6, v7 = landingpad
+  call @__forge_eh_resume(v6, v7)
+  trap 1
+}
+"#;
+
+#[test]
+fn eh_tables_text_wire_and_merge_roundtrip() {
+    let m = parse_module(CXX_CATCHER).unwrap_or_else(|e| panic!("parse failed: {e}"));
+    verify_module(&m).unwrap_or_else(|e| panic!("verify failed: {e}"));
+    let f = m.bodies.iter().flatten().next().unwrap();
+    assert_eq!(f.personality(), Personality::Cxx);
+    let eh = f.eh.as_deref().unwrap();
+    assert_eq!(eh.types.len(), 3);
+    assert_eq!(
+        eh.actions[0].clauses,
+        [EhClause::Catch(0), EhClause::Catch(1), EhClause::Catch(2), EhClause::CatchAll]
+    );
+    assert!(eh.actions[1].cleanup && eh.actions[1].clauses == [EhClause::Catch(0)]);
+    assert_eq!(eh.actions[2].clauses, [EhClause::Filter(Vec::new())]);
+    assert!(f.uses_eh_table());
+
+    let printed = module_to_string(&m);
+    for line in ["personality cxx", "eh_type @_ZTI7Derived", "eh_action cleanup catch 0", "eh_action filter()", "v1, v2 = landingpad", "eh_typeid 1", ", action 3 block2"] {
+        assert!(printed.contains(line), "{line}:\n{printed}");
+    }
+    let reparsed = parse_module(&printed).unwrap_or_else(|e| panic!("reparse failed: {e}\n{printed}"));
+    assert_eq!(module_to_string(&reparsed), printed);
+
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire).unwrap_or_else(|e| panic!("wire decode failed: {e}"));
+    verify_module(&decoded).unwrap_or_else(|e| panic!("wire verify failed: {e}"));
+    assert_eq!(module_to_string(&decoded), printed);
+
+    // Merged after a module that declares other data first: the types are
+    // renumbered with the data.
+    let other = parse_module("data @zz import data align 8 zero 8\ndata @_ZTI4Base import data align 8 zero 8\n").unwrap();
+    let merged = crate::try_merge_modules(vec![other, m.clone()]).unwrap();
+    verify_module(&merged).unwrap_or_else(|e| panic!("merged verify failed: {e}"));
+    let g = merged.bodies.iter().flatten().next().unwrap();
+    let names: Vec<&str> = g.eh.as_deref().unwrap().types.iter().map(|&t| merged.decls.data(t).name.as_str()).collect();
+    assert_eq!(names, ["_ZTIi", "_ZTI7Derived", "_ZTI4Base"]);
+
+    // The legacy forge-lto 3 encoding has no unwind tables: refused.
+    assert!(crate::sidecar::encode_binary_module(&m).is_err());
+}
+
+#[test]
+fn eh_verifier_rejects_broken_tables() {
+    let bad = |from: &str, to: &str, why: &str| {
+        let src = CXX_CATCHER.replacen(from, to, 1);
+        assert_ne!(src, CXX_CATCHER, "{from}");
+        let err = parse_module(&src).map_err(|e| e.to_string()).and_then(|m| verify_module(&m).map_err(|e| e.to_string()));
+        let err = err.expect_err(&format!("{from} -> {to} should fail"));
+        assert!(err.contains(why), "{from} -> {to}: {err}");
+    };
+    // An action out of range.
+    bad(", action 3 block2", ", action 9 block2", "action");
+    // A type out of range, in a clause and in `eh_typeid`.
+    bad("eh_action cleanup catch 0", "eh_action cleanup catch 7", "type");
+    bad("eh_typeid 1", "eh_typeid 3", "type");
+    // Rust's routine has no catch types.
+    bad("  personality cxx\n", "  personality rust\n", "Rust personality");
+    // C's has cleanups only.
+    bad("  personality cxx\n", "  personality c\n", "C personality");
+    // An action that neither catches nor cleans up.
+    bad("eh_action filter()", "eh_action", "neither a clause nor a cleanup");
+    // A resume under a pad of the same frame that catches: the C++
+    // routine would land in the same pad again, forever.
+    bad(
+        "block4:\n  call @sink(v0)\n  call @__forge_eh_resume(v1, v2)\n  trap 1",
+        "block4:\n  call @sink(v0)\n  call @__forge_eh_resume(v1, v2)\n  invoke block6, action 3 block7",
+        "would enter the same pad again",
+    );
+    // A selector without a table.
+    let src = "unwind\ndecl @t() import\nfunc @f() export {\nblock0:\n  call @t()\n  invoke block1, unwind block2\nblock1:\n  return\nblock2:\n  v0, v1 = landingpad\n  trap 1\n}\n";
+    let err = verify_module(&parse_module(src).unwrap()).unwrap_err().to_string();
+    assert!(err.contains("selector") || err.contains("table"), "{err}");
+}
+
+#[test]
+fn eh_actions_nest_import_and_prune() {
+    let fixed = |n| EhAction::fixed(n).unwrap();
+    // Rust's actions: the larger one.
+    for (inner, outer) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let mut t = EhTable::default();
+        assert_eq!(t.action_number(fixed(inner).nested_in(&fixed(outer))), inner.max(outer), "{inner} in {outer}");
+        assert!(t.actions.is_empty());
+    }
+    // A cleanup under `catch (int)`: the pad catches int and cleans up.
+    let catch_int = EhAction { cleanup: false, clauses: vec![EhClause::Catch(0)] };
+    let n = fixed(ACTION_CLEANUP).nested_in(&catch_int);
+    assert!(n.cleanup && n.clauses == [EhClause::Catch(0)]);
+    // `catch (int)` under a cleanup: the other exceptions still clean up.
+    let n = catch_int.nested_in(&fixed(ACTION_CLEANUP));
+    assert!(n.cleanup && n.clauses == [EhClause::Catch(0)]);
+    // Nothing after a catch-all, a cleanup included.
+    let n = EhAction { cleanup: true, clauses: vec![EhClause::Catch(1), EhClause::CatchAll] }.nested_in(&catch_int);
+    assert!(!n.cleanup && n.clauses == [EhClause::Catch(1), EhClause::CatchAll]);
+
+    // Importing a callee's table renumbers its types and actions.
+    let m = parse_module(CXX_CATCHER).unwrap();
+    let callee = m.bodies.iter().flatten().next().unwrap().clone();
+    let mut caller = Function::new("caller", Signature::new(&[], &[]));
+    caller.eh = Some(Box::new(EhTable { personality: Personality::Cxx, types: vec![callee.eh.as_ref().unwrap().types[2]], actions: Vec::new() }));
+    assert!(caller.eh_compatible(&callee));
+    let map = caller.import_eh(&callee).unwrap();
+    assert_eq!(map.types, [1, 2, 0]);
+    assert_eq!(&map.actions[..2], [ACTION_CLEANUP, ACTION_CATCH_ALL]);
+    let t = caller.eh.as_deref().unwrap();
+    assert_eq!(t.action(map.actions[2]).unwrap().clauses, [EhClause::Catch(1), EhClause::Catch(2), EhClause::Catch(0), EhClause::CatchAll]);
+    assert_eq!(t.action(map.actions[3]).unwrap().clauses, [EhClause::Catch(1)]);
+
+    // A Rust caller with pads cannot take C++ pads; one without any takes
+    // the C++ routine.
+    let rust_pads = parse_module("unwind\ndecl @t() import\nfunc @r() export {\nblock0:\n  call @t()\n  invoke block1, unwind block2\nblock1:\n  return\nblock2:\n  v0 = landingpad\n  trap 1\n}\n").unwrap();
+    let r = rust_pads.bodies.iter().flatten().next().unwrap();
+    assert!(!r.eh_compatible(&callee));
+    assert!(callee.eh_compatible(&Function::new("leaf", Signature::new(&[], &[]))));
+    let mut plain = Function::new("plain", Signature::new(&[], &[]));
+    assert!(plain.eh_compatible(&callee));
+    plain.import_eh(&callee);
+    assert_eq!(plain.personality(), Personality::Cxx);
+
+    // Pruning drops what no instruction uses any more.
+    let mut f = callee.clone();
+    let b2 = f.layout[1];
+    let t = f.terminator(b2).unwrap();
+    let InstData::Invoke { normal, .. } = *f.inst(t) else { panic!() };
+    f.insts[t.index()] = InstData::Jump { dest: normal };
+    assert!(f.prune_eh());
+    let t = f.eh.as_deref().unwrap();
+    assert_eq!(t.actions.len(), 2, "{f}");
+    assert_eq!(t.types.len(), 3);
+    crate::verify::verify_function(&f, Some(&m.decls)).unwrap_or_else(|e| panic!("{e}\n{f}"));
+    assert!(!f.prune_eh());
+}
+
+#[test]
+fn eh_layout_numbers_selectors_and_filters() {
+    let a = |clauses| EhAction { cleanup: false, clauses };
+    let t = EhTable {
+        personality: Personality::Cxx,
+        types: vec![DataId(4), DataId(5)],
+        actions: vec![a(vec![EhClause::Filter(vec![])]), a(vec![EhClause::Filter(vec![1, 0])]), a(vec![EhClause::Filter(vec![])])],
+    };
+    let l = EhLayout::of_table(Some(&t));
+    assert_eq!(EhLayout::type_selector(0), 1);
+    assert_eq!(EhLayout::type_selector(1), 2);
+    assert_eq!(l.catch_all_selector(), 3);
+    // `throw()` first: offset 0; then `throw(B, A)`: offset 1, shared lists once.
+    assert_eq!(l.filters, [0, 2, 1, 0]);
+    assert_eq!(l.selector(&EhClause::Filter(vec![])), -1);
+    assert_eq!(l.selector(&EhClause::Filter(vec![1, 0])), -2);
+}
+
+/// What the verifier refuses besides indices out of range: a selector under
+/// the Rust routine (which has no clauses: the selector would be garbage),
+/// a type listed twice (`eh_typeid` of the second entry would be a selector
+/// the personality routine never gives), and a resume declared `nounwind`
+/// under another routine (its calls get no unwind edge, so the in-frame
+/// resume rule cannot see one under a pad that catches).
+#[test]
+fn eh_verifier_rejects_rust_selectors_duplicate_types_and_nounwind_resumes() {
+    let check = |src: &str| parse_module(src).map_err(|e| e.to_string()).and_then(|m| verify_module(&m).map_err(|e| e.to_string()));
+    let rust_selector = "unwind\ndecl @t() import\nfunc @f() export {\n  personality rust\nblock0:\n  call @t()\n  invoke block1, unwind block2\nblock1:\n  return\nblock2:\n  v0, v1 = landingpad\n  trap 1\n}\n";
+    let err = check(rust_selector).expect_err("a selector under personality rust");
+    assert!(err.contains("selector") && err.contains("Rust personality"), "{err}");
+    // (Under C's routine a pad may read its selector: always 0.)
+    check(&rust_selector.replace("personality rust", "personality c")).unwrap_or_else(|e| panic!("{e}"));
+
+    let duplicate = CXX_CATCHER.replacen("  eh_type @_ZTI4Base\n", "  eh_type @_ZTI4Base\n  eh_type @_ZTIi\n", 1);
+    let err = check(&duplicate).expect_err("a type listed twice");
+    assert!(err.contains("eh_type 3") && err.contains("earlier"), "{err}");
+
+    let nounwind = CXX_CATCHER.replacen("decl @__forge_eh_resume(ptr, i32) import cold", "decl @__forge_eh_resume(ptr, i32) import cold nounwind", 1);
+    assert_ne!(nounwind, CXX_CATCHER);
+    let err = check(&nounwind).expect_err("a nounwind resume");
+    assert!(err.contains("nounwind") && err.contains("__forge_eh_resume"), "{err}");
+    check(CXX_CATCHER).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `prune_eh` gives the instructions of no laid-out block numbers in range
+/// too: `verify::check_indices` reads every instruction, a removed `invoke`
+/// of an action that went and a dead `eh_typeid` of a type that went
+/// included.
+#[test]
+fn prune_eh_keeps_dead_instructions_in_range() {
+    let src = r#"unwind
+data @_ZTIi import data align 8 zero 8
+data @_ZTI4Base import data align 8 zero 8
+decl @may_throw(i64) import
+func @f(i64) -> i64 export {
+  personality cxx
+  eh_type @_ZTIi
+  eh_type @_ZTI4Base
+  eh_action catch 0
+  eh_action catch 1
+block0(v0: i64):
+  call @may_throw(v0)
+  invoke block1, action 2 block2
+block1:
+  call @may_throw(v0)
+  invoke block5, action 3 block3
+block5:
+  return v0
+block2: cold
+  v1, v2 = landingpad
+  v3 = eh_typeid 0
+  v4 = icmp eq v2, v3
+  brif v4, block4, block6
+block3: cold
+  v5, v6 = landingpad
+  v7 = eh_typeid 1
+  v8 = icmp eq v6, v7
+  brif v8, block4, block6
+block4:
+  v9 = iconst.i64 1
+  return v9
+block6:
+  trap 1
+}
+"#;
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let mut f = m.bodies.iter().flatten().next().unwrap().clone();
+    // The second call stops unwinding: its `invoke` (action 3) is replaced,
+    // out of every block, and its pad (`eh_typeid 1`) leaves the layout.
+    let b = f.layout.iter().copied().find(|&b| matches!(f.terminator(b).map(|t| *f.inst(t)), Some(InstData::Invoke { action: 3, .. }))).unwrap();
+    let t = f.terminator(b).unwrap();
+    let InstData::Invoke { normal, unwind, .. } = *f.inst(t) else { panic!() };
+    let j = f.make_inst(InstData::Jump { dest: normal }, &[]);
+    *f.blocks[b.index()].insts.last_mut().unwrap() = j;
+    f.layout.retain(|&x| x != unwind.block);
+    crate::verify::verify_function(&f, Some(&m.decls)).unwrap_or_else(|e| panic!("{e}\n{f}"));
+    assert!(f.prune_eh());
+    let eh = f.eh.as_deref().unwrap();
+    assert_eq!(eh.types, [m.decls.data_by_name("_ZTIi").unwrap()]);
+    assert_eq!(eh.actions, [EhAction { cleanup: false, clauses: vec![EhClause::Catch(0)] }]);
+    crate::verify::verify_function(&f, Some(&m.decls)).unwrap_or_else(|e| panic!("{e}\n{f}"));
+    // The removed `invoke` and the dead `eh_typeid` name nothing that went.
+    assert!(matches!(f.insts[t.index()], InstData::Invoke { action: ACTION_CLEANUP, .. }));
+    assert!(!f.insts.iter().any(|d| matches!(d, InstData::EhTypeId { ty } if *ty > 0)));
+}
+
+/// The copy of a function another object defines (`available_externally`,
+/// C++'s `extern template`): a body for the optimizer, a reference for the
+/// linker.
+const AVAILABLE: &str = concat!(
+    "func @_ZNSs9push_backEc(i64) -> i64 available_externally {\nblock0(v0: i64):\n  v1 = iconst.i64 1\n  v2 = iadd v0, v1\n  return v2\n}\n",
+    "func @f(i64) -> i64 export {\nblock0(v0: i64):\n  v1 = call @_ZNSs9push_backEc(v0)\n  v2 = symbol_addr @_ZNSs9push_backEc\n  return v1\n}\n",
+);
+
+#[test]
+fn available_externally_survives_text_and_wire() {
+    let m = parse_module(AVAILABLE).unwrap();
+    crate::verify::verify_module(&m).unwrap();
+    let id = m.decls.func_by_name("_ZNSs9push_backEc").unwrap();
+    let d = m.decls.func(id);
+    assert_eq!(d.linkage, Linkage::AvailableExternally);
+    assert!(m.body(id).is_some());
+    // No definition for the linker, nothing that keeps it, but a body to read.
+    assert!(!d.linkage.is_definition() && !d.is_root() && d.linkage.has_known_body());
+    assert!(!d.linkage.is_strong_definition() && !d.linkage.is_interposable() && d.linkage.may_be_derefined());
+    assert_eq!(d.group(), None);
+    assert_eq!(Linkage::from_name("available_externally"), Some(Linkage::AvailableExternally));
+    let printed = module_to_string(&m);
+    assert!(printed.contains("available_externally"), "{printed}");
+    assert_eq!(module_to_string(&parse_module(&printed).unwrap()), printed);
+    assert!(m.decls.needs_wire_9());
+    assert_eq!(version(&m), "forge-lto 9");
+    let bytes = crate::sidecar::encode_wire_module(&m).unwrap();
+    assert_eq!(module_to_string(&crate::sidecar::decode_wire_module(&bytes).unwrap()), printed);
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("forge-lto 3"));
+}
+
+#[test]
+fn only_functions_are_available_externally() {
+    let mut m = parse_module("data @d import data align 8 zero 8\n").unwrap();
+    m.decls.datas[0].linkage = Linkage::AvailableExternally;
+    assert!(crate::verify::verify_module(&m).unwrap_err().to_string().contains("only functions"));
+    let mut m = parse_module(AVAILABLE).unwrap();
+    let id = m.decls.func_by_name("_ZNSs9push_backEc").unwrap();
+    m.decls.funcs[id.index()].comdat = Some("group".into());
+    assert!(crate::verify::verify_module(&m).unwrap_err().to_string().contains("COMDAT"));
+}
+
+/// The body a module has of what another one defines never stands for that
+/// definition, whatever the order of the modules: the definition wins, its
+/// body if it has one. With references only, the copy's body stays for the
+/// optimizer.
+#[test]
+fn merge_prefers_any_definition_to_an_available_externally_copy() {
+    let copy = || parse_module(AVAILABLE).unwrap();
+    let body = |m: &Module| {
+        let id = m.decls.func_by_name("_ZNSs9push_backEc").unwrap();
+        let constant = m.body(id).map(|b| b.insts.iter().find_map(|i| match i {
+            InstData::Iconst { imm, .. } => Some(*imm),
+            _ => None,
+        }));
+        (m.decls.func(id).linkage, constant.flatten())
+    };
+    let defined = |linkage: &str, imm: i64| {
+        parse_module(&format!(
+            "func @_ZNSs9push_backEc(i64) -> i64 {linkage} {{\nblock0(v0: i64):\n  v1 = iconst.i64 {imm}\n  v2 = iadd v0, v1\n  return v2\n}}\n"
+        ))
+        .unwrap()
+    };
+    let import = || parse_module("decl @_ZNSs9push_backEc(i64) -> i64 import\n").unwrap();
+    for (other, want) in [
+        (defined("export", 7), (Linkage::Export, Some(7))),
+        (defined("weak_odr", 7), (Linkage::WeakOdr, Some(7))),
+        (defined("once_odr", 7), (Linkage::OnceOdr, Some(7))),
+        (defined("weak", 7), (Linkage::Weak, Some(7))),
+        (import(), (Linkage::AvailableExternally, Some(1))),
+    ] {
+        for mods in [vec![copy(), other.clone()], vec![other.clone(), copy()]] {
+            let m = crate::try_merge_modules(mods).unwrap();
+            crate::verify::verify_module(&m).unwrap();
+            assert_eq!(body(&m), want, "{m}");
+        }
+    }
+    // A definition without its body here: the copy's body goes all the same.
+    let declared = || parse_module("decl @_ZNSs9push_backEc(i64) -> i64 export\n").unwrap();
+    for mods in [vec![copy(), declared()], vec![declared(), copy()]] {
+        let m = crate::try_merge_modules(mods).unwrap();
+        assert_eq!(body(&m), (Linkage::Export, None), "{m}");
+    }
+    // Two copies: one body.
+    let m = crate::try_merge_modules(vec![copy(), copy()]).unwrap();
+    assert_eq!(body(&m), (Linkage::AvailableExternally, Some(1)));
+    assert_eq!(m.defined_funcs().count(), 2, "{m}");
+    // An alias of that name is a definition too.
+    let alias = parse_module(
+        "func @_ZNSs5otherEc(i64) -> i64 weak_odr {\nblock0(v0: i64):\n  return v0\n}\nfunc_alias @_ZNSs9push_backEc weak_odr @_ZNSs5otherEc\n",
+    )
+    .unwrap();
+    let m = crate::try_merge_modules(vec![copy(), alias]).unwrap();
+    crate::verify::verify_module(&m).unwrap();
+    assert_eq!(body(&m), (Linkage::Import, None), "{m}");
+}
+
+/// Before code generation the copies become imports again: no body, no
+/// debug entry, and every use (call or address) names the other definition.
+#[test]
+fn dropping_available_externally_bodies_leaves_imports() {
+    let mut m = parse_module(&format!("debug \"forge\" \"unit\" \"/a\"\ndfile \"s.cpp\"\ndfunc @_ZNSs9push_backEc \"push_back\" 0 3\ndfunc @f \"f\" 0 9\n\n{AVAILABLE}")).unwrap();
+    assert_eq!(m.decls.debug.as_ref().unwrap().funcs.len(), 2);
+    assert_eq!(crate::drop_available_externally(&mut m), 1);
+    crate::verify::verify_module(&m).unwrap();
+    let id = m.decls.func_by_name("_ZNSs9push_backEc").unwrap();
+    assert_eq!((m.decls.func(id).linkage, m.body(id).is_none()), (Linkage::Import, true));
+    let entries: Vec<FuncId> = m.decls.debug.as_ref().unwrap().funcs.iter().map(|df| df.func).collect();
+    assert_eq!(entries, [m.decls.func_by_name("f").unwrap()]);
+    assert_eq!(crate::drop_available_externally(&mut m), 0);
+}
+
+#[test]
+fn return_address_round_trips_and_needs_a_function_of_its_own() {
+    let text = "func @f() -> i64 export noinline {\nblock0:\n  v0 = return_address\n  return v0\n}\n";
+    let m = parse_module(text).unwrap();
+    verify_module(&m).unwrap();
+    let (_, f) = m.defined_funcs().next().unwrap();
+    assert!(f.reads_return_address());
+    let (block, inst) = f.layout_insts().next().unwrap();
+    assert!(block.index() == 0 && !f.inst(inst).is_pure() && f.inst(inst).is_removable_if_unused());
+    assert_eq!(module_to_string(&parse_module(&module_to_string(&m)).unwrap()), module_to_string(&m));
+    let payload = crate::c_payload::encode(&m, crate::c_payload::SourceLang::Zig, 2, OptSize::None).unwrap();
+    let (lang, sidecar) = crate::c_payload::sidecars(&payload).unwrap()[0];
+    assert_eq!(lang.name(), "Zig");
+    assert_eq!(module_to_string(&crate::c_payload::read_module(sidecar).unwrap()), module_to_string(&m));
+    // In the body of another function it would be the address of another call.
+    let error = verify_module(&parse_module(&text.replace(" noinline", "")).unwrap()).unwrap_err();
+    assert!(error.to_string().contains("return_address requires a noinline function"), "{error}");
+}
+
+#[test]
+fn compiler_fence_roundtrips_text_wire_and_binary() {
+    assert!(std::mem::size_of::<InstData>() <= 32);
+
+    let mut m = Module::default();
+    let fid = m.decls.declare_func("fences", Signature::new(&[], &[]), Linkage::Export);
+    let mut f = Function::new("fences", Signature::new(&[], &[]));
+    let mut ssa = SsaState::default();
+    {
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        for &order in AtomicOrdering::ALL {
+            b.fence(order);
+            b.compiler_fence(order);
+        }
+        b.ret(&[]);
+        b.seal_all_blocks();
+    }
+    m.define_func(fid, f);
+    verify_module(&m).unwrap();
+
+    for &order in AtomicOrdering::ALL {
+        let cf = InstData::Fence { order, singlethread: true };
+        assert!(cf.reads_memory());
+        assert!(cf.writes_memory());
+        assert!(cf.is_sync_barrier());
+        assert!(!cf.is_pure());
+        assert!(!cf.is_removable_if_unused());
+    }
+
+    let text = module_to_string(&m);
+    for &order in AtomicOrdering::ALL {
+        assert!(text.contains(&format!("  fence {}\n", order.name())), "{text}");
+        assert!(text.contains(&format!("  fence singlethread {}\n", order.name())), "{text}");
+    }
+
+    // Text roundtrip.
+    let parsed = parse_module(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    verify_module(&parsed).unwrap();
+    assert_eq!(module_to_string(&parsed), text);
+
+    // Wire (`forge-lto 7`) roundtrip.
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let from_wire = crate::sidecar::decode_wire_module(&wire).unwrap();
+    verify_module(&from_wire).unwrap();
+    assert_eq!(module_to_string(&from_wire), text);
+
+    // Legacy binary (`forge-lto 3`) roundtrip.
+    let bin = crate::sidecar::encode_binary_module(&m).unwrap();
+    let from_bin = crate::sidecar::decode_binary_module(&bin).unwrap();
+    verify_module(&from_bin).unwrap();
+    assert_eq!(module_to_string(&from_bin), text);
+
+    // Corrupting the ordering byte after tag 45 (`fence singlethread`) must fail wire decoding.
+    let single = parse_module("func @only() export {\nblock0:\n  fence singlethread seqcst\n  return\n}\n").unwrap();
+    let mut bad_wire = crate::sidecar::encode_wire_module(&single).unwrap();
+    let pos = bad_wire.windows(2).position(|w| w == [45, 4]).expect("singlethread seqcst wire bytes");
+    bad_wire[pos + 1] = 99;
+    assert!(crate::sidecar::decode_wire_module(&bad_wire).is_err());
+}
+
+#[test]
+fn algebraic_fp_ops_size_parse_print_wire_and_verify() {
+    // Adding algebraic FP BinaryOp variants must preserve the 32-byte InstData budget.
+    assert!(
+        std::mem::size_of::<InstData>() <= 32,
+        "InstData grew to {} bytes",
+        std::mem::size_of::<InstData>()
+    );
+    assert_eq!(std::mem::size_of::<BinaryOp>(), 1);
+
+    // Existing wire tags 0..=30 remain unchanged; new fast FP ops are appended at 31..=33.
+    assert_eq!(BinaryOp::ALL[21], BinaryOp::Fadd);
+    assert_eq!(BinaryOp::ALL[22], BinaryOp::Fsub);
+    assert_eq!(BinaryOp::ALL[23], BinaryOp::Fmul);
+    assert_eq!(BinaryOp::ALL[30], BinaryOp::Swizzle);
+    assert_eq!(BinaryOp::ALL[31], BinaryOp::FaddFast);
+    assert_eq!(BinaryOp::ALL[32], BinaryOp::FsubFast);
+    assert_eq!(BinaryOp::ALL[33], BinaryOp::FmulFast);
+    for op in [BinaryOp::FaddFast, BinaryOp::FsubFast, BinaryOp::FmulFast] {
+        assert!(op.is_float());
+        assert!(!op.is_vector_only());
+        assert!(!op.can_trap());
+    }
+    assert!(BinaryOp::FaddFast.is_commutative());
+    assert!(BinaryOp::FmulFast.is_commutative());
+    assert!(!BinaryOp::FsubFast.is_commutative());
+
+    let src = r#"
+func @alg_scalar(f32, f32, f64, f64, f16, f16) -> f32 export {
+block0(a: f32, b: f32, c: f64, d: f64, h0: f16, h1: f16):
+  p = fmul_fast a, b
+  s = fadd_fast p, a
+  r = fsub_fast s, b
+  q = fmul_fast c, d
+  t = fadd_fast q, c
+  u = fsub_fast t, d
+  hs = fadd_fast h0, h1
+  hm = fmul_fast hs, h0
+  hd = fsub_fast hm, h1
+  return r
+}
+func @alg_vec(v128, v128, v256, v256) -> f32 export target_features "avx2" {
+block0(x: v128, y: v128, vx: v256, vy: v256):
+  p4 = vfmul_fast.f32x4 x, y
+  s4 = vfadd_fast.f32x4 p4, x
+  d4 = vfsub_fast.f32x4 s4, y
+  r4 = vreduce_fadd_fast.f32x4 d4
+  p2 = vfmul_fast.f64x2 x, y
+  s2 = vfadd_fast.f64x2 p2, x
+  r2 = vreduce_fadd_fast.f64x2 s2
+  p8 = vfmul_fast.f32x8 vx, vy
+  s8 = vfadd_fast.f32x8 p8, vx
+  d8 = vfsub_fast.f32x8 s8, vy
+  r8 = vreduce_fadd_fast.f32x8 d8
+  p4d = vfmul_fast.f64x4 vx, vy
+  s4d = vfadd_fast.f64x4 p4d, vx
+  r4d = vreduce_fadd_fast.f64x4 s4d
+  out = fadd_fast r4, r8
+  return out
+}
+"#;
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let text = module_to_string(&m);
+    for needle in [
+        "fadd_fast",
+        "fsub_fast",
+        "fmul_fast",
+        "vfadd_fast.f32x4",
+        "vfsub_fast.f32x4",
+        "vfmul_fast.f32x4",
+        "vfadd_fast.f32x8",
+        "vfmul_fast.f32x8",
+        "vreduce_fadd_fast.f32x4",
+        "vreduce_fadd_fast.f64x2",
+        "vreduce_fadd_fast.f32x8",
+        "vreduce_fadd_fast.f64x4",
+    ] {
+        assert!(text.contains(needle), "missing {needle}:\n{text}");
+    }
+    let reparsed = parse_module(&text).unwrap();
+    verify_module(&reparsed).unwrap();
+    assert_eq!(module_to_string(&reparsed), text);
+
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire).unwrap();
+    verify_module(&decoded).unwrap();
+    assert_eq!(module_to_string(&decoded), text);
+
+    // Invalid types / shapes must be rejected by the verifier.
+    for bad in [
+        "func @b(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  r = fadd_fast a, b\n  return r\n}\n",
+        "func @b(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  r = fsub_fast a, b\n  return r\n}\n",
+        "func @b(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  r = fmul_fast a, b\n  return r\n}\n",
+        "func @b(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  r = vfadd_fast.i32x4 a, b\n  return r\n}\n",
+        "func @b(v128) -> i32 export {\nblock0(a: v128):\n  r = vreduce_fadd_fast.i32x4 a\n  return r\n}\n",
+        "func @b(v128) -> f32 export {\nblock0(a: v128):\n  r = vreduce_fsub_fast.f32x4 a\n  return r\n}\n",
+        "func @b(v128) -> f32 export {\nblock0(a: v128):\n  r = vreduce_fmul_fast.f32x4 a\n  return r\n}\n",
+    ] {
+        let bm = parse_module(bad).unwrap();
+        assert!(verify_module(&bm).is_err(), "expected verify error:\n{bad}");
+    }
+}
+
+#[test]
+fn a_body_taken_out_of_its_scratch_tables_is_exact_and_leaves_nothing() {
+    let m = parse_module(SAMPLE).unwrap();
+    let mut scratch = Function::default();
+    for (_, f) in m.defined_funcs() {
+        // As when a function is lowered: the last one's tables, too large.
+        let room = std::mem::replace(&mut scratch, f.clone());
+        scratch.insts.reserve(room.insts.capacity() + 100);
+        scratch.locs.reserve(100);
+        scratch.slots.reserve(100);
+        for b in &mut scratch.blocks {
+            b.insts.reserve(100);
+        }
+        let built = format!("{scratch:?}");
+        let body = scratch.take_exact();
+        assert_eq!(format!("{body:?}"), built);
+        assert_eq!(body.insts.capacity(), body.insts.len());
+        assert_eq!(body.results.capacity(), body.results.len());
+        assert_eq!(body.values.capacity(), body.values.len());
+        assert_eq!(body.pool.capacity(), body.pool.len());
+        assert_eq!(body.blocks.capacity(), body.blocks.len());
+        assert_eq!((body.locs.capacity(), body.slots.capacity()), (body.locs.len(), body.slots.len()));
+        assert!(body.blocks.iter().all(|b| b.insts.capacity() - b.insts.len() < 8));
+        assert_eq!(format!("{scratch:?}"), format!("{:?}", Function::default()));
+        assert!(scratch.insts.capacity() >= 100 && scratch.locs.capacity() >= 100);
+    }
+    assert!(m.defined_funcs().count() > 0);
 }

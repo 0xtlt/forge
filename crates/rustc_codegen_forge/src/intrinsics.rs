@@ -147,14 +147,14 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
     }
 
     match intrinsic {
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_rustc_1_101)]
         sym::abort_immediate => {
             let b = fx.bcx.current_block().unwrap();
             fx.bcx.set_cold(b);
             fx.bcx.trap(2);
             return Ok(());
         }
-        #[cfg(not(forge_rustc_1_102))]
+        #[cfg(not(forge_rustc_1_101))]
         sym::abort | sym::immediate_abort => {
             let b = fx.bcx.current_block().unwrap();
             fx.bcx.set_cold(b);
@@ -521,7 +521,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             fx.bcx.fence(atomic_order(generic_args, 0));
         }
         sym::atomic_singlethreadfence => {
-            fx.bcx.fence(AtomicOrdering::SeqCst);
+            fx.bcx.compiler_fence(atomic_order(generic_args, 0));
         }
         sym::atomic_load => {
             let elem_ty = generic_args.type_at(0);
@@ -675,15 +675,33 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         | sym::fdiv_algebraic
         | sym::frem_algebraic => {
             args!(fx, args => (x, y));
-            let op = match intrinsic {
-                sym::fadd_fast | sym::fadd_algebraic => BinOp::Add,
-                sym::fsub_fast | sym::fsub_algebraic => BinOp::Sub,
-                sym::fmul_fast | sym::fmul_algebraic => BinOp::Mul,
-                sym::fdiv_fast | sym::fdiv_algebraic => BinOp::Div,
-                _ => BinOp::Rem,
+            // Preserve reassociation/contraction semantics for algebraic/fast
+            // add, sub, and mul on native float types (`f16`/`f32`/`f64`); keep
+            // `f128` on its existing libcall path and div/rem on strict lowering.
+            let fast_bop = match intrinsic {
+                sym::fadd_fast | sym::fadd_algebraic => Some(BinaryOp::FaddFast),
+                sym::fsub_fast | sym::fsub_algebraic => Some(BinaryOp::FsubFast),
+                sym::fmul_fast | sym::fmul_algebraic => Some(BinaryOp::FmulFast),
+                _ => None,
             };
-            let r = crate::num::codegen_float_binop(fx, op, x, y);
-            ret.write_cvalue(fx, r);
+            if let Some(bop) = fast_bop
+                && !matches!(x.layout().ty.kind(), ty::Float(ty::FloatTy::F128))
+            {
+                let a = x.load_scalar(fx);
+                let b = y.load_scalar(fx);
+                let v = fx.bcx.binary(bop, a, b);
+                ret.write_cvalue(fx, CValue::by_val(v, x.layout()));
+            } else {
+                let op = match intrinsic {
+                    sym::fadd_fast | sym::fadd_algebraic => BinOp::Add,
+                    sym::fsub_fast | sym::fsub_algebraic => BinOp::Sub,
+                    sym::fmul_fast | sym::fmul_algebraic => BinOp::Mul,
+                    sym::fdiv_fast | sym::fdiv_algebraic => BinOp::Div,
+                    _ => BinOp::Rem,
+                };
+                let r = crate::num::codegen_float_binop(fx, op, x, y);
+                ret.write_cvalue(fx, r);
+            }
         }
         sym::float_to_int_unchecked => {
             args!(fx, args => (f));
@@ -701,12 +719,18 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let size = fx.layout_of(generic_args.type_at(0)).size;
             let v = if size == Size::ZERO {
                 fx.bcx.iconst(Type::I8, 1)
-            } else if let Some(t) = Type::int(size.bits() as u32).filter(|t| *t != Type::I128) {
+            } else if size.bytes() <= 8 && let Some(t) = Type::int(size.bits() as u32) {
                 let a = fx.bcx.load(t, MemFlags::NOTRAP, l, 0);
                 let b = fx.bcx.load(t, MemFlags::NOTRAP, r, 0);
                 fx.bcx.icmp(IntCC::Eq, a, b)
-            } else if (33..=64).contains(&size.bytes()) && fx.emit_nonnull {
-                // Past what the optimizer expands of a `memcmp`.
+            } else if fx.emit_nonnull
+                && (25..=64).contains(&size.bytes())
+                && (size.bytes() > 32 || fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64)
+                && crate::simd::wasm_simd_enabled(fx)
+            {
+                // Above 32 bytes the optimizer leaves a memcmp call. On
+                // x86-64 two vector comparisons also replace the four
+                // scalar comparisons needed for 25 to 32 bytes.
                 let neon = fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64;
                 vector_eq(&mut fx.bcx, neon, l, r, size.bytes())
             } else {
@@ -751,6 +775,22 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 let zero = fx.bcx.iconst(Type::I8, 0);
                 fx.bcx.store(MemFlags::VOLATILE, zero, slot, 0);
                 ret.write_cvalue(fx, a);
+            } else if matches!(layout.backend_repr, BackendRepr::Memory { .. })
+                && layout.size.bytes() > volatile::INLINE_BYTES
+            {
+                // Make the result itself the barrier slot. A distinct input
+                // slot can be built in place by memcpyopt if it dies here.
+                // A projected or indirect input could overlap the result.
+                let (src, _) = a.force_stack(fx);
+                let src = src.get_addr(fx);
+                let dst = ret.to_ptr().get_addr(fx);
+                let len = fx.bcx.iconst(fx.ptr_ty(), layout.size.bytes() as i64);
+                fx.bcx.memop(MemOpKind::Move, dst, src, len);
+                // Reload through an opaque pointer so no value can be
+                // forwarded across the barrier. At run time it names dst
+                // itself, so this must be memmove, never memcpy.
+                let opaque = opaque_pointer(fx, dst);
+                fx.bcx.memop(MemOpKind::Move, dst, opaque, len);
             } else {
                 let use_v128 = matches!(layout.backend_repr, BackendRepr::Memory { .. })
                     && layout.size.bytes() > 0
@@ -1062,12 +1102,15 @@ fn escape_and_reload<'tcx>(
             // Through a pointer that is itself opaque: it may name `tmp` or
             // any other memory.
             let a = ptr.get_addr(fx);
-            let slot = fx.create_stack_slot(8, 8).get_addr(fx);
-            fx.bcx.store(MemFlags::VOLATILE, a, slot, 0);
-            let p = fx.bcx.load(fx.ptr_ty(), MemFlags::VOLATILE, slot, 0);
-            CValue::by_ref(Pointer::new(p), layout)
+            CValue::by_ref(Pointer::new(opaque_pointer(fx, a)), layout)
         }
     }
+}
+
+fn opaque_pointer(fx: &mut FunctionCx<'_, '_, '_>, addr: Value) -> Value {
+    let slot = fx.create_stack_slot(8, 8).get_addr(fx);
+    fx.bcx.store(MemFlags::VOLATILE, addr, slot, 0);
+    fx.bcx.load(fx.ptr_ty(), MemFlags::VOLATILE, slot, 0)
 }
 
 fn atomic_ty<'tcx>(
@@ -1484,16 +1527,12 @@ fn codegen_float_intrinsic<'tcx>(
                 fx.bcx.unary(UnaryOp::FDemote, Type::F16, sum)
             }
         }
-        "fma" | "fmuladd" if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => {
+        "fma" | "fmuladd"
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                || crate::simd::has_x86_feature(fx, "fma") =>
+        {
             let vals: Vec<Value> = args[..3].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
-            // fmadd Rd, Rn, Rm, Ra
-            let name = format!("__forge_a64_raw_{:08x}_Dnma_{ty}{ty}{ty}{ty}", if f32 { 0x1F00_0000 } else { 0x1F40_0000 });
-            fx.lib_call(&name, &[ty; 3], &[ty], &vals)[0]
-        }
-        "fma" | "fmuladd" if crate::simd::has_x86_feature(fx, "fma") => {
-            let vals: Vec<Value> = args[..3].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
-            let name = if f32 { "__forge_x86_vfmadd_ss" } else { "__forge_x86_vfmadd_sd" };
-            fx.lib_call(name, &[ty; 3], &[ty], &vals)[0]
+            fx.bcx.fma(vals[0], vals[1], vals[2])
         }
         // Fusing is optional: a `fma` call costs more than both operations.
         "fmuladd" => {
@@ -1513,15 +1552,15 @@ fn codegen_float_intrinsic<'tcx>(
     })
 }
 
-#[cfg(forge_rustc_1_102)]
+#[cfg(forge_rustc_1_101)]
 pub(crate) type GenericArgs<'tcx> = ty::GenericArgs<'tcx>;
-#[cfg(not(forge_rustc_1_102))]
+#[cfg(not(forge_rustc_1_101))]
 pub(crate) type GenericArgs<'tcx> = ty::GenericArgsRef<'tcx>;
 
 /// Extracts the `const LOCALITY: i32` generic argument of a `prefetch_*`
 /// intrinsic, returning `None` if it is not a concrete scalar `i32` value.
 fn prefetch_const_locality<'tcx>(args: GenericArgs<'tcx>) -> Option<i32> {
-    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_101)))]
     use rustc_middle::ty::consts::ConstExt;
     let c = args.get(1)?.as_const()?;
     let leaf = c.try_to_value()?.try_to_leaf()?;
@@ -1578,7 +1617,7 @@ fn codegen_prefetch<'tcx>(
 /// The ordering an atomic intrinsic is instantiated with: its const generic
 /// argument `idx`, a `core::intrinsics::AtomicOrdering`.
 fn atomic_order<'tcx>(args: GenericArgs<'tcx>, idx: usize) -> AtomicOrdering {
-    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_101)))]
     use rustc_middle::ty::consts::ConstExt;
     let discr = args.const_at(idx).to_value().to_branch()[0].to_leaf();
     match discr.to_atomic_ordering() {

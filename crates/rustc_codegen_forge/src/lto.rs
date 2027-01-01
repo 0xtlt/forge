@@ -36,6 +36,10 @@
 //!   contract of its exports (`#[no_mangle]`, `#[export_name]`, what its
 //!   dependencies export): those names stay roots and keep their linkage.
 //!
+//! * The C that `forge cc`, and the Zig that `forge zig`, compiled for the
+//!   build script of a library or of the program takes part as well
+//!   ([`c_ir`]), unless `FORGE_LTO_NATIVE=0`.
+//!
 //! * `-C lto` (cargo's `lto = true`, "fat" or "thin") turns the mode on for
 //!   the crate that links, as `FORGE_LTO=1` does, but quietly falls back
 //!   like `FORGE_LTO=auto`; cargo builds its dependencies with
@@ -55,8 +59,10 @@
 //! bitcode-only `-C linker-plugin-lto` archive) does the executable (or dylib)
 //! fall back to building without the whole-program step.
 
+pub(crate) mod c_ir;
 pub(crate) mod library;
 mod pruned;
+pub(crate) mod record;
 
 use std::path::{Path, PathBuf};
 
@@ -69,6 +75,8 @@ use crate::backend::ir;
 const MAGIC: &str = "forge-lto 2";
 const MAGIC_BIN: &str = "forge-lto 3";
 const MAGIC_WIRE: &str = "forge-lto 7";
+/// The same format, for a module that has what only C++ needs.
+const MAGIC_WIRE_CXX: &str = "forge-lto 9";
 pub(crate) const GENERATED_ASM_EXT: &str = "forge-helpers.asm.o";
 
 #[derive(Clone, Debug)]
@@ -139,9 +147,9 @@ impl std::fmt::Display for ExportPattern {
 /// `*` is accepted as `Prefix("")` and matches every symbol). Leading and
 /// trailing whitespace around each segment is trimmed and empty segments are
 /// ignored. Empty or whitespace-only values disable filtering (`Ok(None)`). Any
-/// malformed entry — wildcard `*` anywhere other than a single trailing `*`,
+/// malformed entry - wildcard `*` anywhere other than a single trailing `*`,
 /// unsupported glob characters (`?`, `[`, `]`), embedded whitespace or control
-/// characters, or a non-empty value with no patterns (e.g. `","`) — returns
+/// characters, or a non-empty value with no patterns (e.g. `","`) - returns
 /// `Err(...)` rather than being silently ignored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DylibExportFilter {
@@ -500,14 +508,14 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
 /// another object can name, the personality routine, Mach-O
 /// initializers): through calls, addresses taken and relocations.
 fn live(m: &ir::Module) -> (Vec<bool>, Vec<bool>) {
-    use ir::{InstData, Linkage, Symbol};
+    use ir::Symbol;
     let decls = &m.decls;
     let mut live_f = vec![false; decls.funcs.len()];
     let mut live_d = vec![false; decls.datas.len()];
     let mut work = Vec::new();
     let personality = decls.personality.or_else(|| decls.func_by_name("rust_eh_personality"));
     for (i, d) in decls.funcs.iter().enumerate() {
-        if d.linkage != Linkage::Local || personality.is_some_and(|p| p.index() == i) {
+        if d.is_root() || personality.is_some_and(|p| p.index() == i) {
             work.push(Symbol::Func(ir::FuncId::new(i)));
         }
     }
@@ -523,14 +531,8 @@ fn live(m: &ir::Module) -> (Vec<bool>, Vec<bool>) {
                     continue;
                 }
                 let Some(f) = m.bodies.get(g.index()).and_then(Option::as_ref) else { continue };
-                for (_, inst) in f.layout_insts() {
-                    match *f.inst(inst) {
-                        InstData::Call { callee, .. } => work.push(Symbol::Func(callee)),
-                        InstData::SymbolAddr { sym, .. } => work.push(sym),
-                        InstData::TlsAddr { data } => work.push(Symbol::Data(data)),
-                        _ => {}
-                    }
-                }
+                // (The catch types of its landing pads included.)
+                f.for_each_symbol(|s| work.push(s));
             }
             Symbol::Data(d) => {
                 if !std::mem::replace(&mut live_d[d.index()], true) {
@@ -618,31 +620,17 @@ const LLVM_BITCODE_MAGIC: &[u8; 4] = b"BC\xc0\xde";
 /// Wrapped LLVM bitcode magic (little-endian `0x0B17C0DE`).
 const LLVM_BITCODE_WRAPPER_MAGIC: &[u8; 4] = &[0xde, 0xc0, 0x17, 0x0b];
 
-/// Converts an object-file symbol spelling back into its canonical Forge IR
-/// symbol name (the inverse of [`crate::asm_symbol_name`]).
-///
-/// * On Darwin/Mach-O, normal symbols carry a leading `_` prefix that Forge IR
-///   omits, while verbatim non-underscored symbols carry a `\x01` marker in IR.
-/// * On ELF and 64-bit COFF, object-file and canonical IR names match directly.
-pub(crate) fn object_symbol_to_canonical(name: &str, darwin: bool) -> String {
-    if darwin {
-        match name.strip_prefix('_') {
-            Some(stripped) => stripped.to_string(),
-            None => format!("\x01{name}"),
-        }
-    } else {
-        name.to_string()
-    }
-}
+/// The inverse of [`crate::asm_symbol_name`].
+pub(crate) use forge_lto::symbols::canonical_name as object_symbol_to_canonical;
 
 /// Scans an opaque `.rlib` (e.g. an LLVM-fallback dependency or a crate with
 /// unmergeable assembly) and collects every undefined external symbol it
 /// references, normalized to canonical Forge IR symbol names and excluding
 /// symbols strongly defined within the `.rlib` itself.
 ///
-/// Returns `Err(())` if the archive cannot be scanned soundly — for example,
+/// Returns `Err(())` if the archive cannot be scanned soundly - for example,
 /// a bitcode-only `-C linker-plugin-lto` archive, a thin archive, a deferred
-/// Forge stub `.rlib`, an unsupported object format, or a corrupt member — so
+/// Forge stub `.rlib`, an unsupported object format, or a corrupt member - so
 /// the caller can gracefully fall back to building without whole-program LTO.
 pub(crate) fn scan_opaque_rlib_refs(rlib: &Path, target: &rustc_target::spec::Target) -> Result<Vec<String>, ()> {
     let format = match target.binary_format {
@@ -850,9 +838,8 @@ fn bitcode_requested(sess: &rustc_session::Session) -> bool {
         || (sess.opts.cg.embed_bitcode && !explicitly_disabled())
 }
 
-/// A module the step cannot use leaves the crate to be built the usual
-/// way, without a word: under `forge`'s automatic mode and under `-C lto`
-/// (`FORGE_LTO=1` asks for the step by name and fails instead).
+/// Automatic mode and `-C lto` can link native objects when a module is
+/// unavailable. Explicit `FORGE_LTO=1` requires the recorded modules.
 pub(crate) fn lenient() -> bool {
     auto() || !enabled()
 }
@@ -996,7 +983,7 @@ fn read_linked_drop_sidecars(
 ///    untouched.
 /// 2. When `FORGE_DYLIB_LTO=1` and `FORGE_DYLIB_EXPORTS` are set, filters
 ///    `crate_info.exported_symbols[&CrateType::Dylib]` to matching symbols and
-///    warns once per pattern that matched no exported symbols — covering
+///    warns once per pattern that matched no exported symbols - covering
 ///    merged, fallback, LTO-cache-hit, and `-Zno-link` / `-Zlink-only` builds.
 ///
 /// Returns `(object_path, drop_sidecar_path)` pairs so the caller can remove
@@ -1043,7 +1030,7 @@ pub(crate) fn filter_dylib_link_exports(
 /// `FORGE_LTO=auto`, what `forge` sets for a release build whose profile
 /// does not ask for LTO: the mode is on for executables, not for test
 /// harnesses (a package can have dozens, each one the whole program
-/// again), and an executable that cannot use it is built without a word.
+/// again). Forge warns if a library loses a recorded module.
 /// Only for the targets where the mode is measured and tested
 /// ([`auto_target`]); elsewhere `FORGE_LTO=1` asks for it.
 pub(crate) fn auto() -> bool {
@@ -1087,6 +1074,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
             rustc_session::output::filename_for_input(tcx.sess, CrateType::Rlib, name, tcx.output_filenames(()))
         {
             let _ = std::fs::remove_file(sidecar(&p));
+            let _ = std::fs::remove_file(c_ir::beside(&p));
         }
     }
     let bitcode_lib = library && bitcode_requested(tcx.sess);
@@ -1149,6 +1137,16 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         && !tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Object)
         && drops_upstream_objects(tcx.sess);
     let sysroot_libs = tcx.sess.opts.sysroot.path().join("lib").join("rustlib");
+    let include_native = !staticlib && c_ir::enabled(tcx.sess);
+    let rlibs = tcx.crates(()).iter().copied()
+        .filter(|&cnum| matches!(list.get(cnum), Some(Linkage::Static)))
+        .filter_map(|cnum| {
+            let src = tcx.used_crate_source(cnum);
+            let rlib = src.rlib.as_ref()?;
+            (!rlib.starts_with(&sysroot_libs)).then(|| (cnum, rlib.clone(), tcx.stable_crate_id(cnum).as_u64()))
+        })
+        .collect();
+    let damaged = record::verify(tcx, rlibs, include_native);
     for &cnum in tcx.crates(()) {
         match list.get(cnum) {
             Some(Linkage::Static) => {}
@@ -1162,7 +1160,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         let src = tcx.used_crate_source(cnum);
         let Some(rlib) = src.rlib.as_ref() else { continue };
         let ir = sidecar(rlib);
-        if ir.is_file() {
+        if !damaged.contains(&cnum) && record::available(&ir) {
             if cli_requested(tcx.sess) {
                 match assembly_helper(rlib, &ir, allow_helpers) {
                     Ok(Some(bytes)) => {
@@ -1217,6 +1215,17 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
                 }
                 Err(()) => return note(tcx, &format!("crate `{}` has no Forge IR", tcx.crate_name(cnum))),
             }
+        }
+    }
+    // (A staticlib's archive holds every object of the libraries it bundles.)
+    if include_native {
+        let c: Vec<PathBuf> = deps.iter().map(|p| c_ir::beside(p)).filter(|p| record::available(p)).collect();
+        deps.extend(c);
+        if !dylib
+            && let rustc_session::config::OutFileName::Real(output) =
+                rustc_session::output::filename_for_input(tcx.sess, crate_type, tcx.crate_name(LOCAL_CRATE), tcx.output_filenames(()))
+        {
+            deps.extend(c_ir::write_own(tcx, &output));
         }
     }
     deps.sort();
@@ -1354,8 +1363,17 @@ fn format_opt_level(level: u8, opt_size: ir::OptSize) -> &'static str {
     }
 }
 
+/// How the header of a module in the wire format starts.
+fn wire_magic(decls: &ir::ModuleDecls) -> &'static str {
+    if decls.needs_wire_9() { MAGIC_WIRE_CXX } else { MAGIC_WIRE }
+}
+
+fn header_of(bytes: &[u8]) -> Option<Header<'_>> {
+    parse_header(std::str::from_utf8(bytes.split(|&b| b == b'\n').next()?).ok()?)
+}
+
 fn parse_header(line: &str) -> Option<Header<'_>> {
-    let (format, rest) = if let Some(r) = line.strip_prefix(MAGIC_WIRE) {
+    let (format, rest) = if let Some(r) = line.strip_prefix(MAGIC_WIRE).or_else(|| line.strip_prefix(MAGIC_WIRE_CXX)) {
         (Format::Wire, r)
     } else if let Some(r) = line.strip_prefix(MAGIC_BIN) {
         (Format::Bin, r)
@@ -1397,7 +1415,7 @@ fn parse_header(line: &str) -> Option<Header<'_>> {
 // the target directory can receive another complete sidecar in the meantime.
 static ARCHIVE_IDS: std::sync::OnceLock<rustc_hash::FxHashMap<PathBuf, String>> = std::sync::OnceLock::new();
 
-fn archive_id(path: &Path) -> Option<&str> {
+fn archive_id(path: &Path) -> Option<&'static str> {
     ARCHIVE_IDS.get()?.get(path).map(String::as_str)
 }
 
@@ -1429,7 +1447,7 @@ pub(crate) fn deferred_deps(tcx: TyCtxt<'_>) -> Vec<(String, PathBuf)> {
                 let Some(id) = deferred_identity(&ir).filter(|id| {
                     if id.is_empty() { actual == marker } else { actual == format!("{marker}_{id}") }
                 }) else {
-                    missing_native_code(tcx.sess, format!("{} requires a matching deferred module at {}", rlib.display(), ir.display()));
+                    lost_deferred(tcx, cnum, &ir, "is missing or does not match its library");
                 };
                 archive_ids.insert(ir.clone(), id);
                 out.push((tcx.crate_name(cnum).to_string(), ir));
@@ -1439,6 +1457,19 @@ pub(crate) fn deferred_deps(tcx: TyCtxt<'_>) -> Vec<(String, PathBuf)> {
     let _ = ARCHIVE_IDS.set(archive_ids);
     out.sort();
     out
+}
+
+fn lost_deferred(tcx: TyCtxt<'_>, cnum: rustc_hir::def_id::CrateNum, path: &Path, why: &str) -> ! {
+    let msg = format!(
+        "FORGE_LTO: the deferred module of crate `{}` {why}: {}. Rebuild the dependency",
+        tcx.crate_name(cnum), path.display(),
+    );
+    // The wrapper normally retries with native libraries on a repair.
+    // An explicit LTO build must surface the original link failure.
+    if !lenient() {
+        tcx.dcx().fatal(msg);
+    }
+    missing_native_code(tcx.sess, msg);
 }
 
 /// Rustdoc links doctests outside the rustc wrapper. Notify the owning Forge
@@ -1471,7 +1502,10 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     let mut key = Key::new();
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
-    key.field(&[base.verify as u8, base.function_sections as u8, inline_policy as u8, base.static_reloc as u8, base.no_unique_section_names as u8, base.fold_identical as u8, base.relocatable_jump_tables as u8]);
+    // A PIE test binary and a cdylib can link the same deferred rlib.
+    // Both are PIC, but local-exec TLS relocations only work in the former.
+    key.field(&[base.tls.shared as u8, base.tls.local_definitions as u8, base.tls.model as u8]);
+    key.field(&[base.verify as u8, base.function_sections as u8, base.section_groups as u8, inline_policy as u8, base.static_reloc as u8, base.no_unique_section_names as u8, base.fold_identical as u8, base.share_bodies as u8, base.relocatable_jump_tables as u8]);
     key_pgo_into(&base.pgo, &mut key);
     // The configuration includes the plugin identity and backend flags.
     // Outside the Forge driver no such identity is available.
@@ -1513,6 +1547,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     // What a library is compiled with (see `driver::compile_options`).
     opts.import_redirects = Vec::new();
     opts.system_alloc = None;
+    opts.forge_alloc = None;
     opts.threads = 0;
     let bytes = crate::backend::compile_module(m, &opts).map_err(|e| format!("forge failed to compile {}: {e}", module.display()))?;
     std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -1629,9 +1664,9 @@ pub(crate) fn write_as_with_digest(
     compute_digest: bool,
 ) -> Result<(String, Option<[u8; 32]>), String> {
     use std::fmt::Write as _;
-    use std::io::Write as _;
     let level_tag = format_opt_level(level, opt_size);
     let text_mode = text_sidecar_fits(crate::env_flag("FORGE_LTO_TEXT"), module, private, asm_syms);
+    let compute_digest = compute_digest || (deferred_target.is_none() && record::active());
     let mut id = String::new();
     let tmp = path.with_extension(format!("forge-lto.tmp{}", std::process::id()));
     if text_mode {
@@ -1646,17 +1681,9 @@ pub(crate) fn write_as_with_digest(
             header.push_str(n);
             header.push('\n');
         }
-        let save = || -> std::io::Result<()> {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(header.as_bytes())?;
-            forge_ir::sidecar::write_body(&mut f, &text)?;
-            std::fs::rename(&tmp, path)
-        };
-        if let Err(e) = save() {
-            let _ = std::fs::remove_file(tmp);
-            return Err(format!("cannot write {}: {e}", path.display()));
-        }
-        return Ok((id, None));
+        let mut framed = Vec::new();
+        forge_ir::sidecar::write_body(&mut framed, &text).map_err(|e| format!("cannot encode {}: {e}", path.display()))?;
+        return save_module(path, &tmp, header.as_bytes(), &framed, id, compute_digest);
     }
     let payload = forge_ir::sidecar::encode_wire_module(module)
         .map_err(|e| format!("cannot encode {}: {e}", path.display()))?;
@@ -1664,7 +1691,7 @@ pub(crate) fn write_as_with_digest(
     forge_ir::sidecar::append_binary_body(&mut framed, &payload)
         .map_err(|e| format!("cannot compress {}: {e}", path.display()))?;
     drop(payload);
-    let mut header = format!("{MAGIC_WIRE} {} {} {level_tag}", private.len(), asm_syms.len());
+    let mut header = format!("{} {} {} {level_tag}", wire_magic(&module.decls), private.len(), asm_syms.len());
     if let Some(target) = deferred_target {
         id = module_identity_bin(
             &header,
@@ -1681,22 +1708,33 @@ pub(crate) fn write_as_with_digest(
         header.push_str(n);
         header.push('\n');
     }
-    let digest = if compute_digest && header.len().saturating_add(framed.len()) <= library::MAX_RECORD {
-        Some(blake3_two_slices(header.as_bytes(), &framed))
-    } else {
-        None
-    };
+    save_module(path, &tmp, header.as_bytes(), &framed, id, compute_digest)
+}
+
+fn save_module(
+    path: &Path,
+    tmp: &Path,
+    header: &[u8],
+    framed: &[u8],
+    id: String,
+    compute_digest: bool,
+) -> Result<(String, Option<[u8; 32]>), String> {
+    use std::io::Write as _;
+    let digest = compute_digest.then(|| blake3_two_slices(header, framed));
     let save = || -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(header.as_bytes())?;
-        f.write_all(&framed)?;
-        std::fs::rename(&tmp, path)
+        let mut f = std::fs::File::create(tmp)?;
+        f.write_all(header)?;
+        f.write_all(framed)?;
+        std::fs::rename(tmp, path)
     };
     if let Err(e) = save() {
         let _ = std::fs::remove_file(tmp);
         return Err(format!("cannot write {}: {e}", path.display()));
     }
-    Ok((id, digest))
+    if let Some(digest) = digest {
+        record::written(path, header, digest);
+    }
+    Ok((id, digest.filter(|_| header.len().saturating_add(framed.len()) <= library::MAX_RECORD)))
 }
 
 pub(crate) struct Loaded {
@@ -1807,7 +1845,7 @@ impl Scan {
                         forge_ir::sidecar::decode_indexed_module(*index, raw_bodies, None)
                     }
                 } else if wire {
-                    let (index, raw_bodies) = forge_ir::sidecar::decode_wire_index(&bytes[body_start..])
+                    let (index, raw_bodies) = forge_ir::sidecar::decode_wire_index_in(&bytes, body_start)
                         .map_err(|e| e.to_string())?;
                     forge_ir::sidecar::decode_wire_indexed_module(index, raw_bodies, None, rebuild_indices)
                 } else {
@@ -1824,10 +1862,6 @@ fn name_hash(name: &str) -> u64 {
     let mut h = rustc_hash::FxHasher::default();
     h.write(name.as_bytes());
     h.finish()
-}
-
-fn is_mangled(name: &str) -> bool {
-    name.starts_with("_R") || name.starts_with("_ZN")
 }
 
 /// The symbol at the start of `s` (what follows an `@`), as the lexer cuts it.
@@ -1901,8 +1935,15 @@ fn read_bytes(path: &Path, keyed: bool) -> Result<(Vec<u8>, Option<String>), Str
     read_bytes_for(path, keyed, archive_id(path))
 }
 
+fn check_lto_magic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if !bytes.starts_with(b"forge-lto ") {
+        return Err(format!("{}: not a Forge LTO module", path.display()));
+    }
+    Ok(())
+}
+
 fn verify_wire_deferred(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let bad = || format!("{}: not a Forge LTO module", path.display());
+    let bad = || format!("{}: invalid deferred Forge LTO header", path.display());
     let Some(nl) = bytes.iter().position(|&b| b == b'\n') else {
         return Ok(());
     };
@@ -1941,21 +1982,27 @@ fn verify_wire_deferred(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn read_bytes_for(path: &Path, keyed: bool, expected: Option<&str>) -> Result<(Vec<u8>, Option<String>), String> {
+fn read_bytes_for(
+    path: &Path,
+    keyed: bool,
+    expected: Option<&str>,
+) -> Result<(Vec<u8>, Option<String>), String> {
     let err = |e| format!("cannot read {}: {e}", path.display());
-    let bytes = std::fs::read(path).map_err(err)?;
+    let (bytes, deferred_checked) = record::read(path).map_err(err)?;
     let key = if keyed || expected.is_some() {
-        let header = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
-        let id = std::str::from_utf8(header).ok().and_then(parse_header).and_then(|h| h.deferred);
+        let id = header_of(&bytes).and_then(|h| h.deferred);
         if expected.is_some() && id != expected {
             return Err(format!("{}: deferred module no longer matches its rlib", path.display()));
         }
         keyed.then(|| match id {
             Some(id) if !id.is_empty() => format!("deferred-{id}"),
-            _ => file_key(&bytes),
+            _ => record::key(path).unwrap_or_else(|| file_key(&bytes)),
         })
     } else { None };
-    verify_wire_deferred(path, &bytes)?;
+    check_lto_magic(path, &bytes)?;
+    if !deferred_checked {
+        verify_wire_deferred(path, &bytes)?;
+    }
     let bytes = forge_ir::sidecar::decode(bytes).map_err(err)?;
     Ok((bytes, key))
 }
@@ -1969,8 +2016,14 @@ fn scan_bytes(path: &Path, bytes: Vec<u8>, eager: bool) -> Result<Scan, String> 
     scan_bytes_inner(path, bytes, eager, false)
 }
 
-fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_verified: bool) -> Result<Scan, String> {
-    let bad = || format!("{}: not a Forge LTO module", path.display());
+fn scan_bytes_inner(
+    path: &Path,
+    bytes: Vec<u8>,
+    eager: bool,
+    wire_deferred_verified: bool,
+) -> Result<Scan, String> {
+    check_lto_magic(path, &bytes)?;
+    let bad = || format!("{}: invalid Forge LTO module", path.display());
     let nl = bytes.iter().position(|&b| b == b'\n').ok_or_else(bad)?;
     let header_str = std::str::from_utf8(&bytes[..nl]).map_err(|_| bad())?;
     let Header { format, private: np, asm: na, level, opt_size, deferred, target } = parse_header(header_str).ok_or_else(bad)?;
@@ -2024,10 +2077,11 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
         });
     }
     let (index, raw_bodies) = if wire {
-        forge_ir::sidecar::decode_wire_index(&bytes[body_start..]).map_err(|_| bad())?
+        forge_ir::sidecar::decode_wire_index_in(&bytes, body_start)
     } else {
-        forge_ir::sidecar::decode_binary_index(&bytes[body_start..]).map_err(|_| bad())?
-    };
+        forge_ir::sidecar::decode_binary_index(&bytes[body_start..])
+    }
+    .map_err(|e| format!("{}: cannot decode Forge LTO index: {e}", path.display()))?;
     let bodies_offset = bytes.len() - raw_bodies.len();
     let internal: rustc_hash::FxHashSet<&str> = private.iter().map(|n| n.as_str()).collect();
     let mut table: rustc_hash::FxHashMap<&str, u32> = Default::default();
@@ -2035,7 +2089,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
     let mut func_sym: Vec<u32> = Vec::with_capacity(index.decls.funcs.len());
     for d in &index.decls.funcs {
         let id = intern(&mut table, &mut syms, &d.name);
-        syms[id as usize].own = d.linkage == ir::Linkage::Local && !is_mangled(&d.name);
+        syms[id as usize].own = d.linkage == ir::Linkage::Local && !ir::is_rust_mangled(&d.name);
         func_sym.push(id);
     }
     let mut data_sym: Vec<u32> = Vec::with_capacity(index.decls.datas.len());
@@ -2065,7 +2119,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
         s.root |= match d.linkage {
             ir::Linkage::Local => false,
             ir::Linkage::Hidden | ir::Linkage::Export => !internal.contains(d.name.as_str()),
-            _ => true,
+            _ => d.is_root(),
         };
         let mut refs = Vec::with_capacity(entry.func_refs.len() + entry.data_refs.len());
         for &fr in &entry.func_refs {
@@ -2075,6 +2129,19 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
             refs.push(*data_sym.get(dr.index()).ok_or_else(bad)?);
         }
         funcs.push(FuncItem { sym: sid, start: 0, brace: 0, end: 0, refs });
+    }
+    // The symbols of a COMDAT group with a key of its own are in the object
+    // together: each one needs the next.
+    let mut groups: rustc_hash::FxHashMap<&str, Vec<u32>> = Default::default();
+    for (d, &sid) in index.decls.funcs.iter().zip(&func_sym).filter(|(d, _)| d.comdat.is_some()) {
+        groups.entry(d.group().unwrap_or(&d.name)).or_default().push(sid);
+    }
+    for (d, &sid) in index.decls.datas.iter().zip(&data_sym).filter(|(d, _)| d.comdat.is_some()) {
+        groups.entry(d.group().unwrap_or(&d.name)).or_default().push(sid);
+    }
+    for (key, mut group) in groups {
+        group.extend(table.get(key));
+        datas.extend(group.iter().zip(group.iter().cycle().skip(1)).map(|(&sid, &next)| (sid, vec![next])));
     }
     if let Some(p) = index.decls.personality {
         let sid = *func_sym.get(p.index()).ok_or_else(bad)?;
@@ -2098,7 +2165,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
 }
 
 fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, String> {
-    let bad = || format!("{}: not a Forge LTO module", path.display());
+    let bad = || format!("{}: invalid Forge LTO text", path.display());
     let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
     let Header { private: np, asm: na, level, opt_size, deferred, target, .. } = parse_header(header).ok_or_else(bad)?;
     let count = name_count(np, na, rest.len()).ok_or_else(bad)?;
@@ -2151,12 +2218,12 @@ fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, Strin
             let id = intern(&mut table, syms, name);
             let defined = line.starts_with("func");
             let s = &mut syms[id as usize];
-            s.own = link == ir::Linkage::Local && !is_mangled(name);
+            s.own = link == ir::Linkage::Local && !ir::is_rust_mangled(name);
             if defined {
                 s.root = match link {
                     ir::Linkage::Local => false,
                     ir::Linkage::Hidden | ir::Linkage::Export => !internal.contains(name),
-                    _ => true,
+                    _ => !link.is_discardable(),
                 };
                 let brace = line.strip_suffix(" {").ok_or_else(bad)?.len() + pos;
                 // Source from one body can be scanned for names at once.
@@ -2180,7 +2247,7 @@ fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, Strin
             let s = &mut syms[id as usize];
             s.own = link == ir::Linkage::Local;
             s.root = link.is_definition()
-                && (link != ir::Linkage::Local || [ir::DataKind::MachOInitFuncs.name(), ir::DataKind::MachOConstInitFuncs.name()].contains(&kind));
+                && ((link != ir::Linkage::Local && !link.is_discardable()) || [ir::DataKind::MachOInitFuncs.name(), ir::DataKind::MachOConstInitFuncs.name()].contains(&kind));
             if link.is_definition() {
                 // The relocations follow the contents (a string, with `\`
                 // escapes).
@@ -2378,7 +2445,7 @@ impl Scans {
                 ScanPayload::Binary { wire, bytes, body_start, bodies_offset, index } => {
                     let (idx, raw_bodies) = match index {
                         Some(idx) => (*idx, bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?),
-                        None if wire => forge_ir::sidecar::decode_wire_index(&bytes[body_start..]).map_err(|e| format!("a Forge LTO module: {e}"))?,
+                        None if wire => forge_ir::sidecar::decode_wire_index_in(&bytes, body_start).map_err(|e| format!("a Forge LTO module: {e}"))?,
                         None => forge_ir::sidecar::decode_binary_index(&bytes[body_start..]).map_err(|e| format!("a Forge LTO module: {e}"))?,
                     };
                     let keep: Vec<bool> = if live.is_some() && funcs.len() == idx.funcs.len() {
@@ -2611,12 +2678,26 @@ pub(crate) fn cache_root() -> Option<PathBuf> {
 
 fn is_known_forge_env(name: &str) -> bool {
     const KNOWN: &[&str] = &[
-        "FORGE_LTO", "FORGE_DYLIB_LTO", "FORGE_DYLIB_EXPORTS", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_VERIFY", "FORGE_STORE_INCREMENTAL", "FORGE_HOME", "FORGE_BACKEND",
+        "FORGE_LTO", "FORGE_LTO_C", "FORGE_LTO_NATIVE", "FORGE_DYLIB_LTO", "FORGE_DYLIB_EXPORTS", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_VERIFY", "FORGE_STORE_INCREMENTAL", "FORGE_HOME", "FORGE_BACKEND",
         "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_TOOLCHAIN",
         "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_BUILD_STD", "FORGE_EXPERIMENTAL_WINDOWS",
+        // The wrapper selects generic sharing before lowering. The cache
+        // already keys on the resulting executable and dependency modules.
+        "FORGE_EXPERIMENTAL_SHARE_GENERICS",
         // These configure Cargo's native compiler cache or the Docker linker
         // and runner. The cached object precedes native assembly and linking.
-        "FORGE_NATIVE_CACHE", "FORGE_LINUX_ARCH", "FORGE_LINUX_CC", "FORGE_LINUX_RUN",
+        "FORGE_NATIVE_CACHE", "FORGE_NATIVE_ALLOW", "FORGE_NATIVE_TIMEOUT",
+        "FORGE_CC", "FORGE_CC_CLANG", "FORGE_CC_EMBED_IR", "FORGE_CC_ALLOW", "FORGE_CC_TIMEOUT",
+        "FORGE_CXX", "FORGE_CXX_CLANG", "FORGE_FRONTEND_CLANG",
+        // `forge go`: Go's build cache, its trust scope and the profile that
+        // chooses Go's functions. No Rust unit reads them.
+        "FORGE_GO", "FORGE_GO_MODE", "FORGE_GO_SCOPE", "FORGE_GO_PROFILE", "FORGE_GO_NOOP", "FORGE_GO_SDK",
+        // `forge zig`: its mode and the zig it runs. No Rust unit reads them.
+        "FORGE_ZIG", "FORGE_ZIG_BIN", "FORGE_ZIG_DEBUG_LINES",
+        // `forge swiftc`: its mode and the swiftc it runs. No Rust unit reads them.
+        "FORGE_SWIFT", "FORGE_SWIFT_MODE", "FORGE_SWIFT_BIN",
+        "FORGE_BLOOD", "FORGE_BLOOD_BIN",
+        "FORGE_LINUX_ARCH", "FORGE_LINUX_CC", "FORGE_LINUX_RUN",
         "FORGE_LINUX_CONTAINER", "FORGE_LINUX_IMAGE", "FORGE_LINUX_MOUNTS",
         // How many threads run, not what they compile.
         "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS",
@@ -2628,6 +2709,8 @@ fn is_known_forge_env(name: &str) -> bool {
         "FORGE_PGO_GEN_OUT",
         // Opt-in per-CGU function body/codegen cache (`1` or `verify`) and turbo meta-flag.
         "FORGE_CGU_CACHE", "FORGE_TURBO",
+        // Forge allocator selection and kill switches (hashed explicitly into keys).
+        "FORGE_ALLOCATOR", "FORGE_NO_ALLOC_REDIRECT", "FORGE_NO_ALLOC_FAST_PATH",
     ];
     KNOWN.contains(&name)
 }
@@ -2685,9 +2768,14 @@ fn file_key(bytes: &[u8]) -> String {
 
 fn deps_key_of(paths: &[PathBuf]) -> Option<String> {
     let hashes: Vec<Option<String>> = par_map(paths.iter().collect(), |_, p| {
-        // The stub names this identity. A cache miss validates the body
-        // in `scan` before compiling it. A hit uses the object for that
-        // exact generation, so the IR need not be read again.
+        if let Some(key) = record::key(p) {
+            return Some(key);
+        }
+        // A stub's header alone cannot vouch for the body. Older formats
+        // need a real scan before a cached link can use their identity.
+        if archive_id(p).is_some_and(|id| !id.is_empty()) {
+            return None;
+        }
         let id = deferred_identity(p);
         let expected = archive_id(p);
         if expected.is_some() && expected != id.as_deref() { return None; }
@@ -2842,9 +2930,27 @@ fn store_link_mode_env_does_not_disable_lto_cache() {
     assert!(is_known_forge_env("FORGE_MAX_MEMORY"));
     assert!(is_known_forge_env("FORGE_SCHEDULER_MEM"));
     assert!(is_known_forge_env("FORGE_STORE_INCREMENTAL"));
+    assert!(is_known_forge_env("FORGE_EXPERIMENTAL_SHARE_GENERICS"));
     assert!(is_known_forge_env("FORGE_CGU_CACHE"));
+    assert!(is_known_forge_env("FORGE_ALLOCATOR"));
+    assert!(is_known_forge_env("FORGE_NO_ALLOC_REDIRECT"));
+    assert!(is_known_forge_env("FORGE_NO_ALLOC_FAST_PATH"));
     assert!(is_known_forge_env("FORGE_TURBO"));
     assert!(is_known_forge_env("FORGE_TOOLCHAIN"));
+    assert!(is_known_forge_env("FORGE_GO"));
+    assert!(is_known_forge_env("FORGE_GO_MODE"));
+    assert!(is_known_forge_env("FORGE_GO_SCOPE"));
+    assert!(is_known_forge_env("FORGE_GO_PROFILE"));
+    assert!(is_known_forge_env("FORGE_GO_NOOP"));
+    assert!(is_known_forge_env("FORGE_GO_SDK"));
+    assert!(is_known_forge_env("FORGE_ZIG"));
+    assert!(is_known_forge_env("FORGE_ZIG_BIN"));
+    assert!(is_known_forge_env("FORGE_ZIG_DEBUG_LINES"));
+    assert!(is_known_forge_env("FORGE_BLOOD"));
+    assert!(is_known_forge_env("FORGE_BLOOD_BIN"));
+    assert!(is_known_forge_env("FORGE_SWIFT"));
+    assert!(is_known_forge_env("FORGE_SWIFT_MODE"));
+    assert!(is_known_forge_env("FORGE_SWIFT_BIN"));
     assert!(!is_known_forge_env("FORGE_OPT"));
     assert!(!is_known_forge_env("FORGE_UNKNOWN_DEBUG_SWITCH"));
 }
@@ -3134,6 +3240,41 @@ fn the_archive_index_identifies_a_stub_even_without_its_module() {
 
 #[cfg(feature = "backend")]
 #[test]
+fn cached_native_code_respects_tls_options_at_link_time() {
+    use crate::backend::{CompileOptions, TlsModel, TlsOptions};
+    use object::{Object as _, ObjectSection as _, RelocationFlags, elf};
+
+    let dir = std::env::temp_dir().join(format!("forge-native-tls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let module = dir.join("libtls.forge-lto");
+    let output = dir.join("tls.o");
+    let m = ir::parse::parse_module(
+        "data @key export tls align 4 zero 4\nfunc @address() -> i64 export {\nblock0:\n  p = tls_addr @key\n  return p\n}\n",
+    ).unwrap();
+    write_as(&module, &m, &[], &[], 2, ir::OptSize::None, Some("x86_64-unknown-linux-gnu")).unwrap();
+    let build = |tls| {
+        let opts = CompileOptions { tls, ..CompileOptions::default() };
+        native_object(&module, &opts, &output, true, Some("test".as_ref())).unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        file.sections().flat_map(|s| s.relocations()).filter_map(|(_, r)| match r.flags() {
+            RelocationFlags::Elf { r_type } if matches!(r_type, elf::R_X86_64_TPOFF32 | elf::R_X86_64_GOTTPOFF | elf::R_X86_64_TLSGD) => Some(r_type),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let exe = TlsOptions::executable();
+    let shared = TlsOptions::default();
+    // Change one field at a time, keeping the sidecar and driver id fixed.
+    assert_eq!(build(exe), [elf::R_X86_64_TPOFF32]);
+    assert_eq!(build(TlsOptions { shared: false, ..shared }), [elf::R_X86_64_GOTTPOFF]);
+    assert_eq!(build(shared), [elf::R_X86_64_TLSGD]);
+    assert_eq!(build(TlsOptions { model: TlsModel::InitialExec, ..shared }), [elf::R_X86_64_GOTTPOFF]);
+    assert_eq!(build(exe), [elf::R_X86_64_TPOFF32]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(feature = "backend")]
+#[test]
 fn cached_native_code_follows_contents_even_with_an_identical_timestamp() {
     let dir = std::env::temp_dir().join(format!("forge-native-version-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -3149,6 +3290,53 @@ fn cached_native_code_follows_contents_even_with_an_identical_timestamp() {
     };
     assert_ne!(build(1), build(2));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn sidecar_scan_preserves_index_errors() {
+    let path = Path::new("libtest.forge-lto");
+    let scan_error = |index: &[u8]| {
+        let mut framed = format!("{MAGIC_WIRE} 0 0 3\n").into_bytes();
+        let mut payload = (index.len() as u32).to_le_bytes().to_vec();
+        payload.extend_from_slice(index);
+        forge_ir::sidecar::write_binary_body(&mut framed, &payload).unwrap();
+        let bytes = forge_ir::sidecar::decode(framed).unwrap();
+        scan_bytes(path, bytes, false).err().unwrap()
+    };
+
+    // The first varint requests a declaration table just over the base
+    // budget. The scanner must report it without allocating the table.
+    let limit = 512 << 20;
+    let size = std::mem::size_of::<ir::FuncDecl>();
+    let count = limit / size + 1;
+    let mut index = vec![252];
+    index.extend_from_slice(&(count as u32).to_le_bytes());
+    let required = count * size;
+    assert_eq!(
+        scan_error(&index),
+        format!(
+            "libtest.forge-lto: cannot decode Forge LTO index: \
+             Forge IR decode budget exceeded: {required} bytes required, limit {limit} bytes"
+        )
+    );
+
+    let error = scan_error(&[255]);
+    assert!(error.contains("invalid Forge IR binary data"), "{error}");
+    assert!(!error.contains("not a Forge LTO module"), "{error}");
+}
+
+#[test]
+fn sidecar_scan_distinguishes_foreign_bytes_from_a_bad_header() {
+    let path = Path::new("libtest.forge-lto");
+    let error = |bytes: &[u8]| scan_bytes(path, bytes.to_vec(), false).err().unwrap();
+    assert_eq!(
+        error(b"other data\n"),
+        "libtest.forge-lto: not a Forge LTO module"
+    );
+    assert_eq!(
+        error(b"forge-lto 7 bad\n"),
+        "libtest.forge-lto: invalid Forge LTO module"
+    );
 }
 
 #[test]
@@ -4171,7 +4359,7 @@ fn a_rust_dylib_with_filtered_exports_preserves_used_constructors_and_warns_on_f
     let host_rs = dir.join("host.rs");
 
     // `reg_state` holds the atomic flag; `reg` has ONLY a `#[used]` constructor
-    // that sets it, with NO symbols called directly by the dylib — so `reg`'s
+    // that sets it, with NO symbols called directly by the dylib - so `reg`'s
     // archive member is ONLY pulled in if `CrateInfo::linked_symbols` keeps its
     // `#[used]` static!
     std::fs::write(
@@ -6434,11 +6622,11 @@ fn read_rmeta_link(
     rlib: &Path,
     is_like_aix: bool,
 ) -> Option<rustc_codegen_ssa::back::rmeta_link::RmetaLink> {
-    #[cfg(forge_rustc_1_102)]
+    #[cfg(forge_rustc_1_101)]
     {
         rustc_codegen_ssa::back::rmeta_link::read_from_data(data, rlib, is_like_aix)
     }
-    #[cfg(not(forge_rustc_1_102))]
+    #[cfg(not(forge_rustc_1_101))]
     {
         let _ = is_like_aix;
         rustc_codegen_ssa::back::rmeta_link::read_from_data(data, rlib)

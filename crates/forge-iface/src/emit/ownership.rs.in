@@ -1,0 +1,145 @@
+use std::ffi::c_void;
+use std::marker::PhantomData;
+
+#[repr(C)]
+pub struct fa_buffer_v1 {
+    version: u32,
+    struct_bytes: u32,
+    owner: *mut c_void,
+    data: *mut c_void,
+    len: usize,
+    capacity: usize,
+    alignment: usize,
+    release: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize)>,
+}
+unsafe extern "C" {
+    fn fh1_alloc(out: *mut fa_buffer_v1, len: usize, capacity: usize, alignment: usize) -> i32;
+    fn fh1_destroy(cell: *mut fa_buffer_v1);
+    fn fh1_create(tag: u64, p: *mut c_void, drop: unsafe extern "C" fn(*mut c_void), shared: i32) -> u64;
+    fn fh1_context(h: u64, tag: u64) -> *mut c_void;
+    fn fh1_close(cell: *mut u64);
+    pub fn fh1_live() -> usize;
+    pub fn fh1_domain() -> *mut c_void;
+}
+impl fa_buffer_v1 {
+    fn empty() -> Self {
+        Self {
+            version: 1,
+            struct_bytes: size_of::<Self>() as u32,
+            owner: std::ptr::null_mut(),
+            data: std::ptr::null_mut(),
+            len: 0,
+            capacity: 0,
+            alignment: 1,
+            release: None,
+        }
+    }
+    unsafe fn take(src: *mut Self) -> Self {
+        unsafe { src.replace(Self::empty()) }
+    }
+}
+pub struct OwnedVec<T> {
+    raw: fa_buffer_v1,
+    marker: PhantomData<T>,
+}
+pub type OwnedBytes = OwnedVec<u8>;
+impl<T: Copy> OwnedVec<T> {
+    pub fn copy_from(src: &[T], capacity: usize) -> Option<Self> {
+        if size_of::<T>() == 0 || src.len() > capacity {
+            return None;
+        }
+        let mut raw = fa_buffer_v1::empty();
+        let cap = capacity.checked_mul(size_of::<T>())?;
+        unsafe {
+            if fh1_alloc(&mut raw, size_of_val(src), cap, align_of::<T>()) == 0 {
+                return None;
+            }
+            if !src.is_empty() {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), raw.data.cast(), src.len());
+            }
+        }
+        Some(Self::adopt(raw))
+    }
+    fn adopt(raw: fa_buffer_v1) -> Self {
+        Self {
+            raw,
+            marker: PhantomData,
+        }
+    }
+    fn take(mut self) -> fa_buffer_v1 {
+        unsafe { fa_buffer_v1::take(&mut self.raw) }
+    }
+    pub fn as_slice(&self) -> &[T] {
+        if self.raw.len == 0 {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(self.raw.data.cast(), self.raw.len / size_of::<T>()) }
+    }
+}
+// The C release contract allows destruction on a different thread.
+unsafe impl<T: Send> Send for OwnedVec<T> {}
+impl<T> Drop for OwnedVec<T> {
+    fn drop(&mut self) {
+        unsafe { fh1_destroy(&mut self.raw) }
+    }
+}
+
+pub struct OwnedString(OwnedBytes);
+impl OwnedString {
+    pub fn copy_from(src: &str, capacity: usize) -> Option<Self> {
+        OwnedBytes::copy_from(src.as_bytes(), capacity).map(Self)
+    }
+    fn adopt(raw: fa_buffer_v1) -> Self {
+        Self(OwnedBytes::adopt(raw))
+    }
+    fn take(self) -> fa_buffer_v1 {
+        self.0.take()
+    }
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(self.0.as_slice()).unwrap()
+    }
+}
+
+pub trait Resource {
+    const TAG: u64;
+}
+/// A non-owning view tied to the source owner or incoming resource reference.
+pub struct Borrow<'a, R: Resource>(&'a u64, PhantomData<R>);
+impl<'a, R: Resource> From<&'a Own<R>> for Borrow<'a, R> {
+    fn from(owner: &'a Own<R>) -> Self {
+        Self(&owner.raw, PhantomData)
+    }
+}
+impl<'a, R: Resource> From<&'a mut Own<R>> for Borrow<'a, R> {
+    fn from(owner: &'a mut Own<R>) -> Self {
+        Self::from(&*owner)
+    }
+}
+pub struct Own<R: Resource> {
+    raw: u64,
+    marker: PhantomData<R>,
+}
+impl<R: Resource> Own<R> {
+    /// The context must remain valid until the thread-safe destructor runs.
+    pub unsafe fn create(p: *mut c_void, drop: unsafe extern "C" fn(*mut c_void)) -> Option<Self> {
+        let h = unsafe { fh1_create(R::TAG, p, drop, 0) };
+        (h != 0).then(|| Self::adopt(h))
+    }
+    fn adopt(raw: u64) -> Self {
+        Self {
+            raw,
+            marker: PhantomData,
+        }
+    }
+    fn take(mut self) -> u64 {
+        std::mem::take(&mut self.raw)
+    }
+    pub fn close(&mut self) {
+        unsafe { fh1_close(&mut self.raw) }
+    }
+}
+impl<R: Resource> Drop for Own<R> {
+    fn drop(&mut self) {
+        self.close()
+    }
+}
