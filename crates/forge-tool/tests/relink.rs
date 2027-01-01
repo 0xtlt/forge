@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Project(PathBuf, bool);
 
@@ -15,8 +16,13 @@ impl Drop for Project {
 
 impl Project {
     fn new(incremental: bool) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let p = Self(
-            std::env::temp_dir().join(format!("forge-relink-{}-{incremental}", std::process::id())),
+            std::env::temp_dir().join(format!(
+                "forge-relink-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            )),
             incremental,
         );
         fs::create_dir(&p.0).unwrap();
@@ -47,24 +53,102 @@ impl Project {
         fs::write(self.0.join(path), text).unwrap();
     }
 
-    fn build(&self, mode: &str, answer: &str) -> String {
+    fn command(&self, mode: &str) -> Command {
+        let mut cmd = self.forge(mode);
+        cmd.args(["build", "-p", "app"]);
+        cmd
+    }
+
+    fn forge(&self, mode: &str) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
         if !self.1 {
             cmd.env("CARGO_PROFILE_DEV_DEBUG", "0")
                 .env("CARGO_PROFILE_DEV_LTO", "off")
                 .env("RUSTFLAGS", "-Z threads=8 -Z share-generics=y");
         }
-        let out = cmd
-            .current_dir(&self.0)
+        cmd.current_dir(&self.0)
             .env_remove("FORGE")
             .env_remove("CARGO_TARGET_DIR")
             .env("CARGO_INCREMENTAL", if self.1 { "1" } else { "0" })
             .env("FORGE_HOME", self.0.join("home"))
             .env("FORGE_VERBOSE", "1")
-            .env("FORGE_EXPERIMENTAL_RELINK", mode)
-            .args(["build", "-p", "app"])
+            .env_remove("FORGE_EXPERIMENTAL_RELINK");
+        if !mode.is_empty() {
+            cmd.env("FORGE_EXPERIMENTAL_RELINK", mode);
+        }
+        cmd
+    }
+}
+
+#[test]
+fn relinked_tests_invalidate_cached_verdicts() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    fs::create_dir(p.0.join("app/tests")).unwrap();
+    p.write(
+        "app/tests/check.rs",
+        "#[test] fn value() { assert_eq!(middle::get(), 1); }\n",
+    );
+    let test = || {
+        p.forge("1")
+            .env("FORGE_EXPERIMENTAL_TEST_CACHE", "1")
+            .args(["test", "-p", "app", "--test", "check"])
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    p.leaf(1);
+    let first = test();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(test().status.success());
+    p.leaf(2);
+    let changed = test();
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&changed.stderr),
+        String::from_utf8_lossy(&changed.stdout)
+    );
+    assert!(
+        !changed.status.success() && log.contains("left: 2"),
+        "{log}"
+    );
+    assert!(
+        log.contains("relink: reused middle") && log.contains("relink: linked check"),
+        "{log}"
+    );
+}
+
+#[test]
+fn native_bundles_are_not_reused() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(false);
+    p.write("libexample.a", "!<arch>\n"); // Empty static archive.
+    p.write("middle/build.rs", r#"fn main() { println!("cargo:rustc-link-search=native={}/..", env!("CARGO_MANIFEST_DIR")); }"#);
+    p.write("middle/src/lib.rs", "#[link(name=\"example\",kind=\"static\")] extern \"C\" {}\npub fn get() -> i32 { leaf::get() }\n");
+    p.leaf(1);
+    p.build("1", "1");
+    p.leaf(2);
+    let log = p.build("1", "2");
+    assert!(
+        log.contains("relink: retained leaf") && !log.contains("relink: reused middle"),
+        "{log}"
+    );
+}
+
+impl Project {
+    fn build(&self, mode: &str, answer: &str) -> String {
+        self.run(&mut self.command(mode), answer)
+    }
+
+    fn run(&self, cmd: &mut Command, answer: &str) -> String {
+        let out = cmd.output().unwrap();
         let log = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(out.status.success(), "{log}");
         let bin = Command::new(self.0.join("target/debug/app"))
@@ -74,6 +158,187 @@ impl Project {
         assert_eq!(String::from_utf8_lossy(&bin.stdout).trim(), answer, "{log}");
         log
     }
+
+    fn unit(&self, name: &str) -> PathBuf {
+        fs::read_dir(self.0.join("target/debug/build").join(name))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+    }
+
+    fn leaf(&self, n: i32) {
+        self.write(
+            "leaf/src/lib.rs",
+            &format!("pub fn get() -> i32 {{ {n} }}\n"),
+        );
+    }
+}
+
+#[test]
+fn interface_and_shared_instances_invalidate_the_whole_chain() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(false);
+    p.write(
+        "middle/src/lib.rs",
+        "pub fn get() -> i32 { std::hint::black_box(leaf::get() as u32) as i32 }\n",
+    );
+    p.leaf(1);
+    p.build("1", "1");
+    p.leaf(2);
+    let log = p.build("1", "2");
+    assert!(log.contains("relink: reused middle"), "{log}");
+    for (description, before, after) in [
+        (
+            "inline",
+            "#[inline] pub fn get() -> i32 { 1 }",
+            "#[inline] pub fn get() -> i32 { 2 }",
+        ),
+        (
+            "generic",
+            "pub fn f<T>() -> i32 { 1 } pub fn get() -> i32 { f::<u8>() }",
+            "pub fn f<T>() -> i32 { 2 } pub fn get() -> i32 { f::<u8>() }",
+        ),
+        (
+            "const fn",
+            "pub const fn get() -> i32 { 1 }",
+            "pub const fn get() -> i32 { 2 }",
+        ),
+        (
+            "constant",
+            "const N: i32 = 1; pub fn get() -> i32 { N }",
+            "const N: i32 = 2; pub fn get() -> i32 { N }",
+        ),
+        (
+            "signature",
+            "pub fn get() -> i32 { 1 }",
+            "pub fn get() -> u32 { 2 }",
+        ),
+        (
+            "impl",
+            "pub trait T {} pub fn get() -> i32 { 1 }",
+            "pub trait T {} impl T for u32 {} pub fn get() -> i32 { 2 }",
+        ),
+        (
+            "macro",
+            "#[macro_export] macro_rules! n { () => {1} } pub fn get() -> i32 { n!() }",
+            "#[macro_export] macro_rules! n { () => {2} } pub fn get() -> i32 { n!() }",
+        ),
+        (
+            "generic removed",
+            "pub fn get() -> i32 { std::hint::black_box(1u32) as i32 }",
+            "pub fn get() -> i32 { 2 }",
+        ),
+    ] {
+        p.write("leaf/src/lib.rs", before);
+        p.build("1", "1");
+        p.write("leaf/src/lib.rs", after);
+        let log = p.build("1", "2");
+        assert!(
+            !log.contains("relink: retained leaf")
+                && !log.contains("relink: reused middle")
+                && !log.contains("relink: linked app"),
+            "{description}: {log}"
+        );
+    }
+}
+
+#[test]
+fn recovery_and_tracked_inputs() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    p.leaf(1);
+    p.build("", "1");
+    assert!(!p.unit("leaf").join(".forge-relink").exists());
+    p.build("1", "1");
+    p.leaf(2);
+    let mut cmd = p.command("1");
+    let out = cmd.arg("--message-format=json").output().unwrap();
+    let messages = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out.status.success()
+            && messages.contains("never used")
+            && messages.contains("compiler-artifact"),
+        "{messages}"
+    );
+    for line in messages.lines() {
+        serde_json::from_str::<serde_json::Value>(line).unwrap();
+    }
+    assert!(String::from_utf8_lossy(&out.stderr).contains("relink: reused middle"));
+    p.write(
+        "middle/src/lib.rs",
+        "pub fn get() -> i32 { leaf::get() + 5 }\n",
+    );
+    p.build("1", "7");
+    p.write(
+        "leaf/src/lib.rs",
+        "pub fn get() -> i32 { does_not_exist() }",
+    );
+    assert!(!p.command("1").output().unwrap().status.success());
+    p.leaf(3);
+    p.build("1", "8");
+    fs::remove_dir_all(p.unit("middle").join("out")).unwrap();
+    p.leaf(4);
+    p.build("1", "9");
+    fs::write(p.unit("middle").join(".forge-relink/state"), "damaged").unwrap();
+    p.leaf(5);
+    let log = p.build("1", "10");
+    assert!(!log.contains("relink: reused middle"), "{log}");
+    p.write("middle/src/n", "1");
+    p.write("middle/src/lib.rs", r#"pub fn get() -> i32 { leaf::get() + include_str!("n").parse::<i32>().unwrap() + env!("N").parse::<i32>().unwrap() }"#);
+    p.run(p.command("1").env("N", "2"), "8");
+    p.leaf(6);
+    p.write("middle/src/n", "2");
+    p.run(p.command("1").env("N", "2"), "10");
+    p.leaf(7);
+    p.run(p.command("1").env("N", "3"), "12");
+    p.leaf(8);
+    let log = p.run(p.command("").env("N", "3"), "13");
+    assert!(!log.contains("relink:"), "{log}");
+}
+
+#[test]
+fn proc_macro_and_build_script_use_the_new_code() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    p.write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['leaf','middle','app','derive']\nresolver='2'\n",
+    );
+    fs::create_dir_all(p.0.join("derive/src")).unwrap();
+    p.write("derive/Cargo.toml", "[package]\nname='derive'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n[dependencies]\nleaf={path='../leaf'}\n");
+    p.write("derive/src/lib.rs", "use proc_macro::TokenStream;\n#[proc_macro] pub fn value(_: TokenStream) -> TokenStream { leaf::get().to_string().parse().unwrap() }\n");
+    p.write("middle/Cargo.toml", "[package]\nname='middle'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nderive={path='../derive'}\nleaf={path='../leaf'}\n");
+    p.write(
+        "middle/src/lib.rs",
+        "pub fn get() -> (i32,i32) { (derive::value!(), leaf::get()) }\n",
+    );
+    p.write("app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmiddle={path='../middle'}\n[build-dependencies]\nleaf={path='../leaf'}\n");
+    p.write(
+        "app/build.rs",
+        r#"fn main() { println!("cargo:rustc-env=VALUE={}", leaf::get()); }"#,
+    );
+    p.write(
+        "app/src/main.rs",
+        r#"fn main() { println!("{:?} {}", middle::get(), env!("VALUE")); }"#,
+    );
+    p.leaf(1);
+    p.build("1", "(1, 1) 1");
+    p.leaf(2);
+    let log = p.build("1", "(2, 2) 2");
+    assert!(
+        log.contains("relink: retained leaf")
+            && !log.contains("relink: reused middle")
+            && !log.contains("relink: linked app"),
+        "{log}"
+    );
 }
 
 #[test]

@@ -12880,10 +12880,15 @@ fn run_unit(
             let marker_path = linker_fallback_marker_path(&cache_dir, ctx, inv, &spec.primary_tag);
             apply_linker_fallback_if_cached(spec, marker_path, &mut extra, None)
         });
-        let mut relink = if uses_forge && inv.input_is_relative() && !clippy && !is_response_file && active_alloc_id.is_none()
+        let mut relink = if std::env::var_os(crate::relink::ACTIVE).is_some()
+            && uses_forge && inv.input_is_relative() && !clippy && !is_response_file && active_alloc_id.is_none()
             && compiler.len() == 1 && !ctx.dev_dylib && !planned_test && !ctx.cross
             && !inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some())
-            && !codegen_options(inv.hashed.iter().copied()).any(|(k, v)| k == "opt-level" && v != Some("0"))
+            && !inv.has_sanitizer() && !inv.has_prefer_dynamic() && !inv.loads_impure_macro().is_impure()
+            && !codegen_options(inv.hashed.iter().copied()).any(|(k, v)| {
+                (k == "opt-level" && v != Some("0"))
+                    || matches!(k.as_ref(), "linker-plugin-lto" | "profile-generate" | "profile-use" | "instrument-coverage")
+            })
         {
             crate::relink::Unit::begin(ctx, inv, compiler, rargs, &extra, sdkroot)
         } else {

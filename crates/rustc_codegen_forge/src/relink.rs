@@ -8,6 +8,16 @@ use std::io::Write;
 use std::path::Path;
 
 pub(crate) fn record(tcx: TyCtxt<'_>, path: &Path) {
+    // A bundled native archive is an additional, untracked input to an
+    // rlib. Never save it as the product of the Rust sources alone.
+    if tcx.crate_types() != [crate::CrateType::Rlib]
+        || tcx
+            .native_libraries(rustc_hir::def_id::LOCAL_CRATE)
+            .iter()
+            .any(|lib| matches!(lib.kind, crate::NativeLibKind::Static { .. }))
+    {
+        return;
+    }
     if let Some(hash) = source_guard(tcx)
         && let Ok(mut file) = std::fs::File::create_new(path)
     {
@@ -85,7 +95,7 @@ fn source_guard(tcx: TyCtxt<'_>) -> Option<blake3::Hash> {
                 if end.is_some_and(|pos| pos > lo) {
                     let mut layout = src.get(start..at)?.as_bytes().to_vec();
                     for b in &mut layout {
-                        if b.is_ascii() && *b != b'\n' {
+                        if b.is_ascii() && !b.is_ascii_control() {
                             *b = b' ';
                         }
                     }

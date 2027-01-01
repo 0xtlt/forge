@@ -63,7 +63,7 @@ enum Output {
 #[derive(Default, Serialize, Deserialize)]
 struct Archive {
     // The interface of the *retained* rmeta, never the last proposed one.
-    interface: Option<String>,
+    interface: String,
     metadata: String,
     generated: String,
     meta_stamp: String,
@@ -131,6 +131,7 @@ fn configuration(
     h.field(&ctx.rustc_id);
     h.field(&ctx.backend_id);
     h.field(env::var(inv.config_scope(ctx).env()).ok()?);
+    h.field(inputs::digest(Path::new(&env::var_os("CARGO_MANIFEST_PATH")?))?.as_bytes());
     h.field(sdkroot.unwrap_or_default());
     if inv.is_link() {
         h.field(env::var("PATH").ok()?);
@@ -250,7 +251,10 @@ impl<'a> Unit<'a> {
             || inv.emit.contains(&"metadata") != library
             || inv.emit.len() != 2 + usize::from(library)
             || args.iter().any(|a| {
-                a.contains("save-temps") || a.contains("temps-dir") || a.starts_with("--print")
+                a == "-O"
+                    || a.contains("save-temps")
+                    || a.contains("temps-dir")
+                    || a.starts_with("--print")
             })
         {
             return None;
@@ -353,9 +357,7 @@ impl<'a> Unit<'a> {
 
     fn archive(&self) -> Option<(Output, u64)> {
         let meta = fs::read(&self.meta).ok()?;
-        let interface = fs::read(&self.proof)
-            .ok()
-            .and_then(|proof| metadata::interface(&meta, &proof));
+        let interface = metadata::interface(&meta, &fs::read(&self.proof).ok()?)?;
         let stub = metadata::stub(
             &fs::File::open(self.meta.with_extension("rlib")).ok()?,
             &meta,
@@ -444,7 +446,6 @@ impl<'a> Unit<'a> {
                 self.verify(old, &state, stdout)?;
             }
             if let (Output::Library(old), Output::Library(new)) = (&old.output, &mut state.output)
-                && old.interface.is_some()
                 && old.interface == new.interface
                 && old.metadata != new.metadata
                 && let Ok(kept) = fs::read(self.dir.join("meta"))
