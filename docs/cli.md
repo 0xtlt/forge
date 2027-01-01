@@ -269,7 +269,9 @@ Link replay targets binaries, tests and examples using the native `cc` driver. O
 
 Forge keeps private snapshots and link inputs alongside Cargo's `out/` under `.forge-relink/`. This trades disk space and cold build time for faster edits: local workspace units and consumers of their private outputs bypass the shared store, while unrelated registry dependencies can still use it. Unset the variable to return to ordinary builds.
 
-Retained metadata can show stale definition locations in later diagnostics. Inserting lines inside an ordinary function can still be a hit even if it moves a private closure, a trivial constant or a definition across a metadata encoding boundary. Shifts that can affect positions in exported MIR (including derived methods and nontrivial constants), macros or `#[track_caller]` shims force a rebuild. The comparison is conservative: even private declaration changes, a changed set of shared generic instances or a change to compiler hygiene data can block reuse.
+Retained metadata can show stale definition locations in later diagnostics. Inserting lines inside an ordinary function can still be a hit even if it moves a private closure, a trivial constant or a definition across a metadata encoding boundary. Widening a line can also be a hit when it changes only the byte offsets of later lines. Moving a protected position to a different line or column forces a rebuild. Protected positions include exported MIR (including derived methods and nontrivial constants), macros and `#[track_caller]` shims.
+
+Edits in files that supply public macro tokens can still force a rebuild: downstream proc macros can observe file offsets. Even private declaration changes, a changed set of shared generic instances or a change to compiler hygiene data can block reuse.
 
 ### Sharing generic instantiations
 
