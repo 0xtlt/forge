@@ -473,6 +473,31 @@ fn proc_macro_and_build_script_use_the_new_code() {
 }
 
 #[test]
+fn verification_names_the_unit_and_mismatched_output() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    p.leaf(1);
+    p.build("verify", "1");
+    // Simulate an erroneous hit, not a damaged record (which is a miss).
+    let path = p.unit("middle").join(".forge-relink/state");
+    let state = fs::read_to_string(&path).unwrap();
+    let mut state: serde_json::Value =
+        serde_json::from_str(state.split_once('\n').unwrap().1).unwrap();
+    state["output"]["Library"]["generated"] = "unexpected".into();
+    let body = state.to_string();
+    fs::write(path, format!("{}\n{body}", blake3::hash(body.as_bytes()))).unwrap();
+    p.leaf(2);
+    let out = p.command("verify").output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && log.contains("middle: verification failed: metadata differ"),
+        "{log}"
+    );
+}
+
+#[test]
 fn edit_loop() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         eprintln!("skipping: needs FORGE_BACKEND");
