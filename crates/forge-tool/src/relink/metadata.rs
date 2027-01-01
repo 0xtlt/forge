@@ -66,6 +66,31 @@ impl<'a> Reader<'a> {
         Some(())
     }
 
+    // A verification compile sees fresh dependency SVHs, unlike the
+    // would-be hit. Compare every other byte (even diagnostic positions).
+    // This digest is never used to permit a skip.
+    fn verification(mut self, deps: usize) -> Option<String> {
+        let mut h = Hasher::derive_key("forge relink verification v1");
+        h.field(self.bytes.get(..SVH.start)?);
+        let mut start = SVH.end;
+        for _ in 0..deps {
+            self.symbol()?;
+            h.field(self.bytes.get(start..self.at)?);
+            self.take(16)?;
+            start = self.at;
+            match self.byte()? {
+                0 => {}
+                1 => {
+                    self.take(16)?;
+                }
+                _ => return None,
+            }
+            self.take(2)?; // kind, is_private
+        }
+        h.field(self.bytes.get(start..)?);
+        Some(h.hex())
+    }
+
     // LazyTable: width/sparse, len, distance. Only the selected tables
     // need decoding. Sparse indexes precede the packed nonzero entries.
     fn table(&mut self, last: &mut usize, read: bool) -> Option<&'a [u8]> {
@@ -136,7 +161,7 @@ fn little(bytes: &[u8]) -> Option<usize> {
     Some(usize::from_le_bytes(buf))
 }
 
-pub(super) fn interface(bytes: &[u8], proof: &[u8]) -> Option<String> {
+pub(super) fn interface(bytes: &[u8], proof: &[u8]) -> Option<(String, String)> {
     let root = little(bytes.get(8..16)?)?;
     let mut r = Reader { bytes, at: 40 };
     if bytes.get(..8)? != MAGIC || r.string()? != VERSION || proof.len() != 32 {
@@ -159,10 +184,15 @@ pub(super) fn interface(bytes: &[u8], proof: &[u8]) -> Option<String> {
     }
     r.take(6)?;
     let mut last = None;
-    for _ in 0..17 {
+    let mut verification = None;
+    for array in 0..17 {
         let at = r.at;
         let first = last.is_none();
         r.array(&mut last, root)?;
+        if array == 1 {
+            let count = Reader { bytes, at }.number()?;
+            verification = Some(Reader { bytes, at: last? }.verification(count)?);
+        }
         // Only the first lazy distance is relative to the root. Replace
         // it by the absolute location so growing the line map is harmless.
         if first && let Some(pos) = last {
@@ -253,7 +283,7 @@ pub(super) fn interface(bytes: &[u8], proof: &[u8]) -> Option<String> {
     h.field(bytes.get(offsets.at..root)?); // target modifiers, etc.
     h.field(normalized.get(root..distance)?);
     h.field(bytes.get(r.at..)?);
-    Some(h.hex())
+    Some((h.hex(), verification?))
 }
 
 /// The rlib's lib.rmeta is a wrapped CrateHeader, not just a filename.

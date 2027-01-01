@@ -66,10 +66,22 @@ struct Archive {
     interface: String,
     metadata: String,
     generated: String,
+    // Verify builds present fresh metadata to rustc. For just this Cargo
+    // invocation, also propagate the identity we *would* have retained.
+    candidate: Option<(PathBuf, String)>,
     meta_stamp: String,
     lib_stamp: String,
     saved_meta: String,
     saved_lib: String,
+}
+
+impl Archive {
+    fn identity(&self, config: &str) -> String {
+        let mut h = Hasher::derive_key("forge relink dependency v1");
+        h.field(config);
+        h.field(&self.metadata);
+        h.hex()
+    }
 }
 
 fn stamp(path: &Path) -> Option<String> {
@@ -93,13 +105,20 @@ impl State {
         serde_json::from_str(body).ok()
     }
 
-    fn dependency(meta: &Path) -> Option<(String, String)> {
+    fn dependency(meta: &Path, verify: Option<&Path>) -> Option<(String, String)> {
         let state = Self::load(&directory(meta.parent()?)?)?;
         let Output::Library(lib) = state.output else {
             return None;
         };
-        (stamp(meta)? == lib.meta_stamp && stamp(&meta.with_extension("rlib"))? == lib.lib_stamp)
-            .then_some((state.config, lib.metadata))
+        if stamp(meta)? != lib.meta_stamp || stamp(&meta.with_extension("rlib"))? != lib.lib_stamp {
+            return None;
+        }
+        let actual = lib.identity(&state.config);
+        let candidate = match lib.candidate {
+            Some((session, key)) if verify == Some(&session) => key,
+            _ => actual.clone(),
+        };
+        Some((actual, candidate))
     }
 
     fn save(&mut self, dir: &Path, meta: &Path, fresh: bool) -> Option<()> {
@@ -125,7 +144,8 @@ fn configuration(
     args: &[String],
     extra: &[String],
     sdkroot: Option<&str>,
-) -> Option<String> {
+    verify: Option<&Path>,
+) -> Option<(String, String)> {
     let mut h = Hasher::derive_key("forge relink invocation v1");
     h.field(env::current_dir().ok()?.to_str()?);
     h.field(&ctx.rustc_id);
@@ -151,22 +171,28 @@ fn configuration(
         // A script that ran again can have done more than change its stdout.
         h.field(stamp(&inputs::transcript(Path::new(&dir))?.0)?);
     }
+    let common = h.hex();
+    let mut actual = Hasher::derive_key("forge relink graph v1");
+    let mut candidate = Hasher::derive_key("forge relink graph v1");
+    actual.field(&common);
+    candidate.field(&common);
     for dependency in &inv.externs {
         let path = Path::new(dependency.path?);
         if matches!(path.extension()?.to_str()?, "rlib" | "rmeta")
-            && let Some((config, metadata)) = State::dependency(&path.with_extension("rmeta"))
+            && let Some((fresh, previous)) =
+                State::dependency(&path.with_extension("rmeta"), verify)
         {
             // Propagate even a changed proc macro re-exported through an
             // otherwise identical library. A relink changes no Rust SVH.
-            h.field("interface");
-            h.field(config);
-            h.field(metadata);
+            actual.field(fresh);
+            candidate.field(previous);
         } else {
-            h.field("opaque");
-            h.field(stamp(path)?);
+            let id = stamp(path)?;
+            actual.field(&id);
+            candidate.field(id);
         }
     }
-    Some(h.hex())
+    Some((actual.hex(), candidate.hex()))
 }
 
 fn source_key(depinfo: &str, at: SystemTime) -> Option<String> {
@@ -218,6 +244,7 @@ pub(crate) struct Unit<'a> {
     previous: Option<State>,
     binary: bool,
     objcopy: Option<(PathBuf, &'static str)>,
+    verify_session: Option<&'a Path>,
     verify_link: Option<String>,
     unchanged: bool,
 }
@@ -292,7 +319,13 @@ impl<'a> Unit<'a> {
                 }
             }
         }
-        let config = configuration(ctx, inv, compiler, args, extra, sdkroot)?;
+        let verify_session = if env::var_os(VERIFY).is_some() {
+            Some(ctx.session.as_deref()?)
+        } else {
+            None
+        };
+        let (config, candidate) =
+            configuration(ctx, inv, compiler, args, extra, sdkroot, verify_session)?;
         let stem = inv.output_stem();
         let meta = inv.out_dir.join(format!("lib{stem}.rmeta"));
         let dep = inv.out_dir.join(format!("{stem}.d"));
@@ -305,7 +338,7 @@ impl<'a> Unit<'a> {
             return None;
         }
         let previous = State::load(&dir).and_then(|old| {
-            if old.config != config {
+            if old.config != candidate {
                 return None;
             }
             match &old.output {
@@ -339,6 +372,7 @@ impl<'a> Unit<'a> {
             previous,
             binary,
             objcopy,
+            verify_session,
             verify_link: None,
             unchanged,
         })
@@ -347,7 +381,7 @@ impl<'a> Unit<'a> {
     // Restore everything before announcing *any* artifact. The ordinary
     // wrapper epilogue adds the current configuration dependencies to .d.
     pub(crate) fn reuse(&mut self, extra: &mut Vec<String>) -> bool {
-        if self.unchanged && env::var_os(VERIFY).is_none() {
+        if self.unchanged && self.verify_session.is_none() {
             if self.restore().is_some() {
                 return true;
             }
@@ -400,15 +434,14 @@ impl<'a> Unit<'a> {
 
     fn archive(&self) -> Option<(Output, u64)> {
         let meta = fs::read(&self.meta).ok()?;
-        let interface = metadata::interface(&meta, &fs::read(&self.proof).ok()?)?;
+        let (interface, generated) = metadata::interface(&meta, &fs::read(&self.proof).ok()?)?;
         let stub = metadata::stub(
             &fs::File::open(self.meta.with_extension("rlib")).ok()?,
             &meta,
         )?;
-        let generated = hash::hex_of(&meta);
         let archive = Archive {
             interface,
-            metadata: generated.clone(),
+            metadata: hash::hex_of(&meta),
             generated,
             ..Archive::default()
         };
@@ -488,7 +521,14 @@ impl<'a> Unit<'a> {
             if self.unchanged {
                 self.verify(old, &state, stdout)?;
             }
-            if let (Output::Library(old), Output::Library(new)) = (&old.output, &mut state.output)
+            if let (Some(session), Output::Library(prev), Output::Library(new)) =
+                (self.verify_session, &old.output, &mut state.output)
+            {
+                if self.unchanged || prev.interface == new.interface {
+                    new.candidate = Some((session.to_owned(), prev.identity(&old.config)));
+                }
+            } else if let (Output::Library(old), Output::Library(new)) =
+                (&old.output, &mut state.output)
                 && old.interface == new.interface
                 && old.metadata != new.metadata
                 && let Ok(kept) = fs::read(self.dir.join("meta"))

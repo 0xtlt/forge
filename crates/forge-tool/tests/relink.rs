@@ -454,12 +454,18 @@ fn edit_loop() {
             "pub fn get() -> i32 { 1 }\npub fn next() {}\n",
         );
         p.build("verify", "1");
+        let metadata = || fs::read(p.unit("leaf").join(".forge-relink/meta")).unwrap();
+        let before = metadata();
         p.write(
             "leaf/src/lib.rs",
             "pub fn get() -> i32 { 2 }\npub fn next() {}\n",
         );
         let log = p.build("verify", "2");
         assert!(log.contains("relink: verified middle"), "{log}");
+        assert!(
+            before != metadata(),
+            "verification must compile against fresh metadata"
+        );
         p.write(
             "leaf/src/lib.rs",
             "pub fn get() -> i32 {\n  33 }\npub fn next() {}\n",
