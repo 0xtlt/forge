@@ -646,6 +646,137 @@ fn diagnostic_span_width_does_not_matter_across_16k() {
 }
 
 #[test]
+fn wider_body_preserves_later_exported_locations() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    p.write("middle/src/lib.rs", "pub fn get() { leaf::oops(leaf::N); }");
+    p.write(
+        "app/src/main.rs",
+        r#"fn main() {
+            std::panic::set_hook(Box::new(|i| {
+                let loc = i.location().unwrap();
+                println!("{}:{}", loc.line(), loc.column());
+            }));
+            assert!(std::panic::catch_unwind(middle::get).is_err());
+        }"#,
+    );
+    for (body, line) in [("1", 2), ("10000", 2), ("\n10000", 3)] {
+        let generic = "pub fn oops<T>(_: T) { panic!(\"oops\") }";
+        p.write(
+            "leaf/src/lib.rs",
+            &format!(
+                "pub fn local() -> i32 {{ {body} }}\n{generic}\n\
+                 #[derive(Clone, Debug)] pub struct Record(pub i32);\n\
+                 pub const N: u32 = 20 + 22;\n\
+                 #[track_caller] pub fn here() -> u32 {{ std::panic::Location::caller().line() }}\n\
+                 macro_rules! n {{ () => {{ 42 }} }}\n"
+            ),
+        );
+        let log = p.build(
+            "1",
+            &format!("{line}:{}", generic.find("panic!").unwrap() + 1),
+        );
+        if body == "10000" {
+            assert!(log.contains("relink: reused middle"), "{log}");
+            assert!(log.contains("relink: linked app"), "{log}");
+        } else if line == 3 {
+            assert!(!log.contains("relink: reused middle"), "{log}");
+        }
+    }
+}
+
+#[test]
+fn exported_macro_tokens_can_reveal_file_offsets() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::with_macros();
+    p.write(
+        "effect/src/lib.rs",
+        r#"#![feature(proc_macro_span)]
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn offset(input: TokenStream) -> TokenStream {
+    let span = input.into_iter().next().unwrap().span();
+    span.byte_range().start.to_string().parse().unwrap()
+}"#,
+    );
+    p.write("middle/Cargo.toml", "[package]\nname='middle'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='../leaf'}\neffect={path='../effect'}\n");
+    p.write("middle/src/lib.rs", "pub fn get() -> usize { leaf::n!() }");
+    for n in [1, 10000] {
+        let source = format!(
+            "pub fn local() -> u32 {{ {n} }}\npub fn id<T>(x: T) -> T {{ x }}\n\
+             #[macro_export] macro_rules! n {{ () => {{ effect::offset!(probe) }} }}\n"
+        );
+        p.write("leaf/src/lib.rs", &source);
+        p.build("1", &source.find("probe").unwrap().to_string());
+    }
+}
+
+#[test]
+fn same_line_columns_are_not_parent_relative_or_byte_only() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    // Use a non-incremental oracle: rustc's own incremental span hash
+    // aliases a 256-byte shift and equal-byte Unicode replacements.
+    let p = Project::new(false);
+    p.write(
+        "middle/src/lib.rs",
+        "pub fn get() { let f: fn() -> u32 = leaf::here; println!(\"{}\", f()); leaf::oops(1u8); }",
+    );
+    p.write(
+        "app/src/main.rs",
+        r#"fn main() {
+            std::panic::set_hook(Box::new(|i| println!("{}", i.location().unwrap().column())));
+            assert!(std::panic::catch_unwind(middle::get).is_err());
+        }"#,
+    );
+    // 256 bytes aliases rustc's packed column. Two ASCII characters and
+    // one é occupy the same byte count but not the same character count.
+    for pad in ["x".to_owned(), "x".repeat(257), "ab".into(), "é".into()] {
+        let prefix = format!("pub fn local() {{ /*{pad}*/ }} ");
+        let caller = format!("{prefix}#[track_caller] ");
+        let generic = format!("{prefix}pub fn oops<T>(_: T) {{ ");
+        p.write(
+            "leaf/src/lib.rs",
+            &format!(
+                "{caller}pub fn here() -> u32 {{ std::panic::Location::caller().column() }}\n\
+             {}panic!(\"oops\") }}\n",
+                generic.replacen("local", "other", 1),
+            ),
+        );
+        let answer = format!(
+            "{}\n{}",
+            caller.chars().count() + 1,
+            generic.chars().count() + 1
+        );
+        let log = p.build("1", &answer);
+        assert!(!log.contains("relink: reused middle"), "{log}");
+    }
+}
+
+#[test]
+fn changed_position_proof_invalidates_even_byte_identical_incremental_metadata() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    for pad in ["ab", "é"] {
+        p.write(
+            "leaf/src/lib.rs",
+            &format!(
+                "pub fn local() {{ /*{pad}*/ }} #[track_caller] pub fn get() -> i32 {{ 42 }}\n"
+            ),
+        );
+        let log = p.build("1", "42");
+        assert!(!log.contains("relink: reused middle"), "{log}");
+    }
+}
+
+#[test]
 fn shifted_generic_panics_report_the_new_line() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;

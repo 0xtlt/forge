@@ -69,6 +69,9 @@ struct Archive {
     // The interface of the *retained* rmeta, never the last proposed one.
     interface: [String; 6],
     metadata: String,
+    // Incremental rustc can emit the same bytes after a protected
+    // column changes. Carry the generation across proven matches only.
+    generation: String,
     generated: String,
     // Verify builds present fresh metadata to rustc. For just this Cargo
     // invocation, also propagate the identity we *would* have retained.
@@ -84,6 +87,7 @@ impl Archive {
         let mut h = Hasher::derive_key("forge relink dependency v1");
         h.field(config);
         h.field(&self.metadata);
+        h.field(&self.generation);
         h.hex()
     }
 }
@@ -589,13 +593,22 @@ impl<'a> Unit<'a> {
             .then(|| format!("--emit=metadata={}.forge", self.meta.display()))
     }
 
+    // The private session also identifies the cold publication, when
+    // dependents can start before our interface proof is available.
+    fn fresh(&self, meta: &[u8]) -> Option<Archive> {
+        Some(Archive {
+            metadata: hash::hex_of(meta),
+            generation: hash::hex_of(self.ctx.session.as_ref()?.as_os_str().as_encoded_bytes()),
+            ..Archive::default()
+        })
+    }
+
     fn archive(&self, meta: &[u8]) -> Option<(Archive, [u8; 16])> {
         let (interface, generated) = metadata::interface(meta, &fs::read(&self.proof).ok()?)?;
         let archive = Archive {
             interface,
-            metadata: hash::hex_of(meta),
             generated,
-            ..Archive::default()
+            ..self.fresh(meta)?
         };
         Some((archive, meta.get(metadata::SVH)?.try_into().ok()?))
     }
@@ -613,6 +626,9 @@ impl<'a> Unit<'a> {
             && let Output::Library(prev) = &old.output
             && let Some((mut new, svh)) = self.archive(&meta)
         {
+            if prev.interface == new.interface {
+                new.generation.clone_from(&prev.generation);
+            }
             if env::var_os("FORGE_VERBOSE").is_some()
                 && !self.unchanged
                 && new.interface != prev.interface
@@ -667,10 +683,10 @@ impl<'a> Unit<'a> {
         let archive = if let Some((new, _)) = &self.proposed {
             new
         } else {
-            cold = Archive {
-                metadata: hash::hex_of(&meta),
-                ..Archive::default()
+            let Some(fresh) = self.fresh(&meta) else {
+                return;
             };
+            cold = fresh;
             &cold
         };
         let actual = archive.identity(&self.config);

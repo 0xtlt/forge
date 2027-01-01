@@ -2,9 +2,11 @@
 //! span-insensitive query hashes (including panic locations in exported MIR).
 
 mod metadata;
+mod positions;
 
 extern crate rustc_lexer;
 
+use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hir::def::DefKind;
 use rustc_middle::ty::{InstanceKind, TyCtxt};
 use rustc_span::BytePos;
@@ -72,13 +74,19 @@ fn stripped_module(tcx: TyCtxt<'_>, span: rustc_span::Span) -> Option<(BytePos, 
 fn source_guard(tcx: TyCtxt<'_>, encoded: &rustc_hir::def_id::LocalDefIdSet) -> Option<[u8; 32]> {
     let mut holes = Vec::new();
     let mut protected = Vec::new();
+    let mut protect = |span: rustc_span::Span| {
+        protected.push(span);
+        if span.from_expansion() {
+            protected.push(span.source_callsite());
+        }
+    };
     for item in tcx.stripped_cfg_items(rustc_hir::def_id::LOCAL_CRATE) {
         holes.extend(stripped_module(tcx, item.ident.span));
     }
     for id in tcx.hir_body_owners() {
         let span = tcx.hir_body_owned_by(id).value.span;
         if encoded.contains(&id) {
-            protected.push(span.source_callsite());
+            protect(span);
         } else if matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn)
             && !span.from_expansion()
         {
@@ -87,13 +95,13 @@ fn source_guard(tcx: TyCtxt<'_>, encoded: &rustc_hir::def_id::LocalDefIdSet) -> 
     }
     for id in tcx.iter_local_def_id() {
         match tcx.def_kind(id) {
-            DefKind::Macro(_) => protected.push(tcx.def_span(id).source_callsite()),
+            DefKind::Macro(_) => protect(tcx.def_span(id)),
             // Taking a function pointer can generate a downstream shim whose
             // call site (and thus Location::caller()) is the definition.
             DefKind::Fn | DefKind::AssocFn
                 if InstanceKind::Item(id.to_def_id()).requires_caller_location(tcx) =>
             {
-                protected.push(tcx.def_span(id).source_callsite());
+                protect(tcx.def_span(id));
             }
             _ => {}
         }
@@ -109,6 +117,12 @@ fn source_guard(tcx: TyCtxt<'_>, encoded: &rustc_hir::def_id::LocalDefIdSet) -> 
         until = hi;
         true
     });
+    let locations = tcx.with_stable_hashing_context(|mut hcx| {
+        let mut cx = positions::Positions::new(&mut hcx, tcx.sess.source_map());
+        let mut h = StableHasher::new();
+        protected.stable_hash(&mut cx, &mut h);
+        cx.finish(h)
+    })?;
     let mut files = Vec::new();
     for file in tcx
         .sess
@@ -130,14 +144,6 @@ fn source_guard(tcx: TyCtxt<'_>, encoded: &rustc_hir::def_id::LocalDefIdSet) -> 
         };
         field(format!("{:?}", file.name).as_bytes());
         if let Some(src) = &file.src {
-            // A byte offset in unchanged MIR can still denote a different
-            // line/column. Preserve the layout through every body that can
-            // escape, not just the layout *inside* it.
-            let end = protected
-                .iter()
-                .filter(|s| file.contains(s.lo()))
-                .map(|s| s.hi())
-                .max();
             let mut at = 0;
             for &(lo, hi) in holes.iter().filter(|(lo, _)| file.contains(*lo)) {
                 if !file.contains(hi) {
@@ -146,20 +152,6 @@ fn source_guard(tcx: TyCtxt<'_>, encoded: &rustc_hir::def_id::LocalDefIdSet) -> 
                 let start = file.relative_position(lo).0 as usize;
                 field(src.get(at..start)?.as_bytes());
                 at = file.relative_position(hi).0 as usize;
-                if let Some(end) = end.filter(|&pos| pos > lo) {
-                    // A local macro or nested item can end *inside* the
-                    // ordinary body. Later edits do not move that item.
-                    let through = file.relative_position(end.min(hi)).0 as usize;
-                    let mut layout = src.get(start..through)?.as_bytes().to_vec();
-                    for b in &mut layout {
-                        if b.is_ascii() && !b.is_ascii_control() {
-                            *b = b' ';
-                        }
-                    }
-                    field(&layout);
-                } else {
-                    field(&[]);
-                }
             }
             field(src.get(at..)?.as_bytes());
         } else {
@@ -168,5 +160,8 @@ fn source_guard(tcx: TyCtxt<'_>, encoded: &rustc_hir::def_id::LocalDefIdSet) -> 
         files.push(*h.finalize().as_bytes());
     }
     files.sort_unstable();
-    Some(*blake3::hash(files.as_flattened()).as_bytes())
+    let mut h = blake3::Hasher::new();
+    h.update(files.as_flattened());
+    h.update(&locations);
+    Some(*h.finalize().as_bytes())
 }

@@ -1,16 +1,19 @@
 //! Pinned to rustc_metadata/src/rmeta/{mod,encoder,table}. The encoder
-//! writes MIR *before* definition spans. Keep that prefix byte-for-byte;
-//! after it a changed LEB128 width can relocate every shorthand and table.
+//! writes MIR *before* definition spans. Keep the prefix up to MIR intact;
+//! thereafter a changed LEB128 width can relocate every shorthand and table.
 //! Drive the query hash from the actual nonempty slots, not a second
 //! implementation of rustc's reachability and should_encode_* decisions.
 
+use super::positions::{self, Positions};
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hir::def::{DefKind, Res};
-use rustc_hir::def_id::{LOCAL_CRATE, LocalDefIdSet, LocalModId};
+use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId, LocalDefIdSet, LocalModId};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::OutputType;
+use rustc_span::hygiene::{HygieneRemapper, LocalExpnIdRemapper};
+use rustc_span::{ExpnId, LocalExpnId};
 
 struct Reader<'a> {
     data: &'a [u8],
@@ -128,6 +131,112 @@ fn field(h: &mut blake3::Hasher, bytes: &[u8]) {
     h.update(bytes);
 }
 
+// Exactly the values passed to table_writer in EncodeContext::encode_mir.
+// StableHash follows AllocId to GlobalAlloc, including memory, initialization
+// mask and provenance. CfgCache is neither serialized nor hashed.
+fn mir_values(tcx: TyCtxt<'_>, slots: &[(usize, LocalDefId)]) -> Option<[u8; 16]> {
+    tcx.with_stable_hashing_context(|mut hcx| {
+        let mut cx = Positions::new(&mut hcx, tcx.sess.source_map());
+        let mut h = StableHasher::new();
+        for &(table, id) in slots {
+            (table, id).stable_hash(&mut cx, &mut h);
+            macro_rules! hash {
+                ($expr:expr) => {
+                    ($expr).stable_hash(&mut cx, &mut h)
+                };
+            }
+            match table {
+                42 => hash!(tcx.optimized_mir(id)),
+                43 => hash!(tcx.mir_for_ctfe(id)),
+                44 => hash!(tcx.trivial_const(id)?),
+                45 => hash!(tcx.closure_saved_names_of_captured_variables(id)),
+                46 => hash!(tcx.mir_coroutine_witnesses(id)?),
+                47 => hash!(tcx.promoted_mir(id)),
+                48 => hash!(tcx.thir_abstract_const(id).ok()??),
+                52 => hash!(tcx.mir_const_qualif(id)),
+                53 => hash!(rustc_metadata::rendered_const(
+                    tcx,
+                    tcx.hir_maybe_body_owned_by(id)?,
+                    id
+                )),
+                _ => return None,
+            }
+        }
+        cx.finish(h)
+    })
+}
+
+// encode_hygiene interleaves SyntaxContextKey, ExpnData and ExpnHash
+// records. Keys contain only IDs and transparency. ExpnHash is derived
+// from ExpnData, including parent-relative offsets. Use it to find the
+// original expansion, not as evidence that two expansions differ.
+fn hygiene(
+    tcx: TyCtxt<'_>,
+    data: &[u8],
+    tables: &[Table<'_>; 3],
+    end: usize,
+    out: &mut blake3::Hasher,
+) -> Option<usize> {
+    let mut entries = vec![(end, 3, 0)];
+    for (kind, table) in tables.iter().enumerate() {
+        out.update(&table.len.to_le_bytes());
+        table.slots(|i, value| {
+            entries.push((little(value)?, kind, i));
+            Some(())
+        })?;
+    }
+    entries.sort_unstable();
+    let mut by_hash = FxHashMap::default();
+    let count = LocalExpnIdRemapper::with(|r| r.len());
+    for id in (0..count).map(LocalExpnId::from_usize) {
+        let hash = id.to_expn_id().expn_hash();
+        if hash.is_root() && id.as_u32() != 0 {
+            continue; // Expansion ID reserved but never filled.
+        }
+        let key = (hash.stable_crate_id().as_u64(), hash.local_hash().as_u64());
+        if by_hash.insert(key, id).is_some() {
+            return None;
+        }
+    }
+    let mut ids = FxHashMap::default();
+    tables[2].slots(|i, value| {
+        let at = little(value)?;
+        let hash = Fingerprint::from_le_bytes(data.get(at..at + 16)?.try_into().ok()?);
+        let (a, b) = hash.split();
+        ids.insert(i, *by_hash.get(&(a.as_u64(), b.as_u64()))?);
+        Some(())
+    })?;
+    let digest = tcx.with_stable_hashing_context(|mut hcx| {
+        let mut cx = Positions::new(&mut hcx, tcx.sess.source_map());
+        let mut h = StableHasher::new();
+        for pair in entries.windows(2) {
+            let (start, kind, index) = pair[0];
+            let bytes = data.get(start..pair[1].0)?;
+            if bytes.is_empty() {
+                return None;
+            }
+            (kind, index).stable_hash(&mut cx, &mut h);
+            match kind {
+                0 => bytes.stable_hash(&mut cx, &mut h),
+                1 => {
+                    let id = ids.remove(&index)?;
+                    let mut expn = id.expn_data();
+                    // Avoid hashing the parent's derived ExpnHash. Keep
+                    // its actual edge in the same graph as all span marks.
+                    (id.as_u32(), positions::expansion(expn.parent)).stable_hash(&mut cx, &mut h);
+                    expn.parent = ExpnId::root();
+                    expn.stable_hash(&mut cx, &mut h);
+                }
+                2 if bytes.len() == 16 => {}
+                _ => return None,
+            }
+        }
+        cx.finish(h)
+    })?;
+    out.update(&digest);
+    ids.is_empty().then_some(entries[0].0)
+}
+
 // Header and dependencies, exported MIR, definitions, exported symbols,
 // hygiene and file names, source guard. Order also identifies a miss.
 pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
@@ -230,6 +339,7 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
     let mut mir = usize::MAX;
     let mut defs = usize::MAX;
     let mut encoded = LocalDefIdSet::default();
+    let mut mir_slots = Vec::new();
     let mut definitions = blake3::Hasher::new();
     let mut hasher = StableHasher::new();
     let mut success = None;
@@ -248,13 +358,6 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
                     macro_rules! hash {
                         ($expr:expr) => { ($expr).stable_hash(hcx, &mut hasher) };
                     }
-                    // Expansion IDs must always use default hash controls.
-                    macro_rules! hygiene {
-                        ($expr:expr) => {{
-                            let value = $expr;
-                            hcx.while_hashing_spans(true, |hcx| value.stable_hash(hcx, &mut hasher))
-                        }};
-                    }
                     match table {
                         // Non-lazy fields including flags, visibility kinds,
                         // def-path hashes, impl parents and coroutine IDs.
@@ -264,12 +367,12 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
                             definitions.update(&little(value)?.checked_sub(keys)?.to_le_bytes());
                             return Some(());
                         }
-                        // All MIR and CTFE tables (including trivial values)
-                        // precede definition records. Preserve their offsets.
+                        // Offsets depend on encoded span widths, not just
+                        // values. Compare the slots and their values instead.
                         42..=48 | 52 | 53 => {
                             mir = mir.min(little(value)?);
                             if matches!(table, 42 | 43) { encoded.insert(id); }
-                            definitions.update(&little(value)?.checked_sub(keys)?.to_le_bytes());
+                            mir_slots.push((table, id));
                             return Some(());
                         }
                         0 => hash!(tcx.intrinsic(did)),
@@ -290,8 +393,8 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
                             _ => hash!(variant().fields),
                         },
                         26 => hash!(tcx.local_visibility(id)),
-                        27 => hygiene!(tcx.def_span(id).ctxt()),
-                        28 => hygiene!(tcx.def_ident_span(did)?.ctxt()),
+                        27 => positions::context(tcx.def_span(id).ctxt(), hcx, &mut hasher),
+                        28 => positions::context(tcx.def_ident_span(did)?.ctxt(), hcx, &mut hasher),
                         29 => hash!(tcx.lookup_stability(did)),
                         30 => hash!(tcx.lookup_const_stability(did)),
                         31 => hash!(tcx.lookup_default_body_stability(did)),
@@ -313,7 +416,7 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
                         59 => hash!(tcx.adt_async_destructor(id)),
                         61 => hash!(tcx.eval_static_initializer(did).ok()?),
                         62 => hash!(tcx.trait_def(did)),
-                        63 => hygiene!(tcx.expn_that_defined(did)),
+                        63 => hash!(positions::expansion(tcx.expn_that_defined(did))),
                         64 => {
                             let rustc_hir::Node::Field(f) = tcx.hir_node_by_def_id(id) else { return None };
                             hash!(f.default?.def_id);
@@ -322,7 +425,17 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
                         66 => hash!(tcx.adt_def(did).repr()),
                         68 => hash!(variant()),
                         69 => hash!(tcx.associated_item(did).container),
-                        70 => hygiene!(tcx.hir_expect_item(id).expect_macro().1),
+                        70 => {
+                            let mut valid = None;
+                            hcx.while_hashing_spans(true, |hcx| {
+                                let mut cx = Positions::new(hcx, tcx.sess.source_map());
+                                cx.exported_tokens = tcx.local_visibility(id).is_public();
+                                let mut h = StableHasher::new();
+                                tcx.hir_expect_item(id).expect_macro().1.stable_hash(&mut cx, &mut h);
+                                valid = cx.finish(h);
+                            });
+                            definitions.update(&valid?);
+                        }
                         71 => hash!(tcx.deduced_param_attrs(did)),
                         72 => hash!(tcx.collect_return_position_impl_trait_in_trait_tys(did).ok()?),
                         73 => hash!(tcx.resolutions(()).doc_link_resolutions.get(&LocalModId::new_unchecked(id))?),
@@ -364,7 +477,9 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
         field(&mut header, data.get(40..mir)?);
     }
     let mut bodies = blake3::Hasher::new();
-    field(&mut bodies, data.get(mir..defs)?);
+    field(&mut bodies, &mir_values(tcx, &mir_slots)?);
+    // Keep the allocation graph as an extra guard against alias changes:
+    // stable hashing dereferences allocation IDs rather than hashing identity.
     if allocs != 0 {
         let mut offsets = Reader {
             data,
@@ -402,29 +517,12 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
             }
         }
     }
-    let mut hygiene = vec![r.table(&mut last)?];
+    let contexts = r.table(&mut last)?;
     let end_hygiene = last;
-    for _ in 1..3 {
-        hygiene.push(r.table(&mut last)?);
-    }
-    let mut start = end_hygiene;
-    for t in &hygiene {
-        t.slots(|_, value| {
-            start = start.min(little(value)?);
-            Some(())
-        })?;
-    }
+    let tables = [contexts, r.table(&mut last)?, r.table(&mut last)?];
+    let start = hygiene(tcx, data, &tables, end_hygiene, &mut auxiliary)?;
     if let Some(first) = first {
         field(&mut auxiliary, data.get(first..start)?);
-    }
-    field(&mut auxiliary, data.get(start..end_hygiene)?);
-    for t in hygiene {
-        t.slots(|i, value| {
-            auxiliary
-                .update(&i.to_le_bytes())
-                .update(&little(value)?.checked_sub(start)?.to_le_bytes());
-            Some(())
-        })?;
     }
     let map = last.checked_add(r.number()?)?;
     last = map;
