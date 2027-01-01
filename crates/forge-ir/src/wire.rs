@@ -40,32 +40,78 @@ fn budget_exceeded(required: usize, limit: usize) -> io::Error {
 /// [`Writer::positional`]).
 pub(crate) type SymbolPositions = rustc_hash::FxHashMap<Symbol, u32>;
 
+/// The distinct source locations of a function in the order its
+/// instructions first have them, and where each one is in that order (see
+/// [`Writer::positional`]).
+#[derive(Default)]
+pub(crate) struct LocTable {
+    locs: Vec<u64>,
+    positions: rustc_hash::FxHashMap<u64, u32>,
+}
+
+impl LocTable {
+    pub(crate) fn new(locs: &[u64]) -> Self {
+        let mut table = Self::default();
+        let mut last = 0;
+        for &l in locs {
+            // Most instructions have the location of the one before them.
+            if l != 0 && l != last {
+                last = l;
+                table.positions.entry(l).or_insert_with(|| {
+                    table.locs.push(l);
+                    table.locs.len() as u32
+                });
+            }
+        }
+        table
+    }
+
+    /// The position of `loc`, counted from 1: 0 stays "no location".
+    #[inline]
+    pub(crate) fn position(&self, loc: u64) -> Option<u64> {
+        if loc == 0 { Some(0) } else { self.positions.get(&loc).map(|&p| u64::from(p)) }
+    }
+
+    /// The location at `position`.
+    #[inline]
+    pub(crate) fn loc(&self, position: u64) -> Option<u64> {
+        match position.checked_sub(1) {
+            None => Some(0),
+            Some(i) => self.locs.get(usize::try_from(i).ok()?).copied(),
+        }
+    }
+}
+
 pub(crate) struct Writer<'a, const COUNT: bool = false> {
     buf: &'a mut Vec<u8>,
     len: usize,
     /// When set, symbols are written as their index in this table instead
     /// of their module ID.
     positions: Option<&'a SymbolPositions>,
+    /// Likewise for source locations.
+    locs: Option<&'a LocTable>,
 }
 
 impl<'a> Writer<'a> {
     #[inline]
     pub(crate) fn new(buf: &'a mut Vec<u8>) -> Self {
-        Self { buf, len: 0, positions: None }
+        Self { buf, len: 0, positions: None, locs: None }
     }
 
     /// Writes each function and data symbol as its index in `positions`
-    /// (`u32::MAX` for one the table lacks), so that the bytes do not
-    /// depend on where the symbols sit in the module.
+    /// (`u32::MAX` for one the table lacks) and each source location as its
+    /// position in `locs` (`u64::MAX`), so that the bytes depend neither on
+    /// where the symbols sit in the module nor on the lines and the file
+    /// numbers.
     #[inline]
-    pub(crate) fn positional(buf: &'a mut Vec<u8>, positions: &'a SymbolPositions) -> Self {
-        Self { buf, len: 0, positions: Some(positions) }
+    pub(crate) fn positional(buf: &'a mut Vec<u8>, positions: &'a SymbolPositions, locs: &'a LocTable) -> Self {
+        Self { buf, len: 0, positions: Some(positions), locs: Some(locs) }
     }
 }
 
 impl<'a> Writer<'a, true> {
     pub(crate) fn counting(buf: &'a mut Vec<u8>) -> Self {
-        Self { buf, len: 0, positions: None }
+        Self { buf, len: 0, positions: None, locs: None }
     }
 
     pub(crate) fn encoded_len(&self) -> usize {
@@ -2152,10 +2198,19 @@ pub(crate) fn write_function_mapped<M: IdMap>(w: &mut Writer<'_>, f: &Function, 
         // difference is one byte.
         w.len(f.locs.len());
         let mut prev_l = 0u64;
-        for &l in &f.locs {
-            let l = if M::IDENTITY || l == 0 { l } else { map.loc(l) };
-            w.varu64(l ^ prev_l);
-            prev_l = l;
+        if let Some(table) = w.locs {
+            let mut last = 0u64;
+            for &loc in &f.locs {
+                let l = if loc == last { prev_l } else { table.position(loc).unwrap_or(u64::MAX) };
+                w.varu64(l ^ prev_l);
+                (last, prev_l) = (loc, l);
+            }
+        } else {
+            for &l in &f.locs {
+                let l = if M::IDENTITY || l == 0 { l } else { map.loc(l) };
+                w.varu64(l ^ prev_l);
+                prev_l = l;
+            }
         }
     }
     if let Some(eh) = &f.eh {

@@ -2895,6 +2895,10 @@ objects in `.debug_*` sections.
   object has one compile unit with the files its kept functions name
   (`debug = "line-tables-only"` or `debug = true` in the release profile:
   backtraces, `atos`, `dwarfdump --debug-line`, lldb breakpoints).
+* A pass may copy a location, test it for 0 and compare two for equality.
+  It may not read the file, line or column or order two locations: the
+  function cache leaves them out of its keys and fills in the current ones
+  (`BodyKey` in `forge-ir/src/body_cache.rs`).
 * Without `-Cdebuginfo` nothing changes: release binaries are
   byte-identical, and so is the compiler's work (forge-opt built by
   Forge: the same 97.0 billion instructions with and without the

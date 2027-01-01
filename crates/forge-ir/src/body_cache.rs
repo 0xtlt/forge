@@ -12,6 +12,16 @@
 //! added or removed elsewhere renumbers the IDs of the module but not that
 //! table, so the other functions keep their entries, and a restored body
 //! names the symbols of the module being compiled.
+//!
+//! Source locations (`Function::locs`) are kept the same way: the key and
+//! the saved work name each by its place among the locations of the
+//! function, so the key says which instructions share a location but not the
+//! file, line or column. A line added above a function, or a file added to
+//! the module's table, leaves its entry valid, and a restored body has the
+//! locations of the module being compiled. The rest of the debug
+//! information (names, types and lines of functions and variables, the file
+//! table) is read by the object writer only, which is not cached; the stack
+//! slots of the variables, which code generation reads, are in the key.
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -19,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
-use crate::wire::SymbolPositions;
+use crate::wire::{LocTable, SymbolPositions};
 use crate::{DataId, DataKind, FuncId, Function, InstData, Linkage, Module, ModuleDecls, Symbol, HOME_SHARED};
 use bincode::Options;
 use rustc_hash::FxHashMap;
@@ -32,7 +42,8 @@ pub struct BodyCacheOptions {
     /// (for example per-CGU O1+ compiles).
     pub allow_non_whole_program: bool,
     /// Allow caching modules with debug info (`decls.debug.is_some()`).
-    /// Per-function debug variable slots are hashed into each body key.
+    /// Each key covers the slots of its function's debug variables and which
+    /// of its instructions share a source location (see [`BodyKey`]).
     pub allow_debug: bool,
     /// Minimum number of defined functions required before opening a snapshot.
     pub min_funcs: usize,
@@ -47,7 +58,7 @@ impl Default for BodyCacheOptions {
     fn default() -> Self {
         Self {
             allow_non_whole_program: false,
-            allow_debug: false,
+            allow_debug: true,
             min_funcs: 512,
             min_insts: 32,
             verify: false,
@@ -425,11 +436,12 @@ const BUCKETED: &[u8] = b"\xffFB1";
 /// The format of the keys and of the entries of a snapshot in one piece,
 /// which is only read (a bucketed one replaces it). A snapshot with another
 /// tag is empty: every lookup misses.
-const FORMAT: &[u8] = b"forge-fn-cache-v12\0";
+const FORMAT: &[u8] = b"forge-fn-cache-v14\0";
 /// The bucketed snapshot format tag: a snapshot with another version or magic
 /// misses cleanly without corruption. (Upstream's bucketed snapshots are v12,
-/// with keys that name symbols by ID: not the ones of [`BodyKey`].)
-const BUCKETED_FORMAT: &[u8] = b"forge-fn-cache-v13\0";
+/// with keys that name symbols by ID: not the ones of [`BodyKey`]. Those of
+/// v13 had source locations as they are.)
+const BUCKETED_FORMAT: &[u8] = b"forge-fn-cache-v15\0";
 const BUCKETED_HEADER_LEN: usize = BUCKETED.len() + BUCKETED_FORMAT.len() + 1 + NUM_BUCKETS * BUCKET_META_LEN;
 
 #[derive(Default)]
@@ -480,6 +492,12 @@ const ENTRY_BUDGET: usize = MAX_BYTES as usize - 9 - FORMAT.len();
 /// an ID to look something up, test two for equality, or key a map it does
 /// not iterate; to order symbols it uses where the body names them.
 ///
+/// Source locations are numbered the same way, from 1, in the order the
+/// instructions first have them (0 is "none"), and the rule is the same:
+/// **work may copy a location, test it for 0 or compare two for equality,
+/// and nothing else.** It may not unpack one, order two, or make one the
+/// function did not have (a result with such a location is not recorded).
+///
 /// Proved (`wave34_stable_cache_keys.lean`): when a phase obeys the rule (it
 /// commutes with renaming the symbols), a result saved under a key and
 /// restored in a module with the same key equals a fresh run there; two
@@ -487,11 +505,14 @@ const ENTRY_BUDGET: usize = MAX_BYTES as usize - 9 - FORMAT.len();
 /// different contents never share a key, taking the hash as injective.
 /// Tested only: that the phases obey the rule. `forge/tests/stable_keys.rs`
 /// permutes the IDs and renumbers the names of whole modules, runs every
-/// phase for each target, and compares the results mapped back.
+/// phase for each target, and compares the results mapped back; it does the
+/// same with the files and lines of the locations. The proofs for locations
+/// and debug variables are in `wave39_debug_body_cache.lean`.
 pub struct BodyKey {
     digest: Digest,
     symbols: Vec<Symbol>,
     positions: SymbolPositions,
+    locs: LocTable,
     /// The work looked up a symbol by name that the table lacks (see
     /// [`Self::track`]): its result is not recorded.
     escaped: Cell<bool>,
@@ -611,19 +632,26 @@ pub(crate) fn note_lookup(name: &str, found: Option<Symbol>) {
     });
 }
 
-/// A cached value that names module symbols. [`FunctionCache::record`]
-/// saves it with each symbol replaced by its position in the [`BodyKey`],
-/// and [`FunctionCache::restore`] maps the positions back.
+/// A cached value that names module symbols and source locations.
+/// [`FunctionCache::record`] saves it with each one replaced by its position
+/// in the [`BodyKey`], and [`FunctionCache::restore`] maps the positions back.
 pub trait SymbolRefs {
     /// Replaces every symbol the value names with `map` of it. Returns
     /// `false` as soon as `map` returns `None` (the value is then partly
     /// mapped and must be dropped).
     fn map_symbols(&mut self, map: &mut dyn FnMut(Symbol) -> Option<Symbol>) -> bool;
+
+    /// The same for every source location ([`crate::pack_loc`]), 0 included.
+    fn map_locs(&mut self, map: &mut dyn FnMut(u64) -> Option<u64>) -> bool;
 }
 
-/// Plain bytes name no symbol.
+/// Plain bytes name no symbol and no location.
 impl SymbolRefs for Vec<u8> {
     fn map_symbols(&mut self, _: &mut dyn FnMut(Symbol) -> Option<Symbol>) -> bool {
+        true
+    }
+
+    fn map_locs(&mut self, _: &mut dyn FnMut(u64) -> Option<u64>) -> bool {
         true
     }
 }
@@ -652,6 +680,19 @@ impl SymbolRefs for Function {
                 Some(Symbol::Data(d)) => *ty = d,
                 _ => return false,
             }
+        }
+        true
+    }
+
+    fn map_locs(&mut self, map: &mut dyn FnMut(u64) -> Option<u64>) -> bool {
+        // Most instructions have the location of the one before them.
+        let mut last = (0, 0);
+        for loc in self.locs.iter_mut().filter(|l| **l != 0) {
+            if *loc != last.0 {
+                let Some(mapped) = map(*loc) else { return false };
+                last = (*loc, mapped);
+            }
+            *loc = last.1;
         }
         true
     }
@@ -799,9 +840,9 @@ fn hash_func_decl(d: &crate::FuncDecl) -> Digest {
 fn hash_data_shape(d: &crate::DataDecl) -> Digest {
     let anonymous = d.linkage == Linkage::Local && d.kind == DataKind::ReadOnly && d.section.is_none();
     let numbered = if anonymous { numbered_prefix(&d.name, NUMBERED_DATA) } else { None };
-    let none = SymbolPositions::default();
+    let (none, no_locs) = (SymbolPositions::default(), LocTable::default());
     let mut buf = Vec::with_capacity(32 + d.name.len() + d.bytes.len() + d.relocs.len() * 20);
-    let mut w = crate::wire::Writer::positional(&mut buf, &none);
+    let mut w = crate::wire::Writer::positional(&mut buf, &none, &no_locs);
     let name = numbered.unwrap_or_else(|| hashed_name(&d.name, d.linkage));
     crate::wire::write_data_decl_as(&mut w, name, d);
     *blake3::hash(&buf).as_bytes()
@@ -1118,13 +1159,14 @@ impl FunctionCache {
             }
         }
         let Table { symbols, positions, .. } = table;
+        let locs = LocTable::new(&f.locs);
         let mut h = self.common.clone();
         h.update(&state.to_le_bytes());
         h.update(&(symbols.len() as u64).to_le_bytes());
-        // The body, naming each symbol by position.
+        // The body, naming each symbol and source location by position.
         let mut hash_body = |buf: &mut Vec<u8>| {
             buf.clear();
-            crate::wire::write_function(&mut crate::wire::Writer::positional(buf, &positions), f, true);
+            crate::wire::write_function(&mut crate::wire::Writer::positional(buf, &positions, &locs), f, true);
             h.update(&(buf.len() as u64).to_le_bytes());
             h.update(buf);
             trim_hash_buffer(buf);
@@ -1195,6 +1237,7 @@ impl FunctionCache {
             digest: *h.finalize().as_bytes(),
             symbols,
             positions,
+            locs,
             escaped: Cell::new(false),
         })
     }
@@ -1204,9 +1247,15 @@ impl FunctionCache {
         self.previous.get_and_mark(&key.digest)
     }
 
-    /// Whether `f` names only symbols `key` covers.
+    /// Whether `f` names only symbols and source locations `key` covers.
     fn covers_function(key: &BodyKey, f: &Function) -> bool {
-        function_symbols(f).all(|s| key.covers(s))
+        function_symbols(f).all(|s| key.covers(s)) && {
+            let mut last = 0;
+            f.locs.iter().all(|&l| l == last || {
+                last = l;
+                key.locs.position(l).is_some()
+            })
+        }
     }
 
     /// Restore a generic bincode-serialized cache payload (e.g. `CompiledFunction`).
@@ -1229,7 +1278,7 @@ impl FunctionCache {
             self.note_miss();
             return None;
         };
-        if !value.map_symbols(&mut |s| key.resolve(s)) {
+        if !value.map_symbols(&mut |s| key.resolve(s)) || !value.map_locs(&mut |l| key.locs.loc(l)) {
             self.note_miss();
             return None;
         }
@@ -1240,13 +1289,13 @@ impl FunctionCache {
     /// Record a generic bincode-serialized cache payload (e.g. `CompiledFunction`).
     /// For [`Function`] bodies, use [`Self::record_function`] or
     /// [`Self::record_with_function`]. Nothing is recorded when the value
-    /// names a symbol the key does not cover.
+    /// names a symbol or a source location the key does not cover.
     pub fn record<T: serde::Serialize + SymbolRefs + Clone>(&self, key: &BodyKey, value: &T) {
         if key.escaped() {
             return;
         }
         let mut value = value.clone();
-        if !value.map_symbols(&mut |s| key.to_position(s)) {
+        if !value.map_symbols(&mut |s| key.to_position(s)) || !value.map_locs(&mut |l| key.locs.position(l)) {
             return;
         }
         let mut body = Vec::new();
@@ -1259,19 +1308,21 @@ impl FunctionCache {
         }
     }
 
-    /// Decodes a saved [`Function`], naming the symbols of this module.
+    /// Decodes a saved [`Function`], naming the symbols and source
+    /// locations of this module.
     fn read_function(key: &BodyKey, bytes: &[u8]) -> Option<Function> {
         let mut r = crate::wire::Reader::new(bytes);
         let (mut f, _) = crate::wire::read_function(&mut r, None).ok().filter(|_| r.is_empty())?;
-        f.map_symbols(&mut |s| key.resolve(s)).then_some(f)
+        (f.map_symbols(&mut |s| key.resolve(s)) && f.map_locs(&mut |l| key.locs.loc(l))).then_some(f)
     }
 
-    /// Encodes `f` with its symbols as positions, if `key` covers them.
+    /// Encodes `f` with its symbols and source locations as positions, if
+    /// `key` covers them.
     fn write_function(key: &BodyKey, f: &Function, body: &mut Vec<u8>) -> bool {
         if key.escaped() || !Self::covers_function(key, f) {
             return false;
         }
-        crate::wire::write_function(&mut crate::wire::Writer::positional(body, &key.positions), f, true);
+        crate::wire::write_function(&mut crate::wire::Writer::positional(body, &key.positions, &key.locs), f, true);
         true
     }
 
@@ -1891,7 +1942,7 @@ mod tests {
                 .push(InstData::TlsAddr { data: invalid });
             assert!(snapshot(&m, 3).key(id, m.body(id).unwrap(), &m.decls).is_none());
             m.decls.debug = Some(Default::default());
-            assert!(FunctionCache::open(&m, "bodies", || 3).is_none());
+            assert!(FunctionCache::open(&m, "bodies", || 3).is_some());
         });
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2616,6 +2667,10 @@ mod tests {
             fn map_symbols(&mut self, map: &mut dyn FnMut(Symbol) -> Option<Symbol>) -> bool {
                 self.0.iter_mut().all(|s| map(*s).map(|m| *s = m).is_some())
             }
+
+            fn map_locs(&mut self, _: &mut dyn FnMut(u64) -> Option<u64>) -> bool {
+                true
+            }
         }
         let refs = |m: &Module| {
             Refs(vec![
@@ -2656,6 +2711,92 @@ mod tests {
             assert_eq!(stats.bodies, PhaseStats { hits: 1, misses: 0 });
             assert_eq!(stats.codegen, PhaseStats { hits: 1, misses: 0 });
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Lines that move and files that get another number leave a key alone,
+    /// and the saved work comes back with the locations of the module that
+    /// restores it. Which instructions share a location is in the key, and
+    /// work at a location the function does not have is not recorded.
+    #[test]
+    fn moved_lines_keep_keys_and_restore_current_locations() {
+        use crate::pack_loc;
+        #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+        struct Rows(Vec<u64>);
+        impl SymbolRefs for Rows {
+            fn map_symbols(&mut self, _: &mut dyn FnMut(Symbol) -> Option<Symbol>) -> bool {
+                true
+            }
+
+            fn map_locs(&mut self, map: &mut dyn FnMut(u64) -> Option<u64>) -> bool {
+                self.0.iter_mut().all(|l| map(*l).map(|m| *l = m).is_some())
+            }
+        }
+        let dir = scratch("locations");
+        let path = dir.join("unit.bodies");
+        let (base, f) = reach_module(0, 0, false);
+        // Runs at one location, none at all, and one that comes back.
+        let with = |locs: [u64; 3]| {
+            let mut m = base.clone();
+            m.decls.debug = Some(Box::new(crate::DebugInfo { files: vec!["a.rs".into(), "b.rs".into()], ..Default::default() }));
+            let body = m.bodies[f.index()].as_mut().unwrap();
+            let [a, b, c] = locs;
+            body.locs = (0..body.insts.len()).map(|i| [a, a, b, 0, a, c, c][i % 7]).collect();
+            m
+        };
+        let rows = |locs: [u64; 3]| Rows(vec![locs[1], locs[0], 0, locs[2]]);
+        // The work: reverses the locations.
+        let work = |m: &Module| {
+            let mut out = m.body(f).unwrap().clone();
+            out.locs.reverse();
+            out
+        };
+        // Whether the cache had the work of both phases, which is checked.
+        let hit = |locs: [u64; 3], foreign: Option<u64>| {
+            let m = with(locs);
+            with_body_cache(Some(path.clone()), || {
+                let bodies = FunctionCache::open(&m, "bodies", || 3u8).unwrap();
+                let k = bodies.key(f, m.body(f).unwrap(), &m.decls).unwrap();
+                let (mut fresh, mut fresh_rows) = (work(&m), rows(locs));
+                let saved = bodies.restore_function(&k);
+                if let Some(saved) = &saved {
+                    assert_eq!(saved.locs, fresh.locs);
+                    assert_eq!(format!("{saved:?}"), format!("{fresh:?}"));
+                }
+                if let Some(foreign) = foreign {
+                    *fresh.locs.last_mut().unwrap() = foreign;
+                    fresh_rows.0.push(foreign);
+                }
+                bodies.record_function(&k, &fresh);
+                assert_eq!(bodies.changed.lock().unwrap().entries.is_empty(), foreign.is_some());
+                bodies.publish();
+                let codegen = FunctionCache::open(&m, "codegen", || 3u8).unwrap();
+                let k = codegen.key(f, m.body(f).unwrap(), &m.decls).unwrap();
+                let saved_rows = codegen.restore::<Rows>(&k);
+                if let Some(saved) = &saved_rows {
+                    assert_eq!(*saved, rows(locs));
+                }
+                codegen.record(&k, &fresh_rows);
+                assert_eq!(codegen.changed.lock().unwrap().entries.is_empty(), foreign.is_some());
+                codegen.publish();
+                assert_eq!(saved.is_some(), saved_rows.is_some());
+                saved.is_some()
+            })
+        };
+        let at = |file, line| pack_loc(file, line, 5);
+        // A location from outside: nothing is there for the next build.
+        assert!(!hit([at(0, 10), at(0, 11), at(1, 3)], Some(at(0, 99))));
+        assert!(!hit([at(0, 10), at(0, 11), at(1, 3)], None));
+        assert!(hit([at(0, 10), at(0, 11), at(1, 3)], None));
+        // Lines added above, in one file or both; files in the other order;
+        // lines in another order and other columns.
+        assert!(hit([at(0, 11), at(0, 12), at(1, 3)], None));
+        assert!(hit([at(1, 300), at(1, 301), at(0, 1)], None));
+        assert!(hit([pack_loc(0, 20, 1), pack_loc(0, 9, 2), pack_loc(7, 9, 2)], None));
+        // Two locations became one, or there is none where one was.
+        assert!(!hit([at(0, 10), at(0, 10), at(1, 3)], None));
+        assert!(!hit([at(0, 10), at(0, 11), at(0, 11)], None));
+        assert!(!hit([at(0, 10), 0, at(1, 3)], None));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

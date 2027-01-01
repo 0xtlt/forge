@@ -514,7 +514,8 @@ pub struct CompiledFunction {
 /// The symbols compiled code names: the targets of its relocations, the
 /// types its LSDA names and those its MSVC C++ EH handlers catch. The
 /// function cache saves them by position in the function's key and maps
-/// them back on restore. (Every field is named: a new one that holds an id
+/// them back on restore, and the same for the source locations of its line
+/// table. (Every field is named: a new one that holds an id or a location
 /// must be mapped here.)
 impl forge_ir::body_cache::SymbolRefs for CompiledFunction {
     fn map_symbols(&mut self, map: &mut dyn FnMut(Symbol) -> Option<Symbol>) -> bool {
@@ -525,7 +526,7 @@ impl forge_ir::body_cache::SymbolRefs for CompiledFunction {
             unwind,
             num_insts: _,
             lsda: _,
-            lines: _,
+            lines: _, // `map_locs`
             cold: _,
             debug_frame_base: _,
             debug_slots: _,
@@ -579,6 +580,10 @@ impl forge_ir::body_cache::SymbolRefs for CompiledFunction {
             | UnwindInfo::Wasm { .. } => {}
         }
         true
+    }
+
+    fn map_locs(&mut self, map: &mut dyn FnMut(u64) -> Option<u64>) -> bool {
+        self.lines.iter_mut().all(|(_, loc)| map(*loc).map(|l| *loc = l).is_some())
     }
 }
 
@@ -1051,7 +1056,8 @@ mod cache_tests {
     use super::*;
 
     /// Machine code from the function cache names the symbols of the module
-    /// it is used in, in its relocations and in its handler tables.
+    /// it is used in, in its relocations and in its handler tables, and its
+    /// line table has that module's source locations.
     #[test]
     fn cached_code_gets_the_ids_of_the_current_module() {
         use forge_ir::body_cache::{BodyCacheOptions, FunctionCache, with_body_cache_opts};
@@ -1063,8 +1069,10 @@ mod cache_tests {
             data @table import data align 8 zero 8\ndata @unused import data align 8 zero 8\n\
             func @f() -> ptr export {\nblock0:\n  call @callee()\n  t = symbol_addr @typeinfo\n  p = symbol_addr @table\n  store t, p\n  return p\n}\n";
         let added = "decl @added() import\ndecl @added_too() import\ndata @added_data import data align 8 zero 8\n";
+        // The line of each instruction of `f`, `line` being the first's.
+        let loc = |line: usize, i: usize| forge_ir::pack_loc(line as u32 % 3, (line + i / 2) as u32, 1);
         // The code of `f`, which names `callee` and two objects.
-        let code = |m: &forge_ir::Module, callee: &str, typeinfo: &str| {
+        let code = |m: &forge_ir::Module, callee: &str, typeinfo: &str, line: usize| {
             let reloc = |target| Reloc { offset: 1, kind: RelocKind::Abs64, target, addend: 3 };
             let handler = |type_descriptor| CxxHandler { adjectives: 8, type_descriptor, catch_obj: 0, handler: 4, frame: 5 };
             let typeinfo = m.decls.data_by_name(typeinfo).unwrap();
@@ -1082,13 +1090,18 @@ mod cache_tests {
                 ],
                 unwind: UnwindInfo::WindowsX64 { record: vec![1], code_len: 16, ranges: vec![], cxx: Some(Box::new(cxx)) },
                 lsda_relocs: vec![(4, typeinfo)],
+                lines: vec![(0, loc(line, 0)), (5, loc(line, 2)), (9, loc(line, 0))],
                 ..Default::default()
             }
         };
         let run = |name: &str, text: &str, callee: &str, typeinfo: &str| {
-            let m = forge_ir::parse::parse_module(text).unwrap();
+            let mut m = forge_ir::parse::parse_module(text).unwrap();
             let f = m.decls.func_by_name("f").unwrap();
-            let code = code(&m, callee, typeinfo);
+            // Every module has its `f` on other lines of another file.
+            let line = text.lines().count();
+            let body = m.bodies[f.index()].as_mut().unwrap();
+            body.locs = (0..body.insts.len()).map(|i| loc(line, i)).collect();
+            let code = code(&m, callee, typeinfo, line);
             with_body_cache_opts(Some(dir.join(name)), options, || {
                 let cache = FunctionCache::open(&m, "codegen", || 0u8).unwrap();
                 let key = cache.key(f, m.body(f).unwrap(), &m.decls).unwrap();
