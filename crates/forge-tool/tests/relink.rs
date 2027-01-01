@@ -101,12 +101,14 @@ fn edit_loop() {
         );
         let log = p.build("verify", "33");
         assert!(log.contains("relink: verified middle"), "{log}");
+        assert!(log.contains("relink: verified app"), "{log}");
         p.write(
             "leaf/src/lib.rs",
             "pub fn get() -> i32 { 1 }\npub fn next() {}\n",
         );
         let log = p.build("1", "1");
         assert!(log.contains("relink: reused middle"), "{log}");
+        assert!(log.contains("relink: linked app"), "{log}");
         assert!(
             log.contains("unused") && log.contains("never used"),
             "{log}"

@@ -12889,7 +12889,7 @@ fn run_unit(
         } else {
             None
         };
-        if let Some(unit) = &mut relink && unit.reuse() {
+        if let Some(unit) = &mut relink && unit.reuse(&mut extra) {
             record_rlib_graph_for_unit(ctx, inv);
             return UnitResult { code: 0, backend: initial_backend };
         }

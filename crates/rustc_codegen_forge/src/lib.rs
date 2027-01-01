@@ -500,7 +500,9 @@ impl CodegenBackend for ForgeCodegenBackend {
             Ok(more) => compiled_modules.modules.extend(more),
             Err(e) => sess.dcx().fatal(e),
         }
-        let strip_list = if apple_ld {
+        // A saved link must not rely on a temporary strip list derived
+        // from the previous build's folded aliases.
+        let strip_list = if apple_ld && std::env::var_os("__FORGE_RELINK_PROOF").is_none() {
             strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs)
         } else {
             None

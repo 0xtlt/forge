@@ -1,6 +1,7 @@
 //! Checkout-local dev edit loop. Never publish a retained SVH (or a unit
 //! compiled against one) as the result of a clean build.
 
+mod link;
 mod metadata;
 
 use crate::front::{CargoArgs, Kind};
@@ -50,6 +51,17 @@ struct State {
     inputs: String,
     depinfo: String,
     stderr: String,
+    output: Output,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Output {
+    Library(Archive),
+    Executable(link::Plan),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Archive {
     // The interface of the *retained* rmeta, never the last proposed one.
     interface: Option<String>,
     metadata: String,
@@ -81,20 +93,24 @@ impl State {
         serde_json::from_str(body).ok()
     }
 
-    fn dependency(meta: &Path) -> Option<Self> {
+    fn dependency(meta: &Path) -> Option<(String, String)> {
         let state = Self::load(&directory(meta.parent()?)?)?;
-        (stamp(meta)? == state.meta_stamp
-            && stamp(&meta.with_extension("rlib"))? == state.lib_stamp)
-            .then_some(state)
+        let Output::Library(lib) = state.output else {
+            return None;
+        };
+        (stamp(meta)? == lib.meta_stamp && stamp(&meta.with_extension("rlib"))? == lib.lib_stamp)
+            .then_some((state.config, lib.metadata))
     }
 
     fn save(&mut self, dir: &Path, meta: &Path, fresh: bool) -> Option<()> {
-        let lib = meta.with_extension("rlib");
-        self.meta_stamp = stamp(meta)?;
-        self.lib_stamp = stamp(&lib)?;
-        if fresh {
-            self.saved_meta = snapshot(meta, &dir.join("meta"))?;
-            self.saved_lib = snapshot(&lib, &dir.join("lib"))?;
+        if let Output::Library(archive) = &mut self.output {
+            let lib = meta.with_extension("rlib");
+            archive.meta_stamp = stamp(meta)?;
+            archive.lib_stamp = stamp(&lib)?;
+            if fresh {
+                archive.saved_meta = snapshot(meta, &dir.join("meta"))?;
+                archive.saved_lib = snapshot(&lib, &dir.join("lib"))?;
+            }
         }
         let body = serde_json::to_string(self).ok()?;
         let text = format!("{}\n{body}", hash::hex_of(body.as_bytes()));
@@ -116,6 +132,9 @@ fn configuration(
     h.field(&ctx.backend_id);
     h.field(env::var(inv.config_scope(ctx).env()).ok()?);
     h.field(sdkroot.unwrap_or_default());
+    if inv.is_link() {
+        h.field(env::var("PATH").ok()?);
+    }
     for arg in compiler.iter().chain(args).chain(extra) {
         h.field(arg);
     }
@@ -134,13 +153,13 @@ fn configuration(
     for dependency in &inv.externs {
         let path = Path::new(dependency.path?);
         if matches!(path.extension()?.to_str()?, "rlib" | "rmeta")
-            && let Some(state) = State::dependency(&path.with_extension("rmeta"))
+            && let Some((config, metadata)) = State::dependency(&path.with_extension("rmeta"))
         {
             // Propagate even a changed proc macro re-exported through an
             // otherwise identical library. A relink changes no Rust SVH.
             h.field("interface");
-            h.field(state.config);
-            h.field(state.metadata);
+            h.field(config);
+            h.field(metadata);
         } else {
             h.field("opaque");
             h.field(stamp(path)?);
@@ -195,13 +214,18 @@ pub(crate) struct Unit<'a> {
     dep: PathBuf,
     dir: PathBuf,
     config: String,
-    previous: Option<(State, Vec<u8>)>,
+    previous: Option<State>,
+    binary: bool,
+    verify_link: Option<String>,
     unchanged: bool,
 }
 
 impl Drop for Unit<'_> {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.proof);
+        if self.binary {
+            let _ = fs::remove_file(self.dir.join("args"));
+        }
     }
 }
 
@@ -215,15 +239,19 @@ impl<'a> Unit<'a> {
         sdkroot: Option<&str>,
     ) -> Option<Self> {
         env::var_os(ACTIVE)?;
+        let binary = inv.is_link() && matches!(inv.crate_types.as_slice(), [] | ["bin"]);
+        let library = !inv.is_test && matches!(inv.crate_types.as_slice(), ["lib" | "rlib"]);
         if !matches!(inv.uncacheable, None | Some("incremental"))
             || inv.has_explicit_lto()
             || env::var("FORGE_LTO").is_ok_and(|v| !matches!(v.as_str(), "0" | ""))
-            || !matches!(inv.crate_types.as_slice(), ["lib" | "rlib"])
-            || inv.is_test
-            || !["metadata", "link", "dep-info"]
-                .iter()
-                .all(|e| inv.emit.contains(e))
-            || inv.emit.len() != 3
+            || !(binary || library)
+            || !inv.emit.contains(&"link")
+            || !inv.emit.contains(&"dep-info")
+            || inv.emit.contains(&"metadata") != library
+            || inv.emit.len() != 2 + usize::from(library)
+            || args.iter().any(|a| {
+                a.contains("save-temps") || a.contains("temps-dir") || a.starts_with("--print")
+            })
         {
             return None;
         }
@@ -233,17 +261,29 @@ impl<'a> Unit<'a> {
         let dep = inv.out_dir.join(format!("{stem}.d"));
         let dir = directory(inv.out_dir)?;
         fs::create_dir_all(&dir).ok()?;
+        if binary
+            && let Err(error) = fs::remove_file(dir.join("args"))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return None;
+        }
         let previous = State::load(&dir).and_then(|old| {
-            if old.config != config
-                || stamp(&dir.join("meta"))? != old.saved_meta
-                || stamp(&dir.join("lib"))? != old.saved_lib
-            {
+            if old.config != config {
                 return None;
             }
-            let bytes = fs::read(dir.join("meta")).ok()?;
-            hash::matches(&bytes, &old.metadata).then_some((old, bytes))
+            match &old.output {
+                Output::Library(a)
+                    if library
+                        && stamp(&dir.join("meta"))? == a.saved_meta
+                        && stamp(&dir.join("lib"))? == a.saved_lib =>
+                {
+                    Some(old)
+                }
+                Output::Executable(plan) if binary && plan.intact() => Some(old),
+                _ => None,
+            }
         });
-        let unchanged = previous.as_ref().is_some_and(|(old, _)| {
+        let unchanged = previous.as_ref().is_some_and(|old| {
             source_key(&old.depinfo, inputs::now()).as_ref() == Some(&old.inputs)
         });
         if let Err(error) = fs::remove_file(dir.join("state"))
@@ -260,31 +300,106 @@ impl<'a> Unit<'a> {
             dir,
             config,
             previous,
+            binary,
+            verify_link: None,
             unchanged,
         })
     }
 
     // Restore everything before announcing *any* artifact. The ordinary
     // wrapper epilogue adds the current configuration dependencies to .d.
-    pub(crate) fn reuse(&mut self) -> bool {
-        if !self.unchanged || env::var_os(VERIFY).is_some() {
-            return false;
-        }
-        let Some((old, _)) = &mut self.previous else {
-            return false;
-        };
-        let lib = self.meta.with_extension("rlib");
-        let restored = restore(&self.dir.join("meta"), &self.meta)
-            .and_then(|()| restore(&self.dir.join("lib"), &lib))
-            .and_then(|()| wrapper::write_artifact_record(&self.dep, &old.depinfo));
-        if restored.is_err() {
+    pub(crate) fn reuse(&mut self, extra: &mut Vec<String>) -> bool {
+        if self.unchanged && env::var_os(VERIFY).is_none() {
+            if self.restore().is_some() {
+                return true;
+            }
             self.unchanged = false;
-            return false;
         }
+        if self.binary {
+            if self.unchanged
+                && let Some(State {
+                    output: Output::Executable(plan),
+                    ..
+                }) = &self.previous
+            {
+                self.verify_link = plan.digest();
+            }
+            link::prepare(&self.dir, extra);
+        }
+        false
+    }
+
+    fn restore(&mut self) -> Option<()> {
+        let old = self.previous.as_mut()?;
+        let event = match &old.output {
+            Output::Library(_) => {
+                restore(&self.dir.join("meta"), &self.meta).ok()?;
+                restore(&self.dir.join("lib"), &self.meta.with_extension("rlib")).ok()?;
+                "relink: reused"
+            }
+            Output::Executable(plan) => {
+                if !plan.run(&self.dep.with_extension("")) {
+                    return None;
+                }
+                "relink: linked"
+            }
+        };
+        wrapper::write_artifact_record(&self.dep, &old.depinfo).ok()?;
         old.save(&self.dir, &self.meta, false);
-        wrapper::session_line(self.ctx, "relink: reused", &self.name, 0, 0, "");
+        wrapper::session_line(self.ctx, event, &self.name, 0, 0, "");
         let _ = io::stderr().write_all(old.stderr.as_bytes());
-        true
+        Some(())
+    }
+
+    fn archive(&self) -> Option<(Output, u64)> {
+        let meta = fs::read(&self.meta).ok()?;
+        let interface = fs::read(&self.proof)
+            .ok()
+            .and_then(|proof| metadata::interface(&meta, &proof));
+        let stub = metadata::stub(
+            &fs::File::open(self.meta.with_extension("rlib")).ok()?,
+            &meta,
+        )?;
+        let generated = hash::hex_of(&meta);
+        let archive = Archive {
+            interface,
+            metadata: generated.clone(),
+            generated,
+            ..Archive::default()
+        };
+        Some((Output::Library(archive), stub))
+    }
+
+    fn verify(&self, old: &State, state: &State, stdout: &[u8]) -> io::Result<()> {
+        let what = match (&old.output, &state.output) {
+            (Output::Library(a), Output::Library(b)) => {
+                let objects = object_hashes(&fs::read(self.meta.with_extension("rlib"))?);
+                let previous = object_hashes(&fs::read(self.dir.join("lib"))?);
+                if objects.is_none() || previous != objects {
+                    Some("object contents")
+                } else if a.generated != b.generated {
+                    Some("metadata")
+                } else {
+                    None
+                }
+            }
+            (Output::Executable(_), Output::Executable(plan)) => (self.verify_link.is_none()
+                || plan.digest() != self.verify_link)
+                .then_some("object contents or link command"),
+            _ => Some("output types"),
+        };
+        let what = what
+            .or_else(|| (old.depinfo != state.depinfo).then_some("dep-info"))
+            .or_else(|| {
+                (old.stderr != state.stderr || !stdout.is_empty()).then_some("diagnostics")
+            });
+        if let Some(what) = what {
+            return Err(io::Error::other(format!(
+                "verification failed: {what} differ"
+            )));
+        }
+        wrapper::session_line(self.ctx, "relink: verified", &self.name, 0, 0, "");
+        Ok(())
     }
 
     pub(crate) fn finish(
@@ -295,27 +410,26 @@ impl<'a> Unit<'a> {
     ) -> io::Result<()> {
         let lib = self.meta.with_extension("rlib");
         let capture = || {
-            let meta = fs::read(&self.meta).ok()?;
             let depinfo = fs::read_to_string(&self.dep).ok()?;
             let inputs = source_key(&depinfo, started)?;
-            let interface = fs::read(&self.proof)
-                .ok()
-                .and_then(|proof| metadata::interface(&meta, &proof));
-            let stub = metadata::stub(&fs::File::open(&lib).ok()?, &meta)?;
-            let generated = hash::hex_of(&meta);
+            let (output, stub) = if self.binary {
+                (
+                    Output::Executable(link::Plan::capture(
+                        &self.dir,
+                        &self.dep.with_extension(""),
+                    )?),
+                    0,
+                )
+            } else {
+                self.archive()?
+            };
             let stderr = std::str::from_utf8(stderr).ok()?.to_owned();
             let state = State {
                 config: self.config.clone(),
                 inputs,
                 depinfo,
                 stderr,
-                interface,
-                metadata: generated.clone(),
-                generated,
-                meta_stamp: String::new(),
-                lib_stamp: String::new(),
-                saved_meta: String::new(),
-                saved_lib: String::new(),
+                output,
             };
             Some((state, stub))
         };
@@ -325,30 +439,16 @@ impl<'a> Unit<'a> {
             }
             return Ok(());
         };
-        if let Some((old, kept)) = &self.previous {
+        if let Some(old) = &self.previous {
             if self.unchanged {
-                let objects = object_hashes(&fs::read(&lib)?);
-                let previous = object_hashes(&fs::read(self.dir.join("lib"))?);
-                for (differs, what) in [
-                    (objects.is_none() || previous != objects, "object contents"),
-                    (old.generated != state.generated, "metadata"),
-                    (old.depinfo != state.depinfo, "dep-info"),
-                    (
-                        old.stderr != state.stderr || !stdout.is_empty(),
-                        "diagnostics",
-                    ),
-                ] {
-                    if differs {
-                        return Err(io::Error::other(format!(
-                            "verification failed: {what} differ"
-                        )));
-                    }
-                }
-                wrapper::session_line(self.ctx, "relink: verified", &self.name, 0, 0, "");
+                self.verify(old, &state, stdout)?;
             }
-            if old.interface.is_some()
-                && old.interface == state.interface
-                && old.metadata != state.metadata
+            if let (Output::Library(old), Output::Library(new)) = (&old.output, &mut state.output)
+                && old.interface.is_some()
+                && old.interface == new.interface
+                && old.metadata != new.metadata
+                && let Ok(kept) = fs::read(self.dir.join("meta"))
+                && hash::matches(&kept, &old.metadata)
             {
                 // The archive was just produced by rustc in an empty out/.
                 // Never edit the metadata in place: rustc hardlinks it to
@@ -357,7 +457,7 @@ impl<'a> Unit<'a> {
                 file.seek(SeekFrom::Start(stub))?;
                 file.write_all(&kept[metadata::SVH])?;
                 restore(&self.dir.join("meta"), &self.meta)?;
-                state.metadata.clone_from(&old.metadata);
+                new.metadata.clone_from(&old.metadata);
                 wrapper::session_line(self.ctx, "relink: retained", &self.name, 0, 0, "metadata");
             }
         }
