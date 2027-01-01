@@ -6736,6 +6736,34 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The allocator settings the wrapper gives rustc do not reach the crate:
+/// neither its `option_env!` nor the dep-info Cargo compares with its own
+/// environment. Settings of the user's do.
+#[test]
+fn allocator_settings_of_the_wrapper_stay_out_of_the_crate() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("allocator-settings");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, "fn main() {\n    println!(\"{:?}\", option_env!(\"MALLOC_CONF\"));\n}\n").unwrap();
+    let exe = dir.join("probe");
+    for (ours, printed, dep) in [(true, "None\n", "# env-dep:MALLOC_CONF\n"), (false, "Some(\"narenas:4\")\n", "# env-dep:MALLOC_CONF=narenas:4\n")] {
+        let mut cmd = rustc();
+        cmd.env("MALLOC_CONF", "narenas:4").env_remove("__FORGE_MALLOC_CONF");
+        if ours {
+            cmd.env("__FORGE_MALLOC_CONF", "1");
+        }
+        let out = cmd
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-O", "--emit=dep-info,link", "--out-dir"])
+            .arg(&dir).arg(&src).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let info = std::fs::read_to_string(dir.join("probe.d")).unwrap();
+        assert!(info.contains(dep), "{info}");
+        assert_eq!(String::from_utf8_lossy(&Command::new(&exe).output().unwrap().stdout), printed);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A whole program with debug information uses the function cache. Lines
 /// added above its functions, a new source file and an edited function leave
 /// the entries of the other functions valid, and `FORGE_CGU_CACHE=verify`

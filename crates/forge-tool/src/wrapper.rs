@@ -6083,9 +6083,17 @@ fn long_args_file(compiler: &[&str], args: &[&str], limit: usize) -> Option<(cra
 /// tables when the backend starts, and the backend's threads allocate from
 /// other arenas, so those pages stay resident next to the new ones. With four
 /// arenas the threads reuse them, and what is left goes back after a second.
+///
+/// Only for units Forge's plugin compiles: it takes the variable out again
+/// ([`MALLOC_CONF_MARK`] tells it that the value is ours) before anything of
+/// the crate runs. What `option_env!`, a macro or a linker sees is then what
+/// the user has, and dep-info names no value that Cargo would not find.
 fn allocator_settings(user: Option<&std::ffi::OsStr>) -> Option<&'static str> {
     (cfg!(target_os = "linux") && user.is_none()).then_some("narenas:4,dirty_decay_ms:1000")
 }
+
+/// Set next to a `MALLOC_CONF` of [`allocator_settings`].
+const MALLOC_CONF_MARK: &str = "__FORGE_MALLOC_CONF";
 
 /// The compiler's command, and the argfile it reads its arguments from
 /// when they are too long for a Windows command line: Cargo starts the
@@ -6116,8 +6124,14 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     if let Some(sdk) = sdkroot {
         cmd.env("SDKROOT", sdk);
     }
-    if let Some(settings) = allocator_settings(std::env::var_os("MALLOC_CONF").as_deref()) {
-        cmd.env("MALLOC_CONF", settings);
+    // A wrapper in front of rustc would see the variable before the plugin.
+    if compiler.len() == 1
+        && extra.iter().any(|a| a.starts_with("-Zcodegen-backend="))
+        && let Some(settings) = allocator_settings(std::env::var_os("MALLOC_CONF").as_deref())
+    {
+        cmd.env("MALLOC_CONF", settings).env(MALLOC_CONF_MARK, "1");
+    } else {
+        cmd.env_remove(MALLOC_CONF_MARK);
     }
     // Only run_rustc may select an LLVM mode for this invocation. An
     // inherited switch could store LLVM's code under the keys of Forge's.
@@ -9548,7 +9562,10 @@ impl<'a> Unit<'a> {
         if m.outputs.iter().any(|o| bad(&o.rel)) || m.depinfo.as_ref().is_some_and(|(name, _)| bad(name)) {
             return Err(io::Error::other("bad path in manifest"));
         }
-        if self.stored_under(&stderr) != key {
+        // Forge up to 0.3.0 also stored units that only name unused
+        // dependencies with their rendering. It has no effect on those.
+        let rendered_alike = key == rendered_key(&self.k1, self.inv) || (key == self.k1 && is_quiet(&stderr));
+        if !rendered_alike {
             return Err(io::Error::other("diagnostics rendered with unknown flags"));
         }
         let reported = reported_outputs(self.inv, &stderr).ok_or_else(|| io::Error::other("bad artifact path in manifest"))?;
@@ -15481,9 +15498,21 @@ mod tests {
         assert_eq!(allocator_settings(Some("".as_ref())), None);
         assert_eq!(allocator_settings(Some("narenas:1".as_ref())), None);
         if std::env::var_os("MALLOC_CONF").is_none() {
-            let (cmd, _) = command(&["rustc".to_owned()], &[], &[], None, false);
-            let set = cmd.get_envs().find(|(name, _)| *name == "MALLOC_CONF").and_then(|(_, value)| value);
-            assert_eq!(set, allocator_settings(None).map(std::ffi::OsStr::new));
+            let set = |compiler: &[&str], extra: &[&str]| {
+                let owned = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+                let (cmd, _) = command(&owned(compiler), &[], &owned(extra), None, false);
+                let value = |wanted: &str| {
+                    let found = cmd.get_envs().find(|(name, _)| *name == wanted);
+                    found.and_then(|(_, value)| value).map(ToOwned::to_owned)
+                };
+                assert_eq!(value("MALLOC_CONF").is_some(), value(MALLOC_CONF_MARK).is_some());
+                value("MALLOC_CONF")
+            };
+            let plugin = ["-Zcodegen-backend=/forge.so"];
+            assert_eq!(set(&["rustc"], &plugin).as_deref(), allocator_settings(None).map(std::ffi::OsStr::new));
+            // Nothing would take it out again.
+            assert_eq!(set(&["rustc"], &[]), None);
+            assert_eq!(set(&["wrapper", "rustc"], &plugin), None);
         }
     }
 
@@ -15503,6 +15532,58 @@ mod tests {
         let unused = "{\"$message_type\":\"unused_extern\",\"lint_level\":\"force-warn\",\"unused_extern_names\":[\"log\"]}\n";
         assert!(is_quiet(unused));
         assert!(!is_quiet(&format!("{unused}{{\"$message_type\":\"diagnostic\",\"rendered\":\"warning: unused\"}}\n")));
+    }
+
+    /// Units are found again at another terminal width if they printed
+    /// nothing that depends on it, also where earlier versions stored them.
+    #[test]
+    #[cfg(unix)]
+    fn quiet_units_are_restored_at_any_width() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new("any-width");
+        let source = f.dir.join("lib.rs");
+        fs::write(&source, "").unwrap();
+        let out = &f.paths.out_dir;
+        let rustc = f.dir.join("rustc");
+        let line = inc_check(&f);
+        let [narrow, wide] = [80, 200].map(|width| format!("{line} --diagnostic-width={width}"));
+        let (narrow, wide) = (parse_invocation(&narrow).unwrap(), parse_invocation(&wide).unwrap());
+        let store = Store::new(&f.ctx.store_root);
+        let unused = r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["log"]}"#;
+        let warning = r#"{"$message_type":"diagnostic","message":"m","rendered":"warning: m"}"#;
+        for (k1, message, quiet) in [("a".repeat(64), unused, true), ("b".repeat(64), warning, false)] {
+            let text = format!(
+                "#!/bin/sh\n[ \"$1\" = --ready ] && exit 0\necho 'foo: {source}\n\n{source}:' > '{out}/foo-abc.d'\n\
+                 echo metadata > '{out}/libfoo-abc.rmeta'\necho '{message}' >&2\n",
+                source = source.display(),
+            );
+            fs::write(&rustc, text).unwrap();
+            fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+            // See `reported_artifacts_are_stored_whatever_their_time`.
+            while let Err(e) = std::process::Command::new(&rustc).arg("--ready").status() {
+                assert_eq!(e.raw_os_error(), Some(libc::ETXTBSY), "{e}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let unit = |inv| Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false };
+            let (first, second) = (unit(&narrow), unit(&wide));
+            assert_eq!(first.compile(&[rustc.to_str().unwrap().to_owned()], &[], &[], None, &HashMap::new()), 0);
+            let (own, other) = (rendered_key(&k1, &narrow), rendered_key(&k1, &wide));
+            let key = if quiet { &k1 } else { &own };
+            let (path, m) = store.manifests(key).next().expect("stored");
+            let rmeta = narrow.out_dir.join("libfoo-abc.rmeta");
+            let restores = |unit: &Unit, key: &str| {
+                let _ = fs::remove_file(&rmeta);
+                let done = unit.restore(key, &path, &m).is_ok_and(|done| done);
+                assert_eq!(rmeta.exists(), done);
+                done
+            };
+            assert!(restores(&first, key));
+            assert_eq!(restores(&second, &k1), quiet);
+            // An entry of an earlier version, under the rendering's key.
+            assert!(restores(&second, &other));
+            // No other key is the unit's.
+            assert!(!restores(&second, &own));
+        }
     }
 
     #[test]

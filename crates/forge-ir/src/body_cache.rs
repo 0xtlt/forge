@@ -641,7 +641,8 @@ pub trait SymbolRefs {
     /// mapped and must be dropped).
     fn map_symbols(&mut self, map: &mut dyn FnMut(Symbol) -> Option<Symbol>) -> bool;
 
-    /// The same for every source location ([`crate::pack_loc`]), 0 included.
+    /// The same for every source location ([`crate::pack_loc`]). 0 (none)
+    /// stays 0, whether `map` is asked for it or not.
     fn map_locs(&mut self, map: &mut dyn FnMut(u64) -> Option<u64>) -> bool;
 }
 
