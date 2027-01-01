@@ -1442,7 +1442,8 @@ fn comments_do_not_rebuild_dependents() {
             assert!(log.contains("relink: reused middle"), "{comment}: {log}");
         }
         leaf("e", "2");
-        let log = p.build("verify", "2");
+        // With one job, middle only starts once leaf has finished.
+        let log = p.run(p.command("verify").arg("-j1"), "2");
         assert!(log.contains("relink: verified middle"), "{log}");
     }
 }

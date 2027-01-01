@@ -336,6 +336,8 @@ pub(crate) struct Unit<'a> {
     unchanged: bool,
     proposed: Option<(Archive, [u8; 16])>,
     redirect: bool,
+    /// Leave the announcement for dependents that start after this unit.
+    keep_announcement: bool,
     pub(crate) retained: bool,
 }
 
@@ -347,7 +349,9 @@ impl Drop for Unit<'_> {
         }
         if self.binary {
             let _ = fs::remove_file(self.dir.join("args"));
-        } else if let Some(path) = pending(self.ctx, &self.meta) {
+        } else if !self.keep_announcement
+            && let Some(path) = pending(self.ctx, &self.meta)
+        {
             let _ = fs::remove_file(path);
         }
     }
@@ -536,6 +540,7 @@ impl<'a> Unit<'a> {
             unchanged,
             proposed: None,
             redirect,
+            keep_announcement: false,
             retained: false,
         })
     }
@@ -875,7 +880,12 @@ impl<'a> Unit<'a> {
         }
         if !stdout.is_empty() {
             ineligible(self.ctx, self.inv.crate_name, "unexpected rustc stdout");
-        } else if matches!(&state.output, Output::Library(new) if new.outdated) {
+        } else if let Output::Library(new) = &state.output
+            && new.outdated
+        {
+            // Without a saved state, only the announcement says what
+            // dependents can verify. The session directory goes with the build.
+            self.keep_announcement = new.candidate.is_some();
             ineligible(self.ctx, self.inv.crate_name, "rustc kept older metadata");
         } else if state.save(&self.dir, &self.meta, true).is_none() {
             ineligible(self.ctx, self.inv.crate_name, "cannot save outputs");
