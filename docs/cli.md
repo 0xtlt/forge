@@ -255,6 +255,20 @@ Always ignored: target directories (anything with a `CACHEDIR.TAG`), `.git`, `.h
 
 Forge uses `FORGE_EXPERIMENTAL_<FEATURE>` environment variables for experimental features. They are **off by default** and may change or be removed. Set the variable to `1` to opt in for a command. Unset it or set it to `0` to opt out.
 
+### Relinking dev builds
+
+`FORGE_EXPERIMENTAL_RELINK=1 forge build` can avoid recompiling workspace dependents after an ordinary function-body edit. The first build records local state. On later builds Cargo still reports the dirty units as `Compiling`; `FORGE_VERBOSE=1` shows `relink: retained` for unchanged library interfaces, `relink: reused` for skipped libraries and `relink: linked` for replayed executable links.
+
+To check the decision, run `FORGE_EXPERIMENTAL_RELINK=verify forge build` before and after an edit. Forge recompiles would-be hits against fresh metadata. It fails on a mismatch in object contents (not archive member names), metadata apart from the new crate hashes, link command, dep-info or diagnostics. It checks the executable's link inputs, not the final binary byte for byte.
+
+This is for native Forge dev/test units at opt-level 0 on macOS and Linux with the pinned nightly and Cargo's per-unit output directories. Both Cargo incremental modes work. It does not apply to release, LTO, embedded bitcode, `check`, Clippy, docs, LLVM units or `FORGE_DEV_DYLIB`. Missing state, uncertain metadata and changes to externally compiled bodies (including generics and `#[inline]`) mean normal compilation.
+
+Build scripts, proc macros, units exposed to known impure macros, and libraries that bundle native archives still compile normally. Link replay targets binaries, tests and examples using the native `cc` driver. Other link kinds such as `cdylib`, packed debug information and separate Linux DWARF files fall back to rustc. On macOS this mode keeps local linker labels instead of computing a temporary strip list; an explicit profile `strip` setting still applies.
+
+Forge keeps private snapshots and link inputs alongside Cargo's `out/` under `.forge-relink/`. This trades disk space and cold build time for faster edits: local workspace units and consumers of their private outputs bypass the shared store, while unrelated registry dependencies can still use it. Unset the variable to return to ordinary builds.
+
+Retained metadata can show stale definition locations in later diagnostics. Some line shifts are reusable, but shifts that can affect positions in cross-crate code (including `#[track_caller]` shims) or change the layout of the encoded metadata force a rebuild.
+
 ### Sharing generic instantiations
 
 For whole-program LTO, Forge leaves generic sharing to rustc at `opt-level = 2` or `3`. Set `FORGE_EXPERIMENTAL_SHARE_GENERICS=1` to request `-Zshare-generics=yes` at these levels. Sharing can reduce compile time and binary size, but calls to shared code can prevent inlining and leave more heap allocations at runtime. Measure both build and runtime performance on your workload.
@@ -1338,6 +1352,7 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_STORE_INCR_MAX_SIZE` | Override `[store] incr_max_size` LRU budget for `v2/incr-packs/` (e.g. `512M`, `1G`, or `0` to disable pack caching; default 384 MiB). Excluded from cache keys |
 | `FORGE_ALLOW_UNTRUSTED_BACKEND=1` | Load a plugin that other users could have replaced (with a warning) |
 | `FORGE_EXPERIMENTAL_WINDOWS=1` | Enable the x64 Windows targets and hosts |
+| `FORGE_EXPERIMENTAL_RELINK=1` | [Relink dev builds](#relinking-dev-builds) after body-only edits; `verify` recompiles and checks the would-be hits |
 | `FORGE_EXPERIMENTAL_SHARE_GENERICS=1` | Request [shared generic instantiations](#sharing-generic-instantiations) at optimization levels 2 and 3 under whole-program LTO |
 | `FORGE_EXPERIMENTAL_CARGO_SHIM=1` | Let a link named `cargo` to `forge` stand in for Cargo. See [Cargo shim](#cargo-shim) |
 | `FORGE_RELOCATE_WORKSPACE=0` | Keep workspace crates tied to their checkout (no sharing across worktrees) |

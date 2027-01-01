@@ -78,6 +78,8 @@ monomorphization and codegen unit (CGU) partitioning. The plugin lowers
 MIR to `forge_ir::Module` per CGU. `forge::compile_module` runs on
 `rustc_codegen_ssa` workers and hands objects back to rustc for linking.
 
+With [experimental dev relinking](cli.md#relinking-dev-builds), the wrapper holds Cargo's metadata notification until rustc succeeds. It compares the pinned compiler's encoded metadata (including dependency hashes and exported instances), discounting the crate hash, diagnostic positions and source-map data guarded by a backend source fingerprint. On a match it restores the **kept** metadata and its hash in the new rlib's header. Dependents can then restore local outputs or rerun the native linker with saved objects and today's rlibs. Cargo still schedules each dirty unit; this does not edit its fingerprints.
+
 - **Shared IR.** Unwinding uses one terminator (`invoke`) after an ordinary call. Each instruction is a fixed-size enum, and variable-length operands share one pool.
 - **Reuse rustc's MIR optimizer.** rustc already inlines and does GVN and SROA on MIR. Forge's passes handle what MIR cannot: CSE on address arithmetic, inlining after monomorphization, mem2reg after inlining, LICM, bounds-check elimination.
 - **Crate-wide optimization.** Optimized builds use rustc's local-ThinLTO hooks: the CGUs come back unoptimized and are linked into one module, so inlining crosses CGU boundaries and duplicated `#[inline]` bodies are optimized once.
