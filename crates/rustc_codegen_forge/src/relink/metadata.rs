@@ -71,7 +71,7 @@ impl<'a> Reader<'a> {
         let index = if tag & 1 != 0 {
             let blocks = r.take(12 * len.div_ceil(64))?;
             count = 0;
-            for block in blocks.chunks_exact(12) {
+            for block in blocks.as_chunks::<12>().0 {
                 if little(&block[8..])? != count {
                     return None;
                 }

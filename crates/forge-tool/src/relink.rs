@@ -57,7 +57,7 @@ struct State {
 
 #[derive(Serialize, Deserialize)]
 enum Output {
-    Library(Archive),
+    Library(Box<Archive>),
     Executable(link::Plan),
 }
 
@@ -702,7 +702,7 @@ impl<'a> Unit<'a> {
                 if !self.retained {
                     metadata::stub(&fs::File::open(lib).ok()?, &svh)?;
                 }
-                Output::Library(new)
+                Output::Library(Box::new(new))
             };
             let stderr = std::str::from_utf8(stderr).ok()?.to_owned();
             let state = State {
