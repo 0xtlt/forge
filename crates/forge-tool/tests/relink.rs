@@ -118,6 +118,7 @@ fn darwin_post_link_strip_and_packed_debug() {
         "3",
     );
     assert!(!log.contains("relink: linked app"), "{log}");
+    assert!(log.contains("ineligible: packed split debuginfo"), "{log}");
 }
 
 #[test]
@@ -192,6 +193,7 @@ fn lto_sidecars_are_never_dropped_on_reuse() {
     assert!(sidecar());
     let log = build(2);
     assert!(sidecar() && !log.contains("relink: reused middle"), "{log}");
+    assert!(log.contains("ineligible: embedded bitcode"), "{log}");
 }
 
 #[test]
@@ -881,6 +883,8 @@ fn proc_macro_and_build_script_use_the_new_code() {
     p.build("1", "(1, 1) 1");
     p.leaf(2);
     let log = p.build("1", "(2, 2) 2");
+    assert!(log.contains("ineligible: proc macro"), "{log}");
+    assert!(log.contains("ineligible: build script"), "{log}");
     assert!(
         log.contains("relink: retained leaf")
             && !log.contains("relink: reused middle")

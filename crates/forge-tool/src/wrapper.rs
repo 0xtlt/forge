@@ -9317,7 +9317,7 @@ impl UnitReport {
         let unknown = || "macro expansions unproven".to_owned();
         let text = fs::read_to_string(&self.path).map_err(|_| unknown())?;
         match parse_unit_report(&text, &self.token).guard {
-            GuardVerdict::Clean if text.lines().any(|l| l.starts_with("expanded ")) => Ok(()),
+            GuardVerdict::Clean if text.lines().any(|l| l.strip_prefix("expanded ") == Some(self.token.as_str())) => Ok(()),
             GuardVerdict::Expanded(paths) => {
                 if let Some(path) = impure_expansion(&paths) {
                     return Err(format!("impure macro expanded: {}", dylib_crate_name(Path::new(path))));
@@ -12920,25 +12920,38 @@ fn run_unit(
             let marker_path = linker_fallback_marker_path(&cache_dir, ctx, inv, &spec.primary_tag);
             apply_linker_fallback_if_cached(spec, marker_path, &mut extra, None)
         });
-        let mut relink = if std::env::var_os(crate::relink::ACTIVE).is_some()
-            && uses_forge && inv.input_is_relative() && !clippy && !is_response_file && active_alloc_id.is_none()
-            && compiler.len() == 1 && !ctx.dev_dylib && !planned_test && !ctx.cross
-            && !inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some())
-            && !inv.has_sanitizer() && !inv.has_prefer_dynamic()
-        {
-            crate::relink::Unit::begin(ctx, inv, compiler, rargs, &extra, sdkroot)
+        let mut relink = if std::env::var_os(crate::relink::ACTIVE).is_some() && inv.input_is_relative() {
+            let unit = if inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some()) {
+                Err("build script")
+            } else if inv.is_proc_macro() {
+                Err("proc macro")
+            } else if inv.has_sanitizer() {
+                Err("sanitizer")
+            } else if !uses_forge {
+                Err("non-Forge backend")
+            } else if clippy {
+                Err("Clippy")
+            } else if is_response_file {
+                Err("response file")
+            } else if active_alloc_id.is_some() {
+                Err("Forge allocator")
+            } else if compiler.len() != 1 {
+                Err("wrapped compiler")
+            } else if ctx.dev_dylib {
+                Err("dev dylib")
+            } else if planned_test {
+                Err("test plan")
+            } else if ctx.cross {
+                Err("cross compilation")
+            } else if inv.has_prefer_dynamic() {
+                Err("prefer-dynamic")
+            } else {
+                crate::relink::Unit::begin(ctx, inv, compiler, rargs, &extra, sdkroot)
+            };
+            unit.inspect_err(|reason| crate::relink::ineligible(ctx, inv.crate_name, reason)).ok()
         } else {
             None
         };
-        if relink.is_none() && std::env::var_os(crate::relink::ACTIVE).is_some()
-            && inv.input_is_relative() && matches!(inv.crate_types.as_slice(), ["lib" | "rlib"])
-        {
-            crate::relink::miss(ctx, inv.crate_name, if uses_forge {
-                "ineligible: unsupported codegen options or inputs"
-            } else {
-                "ineligible: non-Forge backend"
-            });
-        }
         if let Some(unit) = &mut relink && unit.reuse(&mut extra) {
             record_rlib_graph_for_unit(ctx, inv);
             return UnitResult { code: 0, backend: initial_backend };

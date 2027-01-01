@@ -95,9 +95,15 @@ fn pending(ctx: &Ctx, meta: &Path) -> Option<PathBuf> {
     Some(ctx.session.as_ref()?.parent()?.join(format!("relink-{id}")))
 }
 
-pub(crate) fn miss(ctx: &Ctx, name: &str, reason: &str) {
+fn miss(ctx: &Ctx, name: &str, reason: &str) {
     if env::var_os("FORGE_VERBOSE").is_some() {
         wrapper::session_line(ctx, "relink: compiled", name, 0, 0, reason);
+    }
+}
+
+pub(crate) fn ineligible(ctx: &Ctx, name: &str, reason: &str) {
+    if env::var_os("FORGE_VERBOSE").is_some() {
+        miss(ctx, name, &format!("ineligible: {reason}"));
     }
 }
 
@@ -189,16 +195,22 @@ fn configuration(
     extra: &[String],
     sdkroot: Option<&str>,
     verify: Option<&Path>,
-) -> Option<(String, String)> {
+) -> Result<(String, String), &'static str> {
     let mut h = Hasher::derive_key("forge relink invocation v1");
-    h.field(env::current_dir().ok()?.to_str()?);
+    let cwd = env::current_dir().map_err(|_| "unknown working directory")?;
+    h.field(cwd.to_str().ok_or("non-UTF-8 working directory")?);
     h.field(&ctx.rustc_id);
     h.field(&ctx.backend_id);
-    h.field(env::var(inv.config_scope(ctx).env()).ok()?);
-    h.field(inputs::digest(Path::new(&env::var_os("CARGO_MANIFEST_PATH")?))?.as_bytes());
+    h.field(env::var(inv.config_scope(ctx).env()).map_err(|_| "missing Forge configuration")?);
+    let manifest = env::var_os("CARGO_MANIFEST_PATH").ok_or("missing CARGO_MANIFEST_PATH")?;
+    h.field(
+        inputs::digest(Path::new(&manifest))
+            .ok_or("unreadable manifest")?
+            .as_bytes(),
+    );
     h.field(sdkroot.unwrap_or_default());
     if inv.is_link() {
-        h.field(env::var("PATH").ok()?);
+        h.field(env::var("PATH").map_err(|_| "missing or non-UTF-8 linker PATH")?);
     }
     for arg in compiler.iter().chain(args).chain(extra) {
         h.field(arg);
@@ -213,7 +225,9 @@ fn configuration(
     }
     if let Some(dir) = env::var_os("OUT_DIR") {
         // A script that ran again can have done more than change its stdout.
-        h.field(stamp(&inputs::transcript(Path::new(&dir))?.0)?);
+        let (transcript, _) =
+            inputs::transcript(Path::new(&dir)).ok_or("missing build script transcript")?;
+        h.field(stamp(&transcript).ok_or("unreadable build script transcript")?);
     }
     let common = h.hex();
     let mut actual = Hasher::derive_key("forge relink graph v1");
@@ -221,8 +235,12 @@ fn configuration(
     actual.field(&common);
     candidate.field(&common);
     for dependency in &inv.externs {
-        let path = Path::new(dependency.path?);
-        if matches!(path.extension()?.to_str()?, "rlib" | "rmeta")
+        let path = Path::new(dependency.path.ok_or("--extern without path")?);
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .ok_or("unknown --extern file type")?;
+        if matches!(ext, "rlib" | "rmeta")
             && let Some((fresh, previous)) =
                 State::dependency(ctx, &path.with_extension("rmeta"), verify)
         {
@@ -231,12 +249,12 @@ fn configuration(
             actual.field(fresh);
             candidate.field(previous);
         } else {
-            let id = stamp(path)?;
+            let id = stamp(path).ok_or("unreadable --extern file")?;
             actual.field(&id);
             candidate.field(id);
         }
     }
-    Some((actual.hex(), candidate.hex()))
+    Ok((actual.hex(), candidate.hex()))
 }
 
 fn source_key(depinfo: &str, at: SystemTime) -> Option<String> {
@@ -318,25 +336,39 @@ impl<'a> Unit<'a> {
         args: &[String],
         extra: &[String],
         sdkroot: Option<&str>,
-    ) -> Option<Self> {
+    ) -> Result<Self, &'static str> {
         let binary = inv.is_link() && matches!(inv.crate_types.as_slice(), [] | ["bin"]);
         let library = !inv.is_test && matches!(inv.crate_types.as_slice(), ["lib" | "rlib"]);
-        if !matches!(inv.uncacheable, None | Some("incremental"))
-            || inv.has_explicit_lto()
+        if let Some(reason) = inv.uncacheable
+            && reason != "incremental"
+        {
+            return Err(reason);
+        }
+        if inv.has_explicit_lto()
             || env::var("FORGE_LTO").is_ok_and(|v| !matches!(v.as_str(), "0" | ""))
-            || !(binary || library)
-            || !inv.emit.contains(&"link")
+        {
+            return Err("LTO");
+        }
+        if !(binary || library) {
+            return Err("unsupported crate type");
+        }
+        if !inv.emit.contains(&"link")
             || !inv.emit.contains(&"dep-info")
             || inv.emit.contains(&"metadata") != library
             || inv.emit.len() != 2 + usize::from(library)
-            || args.iter().any(|a| {
-                a == "-O"
-                    || a.contains("save-temps")
-                    || a.contains("temps-dir")
-                    || a.starts_with("--print")
-            })
         {
-            return None;
+            return Err("unsupported --emit outputs");
+        }
+        for arg in args {
+            if arg == "-O" {
+                return Err("optimization enabled (-O)");
+            }
+            if arg.contains("save-temps") || arg.contains("temps-dir") {
+                return Err("temporary compiler outputs requested");
+            }
+            if arg.starts_with("--print") {
+                return Err("--print");
+            }
         }
         // Even at opt-level 0 a bitcode request can produce Forge LTO
         // sidecars, which are not part of our snapshots.
@@ -344,36 +376,39 @@ impl<'a> Unit<'a> {
         let mut objcopy = None;
         for (key, value) in wrapper::codegen_options(inv.hashed.iter().copied()) {
             match (key.as_ref(), value) {
-                ("opt-level", v) if v != Some("0") => return None,
-                (
-                    "linker-plugin-lto"
-                    | "profile-generate"
-                    | "profile-use"
-                    | "instrument-coverage",
-                    _,
-                ) => return None,
+                ("opt-level", v) if v != Some("0") => return Err("nonzero opt-level"),
+                ("linker-plugin-lto", _) => return Err("linker-plugin LTO"),
+                ("profile-generate" | "profile-use", _) => {
+                    return Err("profile-guided optimization");
+                }
+                ("instrument-coverage", _) => return Err("instrumented coverage"),
                 ("embed-bitcode", v) => bitcode = v != Some("no"),
                 // Don't promise a dSYM, DWP or separate DWARF object.
-                ("split-debuginfo", Some("packed")) => return None,
+                ("split-debuginfo", Some("packed")) => return Err("packed split debuginfo"),
                 ("split-debuginfo", Some("unpacked"))
                     if cfg!(target_os = "linux") && inv.has_debuginfo() =>
                 {
-                    return None;
+                    return Err("separate DWARF objects");
                 }
                 ("strip", Some("none")) => objcopy = None,
                 ("strip", mode) if binary && cfg!(target_os = "macos") => {
-                    let flag = match mode? {
-                        "debuginfo" => "--strip-debug",
-                        "symbols" => "--strip-all",
-                        _ => return None,
+                    let flag = match mode {
+                        Some("debuginfo") => "--strip-debug",
+                        Some("symbols") => "--strip-all",
+                        _ => return Err("unknown strip mode"),
                     };
-                    let root = wrapper::rustc_sysroot(ctx, inv, Some(compiler.first()?))?;
+                    let root = wrapper::rustc_sysroot(
+                        ctx,
+                        inv,
+                        Some(compiler.first().ok_or("missing compiler")?),
+                    )
+                    .ok_or("unknown rustc sysroot for stripping")?;
                     let tool = root
                         .join("lib/rustlib")
                         .join(&ctx.host)
                         .join("bin/rust-objcopy");
                     if !tool.is_file() {
-                        return None;
+                        return Err("missing rust-objcopy");
                     }
                     objcopy = Some((tool, flag));
                 }
@@ -381,7 +416,7 @@ impl<'a> Unit<'a> {
             }
         }
         if bitcode {
-            return None;
+            return Err("embedded bitcode");
         }
         if library
             && inv
@@ -395,10 +430,10 @@ impl<'a> Unit<'a> {
                 .next_back()
                 != Some("no")
         {
-            return None;
+            return Err("embedded metadata");
         }
         let verify_session = if env::var_os(VERIFY).is_some() {
-            Some(ctx.session.as_deref()?)
+            Some(ctx.session.as_deref().ok_or("no verify session")?)
         } else {
             None
         };
@@ -407,13 +442,13 @@ impl<'a> Unit<'a> {
         let stem = inv.output_stem();
         let meta = inv.out_dir.join(format!("lib{stem}.rmeta"));
         let dep = inv.out_dir.join(format!("{stem}.d"));
-        let dir = directory(inv.out_dir)?;
-        fs::create_dir_all(&dir).ok()?;
+        let dir = directory(inv.out_dir).ok_or("no per-unit Cargo output directory")?;
+        fs::create_dir_all(&dir).map_err(|_| "cannot create state directory")?;
         if binary
             && let Err(error) = fs::remove_file(dir.join("args"))
             && error.kind() != io::ErrorKind::NotFound
         {
-            return None;
+            return Err("cannot retire link command");
         }
         let mut reason = "no previous state";
         let previous = State::load(&dir).and_then(|old| {
@@ -438,7 +473,7 @@ impl<'a> Unit<'a> {
             // This blocks only skipping rustc, not comparing its fresh
             // metadata against the previous interface after expansion.
             if let Err(reason) = &old.expansions {
-                miss(ctx, inv.crate_name, reason);
+                ineligible(ctx, inv.crate_name, reason);
                 return false;
             }
             source_key(&old.depinfo, inputs::now()).as_ref() == Some(&old.inputs)
@@ -446,21 +481,21 @@ impl<'a> Unit<'a> {
         // The destination is part of rustc's incremental command-line
         // fingerprint. Keep it identical on cold builds, hits and misses.
         let redirect = library && inv.uncacheable == Some("incremental");
-        if redirect && meta.to_str()?.contains(',') {
-            return None;
+        if redirect && meta.to_str().is_none_or(|s| s.contains(',')) {
+            return Err("metadata path cannot be passed to --emit");
         }
         if let Err(error) = fs::remove_file(dir.join("state"))
             && error.kind() != io::ErrorKind::NotFound
         {
-            return None;
+            return Err("cannot retire previous state");
         }
         if library {
             wrapper::retire_warm_incr_records(inv);
-            if previous.is_none() {
-                miss(ctx, inv.crate_name, reason);
-            }
         }
-        Some(Self {
+        if previous.is_none() {
+            miss(ctx, inv.crate_name, reason);
+        }
+        Ok(Self {
             ctx,
             proof: store::temp_sibling(&meta),
             inv,
@@ -487,6 +522,11 @@ impl<'a> Unit<'a> {
             if self.restore().is_some() {
                 return true;
             }
+            ineligible(
+                self.ctx,
+                self.inv.crate_name,
+                "cannot restore outputs or replay link",
+            );
             self.unchanged = false;
         }
         if self.binary {
@@ -716,26 +756,36 @@ impl<'a> Unit<'a> {
             wrapper::write_macro_records(self.inv, &lib, stamp(&lib).as_deref());
         }
         let capture = || {
-            let depinfo = fs::read_to_string(&self.dep).ok()?;
-            let inputs = source_key(&depinfo, started)?;
+            let depinfo = fs::read_to_string(&self.dep).map_err(|_| "unreadable dep-info")?;
+            let inputs = source_key(&depinfo, started).ok_or("untracked or changing inputs")?;
             let output = if self.binary {
-                Output::Executable(link::Plan::capture(
-                    &self.dir,
-                    &self.dep.with_extension(""),
-                )?)
+                Output::Executable(
+                    link::Plan::capture(&self.dir, &self.dep.with_extension(""))
+                        .ok_or("unsupported link command or inputs")?,
+                )
             } else {
                 for ext in store::IR_EXTENSIONS {
-                    if self.meta.with_extension(ext).try_exists().ok()? {
-                        return None;
+                    if self
+                        .meta
+                        .with_extension(ext)
+                        .try_exists()
+                        .map_err(|_| "cannot check LTO sidecars")?
+                    {
+                        return Err("LTO sidecars present");
                     }
                 }
-                let (new, svh) = proposed.or_else(|| self.archive(&fs::read(&self.meta).ok()?))?;
+                let (new, svh) = proposed
+                    .or_else(|| self.archive(&fs::read(&self.meta).ok()?))
+                    .ok_or("no compiler interface proof")?;
                 if !self.retained {
-                    metadata::stub(&fs::File::open(lib).ok()?, &svh)?;
+                    let file = fs::File::open(lib).map_err(|_| "unreadable rlib")?;
+                    metadata::stub(&file, &svh).ok_or("unexpected rlib metadata stub")?;
                 }
                 Output::Library(Box::new(new))
             };
-            let stderr = std::str::from_utf8(stderr).ok()?.to_owned();
+            let stderr = std::str::from_utf8(stderr)
+                .map_err(|_| "non-UTF-8 diagnostics")?
+                .to_owned();
             let state = State {
                 config: self.config.clone(),
                 inputs,
@@ -744,28 +794,27 @@ impl<'a> Unit<'a> {
                 expansions,
                 output,
             };
-            Some(state)
+            Ok(state)
         };
-        let Some(mut state) = capture() else {
-            if !self.binary {
-                miss(
-                    self.ctx,
-                    self.inv.crate_name,
-                    "ineligible: no compiler proof, unsupported artifacts or untracked inputs",
-                );
+        let mut state = match capture() {
+            Ok(state) => state,
+            Err(reason) => {
+                ineligible(self.ctx, self.inv.crate_name, reason);
+                if self.unchanged {
+                    return Err(io::Error::other("cannot verify previous outputs"));
+                }
+                return Ok(());
             }
-            if self.unchanged {
-                return Err(io::Error::other("cannot verify previous outputs"));
-            }
-            return Ok(());
         };
         if self.unchanged
             && let Some(old) = &self.previous
         {
             self.verify(old, &state, stdout)?;
         }
-        if stdout.is_empty() {
-            state.save(&self.dir, &self.meta, true);
+        if !stdout.is_empty() {
+            ineligible(self.ctx, self.inv.crate_name, "unexpected rustc stdout");
+        } else if state.save(&self.dir, &self.meta, true).is_none() {
+            ineligible(self.ctx, self.inv.crate_name, "cannot save outputs");
         }
         Ok(())
     }
