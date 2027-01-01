@@ -84,6 +84,8 @@ The backend reads the pinned compiler's metadata tables. It compares the prefix 
 
 Dependents can restore local outputs or rerun the native linker with saved objects and today's rlibs. Cargo still schedules each dirty unit; Forge does not edit its fingerprints.
 
+Relink keeps two kinds of macro evidence separate. It writes the ordinary **transitive** impure-macro and manifest-reader sidecars for the metadata it announces, the final archive and any restored outputs. For **local** reuse it checks rustc's expansion IDs from the previous successful compile of the same inputs, including calls that returned no tokens. An impure or manifest-reading expansion, or an incomplete report, requires a fresh compile but does not prevent comparison of the resulting interface. A consumer that did not expand those macros can still skip rustc.
+
 - **Shared IR.** Unwinding uses one terminator (`invoke`) after an ordinary call. Each instruction is a fixed-size enum, and variable-length operands share one pool.
 - **Reuse rustc's MIR optimizer.** rustc already inlines and does GVN and SROA on MIR. Forge's passes handle what MIR cannot: CSE on address arithmetic, inlining after monomorphization, mem2reg after inlining, LICM, bounds-check elimination.
 - **Crate-wide optimization.** Optimized builds use rustc's local-ThinLTO hooks: the CGUs come back unoptimized and are linked into one module, so inlining crosses CGU boundaries and duplicated `#[inline]` bodies are optimized once.
