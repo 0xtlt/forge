@@ -5706,9 +5706,12 @@ fn rendered_key(k1: &str, inv: &Invocation) -> String {
     h.hex()
 }
 
-/// Does stderr hold nothing but artifact notifications?
+/// Does stderr hold nothing but notifications for Cargo, which rustc writes
+/// the same whatever the terminal: the artifacts, and the dependencies the
+/// crate does not use (Cargo asks every unit for them)?
 fn is_quiet(stderr: &str) -> bool {
-    stderr.lines().all(|line| line.starts_with("{\"$message_type\":\"artifact\""))
+    const PLAIN: [&str; 2] = ["{\"$message_type\":\"artifact\"", "{\"$message_type\":\"unused_extern\""];
+    stderr.lines().all(|line| PLAIN.iter().any(|start| line.starts_with(start)))
 }
 
 /// The path in one of rustc's JSON artifact notifications.
@@ -6072,6 +6075,18 @@ fn long_args_file(compiler: &[&str], args: &[&str], limit: usize) -> Option<(cra
     Some((dir, at))
 }
 
+/// jemalloc's settings for rustc, as `MALLOC_CONF`, unless the user has some
+/// (`user`). Linux only: rustc's jemalloc reads another variable on macOS.
+///
+/// By default every thread gets an arena of its own (four per CPU), and an
+/// arena keeps its free pages for 10 seconds. rustc's main thread frees its
+/// tables when the backend starts, and the backend's threads allocate from
+/// other arenas, so those pages stay resident next to the new ones. With four
+/// arenas the threads reuse them, and what is left goes back after a second.
+fn allocator_settings(user: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    (cfg!(target_os = "linux") && user.is_none()).then_some("narenas:4,dirty_decay_ms:1000")
+}
+
 /// The compiler's command, and the argfile it reads its arguments from
 /// when they are too long for a Windows command line: Cargo starts the
 /// wrapper with a command line that fits, and what Forge adds can push it
@@ -6100,6 +6115,9 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     }
     if let Some(sdk) = sdkroot {
         cmd.env("SDKROOT", sdk);
+    }
+    if let Some(settings) = allocator_settings(std::env::var_os("MALLOC_CONF").as_deref()) {
+        cmd.env("MALLOC_CONF", settings);
     }
     // Only run_rustc may select an LLVM mode for this invocation. An
     // inherited switch could store LLVM's code under the keys of Forge's.
@@ -15457,6 +15475,19 @@ mod tests {
     }
 
     #[test]
+    fn rustc_gets_allocator_settings_unless_the_user_has_some() {
+        assert_eq!(allocator_settings(None).is_some(), cfg!(target_os = "linux"));
+        // Set to nothing is the user's choice too: jemalloc's defaults.
+        assert_eq!(allocator_settings(Some("".as_ref())), None);
+        assert_eq!(allocator_settings(Some("narenas:1".as_ref())), None);
+        if std::env::var_os("MALLOC_CONF").is_none() {
+            let (cmd, _) = command(&["rustc".to_owned()], &[], &[], None, false);
+            let set = cmd.get_envs().find(|(name, _)| *name == "MALLOC_CONF").and_then(|(_, value)| value);
+            assert_eq!(set, allocator_settings(None).map(std::ffi::OsStr::new));
+        }
+    }
+
+    #[test]
     fn only_diagnostics_are_stored_with_their_rendering() {
         let f = Fixture::new("rendering");
         let line = f.cmdline();
@@ -15469,6 +15500,9 @@ mod tests {
         assert_eq!(key("--color=always"), key("--color always"));
         assert!(is_quiet("") && is_quiet("{\"$message_type\":\"artifact\",\"artifact\":\"/a\"}\n"));
         assert!(!is_quiet("warning: unused\n") && !is_quiet("{\"$message_type\":\"diagnostic\"}\n"));
+        let unused = "{\"$message_type\":\"unused_extern\",\"lint_level\":\"force-warn\",\"unused_extern_names\":[\"log\"]}\n";
+        assert!(is_quiet(unused));
+        assert!(!is_quiet(&format!("{unused}{{\"$message_type\":\"diagnostic\",\"rendered\":\"warning: unused\"}}\n")));
     }
 
     #[test]
