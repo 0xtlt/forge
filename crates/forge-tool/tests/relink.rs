@@ -267,6 +267,24 @@ fn first_edit_keeps_rustcs_incremental_cache() {
 }
 
 #[test]
+fn edits_after_a_local_macro_do_not_move_its_definition() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    for (tail, answer) in [("x", "1"), ("\n    x + 1", "2")] {
+        p.write(
+            "leaf/src/lib.rs",
+            &format!("pub fn get() -> i32 {{ macro_rules! one {{ () => {{ 1 }} }} let x = one!(); {tail} }}"),
+        );
+        let log = p.build("1", answer);
+        if answer == "2" {
+            assert!(log.contains("relink: reused middle"), "{log}");
+        }
+    }
+}
+
+#[test]
 fn stripped_test_locations_and_nested_private_helpers_do_not_escape() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;

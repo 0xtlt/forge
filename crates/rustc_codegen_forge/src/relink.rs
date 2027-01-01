@@ -140,8 +140,11 @@ fn source_guard(tcx: TyCtxt<'_>, encoded: &rustc_hir::def_id::LocalDefIdSet) -> 
                 let start = file.relative_position(lo).0 as usize;
                 field(src.get(at..start)?.as_bytes());
                 at = file.relative_position(hi).0 as usize;
-                if end.is_some_and(|pos| pos > lo) {
-                    let mut layout = src.get(start..at)?.as_bytes().to_vec();
+                if let Some(end) = end.filter(|&pos| pos > lo) {
+                    // A local macro or nested item can end *inside* the
+                    // ordinary body. Later edits do not move that item.
+                    let through = file.relative_position(end.min(hi)).0 as usize;
+                    let mut layout = src.get(start..through)?.as_bytes().to_vec();
                     for b in &mut layout {
                         if b.is_ascii() && !b.is_ascii_control() {
                             *b = b' ';
