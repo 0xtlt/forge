@@ -248,6 +248,25 @@ impl Project {
 }
 
 #[test]
+fn first_edit_keeps_rustcs_incremental_cache() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    let build = |n| {
+        p.leaf(n);
+        p.run(
+            p.command("1").env("RUSTFLAGS", "-Zincremental-info"),
+            &n.to_string(),
+        )
+    };
+    build(1);
+    let log = build(2);
+    assert!(log.contains("relink: retained leaf"), "{log}");
+    assert!(!log.contains("differing commandline arguments"), "{log}");
+}
+
+#[test]
 fn shifting_unexported_bodies_and_trivial_consts_reuses_dependents() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;

@@ -434,10 +434,9 @@ impl<'a> Unit<'a> {
         let unchanged = previous.as_ref().is_some_and(|old| {
             source_key(&old.depinfo, inputs::now()).as_ref() == Some(&old.inputs)
         });
-        let redirect = library
-            && previous.is_some()
-            && verify_session.is_none()
-            && inv.uncacheable == Some("incremental");
+        // The destination is part of rustc's incremental command-line
+        // fingerprint. Keep it identical on cold builds, hits and misses.
+        let redirect = library && inv.uncacheable == Some("incremental");
         if redirect && meta.to_str()?.contains(',') {
             return None;
         }
