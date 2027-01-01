@@ -12,6 +12,8 @@ use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::middle::exported_symbols::{ExportedSymbol, SymbolExportInfo, SymbolExportLevel};
 use rustc_middle::middle::privacy::Level;
 use rustc_middle::middle::resolve::{ModChild, Reexport};
+use rustc_middle::mir::interpret::GlobalId;
+use rustc_middle::mir::{Body, TerminatorKind};
 use rustc_middle::ty::{self, InstanceKind, TyCtxt};
 use rustc_serialize::{Encodable, Encoder};
 
@@ -419,11 +421,15 @@ impl<'a, 'tcx> Walk<'a, 'tcx> {
         let tcx = self.cx.tcx;
         let did = id.to_def_id();
         id.encode(&mut self.cx);
-        if self.located(id) {
+        let value = self.value(id);
+        if value {
+            self.constant(id)?;
+        }
+        if self.located(id, value) {
             tcx.def_span(id).encode(&mut self.cx);
         }
         for table in [42, 43, 44, 45, 46, 47, 48, 52, 53, 70] {
-            if self.slot(id, table).is_none() {
+            if self.slot(id, table).is_none() || value && matches!(table, 43 | 47) {
                 continue;
             }
             self.cx.emit_usize(table);
@@ -460,12 +466,78 @@ impl<'a, 'tcx> Walk<'a, 'tcx> {
         Some(())
     }
 
+    // rustc has evaluated this constant here, so a failure can't reach a
+    // dependent.
+    fn evaluated(&self, id: LocalDefId) -> bool {
+        let tcx = self.cx.tcx;
+        tcx.def_kind(id) == DefKind::Const && !tcx.generics_of(id).own_requires_monomorphization()
+    }
+
+    /// Whether dependents only evaluate this MIR, and no location in it can end
+    /// up in the value. Code can only learn its location from a call.
+    fn value(&self, id: LocalDefId) -> bool {
+        let tcx = self.cx.tcx;
+        let evaluated_only = match tcx.def_kind(id) {
+            DefKind::Const | DefKind::AssocConst | DefKind::AnonConst => true,
+            // With optimized MIR it is compiled there too.
+            DefKind::Fn | DefKind::AssocFn => self.slot(id, 42).is_none(),
+            _ => false,
+        };
+        let quiet = |body: &Body<'_>| {
+            body.basic_blocks
+                .iter()
+                .all(|block| match &block.terminator().kind {
+                    TerminatorKind::Goto { .. }
+                    | TerminatorKind::SwitchInt { .. }
+                    | TerminatorKind::Assert { .. }
+                    | TerminatorKind::Unreachable
+                    | TerminatorKind::Return => true,
+                    TerminatorKind::Call { func, .. } => {
+                        func.const_fn_def().is_some_and(|(callee, _)| {
+                            tcx.trait_of_assoc(callee).is_none()
+                                && tcx.intrinsic(callee).is_none()
+                                && !InstanceKind::Item(callee).requires_caller_location(tcx)
+                        })
+                    }
+                    _ => false,
+                })
+        };
+        self.slot(id, 43).is_some()
+            && evaluated_only
+            && (self.evaluated(id)
+                || quiet(tcx.mir_for_ctfe(id)) && tcx.promoted_mir(id).iter().all(quiet))
+    }
+
+    /// The MIR without its locations, and the value of a constant.
+    fn constant(&mut self, id: LocalDefId) -> Option<()> {
+        let tcx = self.cx.tcx;
+        self.cx.select(Stream::BodyDefinitions);
+        self.cx.emit_usize(usize::MAX);
+        id.encode(&mut self.cx);
+        tcx.mir_for_ctfe(id).encode(&mut self.cx);
+        tcx.promoted_mir(id).encode(&mut self.cx);
+        if self.evaluated(id) {
+            // The same query as rustc's own check.
+            let instance = ty::Instance::new_raw(id.to_def_id(), ty::GenericArgs::empty());
+            let global = GlobalId {
+                instance,
+                promoted: None,
+            };
+            let env = ty::TypingEnv::fully_monomorphized();
+            let value = tcx.eval_to_const_value_raw(env.as_query_input(global));
+            value.ok()?.encode(&mut self.cx);
+        }
+        self.cx.emit_usize(usize::MAX);
+        self.cx.select(Stream::Bodies);
+        Some(())
+    }
+
     // A dependent can generate a shim of its own for one of these, and gives
     // that the location of the definition.
-    fn located(&self, id: LocalDefId) -> bool {
+    fn located(&self, id: LocalDefId, value: bool) -> bool {
         let tcx = self.cx.tcx;
         let did = id.to_def_id();
-        if self.slot(id, 42).is_some() || self.slot(id, 43).is_some() {
+        if self.slot(id, 42).is_some() || self.slot(id, 43).is_some() && !value {
             return true;
         }
         match tcx.def_kind(id) {

@@ -1448,6 +1448,109 @@ fn comments_do_not_rebuild_dependents() {
 }
 
 #[test]
+fn lines_above_constants_only_matter_when_their_values_do() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    const LOCATION: &str = "core::panic::Location::caller().line()";
+    for incremental in [false, true] {
+        // The declaration, how a dependent reads it, its value, and whether
+        // the value is the line it is on.
+        for (item, read, value, line) in [
+            ("pub const X: u32 = 1 << 3;", "leaf::X", 8, false),
+            (
+                "pub const X: u32 = u32::MAX.count_ones();",
+                "leaf::X",
+                32,
+                false,
+            ),
+            (
+                "pub struct S; impl S { pub const X: u32 = 2 * 3; }",
+                "leaf::S::X",
+                6,
+                false,
+            ),
+            (
+                "pub trait T { const X: u32 = 2 * 4; } impl T for () {}",
+                "<() as leaf::T>::X",
+                8,
+                false,
+            ),
+            (
+                "pub const X: [u8; 1 << 2] = [0; 1 << 2];",
+                "leaf::X.len() as u32",
+                4,
+                false,
+            ),
+            ("pub enum E { A = 1 << 4 }", "leaf::E::A as u32", 16, false),
+            (
+                "pub const fn twice(x: u32) -> u32 { x * 2 }",
+                "const { leaf::twice(7) }",
+                14,
+                false,
+            ),
+            (
+                &format!("pub const X: u32 = {LOCATION};"),
+                "leaf::X",
+                2,
+                true,
+            ),
+            (
+                &format!("pub struct S; impl S {{ pub const X: u32 = {LOCATION}; }}"),
+                "leaf::S::X",
+                2,
+                true,
+            ),
+            (
+                &format!("pub const fn x() -> u32 {{ {LOCATION} }}"),
+                "const { leaf::x() }",
+                2,
+                true,
+            ),
+        ] {
+            let p = Project::new(incremental);
+            let leaf = |lines: usize, item: &str| {
+                p.write(
+                    "leaf/src/lib.rs",
+                    &format!("fn _private() {{}}{}{item}\n", "\n".repeat(lines)),
+                )
+            };
+            p.write(
+                "middle/src/lib.rs",
+                &format!("pub fn get() -> i32 {{ ({read}) as i32 }}\n"),
+            );
+            leaf(1, item);
+            p.build("1", &value.to_string());
+            leaf(4, item);
+            if line {
+                let log = p.build("1", "5");
+                assert!(!log.contains("relink: reused middle"), "{item}: {log}");
+                continue;
+            }
+            let log = p.build("1", &value.to_string());
+            assert!(log.contains("relink: reused middle"), "{item}: {log}");
+            leaf(2, item);
+            let log = p.build("verify", &value.to_string());
+            assert!(log.contains("relink: verified middle"), "{item}: {log}");
+        }
+
+        let p = Project::new(incremental);
+        p.write(
+            "middle/src/lib.rs",
+            "pub fn get() -> i32 { leaf::X as i32 }\n",
+        );
+        for (shift, value) in [(3, "8"), (4, "16")] {
+            p.write(
+                "leaf/src/lib.rs",
+                &format!("pub const X: u32 = 1 << {shift};\n"),
+            );
+            let log = p.build("1", value);
+            assert!(!log.contains("relink: reused middle"), "{log}");
+        }
+    }
+}
+
+#[test]
 fn stale_incremental_metadata_does_not_stand_for_new_sources() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;

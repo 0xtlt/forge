@@ -35,7 +35,7 @@ struct Output<'tcx> {
 pub(super) enum Stream {
     /// Types, signatures, attributes. Locations only matter to diagnostics.
     Definitions,
-    /// Definitions which only exported MIR leads to.
+    /// Definitions which only exported MIR leads to, and constants.
     BodyDefinitions,
     /// MIR and macros, with the locations that end up in other crates.
     Bodies,
