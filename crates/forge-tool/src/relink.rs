@@ -20,6 +20,7 @@ pub(crate) const ENV: &str = "FORGE_EXPERIMENTAL_RELINK";
 pub(crate) const ACTIVE: &str = "__FORGE_RELINK";
 pub(crate) const PROOF: &str = "__FORGE_RELINK_PROOF";
 const VERIFY: &str = "__FORGE_RELINK_VERIFY";
+const DIRECTORY: &str = ".forge-relink";
 
 pub(crate) fn strip(cmd: &mut Command) {
     cmd.env_remove(ACTIVE)
@@ -92,7 +93,21 @@ fn stamp(path: &Path) -> Option<String> {
 // Its per-unit parent survives; never mix classic shared deps/ directories.
 fn directory(out: &Path) -> Option<PathBuf> {
     (out.file_name()? == "out" && out.parent()?.join("fingerprint").is_dir())
-        .then(|| out.with_file_name(".forge-relink"))
+        .then(|| out.with_file_name(DIRECTORY))
+}
+
+// A path dependency outside the workspace (or a patched registry graph)
+// can itself depend on a workspace unit. Cargo names direct dependencies
+// via --extern and supplies transitive ones via -L dependency.
+pub(crate) fn uses_private_outputs(inv: &Invocation<'_>) -> bool {
+    inv.externs
+        .iter()
+        .filter_map(|dep| Path::new(dep.path?).parent())
+        .chain(inv.dep_dirs.iter().map(Path::new))
+        .any(|dir| {
+            dir.file_name().is_some_and(|name| name == "out")
+                && dir.with_file_name(DIRECTORY).try_exists().unwrap_or(true)
+        })
 }
 
 impl State {

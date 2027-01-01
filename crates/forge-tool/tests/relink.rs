@@ -473,6 +473,52 @@ fn proc_macro_and_build_script_use_the_new_code() {
 }
 
 #[test]
+fn consumers_outside_the_workspace_do_not_publish_retained_hashes() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(false);
+    // Cargo passes an absolute input path for the adjacent dependency.
+    let root = p.0.join("ws");
+    fs::create_dir(&root).unwrap();
+    fs::remove_file(p.0.join("Cargo.toml")).unwrap();
+    for dir in ["leaf", "app"] {
+        fs::rename(p.0.join(dir), root.join(dir)).unwrap();
+    }
+    p.write(
+        "ws/Cargo.toml",
+        "[workspace]\nmembers=['leaf','app']\nresolver='2'\n",
+    );
+    p.write("ws/app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmiddle={path='../../middle'}\n");
+    p.write("middle/Cargo.toml", "[package]\nname='middle'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='../ws/leaf'}\n");
+    let build = |n| {
+        p.write(
+            "ws/leaf/src/lib.rs",
+            &format!("pub fn get() -> i32 {{ {n} }}\n"),
+        );
+        p.run(
+            p.command("1")
+                .current_dir(&root)
+                .arg("--target-dir")
+                .arg(p.0.join("target")),
+            n,
+        )
+    };
+    build("1");
+    p.write(
+        "middle/src/lib.rs",
+        "pub fn get() -> i32 { leaf::get() + 0 }\n",
+    );
+    let log = build("2");
+    assert!(
+        log.contains("relink: retained leaf")
+            && !log.contains("miss middle")
+            && !log.contains("hit middle"),
+        "{log}"
+    );
+}
+
+#[test]
 fn verification_names_the_unit_and_mismatched_output() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;

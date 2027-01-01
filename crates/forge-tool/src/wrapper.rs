@@ -11664,7 +11664,9 @@ pub fn run(args: &[String]) -> i32 {
     };
     // No lookup, publication or sharing of sessions for participating units.
     // Keep Cargo's -Cincremental even cold. Registry units still use the store.
-    if std::env::var_os(crate::relink::ACTIVE).is_some() && inv.input_is_relative() {
+    if std::env::var_os(crate::relink::ACTIVE).is_some()
+        && (inv.input_is_relative() || crate::relink::uses_private_outputs(&inv))
+    {
         ctx.no_store = true;
     }
     // Native PGO is for the program. Before the unit's key is made, so that
