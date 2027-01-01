@@ -705,13 +705,29 @@ pub fn offset(input: TokenStream) -> TokenStream {
     );
     p.write("middle/Cargo.toml", "[package]\nname='middle'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='../leaf'}\neffect={path='../effect'}\n");
     p.write("middle/src/lib.rs", "pub fn get() -> usize { leaf::n!() }");
-    for n in [1, 10000] {
-        let source = format!(
-            "pub fn local() -> u32 {{ {n} }}\npub fn id<T>(x: T) -> T {{ x }}\n\
-             #[macro_export] macro_rules! n {{ () => {{ effect::offset!(probe) }} }}\n"
+    p.write("leaf/Cargo.toml", "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n[dependencies]\neffect={path='../effect'}\n");
+    // Hygiene makes a private macros 2.0 item reachable downstream.
+    for (path, macros) in [
+        (
+            "leaf/src/lib.rs",
+            "#[macro_export] macro_rules! n { () => { effect::offset!(probe) } }",
+        ),
+        (
+            "leaf/src/inner.rs",
+            "pub(crate) macro hidden() { effect::offset!(probe) }",
+        ),
+    ] {
+        p.write(
+            "leaf/src/lib.rs",
+            "#![feature(decl_macro)]\nmod inner;\npub macro n() { inner::hidden!() }",
         );
-        p.write("leaf/src/lib.rs", &source);
-        p.build("1", &source.find("probe").unwrap().to_string());
+        for n in [1, 10000] {
+            let source = format!(
+                "pub fn local() -> u32 {{ {n} }}\npub fn id<T>(x: T) -> T {{ x }}\n{macros}\n"
+            );
+            p.write(path, &source);
+            p.build("1", &source.find("probe").unwrap().to_string());
+        }
     }
 }
 

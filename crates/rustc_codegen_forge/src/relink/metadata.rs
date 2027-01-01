@@ -426,12 +426,15 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<[[u8; 32]; 6]> {
                         68 => hash!(variant()),
                         69 => hash!(tcx.associated_item(did).container),
                         70 => {
+                            let (_, mac, _) = tcx.hir_expect_item(id).expect_macro();
                             let mut valid = None;
                             hcx.while_hashing_spans(true, |hcx| {
                                 let mut cx = Positions::new(hcx, tcx.sess.source_map());
-                                cx.exported_tokens = tcx.local_visibility(id).is_public();
+                                // A private macros 2.0 item is reachable
+                                // through the hygiene of a public one.
+                                cx.exported_tokens = tcx.local_visibility(id).is_public() || !mac.macro_rules;
                                 let mut h = StableHasher::new();
-                                tcx.hir_expect_item(id).expect_macro().1.stable_hash(&mut cx, &mut h);
+                                mac.stable_hash(&mut cx, &mut h);
                                 valid = cx.finish(h);
                             });
                             definitions.update(&valid?);
