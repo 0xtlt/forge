@@ -12904,6 +12904,15 @@ fn run_unit(
         } else {
             None
         };
+        if relink.is_none() && std::env::var_os(crate::relink::ACTIVE).is_some()
+            && inv.input_is_relative() && matches!(inv.crate_types.as_slice(), ["lib" | "rlib"])
+        {
+            crate::relink::miss(ctx, inv.crate_name, if uses_forge {
+                "ineligible: unsupported codegen options or inputs"
+            } else {
+                "ineligible: non-Forge backend"
+            });
+        }
         if let Some(unit) = &mut relink && unit.reuse(&mut extra) {
             record_rlib_graph_for_unit(ctx, inv);
             return UnitResult { code: 0, backend: initial_backend };

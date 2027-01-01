@@ -64,7 +64,7 @@ enum Output {
 #[derive(Default, Serialize, Deserialize)]
 struct Archive {
     // The interface of the *retained* rmeta, never the last proposed one.
-    interface: String,
+    interface: [String; 6],
     metadata: String,
     generated: String,
     // Verify builds present fresh metadata to rustc. For just this Cargo
@@ -90,6 +90,12 @@ impl Archive {
 fn pending(ctx: &Ctx, meta: &Path) -> Option<PathBuf> {
     let id = hash::hex_of(meta.as_os_str().as_encoded_bytes());
     Some(ctx.session.as_ref()?.parent()?.join(format!("relink-{id}")))
+}
+
+pub(crate) fn miss(ctx: &Ctx, name: &str, reason: &str) {
+    if env::var_os("FORGE_VERBOSE").is_some() {
+        wrapper::session_line(ctx, "relink: compiled", name, 0, 0, reason);
+    }
 }
 
 fn stamp(path: &Path) -> Option<String> {
@@ -406,10 +412,13 @@ impl<'a> Unit<'a> {
         {
             return None;
         }
+        let mut reason = "no previous state";
         let previous = State::load(&dir).and_then(|old| {
             if old.config != candidate {
+                reason = "interface changed: configuration or dependency";
                 return None;
             }
+            reason = "ineligible: missing or modified saved outputs";
             match &old.output {
                 Output::Library(a)
                     if library
@@ -436,6 +445,9 @@ impl<'a> Unit<'a> {
             && error.kind() != io::ErrorKind::NotFound
         {
             return None;
+        }
+        if library && previous.is_none() {
+            miss(ctx, inv.crate_name, reason);
         }
         Some(Self {
             ctx,
@@ -547,6 +559,23 @@ impl<'a> Unit<'a> {
             && let Output::Library(prev) = &old.output
             && let Some((mut new, svh)) = self.archive(&meta)
         {
+            if env::var_os("FORGE_VERBOSE").is_some()
+                && !self.unchanged
+                && new.interface != prev.interface
+            {
+                let parts = metadata::PARTS
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &name)| {
+                        (prev.interface[i] != new.interface[i]).then_some(name)
+                    })
+                    .collect::<Vec<_>>();
+                miss(
+                    self.ctx,
+                    &self.name,
+                    &format!("interface changed: {}", parts.join(", ")),
+                );
+            }
             if let Some(session) = self.verify_session {
                 if self.unchanged || prev.interface == new.interface {
                     new.candidate = Some((session.to_owned(), prev.identity(&old.config)));
@@ -559,6 +588,16 @@ impl<'a> Unit<'a> {
             {
                 new.metadata.clone_from(&prev.metadata);
                 self.retained = true;
+            } else if prev.interface == new.interface {
+                miss(
+                    self.ctx,
+                    &self.name,
+                    if prev.metadata == new.metadata {
+                        "metadata already identical"
+                    } else {
+                        "ineligible: cannot restore saved metadata"
+                    },
+                );
             }
             self.proposed = Some((new, svh));
         }
@@ -677,6 +716,13 @@ impl<'a> Unit<'a> {
             Some(state)
         };
         let Some(mut state) = capture() else {
+            if !self.binary {
+                miss(
+                    self.ctx,
+                    &self.name,
+                    "ineligible: no compiler proof, unsupported artifacts or untracked inputs",
+                );
+            }
             if self.unchanged {
                 return Err(io::Error::other("cannot verify previous outputs"));
             }

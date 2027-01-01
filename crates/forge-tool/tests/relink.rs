@@ -248,6 +248,73 @@ impl Project {
 }
 
 #[test]
+fn shifting_unexported_bodies_and_trivial_consts_reuses_dependents() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    for incremental in [true, false] {
+        let p = Project::new(incremental);
+        for padding in [0, 16_340] {
+            for (body, result) in [("1", "1"), ("\n    let n = 2;\n    n", "2")] {
+                p.write("leaf/src/lib.rs", &format!(
+                    "pub fn get() -> i32 {{ {body} }}\n{}fn private(x: i32) -> i32 {{ (|a: i32| a + 1)(x) }}\n\
+                     fn unreachable<T>(t: T) -> T {{ t }}\npub const N: usize = 5;\n", " ".repeat(padding)
+                ));
+                let log = p.build("1", result);
+                if result == "2" {
+                    assert!(log.contains("relink: reused middle"), "{padding}: {log}");
+                    assert!(log.contains("relink: linked app"), "{log}");
+                } else if padding == 0 {
+                    assert!(log.contains("no previous state"), "{log}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn diagnostic_span_width_does_not_matter_across_16k() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    for (body, answer) in [("1", "1"), ("\n    let answer = 2;\n    answer", "2")] {
+        p.write(
+            "leaf/src/lib.rs",
+            &format!(
+                "pub fn get() -> i32 {{ {body} }}\n{}pub fn after(arg: i32) -> i32 {{ arg }}\n",
+                " ".repeat(16_340)
+            ),
+        );
+        let log = p.build("1", answer);
+        if answer == "2" {
+            assert!(log.contains("relink: reused middle"), "{log}");
+        }
+    }
+}
+
+#[test]
+fn shifted_generic_panics_report_the_new_line() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    p.write("middle/src/lib.rs", "pub fn get() { leaf::oops(1u8); }");
+    p.write("app/src/main.rs", "fn main() { std::panic::set_hook(Box::new(|i| println!(\"{}\", i.location().unwrap().line()))); let _ = std::panic::catch_unwind(middle::get); }");
+    for (pad, line) in [("", "2"), ("\n", "3")] {
+        p.write(
+            "leaf/src/lib.rs",
+            &format!("pub fn noop() {{ {pad} }}\npub fn oops<T>(_: T) {{ panic!(\"oops\") }}\n"),
+        );
+        let log = p.build("1", line);
+        if line == "3" {
+            assert!(!log.contains("relink: reused middle"), "{log}");
+            assert!(log.contains("interface changed:"), "{log}");
+        }
+    }
+}
+
+#[test]
 fn definition_locations_used_by_track_caller_shims_are_not_diagnostic_only() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;

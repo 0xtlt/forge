@@ -1,6 +1,7 @@
-//! A guard on what the wrapper may discount in rustc's source map. This is
-//! supplementary: the wrapper compares the encoded interface, including MIR,
-//! inferred attributes, dependency hashes and the exported symbol tables.
+//! Supplement the pinned metadata reader with positions that escape rustc's
+//! span-insensitive query hashes (including panic locations in exported MIR).
+
+mod metadata;
 
 use rustc_hir::def::DefKind;
 use rustc_middle::ty::{InstanceKind, TyCtxt};
@@ -18,28 +19,24 @@ pub(crate) fn record(tcx: TyCtxt<'_>, path: &Path) {
     {
         return;
     }
-    if let Some(hash) = source_guard(tcx)
+    if let Some(proof) = metadata::interface(tcx)
         && let Ok(mut file) = std::fs::File::create_new(path)
     {
-        let _ = file.write_all(hash.as_bytes());
+        let _ = file.write_all(proof.as_flattened());
     }
 }
 
-fn source_guard(tcx: TyCtxt<'_>) -> Option<blake3::Hash> {
+fn source_guard(tcx: TyCtxt<'_>, encoded: &rustc_hir::def_id::LocalDefIdSet) -> Option<[u8; 32]> {
     let mut holes = Vec::new();
     let mut protected = Vec::new();
     for id in tcx.hir_body_owners() {
         let span = tcx.hir_body_owned_by(id).value.span;
-        if matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn)
+        if encoded.contains(&id) {
+            protected.push(span.source_callsite());
+        } else if matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn)
             && !span.from_expansion()
-            && !tcx.is_const_fn(id)
-            && !tcx.generics_of(id).requires_monomorphization(tcx)
-            && !tcx.cross_crate_inlinable(id)
-            && !tcx.sess.opts.unstable_opts.always_encode_mir
         {
             holes.push((span.lo(), span.hi()));
-        } else {
-            protected.push(span.source_callsite());
         }
     }
     for id in tcx.iter_local_def_id() {
@@ -119,5 +116,5 @@ fn source_guard(tcx: TyCtxt<'_>) -> Option<blake3::Hash> {
         files.push(*h.finalize().as_bytes());
     }
     files.sort_unstable();
-    Some(blake3::hash(files.as_flattened()))
+    Some(*blake3::hash(files.as_flattened()).as_bytes())
 }
