@@ -4331,7 +4331,7 @@ fn cached_manifest_reader(artifact: &Path) -> Option<bool> {
         return None;
     }
     if let Some(recorded_stamp) = recorded_stamp
-        && settled_extern_stamp(artifact, started).as_deref() == Some(recorded_stamp)
+        && extern_stamp_holds(artifact, recorded_stamp, started)
     {
         return Some(flag);
     }
@@ -4464,7 +4464,7 @@ fn cached_impure_macro(artifact: &Path) -> Option<bool> {
         return None;
     }
     let verified = if let Some(recorded_stamp) = recorded_stamp
-        && settled_extern_stamp(artifact, started).as_deref() == Some(recorded_stamp)
+        && extern_stamp_holds(artifact, recorded_stamp, started)
     {
         true
     } else {
@@ -4710,31 +4710,29 @@ fn scan_non_cargo_target_files(target_dir: &Path, out_dir: &Path, max_entries: u
 
 pub(crate) fn is_proc_macro_dylib_fast(path: &Path) -> bool {
     let started = SystemTime::now();
-    if let Some(cur_stamp) = settled_extern_stamp(path, started) {
-        if let Ok(text) = fs::read_to_string(proc_macro_marker_file(path))
-            && let Some(rest) = text.trim_end().strip_prefix("1\t")
-            && let Some((flag, recorded_stamp)) = rest.split_once('\t')
-            && recorded_stamp == cur_stamp
-        {
-            match flag {
-                "0" => return false,
-                "1" => return true,
-                _ => {}
-            }
+    if let Ok(text) = fs::read_to_string(proc_macro_marker_file(path))
+        && let Some(rest) = text.trim_end().strip_prefix("1\t")
+        && let Some((flag, recorded_stamp)) = rest.split_once('\t')
+        && extern_stamp_holds(path, recorded_stamp, started)
+    {
+        match flag {
+            "0" => return false,
+            "1" => return true,
+            _ => {}
         }
-        if let Ok(text) = fs::read_to_string(impure_macro_file(path))
-            && let Some(rest) = text.trim_end().strip_prefix("1\t")
+    }
+    if let Ok(text) = fs::read_to_string(impure_macro_file(path))
+        && let Some(rest) = text.trim_end().strip_prefix("1\t")
+    {
+        let mut parts = rest.split('\t');
+        if let (Some(code), Some(_sha), Some(recorded_stamp), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && extern_stamp_holds(path, recorded_stamp, started)
         {
-            let mut parts = rest.split('\t');
-            if let (Some(code), Some(_sha), Some(recorded_stamp), None) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-                && recorded_stamp == cur_stamp
-            {
-                match code {
-                    "0" => return false,
-                    "1" | "2" => return true,
-                    _ => {}
-                }
+            match code {
+                "0" => return false,
+                "1" | "2" => return true,
+                _ => {}
             }
         }
     }
@@ -4933,6 +4931,11 @@ fn extern_stamp_path_with_metadata(path: &Path, md: &fs::Metadata) -> Option<Str
     store::FileIdentity::from_path_with_metadata(path, md).map(|id| id.stamp_string())
 }
 
+/// Does `path` still have the bytes of the record with the stamp `recorded`?
+fn extern_stamp_holds(path: &Path, recorded: &str, at: SystemTime) -> bool {
+    store::FileIdentity::from_path(path).is_some_and(|id| id.holds(recorded, at))
+}
+
 fn settled_extern_stamp(path: &Path, at: SystemTime) -> Option<String> {
     let id = store::FileIdentity::from_path(path)?;
     id.settled(at).then(|| id.stamp_string())
@@ -5046,7 +5049,7 @@ pub(crate) fn extern_id(artifact: &Path) -> (String, bool) {
             let mut parts = rest.split('\t');
             if let (Some(recorded), Some(k1), Some(complete), Some(recorded_stamp), None) =
                 (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
-                && settled_extern_stamp(artifact, started).as_deref() == Some(recorded_stamp)
+                && extern_stamp_holds(artifact, recorded_stamp, started)
             {
                 return (unit_id(k1, recorded), complete == "1");
             }
@@ -9718,7 +9721,7 @@ impl<'a> Unit<'a> {
         let mut files = self.ctx.explain.then(Vec::new);
         let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
         for (o, staged) in m.outputs.iter().zip(staged) {
-            let (dest, restored, identity) = staged.publish_with_identity()?;
+            let (dest, restored, stamp) = staged.publish_with_stamp()?;
             if let Some(log) = &mut files {
                 let name = o.rel.replace(['\t', '\r', '\n'], " ");
                 let method = if restored == Method::Clone {
@@ -9733,10 +9736,9 @@ impl<'a> Unit<'a> {
                 Method::Hardlink => hardlinked_bytes = hardlinked_bytes.saturating_add(o.size),
                 Method::Copy => copied_bytes = copied_bytes.saturating_add(o.size),
             }
-            // The stamp describes the verified staging file before rename (or on
-            // Windows, the verified post-rename FileIdentity of the same file).
-            // If publication changes its ctime on Unix, extern_id hashes the file.
-            let stamp = identity.as_ref().map(store::FileIdentity::stamp_string);
+            // The stamp of the published file, where nothing can have changed it
+            // since it was verified. Otherwise the one before the rename: if
+            // that changed the ctime, extern_id hashes the file.
             write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&dest, loads_mr, &o.sha, stamp.as_deref(), None);
             write_impure_macro_with_stamp(&dest, loads_impure, &o.sha, stamp.as_deref(), None);
@@ -20827,6 +20829,53 @@ mod tests {
         assert_eq!(fs::read(&old).unwrap(), b"new output");
         assert_eq!(fs::read(&other).unwrap(), b"metadata");
         assert_eq!(extern_id(&old), (unit_id("k1", &m.outputs[0].sha), true));
+    }
+
+    /// Restores a library into a fresh fixture: its path and its digest.
+    #[cfg(target_os = "linux")]
+    fn restored_library(name: &str) -> (Fixture, PathBuf, String) {
+        let f = Fixture::new(name);
+        let (sha, lib) = {
+            let cmd = f.cmdline();
+            let inv = parse_invocation(&cmd).unwrap();
+            let store = Store::new(&f.ctx.store_root);
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false };
+            let mut m = Manifest { stderr: store.ingest_replay(b"").unwrap(), ..Manifest::default() };
+            let sha = store.ingest_bytes(b"old bytes").unwrap();
+            m.outputs.push(Output { rel: "libfoo-abc.rmeta".into(), sha: sha.clone(), size: 9, exec: false });
+            assert!(unit.restore("k1", &f.dir.join("manifest"), &m).unwrap());
+            (sha, inv.out_dir.join("libfoo-abc.rmeta"))
+        };
+        (f, lib, sha)
+    }
+
+    /// The next unit asks for the id of a restored dependency at once, and a
+    /// change must show as soon.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restored_extern_is_trusted_at_once_and_only_while_unchanged() {
+        let (f, lib, sha) = restored_library("restored-extern");
+        if !store::FileIdentity::from_path(&lib).unwrap().exact(&lib) {
+            eprintln!("skipped: no multigrain timestamps in {}", f.dir.display());
+            return;
+        }
+        let _ = take_extern_hash_count();
+        assert_eq!(extern_id(&lib), (unit_id("k1", &sha), true));
+        assert_eq!(cached_manifest_reader(&lib), Some(false));
+        assert_eq!(take_extern_hash_count(), 0, "the id of a restored file must hold");
+
+        let date = fs::metadata(&lib).unwrap().modified().unwrap();
+        let file = fs::File::options().write(true).open(&lib).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, b"new", 0).unwrap();
+        file.set_modified(date).unwrap();
+        assert_eq!(extern_id(&lib), (format!("raw:{}", hash::hex_of(b"new bytes")), false));
+        assert_eq!(cached_manifest_reader(&lib), None);
+
+        // So must another file in its place, with the same bytes but for one.
+        fs::write(lib.with_extension("new"), b"old byteS").unwrap();
+        fs::File::options().write(true).open(lib.with_extension("new")).unwrap().set_modified(date).unwrap();
+        fs::rename(lib.with_extension("new"), &lib).unwrap();
+        assert_eq!(extern_id(&lib), (format!("raw:{}", hash::hex_of(b"old byteS")), false));
     }
 
     #[test]
