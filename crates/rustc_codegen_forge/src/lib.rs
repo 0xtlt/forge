@@ -68,7 +68,7 @@ mod memory;
 mod num;
 mod place;
 // Reads the metadata encoding of the pinned compiler. Others have no proof.
-#[cfg(forge_rustc_1_102)]
+#[cfg(forge_relink)]
 mod relink;
 mod shims;
 mod simd;
@@ -405,7 +405,7 @@ impl CodegenBackend for ForgeCodegenBackend {
         }
         unit_report::expanded(tcx);
         if let Some(_path) = std::env::var_os("__FORGE_RELINK_PROOF") {
-            #[cfg(forge_rustc_1_102)]
+            #[cfg(forge_relink)]
             relink::record(tcx, _path.as_ref());
             // The wrapper may already have rustc's metadata notification.
             // Wake it even when no proof was possible, without polling.

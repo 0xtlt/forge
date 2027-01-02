@@ -1235,6 +1235,76 @@ fn a_kept_library_still_offers_only_the_instances_it_had() {
     );
 }
 
+/// rustc looks for a module in two places, and refuses to choose. Only the
+/// file it found is in its dep-info.
+#[test]
+fn a_second_file_for_a_module_is_an_input() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let (file, folder) = ("src/a.rs", "src/a/mod.rs");
+    for incremental in [true, false] {
+        for (name, found, added) in [
+            ("middle", file, folder),
+            ("middle", folder, file),
+            // What is skipped is its link.
+            ("app", file, folder),
+        ] {
+            let p = Project::new(incremental);
+            let root = ["lib.rs", "main.rs"][usize::from(name == "app")];
+            let root = p.0.join(name).join("src").join(root);
+            let source = fs::read_to_string(&root).unwrap();
+            fs::write(&root, format!("mod a;\n{source}")).unwrap();
+            fs::create_dir(p.0.join(name).join("src/a")).unwrap();
+            p.write(&format!("{name}/{found}"), "");
+            p.leaf(1);
+            p.build("1", "1");
+            p.leaf(2);
+            let log = p.build("1", "2");
+            assert!(
+                log.contains("relink: reused middle") && log.contains("relink: linked app"),
+                "{log}"
+            );
+            p.write(&format!("{name}/{added}"), "");
+            p.leaf(3);
+            let out = p.command("1").output().unwrap();
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && log.contains("E0761"),
+                "{name}, {added}: {log}"
+            );
+            fs::remove_file(p.0.join(name).join(added)).unwrap();
+            p.build("1", "3");
+        }
+    }
+}
+
+/// Everything here was checked against one compiler.
+#[test]
+fn another_compiler_never_relinks() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(true);
+    let rustc = PathBuf::from(env!("CARGO")).with_file_name("rustc");
+    let other = p.0.join("rustc");
+    fs::write(
+        &other,
+        format!(
+            "#!/bin/sh\n[ \"$*\" = -vV ] && {rustc:?} -vV | sed 's/^commit-hash: ......../commit-hash: 00000000/' && exit\nexec {rustc:?} \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+    for n in [1, 2] {
+        p.leaf(n);
+        let log = p.run(p.command("1").env("FORGE_RUSTC", &other), &n.to_string());
+        assert!(!log.contains("relink:"), "{log}");
+    }
+    assert!(!p.unit("app").join(".forge-relink").exists());
+}
+
 #[test]
 fn recovery_and_tracked_inputs() {
     if std::env::var_os("FORGE_BACKEND").is_none() {

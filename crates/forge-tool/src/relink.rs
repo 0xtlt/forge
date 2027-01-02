@@ -29,9 +29,26 @@ pub(crate) fn strip(cmd: &mut Command) {
         .env_remove(ENV);
 }
 
-pub(crate) fn configure(cmd: &mut Command, parsed: &CargoArgs, kind: Kind, dev_dylib: bool) {
+/// All of this was checked against one compiler, the links it replays too. For
+/// any other, the plugin is built without its half.
+fn supports(version: &str) -> bool {
+    let commit = include_str!("../../rustc_codegen_forge/src/relink/rustc-commit").trim();
+    version
+        .lines()
+        .any(|line| line.strip_prefix("commit-hash: ") == Some(commit))
+}
+
+/// `version` is what `rustc -vV` says.
+pub(crate) fn configure(
+    cmd: &mut Command,
+    parsed: &CargoArgs,
+    kind: Kind,
+    dev_dylib: bool,
+    version: &str,
+) {
     strip(cmd);
     if cfg!(any(target_os = "macos", target_os = "linux"))
+        && supports(version)
         && !dev_dylib
         && !parsed.llvm
         && matches!(kind, Kind::Codegen | Kind::Tests)
@@ -282,9 +299,21 @@ fn configuration(
     Ok((actual.hex(), candidate.hex()))
 }
 
+/// The other place where rustc looks for the module in this file. It refuses
+/// to choose between two files.
+fn other_module_file(file: &Path) -> Option<PathBuf> {
+    if file.file_name()? == "mod.rs" {
+        let folder = file.parent()?;
+        folder.file_name()?;
+        Some(folder.with_added_extension("rs"))
+    } else {
+        (file.extension()? == "rs").then(|| file.with_extension("").join("mod.rs"))
+    }
+}
+
 fn source_key(depinfo: &str, at: SystemTime) -> Option<String> {
     let (files, vars) = wrapper::parse_depinfo(depinfo);
-    let mut h = Hasher::derive_key("forge relink source v1");
+    let mut h = Hasher::derive_key("forge relink source v2");
     if files.is_empty() {
         return None;
     }
@@ -294,6 +323,14 @@ fn source_key(depinfo: &str, at: SystemTime) -> Option<String> {
         h.field(inputs::digest(file)?.as_bytes());
         if !store::settled(&fs::metadata(file).ok()?, at) {
             return None;
+        }
+        // Both can be there: `#[path]` names one.
+        if let Some(other) = other_module_file(file) {
+            match fs::metadata(other) {
+                Ok(found) if !store::settled(&found, at) => return None,
+                Ok(_) => h.field("two"),
+                Err(_) => h.field("one"),
+            };
         }
     }
     for (k, value) in vars {
