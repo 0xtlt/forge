@@ -6126,6 +6126,42 @@ fn whole_program_rustc(plugin: &Path, dir: &Path, source: &str, program: bool, a
     cmd
 }
 
+/// The source of a program with enough functions for the whole-program
+/// function cache to open. It folds `seed` through them and prints the result.
+fn many_functions(seed: &str) -> String {
+    let mut app = String::new();
+    for i in 0..600u32 {
+        app += &format!(
+            "#[inline(never)]\nfn f{i}(x: u64) -> u64 {{\n    let mut y = x ^ {i};\n    for k in 0..(x & 7) {{\n        y = y.rotate_left(k as u32 + {}).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (y >> {});\n        if y & {} != 0 {{ y = y.wrapping_add({i}) }} else {{ y ^= x << 3 }}\n    }}\n    y.wrapping_sub(x.count_ones() as u64)\n}}\n",
+            i % 13,
+            i % 29 + 1,
+            1u64 << (i % 17),
+        );
+    }
+    let table: Vec<String> = (0..600).map(|i| format!("f{i}")).collect();
+    app += &format!(
+        "static TABLE: [fn(u64) -> u64; 600] = [{}];\nfn main() {{\n    let mut acc = {seed};\n    for f in std::hint::black_box(&TABLE) {{\n        acc = f(acc);\n    }}\n    println!(\"whole-program-verify {{acc}}\");\n}}\n",
+        table.join(", ")
+    );
+    app
+}
+
+/// The files with extension `ext` anywhere under `root`.
+fn files_with_extension(root: &Path, ext: &str) -> Vec<PathBuf> {
+    let (mut found, mut dirs) = (Vec::new(), vec![root.to_path_buf()]);
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|e| e == ext) {
+                found.push(p);
+            }
+        }
+    }
+    found
+}
+
 /// `FORGE_CGU_CACHE=verify` on a whole program whose object is in the
 /// store: it compiles the program again, with the function cache and
 /// without, rather than taking the stored object. It stores the object only
@@ -6139,22 +6175,7 @@ fn whole_program_cache_verify_compiles_over_the_stored_object() {
     let store = dir.join("store");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(dir.join("dep.rs"), "#[inline(never)]\npub fn seed(x: u64) -> u64 {\n    x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (x >> 7)\n}\n").unwrap();
-    // Enough functions for the whole-program function cache to open.
-    let mut app = String::new();
-    for i in 0..600u32 {
-        app += &format!(
-            "#[inline(never)]\nfn f{i}(x: u64) -> u64 {{\n    let mut y = x ^ {i};\n    for k in 0..(x & 7) {{\n        y = y.rotate_left(k as u32 + {}).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (y >> {});\n        if y & {} != 0 {{ y = y.wrapping_add({i}) }} else {{ y ^= x << 3 }}\n    }}\n    y.wrapping_sub(x.count_ones() as u64)\n}}\n",
-            i % 13,
-            i % 29 + 1,
-            1u64 << (i % 17),
-        );
-    }
-    let table: Vec<String> = (0..600).map(|i| format!("f{i}")).collect();
-    app += &format!(
-        "static TABLE: [fn(u64) -> u64; 600] = [{}];\nfn main() {{\n    let mut acc = dep::seed(std::hint::black_box(3));\n    for f in std::hint::black_box(&TABLE) {{\n        acc = f(acc);\n    }}\n    println!(\"whole-program-verify {{acc}}\");\n}}\n",
-        table.join(", ")
-    );
-    std::fs::write(dir.join("app.rs"), app).unwrap();
+    std::fs::write(dir.join("app.rs"), many_functions("dep::seed(std::hint::black_box(3))")).unwrap();
     build_whole_program(&plugin, &dir, "dep", false, &[]);
     let build = |mode: Option<&str>| {
         let mut cmd = whole_program_rustc(&plugin, &dir, "app", true, &["--extern", "dep"]);
@@ -6167,21 +6188,7 @@ fn whole_program_cache_verify_compiles_over_the_stored_object() {
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         (out.status.success(), stderr, std::fs::read(dir.join("app")).unwrap_or_default())
     };
-    let files = |ext: &str| -> Vec<PathBuf> {
-        let mut found = Vec::new();
-        let mut dirs = vec![store.clone()];
-        while let Some(d) = dirs.pop() {
-            for entry in std::fs::read_dir(&d).unwrap().flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    dirs.push(p);
-                } else if p.extension().is_some_and(|e| e == ext) {
-                    found.push(p);
-                }
-            }
-        }
-        found
-    };
+    let files = |ext: &str| files_with_extension(&store, ext);
     let run = || String::from_utf8(Command::new(dir.join("app")).output().unwrap().stdout).unwrap();
 
     // 1. A plain build compiles the program and stores it with its snapshots.
@@ -6230,6 +6237,72 @@ fn whole_program_cache_verify_compiles_over_the_stored_object() {
     let (ok, warm, warm_exe) = build(None);
     assert!(ok && warm.contains("whole program from the store"), "{warm}");
     assert_eq!(warm_exe, exe);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After an edit of a dependency, alone or together with the program, the
+/// functions it does not reach come from the program's snapshot, and the
+/// object is the one an empty store gives. That holds with and without debug
+/// information, whose levels do not share a snapshot.
+#[test]
+fn whole_program_functions_are_reused_after_a_dependency_edit() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("whole-program-dependency-edit");
+    let store = dir.join("store");
+    let write_dep = |shift: u32| {
+        // Large enough for the function cache to store it.
+        let steps: String = (1..12).map(|i| format!("        y = y.rotate_left(k as u32 + {shift}).wrapping_mul(x | {i}) ^ (y >> {i});\n")).collect();
+        let text = format!("#[inline(never)]\npub fn seed(x: u64) -> u64 {{\n    let mut y = x;\n    for k in 0..(x & 15) {{\n{steps}    }}\n    y\n}}\n");
+        std::fs::write(dir.join("dep.rs"), text).unwrap();
+    };
+    let write_app = |start: u32| std::fs::write(dir.join("app.rs"), many_functions(&format!("dep::seed(std::hint::black_box({start}))"))).unwrap();
+    // The hits and the total of each phase, out of `FORGE_TIME`'s line.
+    let stats = |stderr: &str| -> Vec<(usize, usize)> {
+        let line = stderr.lines().find_map(|l| l.split_once("whole-program cache ")).unwrap_or_else(|| panic!("no function cache:\n{stderr}")).1;
+        line.split_whitespace()
+            .filter_map(|word| word.split_once('/'))
+            .map(|(hits, total)| (hits.parse().unwrap(), total.parse().unwrap()))
+            .collect()
+    };
+    let build = |debug: &str, store: &Path| {
+        let debug = format!("-Cdebuginfo={debug}");
+        std::fs::create_dir_all(store).unwrap();
+        build_whole_program(&plugin, &dir, "dep", false, &[&debug]);
+        let mut cmd = whole_program_rustc(&plugin, &dir, "app", true, &["--extern", "dep", &debug]);
+        let out = cmd.env("__FORGE_LTO_CACHE", store).env("__FORGE_LTO_CACHE_ID", "dependency-edit-v1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{debug}:\n{stderr}");
+        assert!(!stderr.contains("from the store"), "{debug}: compiles\n{stderr}");
+        stderr
+    };
+    for (level, debug) in ["0", "line-tables-only", "2"].into_iter().enumerate() {
+        write_dep(5);
+        write_app(3);
+        let cold = stats(&build(debug, &store));
+        assert_eq!(cold.len(), 3, "{debug}: {cold:?}");
+        // (Another level's functions are not this one's. A phase counts the
+        // functions large enough to store.)
+        assert!(cold.iter().all(|&(hits, total)| hits == 0 && total >= 50), "{debug}, first build: {cold:?}");
+        for (edit, shift, start) in [("dependency", 9, 3), ("dependency and program", 11, 4)] {
+            write_dep(shift);
+            write_app(start);
+            let warm = stats(&build(debug, &store));
+            // The edited functions miss, and nearly nothing else does. (The
+            // early phase of `seed` ran when its library was compiled.)
+            let misses: Vec<usize> = warm.iter().map(|&(hits, total)| total - hits).collect();
+            assert!(misses.iter().all(|&n| n <= 4) && misses[1] > 0 && misses[2] > 0, "{debug}, {edit} edited: {warm:?}");
+            let empty = dir.join("empty-store");
+            let _ = std::fs::remove_dir_all(&empty);
+            assert!(stats(&build(debug, &empty)).iter().all(|&(hits, _)| hits == 0));
+            let objects = files_with_extension(&empty, "o");
+            assert_eq!(objects.len(), 1, "{objects:?}");
+            let same = store.join(objects[0].strip_prefix(&empty).unwrap());
+            assert!(std::fs::read(&objects[0]).unwrap() == std::fs::read(&same).unwrap(), "{debug}, {edit} edited: another object than from an empty store");
+        }
+        for ext in ["early", "bodies", "codegen"] {
+            assert_eq!(files_with_extension(&store, ext).len(), level + 1, "{debug}: one .{ext} snapshot per program and level");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -12298,6 +12298,47 @@ fn small_source_inner(dir: &Path, limit: u64, count_derives: bool) -> bool {
     true
 }
 
+/// Bytes of `.rs` source below which an unoptimized incremental crate gets
+/// [`SMALL_CRATE_UNITS`] codegen units on macOS instead of rustc's 256.
+const FEW_UNITS_SOURCE: u64 = 2_500_000;
+
+/// See [`small_crate_units`].
+const SMALL_CRATE_UNITS: u32 = 64;
+
+/// The codegen units of an incremental unit on macOS, or `None` for rustc's
+/// own number (256).
+///
+/// After an edit, rustc hard-links the object of every unit that did not
+/// change out of the old session and into the new one, and then packs it
+/// into the library again. A hard link takes about 0.2 ms on APFS, so 256
+/// units cost a small crate more than the code that did change. A large
+/// crate is the other way round: with fewer units, each edit compiles more
+/// code around it. An optimized unit also costs more to compile, and gains
+/// nothing.
+///
+/// The answer depends on the flags and the sources only, so a cold build,
+/// its edits and another checkout agree. rustc does not throw a session away
+/// when the number changes: an edit that takes a crate over the limit
+/// compiles its units again, once.
+fn small_crate_units(inv: &Invocation, build_out: Option<&Path>) -> Option<u32> {
+    let optimized = inv.hashed.iter().any(|&(flag, _)| flag == "-O")
+        || codegen_options(inv.hashed.iter().copied())
+            .filter(|(key, _)| key == "opt-level")
+            .last()
+            .is_some_and(|(_, level)| level != Some("0"));
+    if optimized {
+        return None;
+    }
+    let root = inv.hashed.iter().find_map(|&(flag, value)| (flag == "input").then_some(Path::new(value)))?;
+    let small = if is_standalone_sibling_target(root) {
+        small_standalone_target(root, FEW_UNITS_SOURCE)
+    } else {
+        root.parent().is_some_and(|dir| !dir.as_os_str().is_empty() && small_source_inner(dir, FEW_UNITS_SOURCE, false))
+    };
+    // Generated code counts too: it can be larger than the crate.
+    (small && build_out.is_none_or(|dir| small_source_inner(dir, FEW_UNITS_SOURCE, false))).then_some(SMALL_CRATE_UNITS)
+}
+
 /// The `-Zthreads` to add for the front-end's `threads`, given the unit's own
 /// arguments. rustc refuses `-Zthreads` next to `--jobs-frontend` (the user's
 /// choice then stands) and above `--jobs` / `-j` (it is lowered to that).
@@ -12805,13 +12846,26 @@ fn run_unit(
     {
         extra.push(format!("-Clink-arg=-Wl,-oso_prefix,{target}/"));
     }
-    // Bound object and dep-graph churn on a debug test relink. Respect
-    // explicit Cargo profile and rustc settings.
-    if planned_test && inv.uncacheable == Some("incremental")
-        && !expanded.iter().any(|a| a.contains("codegen-units") || a.contains("codegen_units"))
-    {
-        extra.push("-Ccodegen-units=32".to_string());
-        hashed_extra.push("-Ccodegen-units=32".to_string());
+    if !expanded.iter().any(|a| a.contains("codegen-units") || a.contains("codegen_units")) {
+        // Bound object and dep-graph churn on a debug test relink. Respect
+        // explicit Cargo profile and rustc settings.
+        if planned_test {
+            if inv.uncacheable == Some("incremental") {
+                extra.push("-Ccodegen-units=32".to_string());
+                hashed_extra.push("-Ccodegen-units=32".to_string());
+            }
+        } else if cfg!(target_os = "macos")
+            && uses_forge
+            && codegen
+            && (inv.uncacheable == Some("incremental") || cold_session)
+            && let Some(units) = small_crate_units(inv, std::env::var_os("OUT_DIR").as_deref().map(Path::new))
+        {
+            // The cold build of a session has the units of its edits, or the
+            // first edit compiles all of them again. Not in the key: a cold
+            // build finds what one without a session stored (CI, say), as
+            // before, and a warm edit is not stored.
+            extra.push(format!("-Ccodegen-units={units}"));
+        }
     }
     let mut unmap_workspace = None;
     if let Some((cwd_flag, uses_rel)) = cwd_remap_arg {
@@ -13278,6 +13332,53 @@ fn run_unit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_unoptimized_crates_get_fewer_incremental_units() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard = Guard(std::env::temp_dir().join(format!("forge-wrapper-crate-units-test-{}", std::process::id())));
+        let dir = &guard.0;
+        let src = |file: &str, bytes: u64| {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::File::create(&path).unwrap().set_len(bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let units = |root: &str, flags: &[&str], build_out: Option<&Path>| {
+            let out_dir = dir.join("deps").to_string_lossy().into_owned();
+            let args = ["--crate-name", "c", root, "--crate-type", "lib", "--emit=dep-info,metadata,link", "--out-dir", &out_dir];
+            small_crate_units(&Invocation::parse(args.into_iter().chain(flags.iter().copied())).unwrap(), build_out)
+        };
+        let small = src("small/src/lib.rs", 1_000);
+        src("small/src/a/b.rs", FEW_UNITS_SOURCE - 2_000);
+        assert_eq!(units(&small, &[], None), Some(SMALL_CRATE_UNITS));
+        // rustc takes the last level.
+        assert_eq!(units(&small, &["-Copt-level=3", "-C", "opt_level=0"], None), Some(SMALL_CRATE_UNITS));
+        for optimized in ["-O", "-Copt-level=1", "-Copt-level=s"] {
+            assert_eq!(units(&small, &[optimized], None), None, "{optimized}");
+        }
+        let large = src("large/src/lib.rs", 1_000);
+        src("large/src/a/b.rs", FEW_UNITS_SOURCE);
+        assert_eq!(units(&large, &[], None), None);
+        // A test in a file of its own is not as large as its neighbours.
+        let test = src("large/tests/one.rs", 1_000);
+        src("large/tests/two.rs", FEW_UNITS_SOURCE);
+        assert_eq!(units(&test, &[], None), Some(SMALL_CRATE_UNITS));
+        // What the build script wrote is part of the crate.
+        let out = dir.join("out");
+        src("out/bindings.rs", 1_000);
+        assert_eq!(units(&small, &[], Some(&out)), Some(SMALL_CRATE_UNITS));
+        src("out/bindings.rs", FEW_UNITS_SOURCE);
+        assert_eq!(units(&small, &[], Some(&out)), None);
+        // It cannot tell: rustc's own number.
+        assert_eq!(units("lib.rs", &[], None), None);
+        assert_eq!(units(&dir.join("missing/lib.rs").to_string_lossy(), &[], None), None);
+    }
 
     #[test]
     fn build_scripts_and_small_crates_get_one_frontend_thread() {
