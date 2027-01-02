@@ -142,7 +142,7 @@ pub(crate) fn provide(providers: &mut Providers) {
     }
     providers.queries.analysis = |tcx, key| {
         (DEFAULT.get().unwrap().queries.analysis)(tcx, key);
-        begin(tcx);
+        crate::unit_report::relinking(|| begin(tcx));
     };
     providers.queries.resolver_for_lowering_raw = |tcx, key| {
         let found = (DEFAULT.get().unwrap().queries.resolver_for_lowering_raw)(tcx, key);
@@ -150,7 +150,9 @@ pub(crate) fn provide(providers: &mut Providers) {
             let seen = read(&path, tcx.stable_crate_id(LOCAL_CRATE).as_u64())
                 .map(|known| known.entries.iter().map(|e| e.hash).collect())
                 .unwrap_or_default();
-            super::impls::rename(tcx, &found.0.borrow(), &found.1.borrow(), &seen);
+            crate::unit_report::relinking(|| {
+                super::impls::rename(tcx, &found.0.borrow(), &found.1.borrow(), &seen)
+            });
         }
         found
     };
@@ -542,14 +544,25 @@ fn end(tcx: TyCtxt<'_>) {
     *ACTIVE.lock().unwrap() = Some(numbers);
 }
 
+/// Where in an `Outer` this part of it is, not behind a pointer in it.
+fn offset<Outer, Part>(outer: &Outer, part: &Part) -> usize {
+    let at = std::ptr::from_ref(part).addr();
+    let at = at.checked_sub(std::ptr::from_ref(outer).addr());
+    at.filter(|at| at + size_of::<Part>() <= size_of::<Outer>())
+        .expect("forge: rustc keeps its definitions in another way")
+}
+
+// rustc has no way to do what the next two do, or to have metadata sorted in
+// another order. So this module is only built for the one compiler whose
+// source they were checked against (`rustc-commit`).
+
 /// The map from path hashes to numbers, which `Definitions` only lends out.
 fn index(definitions: &mut Definitions) -> &mut DefPathToIndexMap {
-    let map = std::ptr::from_ref(definitions.def_path_hash_to_def_index_map()).addr();
-    let definitions = std::ptr::from_mut(definitions);
+    let at = offset(definitions, definitions.def_path_hash_to_def_index_map());
     // SAFETY: the map is a field of `definitions`, borrowed exclusively.
     unsafe {
-        &mut *definitions
-            .byte_add(map - definitions.addr())
+        &mut *std::ptr::from_mut(definitions)
+            .byte_add(at)
             .cast::<DefPathToIndexMap>()
     }
 }
@@ -558,12 +571,8 @@ fn index(definitions: &mut Definitions) -> &mut DefPathToIndexMap {
 /// No other thread may use the table, and no reference into it may be used
 /// again.
 unsafe fn replace(table: &FreezeLock<Definitions>, with: Definitions) -> Definitions {
-    let inner = std::ptr::from_ref::<Definitions>(&table.read()).addr();
-    let table = std::ptr::from_ref(table);
+    let at = offset::<_, Definitions>(table, &table.read());
     // Through the `UnsafeCell` of the lock, which `read` only lends out.
-    let inner = table
-        .cast_mut()
-        .wrapping_byte_add(inner - table.addr())
-        .cast::<Definitions>();
-    unsafe { std::ptr::replace(inner, with) }
+    let table = std::ptr::from_ref(table).cast_mut();
+    unsafe { std::ptr::replace(table.byte_add(at).cast::<Definitions>(), with) }
 }

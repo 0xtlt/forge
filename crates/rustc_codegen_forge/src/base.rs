@@ -518,7 +518,7 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub caller_location: Option<CValue<'tcx>>,
     /// The MIR block whose terminator is being translated.
     pub block: BasicBlock,
-    #[cfg(forge_rustc_1_102)]
+    #[cfg(forge_relink)]
     pub locations: crate::relink::locations::Source,
     /// Emit `nonnull` markers (only when optimizing).
     pub emit_nonnull: bool,
@@ -938,7 +938,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     pub fn get_caller_location(&mut self, source_info: mir::SourceInfo) -> CValue<'tcx> {
         let caller_location = self.caller_location;
         self.mir.caller_location_span(source_info, caller_location, self.tcx, |span| {
-            #[cfg(forge_rustc_1_102)]
+            #[cfg(forge_relink)]
             if let Some(location) = crate::relink::locations::find(self, span) {
                 return location;
             }
@@ -1470,7 +1470,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             local_map: locals.places,
             caller_location: None,
             block: START_BLOCK,
-            #[cfg(forge_rustc_1_102)]
+            #[cfg(forge_relink)]
             locations: Default::default(),
             emit_nonnull: tcx.sess.opts.optimize != rustc_session::config::OptLevel::No,
             assumed_condition: None,

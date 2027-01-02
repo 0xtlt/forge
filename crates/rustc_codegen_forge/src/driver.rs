@@ -963,9 +963,9 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
 
 /// Whether the unit has no items but the locations other crates refer to.
 fn has_locations(tcx: TyCtxt<'_>, cgu_name: Symbol) -> bool {
-    #[cfg(forge_rustc_1_102)]
+    #[cfg(forge_relink)]
     return crate::relink::locations::is_unit(tcx, cgu_name);
-    #[cfg(not(forge_rustc_1_102))]
+    #[cfg(not(forge_relink))]
     {
         let _ = (tcx, cgu_name);
         false
@@ -1103,7 +1103,7 @@ fn codegen_mono_items<'tcx>(
         crate::shims::codegen_fn_alias(&mut mcx, alias_id, aliasee_id);
     }
     crate::shims::maybe_create_entry_wrapper(&mut mcx, is_primary);
-    #[cfg(forge_rustc_1_102)]
+    #[cfg(forge_relink)]
     if has_locations(tcx, cgu_name) {
         crate::relink::locations::define(&mut mcx);
     }

@@ -7165,6 +7165,9 @@ struct Forward<'a> {
     hidden: Option<&'a Path>,
     /// Set by `run_rustc`: what it held back.
     held: Option<Held>,
+    /// Where the numbers are which its metadata has to have, without a
+    /// `relink_proof`.
+    numbers: Option<&'a Path>,
     /// The plugin's LLVM mode for this rustc only (see [`LLVM_CODEGEN_ENV`]).
     llvm_mode: Option<&'static str>,
 }
@@ -7257,6 +7260,9 @@ fn run_rustc<T>(
         if forward.relink_tracked {
             cmd.env(crate::relink::NUMBERS, path.with_extension("numbers"));
         }
+    }
+    if let Some(numbers) = forward.numbers {
+        cmd.env(crate::relink::NUMBERS, numbers);
     }
     if let Some(mode) = forward.llvm_mode {
         cmd.env(LLVM_CODEGEN_ENV, mode);
@@ -8346,6 +8352,18 @@ enum Retry {
 /// they are not part of the crate's hash), which is removed once the
 /// metadata is compared.
 fn retry_with_llvm(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held: &Held) -> Retry {
+    retry_in_place(inv, rerun, first, held, Some("1"), None)
+}
+
+/// The same for a rustc which died of what it did only for relinking. Now it
+/// does none of that, except that `numbers` has those of the definitions in the
+/// metadata which cargo may already have.
+fn retry_without_records(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held: &Held, check: bool, numbers: Option<&Path>) -> Retry {
+    let numbers = numbers.filter(|_| held.told(first).any(announces_metadata));
+    retry_in_place(inv, rerun, first, held, check.then_some("guard"), numbers)
+}
+
+fn retry_in_place(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held: &Held, llvm_mode: Option<&'static str>, numbers: Option<&Path>) -> Retry {
     let told: Vec<&[u8]> = held.told(first).collect();
     let announced = told.iter().rev().find(|line| announces_metadata(line)).and_then(|line| std::str::from_utf8(line).ok().and_then(reported_artifact));
     let mut extra = rerun.extra.to_vec();
@@ -8366,7 +8384,7 @@ fn retry_with_llvm(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held: &Hel
         }
         None => None,
     };
-    let mut forward = Forward { llvm_mode: Some("1"), hidden: own.as_ref().map(|(dir, ..)| dir.path()), ..Forward::default() };
+    let mut forward = Forward { llvm_mode, numbers, hidden: own.as_ref().map(|(dir, ..)| dir.path()), ..Forward::default() };
     for line in told {
         *forward.seen.entry(line).or_default() += 1;
     }
@@ -8411,7 +8429,7 @@ fn retry_with_llvm(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held: &Hel
     if let Some((_dir, ours, metadata)) = &own {
         let same = matches!((fs::read(metadata), fs::read(ours)), (Ok(a), Ok(b)) if a == b);
         if !same {
-            eprintln!("forge: `{}` compiled with LLVM, but its metadata is not the one cargo already used: compiling it again in a new cargo run", inv.crate_name);
+            eprintln!("forge: `{}` compiled again, but its metadata is not the one cargo already used: compiling it again in a new cargo run", inv.crate_name);
             return Retry::NotRun;
         }
         // Its id says Forge compiled the crate: the keys of the crates
@@ -9315,6 +9333,14 @@ impl UnitReport {
         }
     }
 
+    /// Did the last rustc not get to the end of something it did only for
+    /// relinking?
+    fn died_relinking(&self) -> bool {
+        let text = fs::read_to_string(&self.path).unwrap_or_default();
+        let count = |what: &str| text.lines().filter(|line| line.strip_prefix(what) == Some(&self.token)).count();
+        count("relinking ") > count("relinked ")
+    }
+
     /// Relinking requires a complete expansion record even if no dylib was
     /// queried. An actual manifest reader can have inputs absent from
     /// dep-info, unless it is one whose inputs are known. Returns those.
@@ -9325,6 +9351,12 @@ impl UnitReport {
             GuardVerdict::Clean if text.lines().any(|l| l.strip_prefix("expanded ") == Some(self.token.as_str())) => Ok(BTreeSet::new()),
             GuardVerdict::Expanded(mut paths) => {
                 let mut known = BTreeSet::new();
+                for call in text.lines().filter_map(|line| line.strip_prefix("called ")) {
+                    let call: Vec<&str> = call.split('\t').collect();
+                    if let Some(name) = crate::relink::macros::hidden_call(&call[1..]) {
+                        return Err(format!("unknown inputs of a macro: {name}, called by that of another crate"));
+                    }
+                }
                 paths.retain(|path| match crate::relink::macros::known(Path::new(path)) {
                     Some(name) => {
                         known.insert(name);
@@ -9368,6 +9400,11 @@ fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
         let was_first = std::mem::replace(&mut first, false);
         if let Some(path) = line.strip_prefix("dylib\t") {
             dylib.get_or_insert_with(|| path.to_owned());
+        } else if line.strip_prefix("relinking ").or(line.strip_prefix("relinked ")) == Some(token) {
+        } else if let Some(rest) = line.strip_prefix("called ") {
+            // For relinking. Each has a dylib, its macro, and who called that.
+            let fields: Vec<&str> = rest.split('\t').collect();
+            strange |= fields[0] != token || fields.len() < 5 || fields.len() % 2 == 0 || expanded.is_some();
         } else if let Some(rest) = line.strip_prefix("reuse library ") {
             match rest.split_once(' ') {
                 Some((source, module)) if matches!(source, "store" | "local") && !module.is_empty() => {
@@ -13114,6 +13151,26 @@ fn run_unit(
             }
             Ok((exit, stderr, _)) => {
                 let rerun = Rerun { compiler, args: rargs, extra: &extra, sdkroot, bootstrap, paths: None, job: Some(job), rel_out_dir: None };
+                if let (Some(unit), Some(report)) = (&relink, &report)
+                    && report.died_relinking()
+                {
+                    let all_told = Held { from: stderr.len(), passed: Vec::new() };
+                    let held_back = forward.held.as_ref().unwrap_or(&all_told);
+                    let numbers = unit.tracked.then(|| unit.proof.with_extension("numbers"));
+                    match retry_without_records(inv, &rerun, &stderr, held_back, check, numbers.as_deref()) {
+                        Retry::Compiled => {
+                            if let Some(report) = ice_report(&held_back.kept(&stderr)) {
+                                let _ = fs::remove_file(report);
+                            }
+                            let why = panic_message(&String::from_utf8_lossy(&stderr)).unwrap_or_else(|| how_it_died(exit));
+                            eprintln!("forge: warning: no record of `{}` for relinking: {why}", inv.crate_name);
+                            record_rlib_graph_for_unit(ctx, inv);
+                            return UnitResult { code: 0, backend: initial_backend };
+                        }
+                        Retry::Failed => return UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend },
+                        Retry::NotRun => {}
+                    }
+                }
                 if let Some(fb) = &dev_dylib_fallback
                     && crate::dev_dylib::is_dev_dylib_failure(&stderr)
                     && backend_failure_reason(exit.code, &stderr).is_none()

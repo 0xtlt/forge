@@ -10,7 +10,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use std::{env, fs};
 
-type Inputs = fn(&mut Hasher, &Path, &Files, SystemTime) -> Option<()>;
+struct Known {
+    krate: &'static str,
+    package: &'static str,
+    inputs: fn(&mut Hasher, &Path, &Files, SystemTime) -> Option<()>,
+    /// Can the call of this macro by others, each with its file and the
+    /// innermost first, name an input which the sources here do not?
+    hides: fn(name: &str, callers: &[&[&str]]) -> bool,
+}
 
 /// What rustc knows that the crate was made from.
 struct Files {
@@ -19,18 +26,43 @@ struct Files {
 }
 
 /// The versions whose sources say what they read, as published.
-const KNOWN: [(&str, &str, Inputs); 2] = [
-    ("askama_macros", "askama_macros-0.15.", askama),
-    ("sqlx_macros", "sqlx-macros-0.9.", sqlx),
+const KNOWN: [Known; 2] = [
+    Known {
+        krate: "askama_macros",
+        package: "askama_macros-0.15.",
+        inputs: askama,
+        hides: |_, _| true,
+    },
+    Known {
+        krate: "sqlx_macros",
+        package: "sqlx-macros-0.9.",
+        inputs: sqlx,
+        hides: sqlx_hides,
+    },
 ];
 
 /// The name of the macro crate in `dylib`, if it is known what that reads.
 pub(crate) fn known(dylib: &Path) -> Option<&'static str> {
     let krate = wrapper::dylib_crate_name(dylib);
-    let (name, package, _) = KNOWN.iter().find(|(name, ..)| *name == krate)?;
-    let stem = dylib.file_stem()?.to_str()?;
+    let known = KNOWN.iter().find(|known| known.krate == krate)?;
+    published(dylib, known.package)?.then_some(known.krate)
+}
+
+/// The macro crate of `call`, which starts with its dylib and the macro, if
+/// it is a known one which can read something unknown for this call.
+pub(crate) fn hidden_call(call: &[&str]) -> Option<&'static str> {
+    let (called, callers) = call.split_at_checked(2)?;
+    let name = known(Path::new(called[0]))?;
+    let known = KNOWN.iter().find(|known| known.krate == name)?;
+    let callers: Vec<&[&str]> = callers.chunks(2).collect();
+    (known.hides)(called[1], &callers).then_some(name)
+}
+
+/// Is this crate a certain package of crates.io?
+fn published(artifact: &Path, package: &str) -> Option<bool> {
+    let stem = artifact.file_stem()?.to_str()?;
     let stem = stem.strip_prefix("lib").unwrap_or(stem);
-    let depinfo = text(&dylib.with_file_name(format!("{stem}.d")))?;
+    let depinfo = text(&artifact.with_file_name(format!("{stem}.d")))?;
     let (files, _) = wrapper::parse_depinfo(&depinfo);
     let registries = fs::canonicalize(audit::cargo_home().join("registry/src")).ok()?;
     let published = |file: &str| {
@@ -40,13 +72,13 @@ pub(crate) fn known(dylib: &Path) -> Option<&'static str> {
         Some(next()?.starts_with("index.crates.io-") && next()?.starts_with(package))
     };
     let published = |file| published(file).unwrap_or(false);
-    (!files.is_empty() && files.iter().all(|file| published(file))).then_some(*name)
+    Some(!files.is_empty() && files.iter().all(|file| published(file)))
 }
 
 /// A digest of what `krate` read besides the files in `depinfo`, or `None` if
 /// that could be anything, or could still change unnoticed after `at`.
 pub(super) fn inputs(krate: &str, depinfo: &str, at: SystemTime) -> Option<String> {
-    let (.., read) = KNOWN.iter().find(|(name, ..)| *name == krate)?;
+    let known = KNOWN.iter().find(|known| known.krate == krate)?;
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR")?);
     let (files, _) = wrapper::parse_depinfo(depinfo);
     let (sources, others) = files
@@ -54,7 +86,7 @@ pub(super) fn inputs(krate: &str, depinfo: &str, at: SystemTime) -> Option<Strin
         .map(|file| PathBuf::from(file.as_ref()))
         .partition(|file| file.extension().is_some_and(|ext| ext == "rs"));
     let mut h = Hasher::derive_key("forge relink macro inputs v3");
-    read(&mut h, &manifest, &Files { sources, others }, at)?;
+    (known.inputs)(&mut h, &manifest, &Files { sources, others }, at)?;
     Some(h.hex())
 }
 
@@ -129,6 +161,22 @@ fn leaves(mut text: &[u8]) -> bool {
         text = &text[end..];
     }
     false
+}
+
+/// Its macros all go through one of the `sqlx` crate. What they are given only
+/// matters if it names a file or a directory: any saved query is an input.
+fn sqlx_hides(name: &str, callers: &[&[&str]]) -> bool {
+    if matches!(name, "Encode" | "Decode" | "FromRow" | "Type") {
+        return false;
+    }
+    let Some(([file, own], above)) = callers
+        .split_first()
+        .and_then(|(first, above)| Some((<[&str; 2]>::try_from(*first).ok()?, above)))
+    else {
+        return true;
+    };
+    let query = own.starts_with("query") && !own.contains("file");
+    published(Path::new(file), "sqlx-0.9.") != Some(true) || !(query || above.is_empty())
 }
 
 /// Reading the saved queries is all it does with `SQLX_OFFLINE`. Otherwise it

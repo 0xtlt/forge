@@ -712,6 +712,119 @@ pub fn migrate(dir: proc_macro::TokenStream) -> proc_macro::TokenStream {
     build(true, unknown, 3);
 }
 
+/// What a macro of another crate has it look for is not in the sources here.
+#[test]
+fn a_macro_called_by_that_of_another_crate_can_read_anything() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    for (name, user, known) in [
+        ("called", "helper::call!()", false),
+        ("defined", "{ helper::define!(); call!() }", false),
+        (
+            "below an attribute",
+            "{ #[helper_macros::keep] fn f() -> i32 { sqlx::migrate!(\"../elsewhere\") } f() }",
+            false,
+        ),
+        ("its own crate", "sqlx::migrate!(\"../elsewhere\")", true),
+        (
+            "a macro here",
+            "{ macro_rules! here { () => { sqlx::migrate!(\"../elsewhere\") } } here!() }",
+            true,
+        ),
+        (
+            "standard library",
+            "dbg!(sqlx::migrate!(\"../elsewhere\"))",
+            true,
+        ),
+        // Every saved query counts, whoever asks for one.
+        ("query", "helper::pass!(sqlx::query!())", true),
+        (
+            "query in a file",
+            "helper::pass!(sqlx::query_file!())",
+            false,
+        ),
+    ] {
+        let p = Project::with_published(
+            "sqlx-macros",
+            "0.9.1",
+            r#"extern crate proc_macro;
+#[proc_macro]
+pub fn migrate(dir: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let dir = root.join(dir.to_string().trim_matches('"'));
+    (1 + std::fs::read_dir(dir).unwrap().count()).to_string().parse().unwrap()
+}
+#[proc_macro]
+pub fn expand_query(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    (std::env::var_os("CARGO_MANIFEST_DIR").is_some() as i32).to_string().parse().unwrap()
+}
+"#,
+            &format!("pub fn get() -> i32 {{ middle::get() * {user} }}\n"),
+        );
+        let registry = "registry/src/index.crates.io-0";
+        for (dir, package, extra, source) in [
+            (
+                &*format!("{registry}/sqlx-0.9.1"),
+                "sqlx",
+                "[dependencies]\nsqlx-macros={path='../sqlx-macros-0.9.1'}",
+                "#[doc(hidden)] pub extern crate sqlx_macros;
+                #[macro_export] macro_rules! migrate { ($dir:literal) => { $crate::sqlx_macros::migrate!($dir) } }
+                #[macro_export] macro_rules! query { () => { $crate::sqlx_macros::expand_query!() } }
+                #[macro_export] macro_rules! query_file { () => { $crate::sqlx_macros::expand_query!() } }",
+            ),
+            (
+                "helper",
+                "helper",
+                &format!("[dependencies]\nsqlx={{path='../{registry}/sqlx-0.9.1'}}"),
+                "#[doc(hidden)] pub extern crate sqlx;
+                #[macro_export] macro_rules! call { () => { $crate::sqlx::migrate!(\"../elsewhere\") } }
+                #[macro_export] macro_rules! define { () => { macro_rules! call { () => { $crate::sqlx::migrate!(\"../elsewhere\") } } } }
+                #[macro_export] macro_rules! pass { ($($t:tt)*) => { $($t)* } }",
+            ),
+            (
+                "helper_macros",
+                "helper_macros",
+                "[lib]\nproc-macro=true",
+                "extern crate proc_macro; use proc_macro::TokenStream;
+                #[proc_macro_attribute] pub fn keep(_: TokenStream, item: TokenStream) -> TokenStream { item }",
+            ),
+        ] {
+            fs::create_dir_all(p.0.join(dir).join("src")).unwrap();
+            p.write(&format!("{dir}/Cargo.toml"), &format!("[package]\nname='{package}'\nversion='0.9.1'\nedition='2021'\n{extra}\n"));
+            p.write(&format!("{dir}/src/lib.rs"), source);
+        }
+        let workspace = fs::read_to_string(p.0.join("Cargo.toml")).unwrap();
+        p.write(
+            "Cargo.toml",
+            &workspace.replace("members=[", "members=['helper','helper_macros',"),
+        );
+        let manifest = fs::read_to_string(p.0.join("expanded/Cargo.toml")).unwrap();
+        p.write("expanded/Cargo.toml", &format!("{manifest}sqlx={{path='../{registry}/sqlx-0.9.1'}}\nhelper={{path='../helper'}}\nhelper_macros={{path='../helper_macros'}}\n"));
+        fs::create_dir(p.0.join("elsewhere")).unwrap();
+        let build = |n: i32, answer: i32| {
+            p.leaf(n);
+            let mut cmd = p.counted("1");
+            cmd.args(["-p", "app"]).env("SQLX_OFFLINE", "true");
+            let log = p.run(&mut cmd, &answer.to_string());
+            (p.calls().contains(&"expanded".to_owned()), log)
+        };
+        build(1, 1);
+        let (rebuilt, log) = build(2, 2);
+        assert_eq!(rebuilt, !known, "{name}: {log}");
+        if !known {
+            assert!(
+                log.contains("unknown inputs of a macro: sqlx_macros"),
+                "{name}: {log}"
+            );
+        }
+        if !user.contains("query") {
+            p.write("elsewhere/1.sql", "");
+            build(3, 6);
+        }
+    }
+}
+
 #[test]
 fn a_query_in_a_file_can_be_unknown_to_rustc() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
@@ -2985,6 +3098,50 @@ fn checks_are_reused() {
             assert!(log.contains("function `unused` is never used"), "{log}");
         }
         assert!(!check().contains("Checking"));
+    }
+}
+
+/// What is only done for relinking can't fail a build or a check.
+#[test]
+fn a_crash_while_recording_only_costs_the_record() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    for (command, incremental) in [("check", false), ("build", false), ("build", true)] {
+        let p = Project::new(incremental);
+        let run = |n: i32, crash: &str| {
+            p.leaf(n);
+            p.check(
+                p.forge("1")
+                    .arg(command)
+                    .env("FORGE_TEST_RELINK_PANIC", crash),
+            )
+        };
+        for (n, earlier) in [(1, false), (2, false), (3, true)] {
+            if earlier {
+                run(7, "");
+            }
+            let log = run(n, "leaf");
+            let warnings = log.matches("forge: warning:").count();
+            assert!(
+                log.contains("no record of `leaf` for relinking: ") && warnings == 1,
+                "{command}: {log}"
+            );
+            assert_eq!(log.matches("is never used").count(), 1, "{command}: {log}");
+            assert!(
+                !log.contains("llvm") && !log.contains("internal compiler error"),
+                "{command}: {log}"
+            );
+        }
+        run(4, "");
+        let log = run(5, "");
+        assert!(log.contains("relink: reused middle"), "{command}: {log}");
+        let left = fs::read_dir(&p.0).unwrap();
+        let left = left.filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("rustc-ice")
+        });
+        assert_eq!(left.count(), 0);
     }
 }
 

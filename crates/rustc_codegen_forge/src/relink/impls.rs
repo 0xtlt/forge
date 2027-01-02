@@ -18,12 +18,20 @@ use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_data_structures::stable_hash::StableHasher;
 use rustc_data_structures::unhash::UnhashSet;
 use rustc_hashes::Hash64;
-use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId};
+use rustc_hir::def_id::{CRATE_DEF_ID, LOCAL_CRATE, LocalDefId, LocalDefIdMap};
 use rustc_hir::definitions::{DefPathData, Definitions, PerParentDisambiguatorState};
 use rustc_middle::middle::resolve::ResolverAstLowering;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{Symbol, kw};
 use std::hash::Hash;
+
+/// How many numbers there are to hash to. In one module two impls rarely get
+/// the same, and then the later one makes do with another.
+const NUMBERS: u32 = 1 << 16;
+/// Crates with more than these keep the numbers of rustc.
+const MAX_NAMED: usize = NUMBERS as usize / 4;
+
+const UNDERSCORE: DefPathData = DefPathData::ValueNs(kw::Underscore);
 
 struct Found {
     /// What it could be called, the preferred one first.
@@ -107,10 +115,9 @@ fn collect(resolver: &ResolverAstLowering<'_>, item: &ast::Item, names: &mut Nam
     }
 }
 
-/// Never the largest number, after which rustc could not count on.
 fn number(name: &str, again: u32) -> u32 {
     let hash = blake3::hash(format!("{name}#{again}").as_bytes());
-    u32::from_le_bytes(hash.as_bytes()[..4].try_into().unwrap()) >> 1
+    u32::from_le_bytes(hash.as_bytes()[..4].try_into().unwrap()) % NUMBERS
 }
 
 /// As `DefKey::compute_stable_hash`.
@@ -125,20 +132,37 @@ pub(super) fn path_hash(parent: Hash64, data: DefPathData, name: Option<&str>, n
     hasher.finish::<Hash64>().as_u64()
 }
 
-/// Makes `create_def` give out a certain number.
-#[derive(Default)]
-struct Next(PerParentDisambiguatorState);
+/// States of the counter in which `create_def` gives out a certain number to
+/// an impl or a `const _`. It only counts up, so these are copies of one taken
+/// on the way.
+struct States(Vec<PerParentDisambiguatorState>);
 
-impl Next {
-    fn set(&mut self, data: DefPathData, number: u32) -> &mut PerParentDisambiguatorState {
-        type Counts = FxHashMap<DefPathData, u32>;
-        const { assert!(size_of::<Counts>() == size_of::<PerParentDisambiguatorState>()) };
-        // SAFETY: these counts are all there is in the state of a rustc
-        // without debug assertions, as the size confirms.
-        let counts = unsafe { &mut *std::ptr::from_mut(&mut self.0).cast::<Counts>() };
-        counts.clear();
-        counts.insert(data, number);
-        &mut self.0
+impl States {
+    const STEP: u32 = 64;
+
+    fn new(tcx: TyCtxt<'_>) -> Self {
+        let mut state = PerParentDisambiguatorState::new(CRATE_DEF_ID);
+        let copies = (0..NUMBERS / Self::STEP).map(|_| {
+            let copy = state.clone();
+            count(tcx, &mut state, Self::STEP);
+            copy
+        });
+        Self(copies.collect())
+    }
+
+    fn at(&self, tcx: TyCtxt<'_>, number: u32) -> Option<PerParentDisambiguatorState> {
+        let mut state = self.0.get((number / Self::STEP) as usize)?.clone();
+        count(tcx, &mut state, number % Self::STEP);
+        Some(state)
+    }
+}
+
+/// Counts on by creating definitions which nobody needs.
+fn count(tcx: TyCtxt<'_>, state: &mut PerParentDisambiguatorState, times: u32) {
+    let mut unused = Definitions::new(tcx.stable_crate_id(LOCAL_CRATE));
+    for _ in 0..times {
+        unused.create_def(CRATE_DEF_ID, DefPathData::Impl, state);
+        unused.create_def(CRATE_DEF_ID, UNDERSCORE, state);
     }
 }
 
@@ -153,15 +177,14 @@ pub(super) fn rename(
     for item in &krate.items {
         collect(resolver, item, &mut names);
     }
-    if names.is_empty() {
+    if names.is_empty() || names.len() > MAX_NAMED {
         return;
     }
     let mut table = tcx.untracked().definitions.write();
-    let underscore = DefPathData::ValueNs(kw::Underscore);
     let mut taken = FxHashSet::default();
     for (id, key, _) in table.enumerated_keys_and_path_hashes() {
         let data = key.disambiguated_data;
-        if [DefPathData::Impl, underscore].contains(&data.data)
+        if [DefPathData::Impl, UNDERSCORE].contains(&data.data)
             && !names.contains_key(&LocalDefId {
                 local_def_index: id,
             })
@@ -171,7 +194,8 @@ pub(super) fn rename(
     }
 
     let mut renamed = Definitions::new(tcx.stable_crate_id(LOCAL_CRATE));
-    let mut next = Next::default();
+    let states = States::new(tcx);
+    let mut others = LocalDefIdMap::<PerParentDisambiguatorState>::default();
     for (id, key, _) in table.enumerated_keys_and_path_hashes().skip(1) {
         let parent = LocalDefId {
             local_def_index: key.parent.unwrap(),
@@ -207,7 +231,21 @@ pub(super) fn rename(
                 .unwrap();
             taken.insert((key.parent, data, count));
         }
-        renamed.create_def(parent, data, next.set(data, count));
+        let id = if [DefPathData::Impl, UNDERSCORE].contains(&data) {
+            let Some(mut state) = states.at(tcx, count) else {
+                return;
+            };
+            renamed.create_def(parent, data, &mut state)
+        } else {
+            let state = others
+                .entry(parent)
+                .or_insert_with(|| PerParentDisambiguatorState::new(parent));
+            renamed.create_def(parent, data, state)
+        };
+        // rustc can have counted the others in another way.
+        if renamed.def_key(id).disambiguated_data.disambiguator != count {
+            return;
+        }
     }
     *table = renamed;
 }

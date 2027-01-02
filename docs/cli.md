@@ -288,9 +288,13 @@ Build scripts, proc macros and libraries that bundle native archives still compi
 Two such macro crates are supported, as published on crates.io, because Forge knows which files they look for:
 
 - **askama 0.15**, with the default configuration. Any change below `templates/` expands the crate again. An `askama.toml`, a `config = "…"` argument, a symlink in `templates/` or an include that can leave that directory means a normal compile.
-- **sqlx 0.9** with `SQLX_OFFLINE=true`. Forge watches the `.sqlx` directories, `.env` and the migration directories that the sources name. A `sqlx.toml`, `query_file!` and its variants, a renamed `migrate` import, a migration path that isn't a plain string literal or a crate outside its workspace's directory means a normal compile. Forge only looks for these in the crate that expands the macros, not in a macro of another crate that wraps them.
+- **sqlx 0.9** with `SQLX_OFFLINE=true`. Forge watches the `.sqlx` directories, `.env` and the migration directories that the sources name. A `sqlx.toml`, `query_file!` and its variants, a renamed `migrate` import, a migration path that isn't a plain string literal or a crate outside its workspace's directory means a normal compile.
+
+Forge looks for these in the sources of the crate that expands the macros, so a macro of another crate that calls them means a normal compile too, also when it is an attribute around the call (`#[tokio::main]` around `migrate!`). sqlx's own macros and those of the standard library don't count, and neither does anything around `query!` and its variants without a file: every saved query is an input anyway.
 
 A path dependency or fork with the same name isn't recognized. Forge only checks the macro crate itself, so don't turn relinking on with a `[patch]` for `askama_derive` or `sqlx-macros-core`. `relink: compiled` says `unknown inputs of a macro` when one of these rules applied.
+
+If rustc crashes in what Forge does only for relinking, Forge runs it again without that, and warns with `no record of ... for relinking`. The crates that depend on it are then compiled.
 
 Link replay targets binaries, tests and examples using the native `cc` driver. On macOS and Linux, Forge asks the system to load the libraries while the linker starts, because a large program's libraries often aren't in memory anymore. Other link kinds such as `cdylib`, packed debug information and separate Linux DWARF files fall back to rustc. On macOS this mode keeps local linker labels instead of computing a temporary strip list; an explicit profile `strip` setting still applies.
 

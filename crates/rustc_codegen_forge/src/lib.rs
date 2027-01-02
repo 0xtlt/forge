@@ -376,7 +376,7 @@ impl CodegenBackend for ForgeCodegenBackend {
         }
         let _ = DEFAULT_PARTITION.set(providers.queries.collect_and_partition_mono_items);
         providers.queries.collect_and_partition_mono_items = partition_mono_items;
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_relink)]
         {
             relink::locations::provide(providers);
             relink::numbers::provide(providers);
@@ -414,13 +414,13 @@ impl CodegenBackend for ForgeCodegenBackend {
             timings::backend_started(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
         }
         unit_report::expanded(tcx);
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_relink)]
         if relink::numbers::unfinished() {
             tcx.dcx().fatal("forge: rustc did not finish numbering the items of this crate");
         }
         if let Some(_path) = std::env::var_os("__FORGE_RELINK_PROOF") {
             #[cfg(forge_relink)]
-            relink::record(tcx, _path.as_ref());
+            unit_report::relinking(|| relink::record(tcx, _path.as_ref()));
             // The wrapper may already have rustc's metadata notification.
             // Wake it even when no proof was possible, without polling.
             eprintln!("__FORGE_RELINK_READY");
@@ -444,9 +444,9 @@ impl CodegenBackend for ForgeCodegenBackend {
         driver::lower_ahead(tcx);
         let ongoing = rustc_codegen_ssa::base::codegen_crate(driver::ForgeDriver, tcx);
         // All this crate needed from others has been asked for by now.
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_relink)]
         if let Some(path) = std::env::var_os("__FORGE_RELINK_PROOF") {
-            relink::reads::save(tcx, &std::path::Path::new(&path).with_extension("reads"));
+            unit_report::relinking(|| relink::reads::save(tcx, &std::path::Path::new(&path).with_extension("reads")));
         }
         Box::new(ongoing)
     }
@@ -1018,7 +1018,7 @@ fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
 }
 
 /// What `codegen_crate` records for relinking, of a check, which has no code.
-#[cfg(forge_rustc_1_102)]
+#[cfg(forge_relink)]
 fn record_check(tcx: TyCtxt<'_>) {
     if tcx.sess.opts.output_types.should_codegen() {
         return;
@@ -1030,9 +1030,9 @@ fn record_check(tcx: TyCtxt<'_>) {
         return;
     };
     let path = std::path::Path::new(&path);
-    relink::record(tcx, path);
+    unit_report::relinking(|| relink::record(tcx, path));
     eprintln!("__FORGE_RELINK_READY");
-    relink::reads::save(tcx, &path.with_extension("reads"));
+    unit_report::relinking(|| relink::reads::save(tcx, &path.with_extension("reads")));
 }
 
 /// Metadata-only checks keep LLVM's configuration and query providers.
@@ -1052,7 +1052,7 @@ impl CodegenBackend for GuardedLlvm {
         rustc_middle::ty::tls::with_opt(|tcx| {
             if let Some(tcx) = tcx {
                 unit_report::expanded(tcx);
-                #[cfg(forge_rustc_1_102)]
+                #[cfg(forge_relink)]
                 record_check(tcx);
             }
         });
@@ -1118,7 +1118,7 @@ impl CodegenBackend for GuardedLlvm {
 
     fn provide(&self, providers: &mut rustc_middle::util::Providers) {
         self.0.provide(providers);
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_relink)]
         {
             relink::numbers::provide(providers);
             relink::reads::provide(providers);
@@ -2011,7 +2011,7 @@ fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItem
         || !(sess.opts.cg.linker_plugin_lto.enabled() || sess.lto() == rustc_session::config::Lto::No)
         || !matches!(driver::lto_role(tcx), lto::Role::Write(_))
     {
-        #[cfg(forge_rustc_1_102)]
+        #[cfg(forge_relink)]
         let parts = relink::locations::add_unit(tcx, parts);
         return parts;
     }
