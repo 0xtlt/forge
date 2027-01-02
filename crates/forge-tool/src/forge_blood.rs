@@ -164,6 +164,7 @@ fn plan(args: &[String], automatic: bool) -> Result<Plan, String> {
             "--strip-blame"
             | "--no-color"
             | "--all-errors"
+            | "--offline"
             | "--self-profile"
             | "--self-profile-json" => {}
             _ if key.starts_with('-') => unsupported = Some(arg),
@@ -887,6 +888,12 @@ mod tests {
             };
             assert_eq!(database, expected, "{command}");
         }
+        assert_eq!(parse("build --release --offline -o a"), parse("build --release -o a"));
+        assert_eq!(parse("run --offline a.blood"), parse("run a.blood"));
+        // Blood keeps its own commands, and the program its arguments.
+        assert_eq!(parse("check --offline"), Ok(Plan::Driver));
+        assert_eq!(parse("pkg lock --offline"), Ok(Plan::Driver));
+        assert_eq!(parse("run -- --offline"), parse("run"));
         assert!(parse("build --slot").is_err());
         for s in [
             "build --emit ir",
@@ -900,6 +907,7 @@ mod tests {
             "build --lto=thin",
             "build --target a",
             "build --asan",
+            "build --offline --asan",
             "--db=x build",
             "test",
         ] {

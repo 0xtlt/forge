@@ -15523,6 +15523,60 @@ block0(p: i64, i: i64):
         assert!(calls(&m, "dynamic", "step"), "{m}");
     }
 
+    /// The closure of an `#[inline(always)]` helper that an AVX2 function
+    /// and a function for any processor both use: the first takes it with
+    /// its SIMD calls, the second keeps those as calls.
+    #[test]
+    fn a_simd_closure_goes_into_the_avx2_caller_and_not_the_baseline_one() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let arm = |k: u32| {
+            format!(
+                "  call @shift{k}(tmp, p)\n  call @add(next, next, tmp)\n  call @mask(p, p, m)\n  call @shift{k}(tmp, next)\n  call @add(p, p, tmp)\n  \
+                 call @mask(next, next, m)\n  call @shift{k}(tmp, p)\n  call @add(next, next, tmp)\n  return\n"
+            )
+        };
+        let mut src = String::new();
+        for (name, op) in [("add", "viadd.i64x4"), ("mask", "vband.i64x4"), ("shift1", "viadd.i64x4"), ("shift2", "vbxor.i64x4")] {
+            let (sig, params, b) = if name.starts_with("shift") { ("i64, i64", "out: i64, a: i64", "a") } else { ("i64, i64, i64", "out: i64, a: i64, b: i64", "b") };
+            writeln!(
+                src,
+                "func @{name}({sig}) local inlinehint target_features \"avx2\" explicit_target_features {{\nblock0({params}):\n  \
+                 x = load.v256 notrap a\n  y = load.v256 notrap {b}\n  r = {op} x, y\n  store notrap r, out\n  return\n}}"
+            )
+            .unwrap();
+        }
+        writeln!(
+            src,
+            "func @closure(i64, i64, i64) local {{\n  ss0 = slot 32 align 32\nblock0(data: i64, m: i64, i: i64):\n  tmp = stack_addr ss0\n  \
+             five = iconst.i64 5\n  off = ishl i, five\n  p = iadd data, off\n  size = iconst.i64 32\n  next = iadd p, size\n  \
+             one = iconst.i64 1\n  odd = band i, one\n  brif odd, block1, block2\nblock1:\n{}block2:\n{}}}",
+            arm(1),
+            arm(2)
+        )
+        .unwrap();
+        let steps: String = (0..9).map(|k| format!("  i{k} = iconst.i64 {k}\n  call @closure(data, m, i{k})\n")).collect();
+        writeln!(src, "func @update(i64, i64) local alwaysinline {{\nblock0(data: i64, m: i64):\n{steps}  return\n}}").unwrap();
+        for (name, attrs) in [("run", " target_features \"avx2\" explicit_target_features"), ("baseline", "")] {
+            writeln!(src, "func @{name}(i64, i64) export{attrs} {{\nblock0(data: i64, m: i64):\n  call @update(data, m)\n  return\n}}").unwrap();
+        }
+        let mut m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        crate::optimize_module_hooked_for_target(&mut m, OptLevel::O3, None, "x86_64-unknown-linux-gnu", InlinePolicy::Default);
+        verify_module(&m).unwrap();
+        let body = |name: &str| m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+        assert_eq!(direct_callees(body("run")).count(), 0, "{m}");
+        // Nothing that a function without AVX2 reaches by inlining works on
+        // 256-bit vectors.
+        for name in ["baseline", "closure"] {
+            let f = body(name);
+            assert!(m.decls.func(m.decls.func_by_name(name).unwrap()).target_features.is_none());
+            assert!(direct_callees(f).count() > 0, "{m}");
+            assert!(!f.layout_insts().any(|(_, i)| f.inst_results(i).any(|v| f.value_type(v) == Type::V256)), "{m}");
+        }
+    }
+
     #[test]
     fn constant_limb_carries_inline_at_every_site() {
         if crate::options().inline_threshold.is_some() {

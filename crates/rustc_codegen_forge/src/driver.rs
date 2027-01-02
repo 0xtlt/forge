@@ -1343,6 +1343,30 @@ fn cgu_body_cache_path(module: &ForgeModule, name: &str) -> Option<PathBuf> {
     Some(root.join("cgu").join(format!("{key}.fcache")))
 }
 
+const WHOLE_PROGRAM_BODY_CACHE_OPTS: forge_ir::body_cache::BodyCacheOptions =
+    forge_ir::body_cache::BodyCacheOptions {
+        allow_non_whole_program: false,
+        allow_debug: true,
+        min_funcs: 512,
+        min_insts: 32,
+    };
+
+/// Where the functions of a whole program are kept: one snapshot per program,
+/// not one per set of dependencies as for its object. A function's key covers
+/// its body and what it reaches, so an edit of a dependency leaves the other
+/// functions valid. The debug level is part of the name because the inliner
+/// reads it and no function's key holds it.
+fn whole_program_body_cache_path(root: &Path, cache_id: &[u8], module: &ForgeModule, name: &str) -> PathBuf {
+    let mut key = crate::lto::Key::new();
+    key.field(b"forge-whole-program-functions 1");
+    key.field(cache_id);
+    key.field(module.opts.triple.as_bytes());
+    key.field(name.as_bytes());
+    key.field(&module.module.decls.debug.as_deref().map_or([0, 0], |d| [1, d.level as u8]));
+    let key = key.hex();
+    root.join(&key[..2]).join(format!("{key}.bodies"))
+}
+
 /// Under `FORGE_CGU_CACHE=verify`, after a cached compile differed from a
 /// fresh one: removes the function snapshots of `body_cache` and the stored
 /// whole-program `object` with its `.linked-drop` companion, so that the
@@ -2390,6 +2414,21 @@ fn parse_cgu_cache_mode_values() {
     assert_eq!(parse_cgu_cache_mode(Some("verify")), CguCacheMode::Verify);
     assert_eq!(parse_cgu_cache_mode(Some("VERIFY")), CguCacheMode::Verify);
     assert_eq!(parse_cgu_cache_mode(Some("unknown")), CguCacheMode::Off);
+}
+
+#[test]
+fn whole_program_snapshots_of_two_debug_levels_do_not_meet() {
+    use crate::backend::ir::{DebugInfo, DebugLevel, Module};
+    let mut module = ForgeModule::new(Module::new(), Default::default());
+    let mut paths = std::collections::HashSet::new();
+    for level in [None, Some(DebugLevel::LineTablesOnly), Some(DebugLevel::Limited), Some(DebugLevel::Full)] {
+        module.module.decls.debug = level.map(|level| Box::new(DebugInfo { level, ..Default::default() }));
+        let path = whole_program_body_cache_path(Path::new("lto"), b"id", &module, "app");
+        assert_eq!(path, whole_program_body_cache_path(Path::new("lto"), b"id", &module, "app"));
+        assert_ne!(path, whole_program_body_cache_path(Path::new("lto"), b"other", &module, "app"));
+        assert_ne!(path, whole_program_body_cache_path(Path::new("lto"), b"id", &module, "other"));
+        assert!(paths.insert(path), "{level:?}");
+    }
 }
 
 #[test]
@@ -4581,12 +4620,10 @@ fn emit_module(
         let mut written = Ok(());
         let mut hook = |m: &crate::backend::ir::Module| written = write_lto(m).map(drop);
         let hook: Option<&mut dyn FnMut(&crate::backend::ir::Module)> = if hooked { Some(&mut hook) } else { None };
-        let whole_program_body_cache = cache.as_ref().filter(|_| is_whole_program).and_then(|(object, _)| {
-            let mut key = crate::lto::Key::new();
-            key.field(std::env::var_os("__FORGE_LTO_CACHE_ID")?.as_encoded_bytes());
-            key.field(module.opts.triple.as_bytes());
-            key.field(name.as_bytes());
-            Some(object.with_file_name(format!("{}.bodies", key.hex())))
+        let whole_program_body_cache = cache.as_ref().filter(|_| is_whole_program).and_then(|_| {
+            let root = crate::lto::cache_root()?;
+            let cache_id = std::env::var_os("__FORGE_LTO_CACHE_ID")?;
+            Some(whole_program_body_cache_path(&root, cache_id.as_encoded_bytes(), &module, &name))
         });
         let cgu_body_cache = (cgu_cache_mode() != CguCacheMode::Off
             && !is_whole_program
@@ -4597,7 +4634,7 @@ fn emit_module(
             .flatten();
         let cgu_cache_active = cgu_body_cache.is_some();
         let (body_cache, body_cache_opts) = if let Some(path) = whole_program_body_cache {
-            (Some(path), forge_ir::body_cache::BodyCacheOptions::default())
+            (Some(path), WHOLE_PROGRAM_BODY_CACHE_OPTS)
         } else if let Some(path) = cgu_body_cache {
             (Some(path), CGU_BODY_CACHE_OPTS)
         } else {
