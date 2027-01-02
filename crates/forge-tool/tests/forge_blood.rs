@@ -1109,6 +1109,75 @@ fn real_slot_and_frozen_keep_workspace_launchers_private() {
     }
 }
 
+#[test]
+fn real_offline_builds_and_runs_use_forge() {
+    let Some(blood) = compiler() else { return };
+    let s = Scratch::new();
+    // Blood 0.0.25 and older do not have the option.
+    let stock = s
+        .command(&blood)
+        .args(["build", "--release", "--offline", "-o", "stock"])
+        .output()
+        .unwrap();
+    if !stock.status.success() {
+        assert!(err(&stock).contains("unknown flag '--offline'"), "{stock:?}");
+        return;
+    }
+    for mode in [&["--forge-explain"][..], &["--forge-mode=forge", "--forge-explain"]] {
+        for args in [
+            &["build", "--release", "--offline", "-o", "app"][..],
+            &["run", "--release", "--offline", "--", "10"],
+        ] {
+            let out = s
+                .command(FORGE)
+                .env("FORGE_BLOOD_BIN", &blood)
+                .arg("blood")
+                .args(mode)
+                .args(args)
+                .output()
+                .unwrap();
+            digest(&out);
+            assert!(!err(&out).contains("Blood runs alone"), "{out:?}");
+            if args[0] == "run" {
+                assert_eq!(out.stdout, b"total=20\n");
+            }
+        }
+    }
+    let run = s.command(s.0.join("work/app")).arg("10").output().unwrap();
+    ok(&run);
+    assert_eq!(run.stdout, b"total=20\n");
+}
+
+#[test]
+fn offline_reaches_blood_and_its_refusal_is_final() {
+    let s = Scratch::new();
+    for mode in [None, Some("--forge-mode=forge")] {
+        for args in [
+            &["build", "--release", "--offline", "-o", "app"][..],
+            &["run", "--offline", "--", "--offline"],
+        ] {
+            // The dependency check is Blood's. Forge neither drops the switch
+            // nor tries again without it.
+            let out = s
+                .fake(
+                    r#"test -n "$__FORGE_BLOOD_UNDER"; printf '%s\n' "$*" >> "$HOME/calls"
+echo 'missing dependency' >&2; exit 1"#,
+                )
+                .args(mode)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(err(&out).contains("missing dependency"), "{out:?}");
+            let calls = s.0.join("home/calls");
+            let seen = fs::read_to_string(&calls).unwrap();
+            assert_eq!(seen.lines().count(), 1, "{seen}");
+            assert!(seen.trim_end().ends_with(&args.join(" ")), "{seen}");
+            fs::remove_file(calls).unwrap();
+        }
+    }
+}
+
 /// Some systems mount the directory for temporary files with `noexec`. This
 /// needs one that is at hand and does nothing elsewhere.
 #[cfg(target_os = "linux")]

@@ -458,6 +458,14 @@ impl DomTree {
         d.is_valid().then_some(d)
     }
 
+    /// Orders the blocks by a preorder walk of the dominator tree, in which
+    /// the blocks one dominates follow it without a gap. The numbers
+    /// themselves have gaps. Zero for the entry and unreachable blocks.
+    #[inline]
+    pub fn preorder(&self, b: Block) -> u32 {
+        self.pre[b.index()]
+    }
+
     /// True if `a` dominates `b` (reflexive). Unreachable blocks are
     /// dominated by everything.
     #[inline]

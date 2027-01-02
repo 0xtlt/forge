@@ -4176,6 +4176,7 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
         | MInst::EvexBinMem { mem, .. }
         | MInst::EvexTernMem { mem, .. }
         | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
+        | MInst::Mulx { src: PermuteSrc::Mem(mem), .. }
         | MInst::EvexUnMem { mem, .. }
         | MInst::EvexMaskLoad { mem, .. }
         | MInst::EvexMaskStore { mem, .. }
@@ -8388,6 +8389,17 @@ impl Emitter<'_> {
                 let (opc, byte) = if sz == Sz::B { (0xF6, 2) } else { (0xF7, 0) };
                 enc::rr(self.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q, opc, if signed { 5 } else { 4 }, h(rm), byte);
             }
+            MInst::Mulx { sz, lo, hi, src } => {
+                // VEX.LZ.F2.0F38 F6 /r: the high word in ModRM.reg, the low one in VEX.vvvv.
+                let w = sz == Sz::Q;
+                match src {
+                    PermuteSrc::Reg(rm) => enc::vex_gpr_rr(self.code, 0x02F6, 3, w, h(hi), h(lo), h(rm)),
+                    PermuteSrc::Mem(mem) => {
+                        let m = self.amode(mem);
+                        enc::vex_rm(self.code, VexMap::Of38, VexPp::PF2, w, false, 0xF6, h(hi), h(lo), m);
+                    }
+                }
+            }
             MInst::Bit { op, sz, rd, rn } => {
                 let (d, n) = (h(rd), h(rn));
                 let w = sz == Sz::Q;
@@ -10595,6 +10607,26 @@ mod tests {
         assert_eq!(encode_inst_with(&mi, false, bmi2, false).unwrap(), [0xc4, 0x43, 0xfb, 0xf0, 0xcc, 13]);
         assert_ne!(encode_inst(&mi, false).unwrap()[0], 0xc4);
         assert_ne!(encode_inst_with(&mi, true, bmi2, false).unwrap()[0], 0xc4);
+    }
+
+    #[test]
+    fn mulx_encodes_registers_and_memory() {
+        let r = |n| rr(PReg(n));
+        let mulx = |sz, lo, hi, src| MInst::Mulx { sz, lo: r(lo), hi: r(hi), src };
+        let base = AMode::Base { base: r(14), disp: 0x18 };
+        let index = AMode::Index { base: r(6), index: r(3), shift: 3, disp: 8 };
+        for (mi, bytes) in [
+            // mulx r9, r12, r13; mulx rcx, rax, rsi; mulx r9d, r12d, r13d
+            (mulx(Sz::Q, 12, 9, PermuteSrc::Reg(r(13))), &[0xc4, 0x42, 0x9b, 0xf6, 0xcd][..]),
+            (mulx(Sz::Q, 0, 1, PermuteSrc::Reg(r(6))), &[0xc4, 0xe2, 0xfb, 0xf6, 0xce]),
+            (mulx(Sz::L, 12, 9, PermuteSrc::Reg(r(13))), &[0xc4, 0x42, 0x1b, 0xf6, 0xcd]),
+            // mulx r11, rax, [r14 + 0x18]; mulx rdi, r8, [rsi + 8*rbx + 8]
+            (mulx(Sz::Q, 0, 11, PermuteSrc::Mem(base)), &[0xc4, 0x42, 0xfb, 0xf6, 0x5e, 0x18]),
+            (mulx(Sz::Q, 8, 7, PermuteSrc::Mem(index)), &[0xc4, 0xe2, 0xbb, 0xf6, 0x7c, 0xde, 0x08]),
+        ] {
+            assert_eq!(encode_inst(&mi, true).unwrap(), bytes, "{mi:?}");
+            assert!(mi.keeps_flags() && !mi.reads_flags() && !mi.wants_reuse());
+        }
     }
 
     #[test]

@@ -555,6 +555,23 @@ first build of a crate on battery does not find the units stored on AC. A
 project that is already built is not compiled again when the power source
 changes; set `FORGE_THREADS` to share the store between modes.
 
+**Codegen units of small dev crates on macOS.** rustc splits an incremental
+crate into at most 256 codegen units. After an edit it hard-links the object
+of each unchanged unit out of the old session and into the new one, and packs
+it into the library again. A hard link takes about 0.2 ms on APFS, so in a
+small crate this costs more than compiling the function that changed. On a
+Mac, Forge passes `-Ccodegen-units=64` for the units its backend compiles
+incrementally at `opt-level = 0`, when the root file's directory and `OUT_DIR`
+each hold less than 2.5 MB of `.rs` files (a standalone target counts its own
+files, as above). A one-function edit of crates of 0.9 to 2.4 MB is 12-18%
+faster and takes 30-45% less CPU, and ripgrep's `rg` with its link is 21%
+faster. Larger crates keep 256: with 64, an edit compiles more unchanged code
+along with the function, and `forge-tool` (8.5 MB) got 21% slower. So do
+optimized dev builds, which gained nothing. `codegen-units` in the profile or
+the rustflags wins, and planned tests keep their 32 units. The number is not in
+the unit's key in the store: builds with and without an incremental session
+share their entries, as they did before.
+
 **Stable toolchains.** A stable rustc takes `-Zthreads` only with
 `RUSTC_BOOTSTRAP=1`. Forge sets that on the units its backend compiles, for
 `-Zcodegen-backend`, and on no other unit. So on stable, those units get the

@@ -32,7 +32,8 @@ pub struct BodyCacheOptions {
     /// (for example per-CGU O1+ compiles).
     pub allow_non_whole_program: bool,
     /// Allow caching modules with debug info (`decls.debug.is_some()`).
-    /// Per-function debug variable slots are hashed into each body key.
+    /// Per-function debug variable slots are hashed into each body key, the
+    /// module's `DebugLevel` is not: its snapshots need their own path.
     pub allow_debug: bool,
     /// Minimum number of defined functions required before opening a snapshot.
     pub min_funcs: usize,
