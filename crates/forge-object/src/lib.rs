@@ -26,6 +26,8 @@ mod local_names;
 mod macho;
 mod payload;
 mod retention;
+mod split;
+pub use split::{UnitObject, split_units};
 pub use payload::read_ir_payload;
 mod symbols;
 

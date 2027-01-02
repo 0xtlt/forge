@@ -30,6 +30,38 @@ pub(crate) fn local_records() -> bool {
     std::env::var_os("__FORGE_LTO_LOCAL").is_some_and(|v| v == "1")
 }
 
+/// What a crate's objects start with when they are in one piece.
+const OBJECTS_MAGIC: &[u8; 16] = b"forge objects 1\0";
+
+/// The objects of a crate's codegen units in one piece, as a record holds
+/// them: each with its index, in the order of these.
+pub(crate) fn join_objects(mut objects: Vec<(usize, Vec<u8>)>) -> Vec<u8> {
+    objects.sort_unstable_by_key(|(index, _)| *index);
+    let mut out = Vec::with_capacity(16 + objects.iter().map(|(_, b)| 16 + b.len()).sum::<usize>());
+    out.extend_from_slice(OBJECTS_MAGIC);
+    for (index, bytes) in &objects {
+        out.extend_from_slice(&(*index as u64).to_le_bytes());
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+/// What [`join_objects`] joined. `None` for one object, which starts with
+/// the magic of its format.
+pub(crate) fn split_objects(joined: &[u8]) -> Option<Vec<(usize, &[u8])>> {
+    let mut rest = joined.strip_prefix(OBJECTS_MAGIC)?;
+    let mut objects = Vec::new();
+    while !rest.is_empty() {
+        let (index, tail) = rest.split_first_chunk::<8>()?;
+        let (len, tail) = tail.split_first_chunk::<8>()?;
+        let (bytes, tail) = tail.split_at_checked(usize::try_from(u64::from_le_bytes(*len)).ok()?)?;
+        objects.push((usize::try_from(u64::from_le_bytes(*index)).ok()?, bytes));
+        rest = tail;
+    }
+    Some(objects)
+}
+
 /// A bounded slot for the latest backend result. The input digest and
 /// output share one checksum and one atomic rename. A concurrent build
 /// with different inputs can evict a result, but cannot supply a hit.
@@ -131,6 +163,7 @@ impl Entry {
         marker: Option<&str>,
         private: &[String],
         assembly_symbols: &[String],
+        units: Option<&forge_ir::units::Units>,
     ) -> Option<Self> {
         let crate::backend::CompileOptions {
             triple, opt_level, verify, threads, function_sections, section_groups, private_statics, import_redirects, inline_policy, system_alloc, forge_alloc, tls, eager_binding, frame_pointers, static_reloc, no_unique_section_names, fold_identical, share_bodies, pgo, fast_o0, relocatable_jump_tables, ir_payload,
@@ -159,7 +192,7 @@ impl Entry {
         let options = (triple, *opt_level as u8, threads, (function_sections, section_groups), private_statics, import_redirects, *inline_policy as u8, allocator, forge_allocator, target, static_reloc, no_unique_section_names, (fold_identical, share_bodies), pgo_key, fast_o0, relocatable_jump_tables);
         let input = forge_ir::body_cache::module_digest(
             module,
-            ("forge library outputs v4", compiler.as_encoded_bytes(), name, options, marker, private, assembly_symbols),
+            ("forge library outputs v5", compiler.as_encoded_bytes(), name, options, marker, private, assembly_symbols, units),
         )?;
         let local = Record { path: path.with_extension("local"), input };
         Some(Self { record: Record { path, input }, local, blobs: root.parent()?.join("blobs") })

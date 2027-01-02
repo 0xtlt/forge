@@ -441,6 +441,12 @@ pub struct FuncDecl {
     /// groups.
     #[serde(skip)]
     pub comdat: Option<Box<str>>,
+    /// The function was [`Linkage::Local`] when its code and its callers' was
+    /// generated, and has since become visible to the other objects of its
+    /// crate (see [`crate::units`]): it still has the calling convention of a
+    /// local function. Only set between code generation and object writing.
+    #[serde(skip)]
+    pub local_abi: bool,
 }
 
 impl FuncDecl {
@@ -1205,6 +1211,55 @@ pub struct ModuleDecls {
 pub const HOME_SHARED: u32 = u32::MAX - 1;
 
 impl ModuleDecls {
+    /// A module without declarations that is compiled as this one is. (Every
+    /// field is named: one that says how to compile goes with the module's
+    /// parts, see `forge_object::split_units`.)
+    pub fn settings(&self) -> ModuleDecls {
+        let &ModuleDecls {
+            funcs: _,
+            datas: _,
+            data_aliases: _,
+            func_aliases: _,
+            undefined: _,
+            unwind,
+            no_trap_after_noreturn,
+            unreachable_traps,
+            probe_stack_4k,
+            commute_float_nans,
+            unordered_float_zeros,
+            join_loads,
+            personality: _,
+            whole_program,
+            home: _,
+            ptr_32,
+            wasm_features,
+            x86_64,
+            aarch64,
+            dot_product,
+            msvc_eh,
+            debug: _,
+            func_names: _,
+            data_names: _,
+        } = self;
+        ModuleDecls {
+            unwind,
+            no_trap_after_noreturn,
+            unreachable_traps,
+            probe_stack_4k,
+            commute_float_nans,
+            unordered_float_zeros,
+            join_loads,
+            whole_program,
+            ptr_32,
+            wasm_features,
+            x86_64,
+            aarch64,
+            dot_product,
+            msvc_eh,
+            ..ModuleDecls::default()
+        }
+    }
+
     #[inline]
     pub fn ptr_ty(&self) -> Type {
         if self.ptr_32 { Type::I32 } else { Type::I64 }
@@ -1282,6 +1337,7 @@ impl ModuleDecls {
             addr_significant: false,
             used: false,
             comdat: None,
+            local_abi: false,
         });
         self.func_names.insert_unique_with_hash(hash, id.0);
         id

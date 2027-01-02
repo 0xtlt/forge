@@ -3,7 +3,7 @@
 //! type-checked while the backend crates are being worked on).
 
 #[cfg(feature = "backend")]
-pub(crate) use forge::{CompileOptions, ForgeAlloc, FramePointers, InlinePolicy, OptLevel, PgoMode, SystemAlloc, TlsModel, TlsOptions, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir, phase_times, enable_phase_times};
+pub(crate) use forge::{CompileOptions, ForgeAlloc, FramePointers, InlinePolicy, OptLevel, PgoMode, SystemAlloc, TlsModel, TlsOptions, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, compile_module_units, ir, phase_times, enable_phase_times};
 
 /// The WebAssembly 2.0 features Forge's wasm32 code needs, and which of
 /// them a build's flags leave on.
@@ -160,6 +160,16 @@ mod stub {
     ) -> Result<(Vec<u8>, ()), String> {
         // Lets every CGU be lowered (and verified); linking will fail.
         Ok((Vec::new(), ()))
+    }
+
+    pub(crate) fn compile_module_units(
+        _m: ir::Module,
+        _o: &CompileOptions,
+        _units: &ir::units::Units,
+        _after_inline: Option<&mut dyn FnMut(&ir::Module)>,
+        sink: &(dyn Fn(usize, Vec<u8>) -> Result<(), String> + Sync),
+    ) -> Result<(), String> {
+        sink(0, Vec::new())
     }
 
     pub(crate) fn compile_module(_m: ir::Module, _o: &CompileOptions) -> Result<Vec<u8>, String> {

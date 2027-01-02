@@ -1147,6 +1147,7 @@ block0:
             addr_significant: false,
             used: false,
             comdat: None,
+            local_abi: false,
         };
         let mut index = BinIndex { decls: ModuleDecls::default(), funcs: Vec::new() };
         index.decls.funcs = vec![decl; limit + 1];

@@ -434,7 +434,8 @@ pub fn write(
     let mut thunks: Vec<FuncId> = Vec::new();
     let mut thunk_of: FxHashMap<FuncId, usize> = FxHashMap::default();
     for &fid in addr_taken_funcs.iter().chain(&libcall_funcs) {
-        if defined_func_pos.contains_key(&fid) && multivalue_returns(decls.func(fid)) && !thunk_of.contains_key(&fid) {
+        let known = defined_func_pos.contains_key(&fid) || decls.func(fid).local_abi;
+        if known && multivalue_returns(decls.func(fid)) && !thunk_of.contains_key(&fid) {
             thunk_of.insert(fid, thunks.len());
             thunks.push(fid);
         }
