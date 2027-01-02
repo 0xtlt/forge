@@ -380,6 +380,10 @@ impl CodegenBackend for ForgeCodegenBackend {
         }
         let _ = DEFAULT_PARTITION.set(providers.queries.collect_and_partition_mono_items);
         providers.queries.collect_and_partition_mono_items = partition_mono_items;
+        // rustc answers this for dependencies only. Each codegen unit asks it
+        // of this crate: reading the attributes there would tie every unit to
+        // all of them, and an edit of any other one would compile them again.
+        providers.queries.is_no_builtins = |tcx, _: rustc_middle::query::LocalCrate| rustc_attr_ir::find_attr!(tcx, crate, NoBuiltins);
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
