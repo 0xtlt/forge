@@ -1163,17 +1163,24 @@ impl<'a> Invocation<'a> {
         self.hashed.iter().any(|(flag, _)| *flag == "-g") || options.last().is_some_and(|(_, level)| !matches!(level, Some("0" | "none")))
     }
 
+    fn strip_mode(&self) -> Option<&str> {
+        codegen_options(self.hashed.iter().copied()).filter(|(key, _)| key == "strip").last()?.1
+    }
+
     /// Returns `true` when the effective `-C strip` option drops debuginfo
     /// (`debuginfo` or `symbols`), so Mach-O `N_OSO` debug map entries are
     /// stripped from linked outputs.
     fn strips_debuginfo(&self) -> bool {
-        let mut last: Option<&str> = None;
-        for (key, value) in codegen_options(self.hashed.iter().copied()) {
-            if key.as_ref() == "strip" {
-                last = value;
-            }
-        }
-        matches!(last, Some("debuginfo" | "symbols"))
+        matches!(self.strip_mode(), Some("debuginfo" | "symbols"))
+    }
+
+    /// Can the linker omit the debug notes of a dev executable? With debug
+    /// info, rustc needs those notes after the link to make the `.dSYM`.
+    fn strips_only_debug_notes(&self) -> bool {
+        (self.is_test || self.crate_types == ["bin"])
+            && self.is_opt_level_zero()
+            && !self.has_debuginfo()
+            && self.strip_mode() == Some("debuginfo")
     }
 
     /// Does this unit panic as the build's target code does? Any unit of an
@@ -1320,6 +1327,15 @@ impl<'a> Invocation<'a> {
         }
         let plan_var = crate::allocator::alloc_plan_env_name(self.allocator_target(ctx));
         std::env::var_os(&plan_var).is_some_and(|v| !v.is_empty())
+    }
+
+    /// The default or an explicit level zero, with no standalone `-O`.
+    fn is_opt_level_zero(&self) -> bool {
+        !self.hashed.iter().any(|&(flag, _)| flag == "-O")
+            && codegen_options(self.hashed.iter().copied())
+                .filter(|(key, _)| key == "opt-level")
+                .last()
+                .is_none_or(|(_, level)| level == Some("0"))
     }
 
     /// True when the last `-C opt-level` requests release/size optimization
@@ -6897,12 +6913,14 @@ pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
 /// the answer to its own question. Same linker, same arguments: the same
 /// output. Returns the value for `SDKROOT`.
 ///
-/// The executable's `strip` stays: it also drops from the string table
-/// the names the linker removed from the symbol table. A build script or
-/// a proc-macro is not shipped: the C driver is told not to write the debug
-/// notes (`-S`), which is the part of stripping that matters there (they
-/// name object files by their path, and would keep the output out of the
-/// store).
+/// The `strip` of an optimized executable stays: it also drops from the string
+/// table the names the linker removed from the symbol table. What is not
+/// shipped (a build script, a proc-macro, and a program or test of a dev
+/// build without debug info) needs no second pass over the file: the C driver
+/// is told not to write the debug notes (`-S`), which is the part of stripping
+/// that matters there (they name object files by their path, and would keep the
+/// output out of the store). The pass reads and writes every symbol again, and
+/// a large dev program has millions of them: it can take longer than the link.
 ///
 /// On MSVC the linker always writes a PDB, which names every object and
 /// archive it read by its path in the target directory, and the PDB's
@@ -6930,11 +6948,9 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
         }
         return None;
     }
-    let host_only = inv.crate_name.starts_with("build_script_") || inv.crate_types.contains(&"proc-macro");
-    let strips = args.windows(2).any(|w| w[0] == "-C" && w[1] == "strip=debuginfo") || args.iter().any(|a| a == "-Cstrip=debuginfo");
+    let host_tool = || inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some()) || inv.is_proc_macro();
     if inv.effective_target().ends_with("-windows-msvc") {
-        let host_tool = inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some()) || inv.is_proc_macro();
-        if host_tool && msvc_linker(inv.hashed.iter().copied()) == MsvcLinker::Known {
+        if host_tool() && msvc_linker(inv.hashed.iter().copied()) == MsvcLinker::Known {
             extra.extend(msvc_host_tool_link_args(inv));
         }
         return None;
@@ -6943,7 +6959,8 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
     if !mac {
         return None;
     }
-    if host_only && strips && macos_c_driver(inv).is_some() {
+    let strips = args.windows(2).any(|w| w[0] == "-C" && w[1] == "strip=debuginfo") || args.iter().any(|a| a == "-Cstrip=debuginfo");
+    if (host_tool() && strips || inv.strips_only_debug_notes()) && macos_c_driver(inv).is_some() {
         extra.push("-Cstrip=none".to_string());
         extra.push("-Clink-arg=-Wl,-S".to_string());
     }
@@ -12276,12 +12293,7 @@ const SMALL_CRATE_UNITS: u32 = 64;
 /// when the number changes: an edit that takes a crate over the limit
 /// compiles its units again, once.
 fn small_crate_units(inv: &Invocation, build_out: Option<&Path>) -> Option<u32> {
-    let optimized = inv.hashed.iter().any(|&(flag, _)| flag == "-O")
-        || codegen_options(inv.hashed.iter().copied())
-            .filter(|(key, _)| key == "opt-level")
-            .last()
-            .is_some_and(|(_, level)| level != Some("0"));
-    if optimized {
+    if !inv.is_opt_level_zero() {
         return None;
     }
     let root = inv.hashed.iter().find_map(|&(flag, value)| (flag == "input").then_some(Path::new(value)))?;
@@ -20521,6 +20533,30 @@ mod tests {
         assert_eq!(remap(&(f.cmdline() + " --target x86_64-pc-windows-gnu"), true), None);
     }
 
+    fn dev_strip(flags: &str) -> bool {
+        let out = if cfg!(windows) { "C:/t/deps" } else { "/t/deps" };
+        let cmd = format!("--crate-name foo src/lib.rs --out-dir {out} --emit=dep-info,link -C strip=debuginfo {flags}");
+        parse_invocation(&cmd).unwrap().strips_only_debug_notes()
+    }
+
+    #[test]
+    fn dev_strip_requires_no_optimization() {
+        assert!(dev_strip("--crate-type bin"));
+        assert!(dev_strip("--crate-type bin -C opt-level=0"));
+        assert!(dev_strip("--crate-type bin -Copt-level=3 -C opt_level=0"));
+        for option in ["-C opt-level=1", "-Copt-level=2", "-Copt-level=3", "-Copt-level=s", "-Copt-level=z", "-O"] {
+            assert!(!dev_strip(&format!("--crate-type bin {option}")), "{option}");
+        }
+    }
+
+    #[test]
+    fn dev_strip_requires_a_binary_or_test() {
+        assert!(dev_strip("--test"));
+        for ty in ["cdylib", "dylib", "rlib,cdylib"] {
+            assert!(!dev_strip(&format!("--crate-type {ty}")), "{ty}");
+        }
+    }
+
     #[test]
     #[cfg(target_os = "macos")]
     fn link_steps_use_what_the_front_end_found() {
@@ -20538,16 +20574,33 @@ mod tests {
         let bin = lib.replace("--crate-type lib", "--crate-type bin") + " -C strip=debuginfo";
         let script = bin.replace("--crate-name foo", "--crate-name build_script_build");
         let mac = lib.replace("--crate-type lib", "--crate-type proc-macro") + " -C strip=debuginfo";
+        assert!(bin.contains("opt-level=3"), "{bin}");
+        let dev = bin.replace("opt-level=3", "opt-level=0");
         // Before the front-end has its answers, only what needs none.
         assert_eq!(step(&f, &bin), (String::new(), None));
         assert_eq!(step(&f, &script), ("-Cstrip=none -Clink-arg=-Wl,-S".to_string(), None));
         fs::write(link_tools_file(&session), "/tools/cc\n/sdks/MacOSX.sdk\n").unwrap();
         let sdk = std::env::var_os("SDKROOT").is_none().then(|| "/sdks/MacOSX.sdk".to_string());
-        // A library does not link; an executable keeps its `strip`.
+        // A library does not link; an optimized executable keeps its `strip`.
         assert_eq!(step(&f, &lib), (String::new(), None));
         assert_eq!(step(&f, &bin), ("-Clinker=/tools/cc".to_string(), sdk.clone()));
         assert_eq!(step(&f, &script), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
         assert_eq!(step(&f, &mac), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
+        // A program or a test of a dev build is stripped by the linker too, if
+        // debug notes are all that `strip` removes.
+        let by_linker = ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone());
+        assert_eq!(step(&f, &dev), by_linker);
+        assert_eq!(step(&f, &dev.replace("--crate-type bin", "--test")), by_linker);
+        for ty in ["cdylib", "dylib"] {
+            let library = dev.replace("--crate-type bin", &format!("--crate-type {ty}"));
+            assert_eq!(step(&f, &library), ("-Clinker=/tools/cc".to_string(), sdk.clone()), "{ty}");
+            let named_like_script = library.replace("--crate-name foo", "--crate-name build_script_helper");
+            assert_eq!(step(&f, &named_like_script), ("-Clinker=/tools/cc".to_string(), sdk.clone()), "{ty}");
+        }
+        for option in [" -C strip=symbols", " -C strip=none", " -C debuginfo=1", " -g", " -C opt-level=1", " -O"] {
+            assert_eq!(step(&f, &(dev.clone() + option)), ("-Clinker=/tools/cc".to_string(), sdk.clone()), "{option}");
+        }
+        assert_eq!(step(&f, &(dev.clone() + " -Clinker=rust-lld")), (String::new(), sdk.clone()));
         // A direct linker rejects the driver's `-Wl,-S`. Keep Cargo's strip setting.
         assert_eq!(step(&f, &(script.clone() + " -Clinker=rust-lld")), (String::new(), sdk.clone()));
         assert_eq!(step(&f, &(mac.clone() + " -Clinker-flavor=ld64.lld")), (String::new(), sdk.clone()));
