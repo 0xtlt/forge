@@ -357,6 +357,17 @@ fn is_deferred_target(t: &str) -> bool {
     crate::wrapper::is_deferred_target(t)
 }
 
+/// `ignore-llvm-pins` in the workspace's `[workspace.metadata.forge]`: the
+/// packages Forge compiles although a profile gives them to LLVM, separated by
+/// commas. Cargo and other backends still see the profile's setting.
+fn ignored_llvm_pins(manifest: Option<&toml_edit::Document<impl AsRef<str>>>) -> Result<Option<String>, String> {
+    let setting = manifest.and_then(|doc| doc.get("workspace")?.get("metadata")?.get("forge")?.get("ignore-llvm-pins"));
+    let Some(setting) = setting else { return Ok(None) };
+    let packages: Option<Vec<&str>> = setting.as_array().and_then(|list| list.iter().map(|package| package.as_str()).collect());
+    let packages = packages.ok_or("workspace.metadata.forge: `ignore-llvm-pins` is not a list of strings")?;
+    Ok((!packages.is_empty()).then(|| packages.join(",")))
+}
+
 fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>>>, name: &'a str) -> Profile<'a> {
     let profiles = manifest.and_then(|doc| doc.get("profile"));
     let mut settings = Profile::default();
@@ -8959,6 +8970,11 @@ fn run_cargo_traced(
             let manifest = (!elsewhere).then(|| workspace_manifest(&dir, project.as_ref())).flatten();
             let profile = profile_settings(manifest.as_deref(), &parsed.profile);
             profile_rustflags = profile.rustflags.clone();
+            match ignored_llvm_pins(manifest.as_deref()) {
+                Ok(Some(packages)) => cmd.env(crate::wrapper::IGNORE_LLVM_PINS, packages),
+                Ok(None) => cmd.env_remove(crate::wrapper::IGNORE_LLVM_PINS),
+                Err(why) => return refuse(vec![format!("forge: error: {why}")], link_tools, tc.version),
+            };
             let configured = std::env::var(format!("{prefix}_PANIC")).ok();
             let panic = configured.as_deref().or(profile.panic).unwrap_or("unwind");
             let panic_abort = crate::wrapper::is_panic_abort(panic);
@@ -14457,6 +14473,18 @@ mod tests {
 
         let all_reset = profile_settings(Some(&manifest), "all_reset");
         assert!(!all_reset.eager_all);
+    }
+
+    #[test]
+    fn ignored_llvm_pins_come_from_the_workspace_metadata() {
+        let pins = |text: &str| ignored_llvm_pins(Some(&toml_edit::Document::parse(text).unwrap()));
+        assert_eq!(pins("[workspace.metadata.forge]\nignore-llvm-pins = [\"one\", \"two-b\"]\n"), Ok(Some("one,two-b".into())));
+        for none in ["[workspace.metadata.forge]\nignore-llvm-pins = []\n", "[workspace]\n", "[package.metadata.forge]\nignore-llvm-pins = [\"one\"]\n"] {
+            assert_eq!(pins(none), Ok(None), "{none}");
+        }
+        for wrong in ["\"one\"", "true", "[\"one\", 2]"] {
+            assert!(pins(&format!("[workspace.metadata.forge]\nignore-llvm-pins = {wrong}\n")).is_err(), "{wrong}");
+        }
     }
 
     #[test]
