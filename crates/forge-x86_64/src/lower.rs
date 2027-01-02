@@ -1673,7 +1673,7 @@ impl<'a> Lower<'a> {
         // The other operations gain at most a commuted operand.
         let is_min_max = |i: Inst| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Fmin | BinaryOp::Fmax, .. });
         if self.c.order.iter().any(|&b| f.block_insts(b).iter().any(|&i| is_min_max(i))) {
-            self.c.non_nan.compute(f);
+            self.c.non_nan.compute(f, &self.c.order);
         }
         let non_nan = &self.c.non_nan;
         let fprop = &mut self.c.fprop;

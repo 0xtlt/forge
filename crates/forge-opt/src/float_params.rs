@@ -436,6 +436,37 @@ block1(a: i64):
         }
     }
 
+    /// Observe the bits before any arithmetic can quiet a signaling NaN.
+    #[test]
+    fn retyping_preserves_signaling_nan_bits() {
+        let mut m = parse_module(
+            "func @f(f64, i32) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: f64, n: i32):
+  p = stack_addr ss0
+  store x, p
+  l = load.i64 p
+  c = iconst.i64 0x7ff0000000000001
+  brif n, block1(l), block1(c)
+block1(a: i64):
+  s = bitcast.f64 a
+  bits = bitcast.i64 s
+  return bits
+}",
+        ).unwrap();
+        verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(retype(f));
+        assert_eq!(params(f), "f64", "{f}");
+        verify_module(&m).unwrap();
+        let x = Val::new(Type::F64, 0xfff0_0000_0000_0042);
+        for (n, want) in [(0, 0x7ff0_0000_0000_0001), (1, x.bits)] {
+            let result = run_outcome(&m, id, &[x, Val::i32(n)], 1_000).result.unwrap();
+            assert_eq!(result[0].bits, want);
+        }
+    }
+
     /// Without a use as a float there is nothing to gain.
     #[test]
     fn a_web_never_read_as_a_float_stays() {

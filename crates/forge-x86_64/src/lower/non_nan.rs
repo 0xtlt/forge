@@ -19,6 +19,9 @@ use smallvec::SmallVec;
 /// Conditions read for one branch: a chain of `band`s and `bor`s can be long.
 const MAX_CONDS: usize = 16;
 
+/// Bound the work per lookup even for long chains or cyclic definitions.
+const MAX_UNARY_DEPTH: usize = 16;
+
 #[derive(Default)]
 pub(super) struct NonNan {
     /// A value and a block it is a number in, by value and then in preorder
@@ -27,13 +30,15 @@ pub(super) struct NonNan {
     dom: DomTree,
 }
 
-/// The value that decides whether `v` is a NaN: these operations give a NaN
-/// for a NaN and a number for any other operand.
+/// Each step preserves NaN status, so stopping early only misses facts.
 fn root(f: &Function, v: Value) -> Value {
     let mut v = f.resolve(v);
-    while let Some(&InstData::Unary { op: UnaryOp::Fneg | UnaryOp::Fabs | UnaryOp::FPromote | UnaryOp::FDemote, arg, .. }) =
-        f.value_inst_data(v)
-    {
+    for _ in 0..MAX_UNARY_DEPTH {
+        let Some(&InstData::Unary { op: UnaryOp::Fneg | UnaryOp::Fabs | UnaryOp::FPromote | UnaryOp::FDemote, arg, .. }) =
+            f.value_inst_data(v)
+        else {
+            break;
+        };
         v = f.resolve(arg);
     }
     v
@@ -77,12 +82,12 @@ impl NonNan {
         self.facts.clear();
     }
 
-    /// Collects the facts of every two-way branch.
-    pub(super) fn compute(&mut self, f: &Function) {
+    /// Only inspect reachable branches. Definitions in dead blocks can be cyclic.
+    pub(super) fn compute(&mut self, f: &Function, reachable: &[Block]) {
         self.clear();
         // Only the edge out of `from` may lead to `to` from outside.
         let mut edges: Vec<(Block, Block)> = Vec::new();
-        for &from in &f.layout {
+        for &from in reachable {
             let Some(t) = f.terminator(from) else { continue };
             let InstData::Brif { cond, then_dest, else_dest } = f.inst(t) else { continue };
             if then_dest.block == else_dest.block {
@@ -141,7 +146,7 @@ mod tests {
         forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{ir}"));
         let (_, f) = m.defined_funcs().next().unwrap();
         let mut facts = NonNan::default();
-        facts.compute(f);
+        facts.compute(f, &forge_ir::analysis::reverse_postorder(f, &Cfg::compute(f)));
         let negs = f.layout_insts().filter_map(|(b, i)| match *f.inst(i) {
             InstData::Unary { op: UnaryOp::Fneg, arg, .. } => Some((b, arg)),
             _ => None,
@@ -202,6 +207,17 @@ block2:
         assert_eq!(branch("  a = fadd x, y\n  c = fcmp lt a, a"), [false; 4]);
     }
 
+    #[test]
+    fn unary_lookups_stop_at_the_depth_limit() {
+        let mut chain = String::from("  v1 = fabs.f32 x\n");
+        for i in 1..=MAX_UNARY_DEPTH {
+            chain.push_str(&format!("  v{} = fabs.f32 v{i}\n", i + 1));
+        }
+        let check = |i| branch(&format!("{chain}  c = fcmp eq v{i}, v{i}"));
+        assert_eq!(check(MAX_UNARY_DEPTH), [true, false, false, false]);
+        assert_eq!(check(MAX_UNARY_DEPTH + 1), [false; 4]);
+    }
+
     /// A block with a second way in knows nothing, one with a back edge
     /// does, and so does the code after the loop.
     #[test]
@@ -213,7 +229,7 @@ block0(x: f32, n: i32):
   one = iconst.i32 1
   brif n, block1, {join}
 block1:
-  c = fcmp lt x, x
+  c = fcmp eq x, x
   brif c, block2(n), block4
 block2(i: i32):
   a = fneg.f32 x
@@ -231,6 +247,24 @@ block4:
         assert_eq!(numbers(&ir("block4")), [true, true, false]);
         assert_eq!(numbers(&ir("block3")), [true, false, false]);
         assert_eq!(numbers(&ir("block2(n)")), [false, false, false]);
+    }
+
+    #[test]
+    fn a_loop_carried_value_can_become_nan() {
+        let ir = "func @f(f32) -> f32 export {
+block0(x: f32):
+  nan = fconst.f32 0x7fc00000
+  c = fcmp eq x, x
+  brif c, block1(x), block2
+block1(v: f32):
+  a = fneg.f32 x
+  b = fneg.f32 v
+  again = fcmp eq v, v
+  brif again, block1(nan), block2
+block2:
+  return x
+}";
+        assert_eq!(numbers(ir), [true, false]);
     }
 
     /// Facts on one value in several subtrees, and one inside another.

@@ -2332,6 +2332,34 @@ block0(p: i64, q: i64):
     run("unordered_float_zeros", &runs);
 }
 
+#[test]
+fn unreachable_cyclic_float_definitions_do_not_affect_min() {
+    let f = compile(
+        "func @f(f32, f32) -> f32 export {
+block0(x: f32, y: f32):
+  m = fmin x, y
+  return m
+block1:
+  a = fneg.f32 b
+  c = fcmp eq a, a
+  brif c, block2, block3
+block2:
+  b = fneg.f32 a
+  jump block1
+block3:
+  return x
+}",
+    );
+    let entry = compile(
+        "func @f(f32, f32) -> f32 export {
+block0(x: f32, y: f32):
+  m = fmin x, y
+  return m
+}",
+    );
+    assert_eq!(common::image(&f), common::image(&entry));
+}
+
 /// A branch that rules out a NaN in one operand leaves one `minss`/`maxss`
 /// and no NaN check of its own, with that operand second. The other way out
 /// of the branch and an operand that was not tested keep theirs. Every form
@@ -2362,15 +2390,16 @@ fn branches_that_rule_out_a_nan_leave_one_min_or_max() {
         let is_nan = |v: u64| v & !sign > exp;
         let as_f64 = |v: u64| if bits == 32 { f32::from_bits(v as u32) as f64 } else { f64::from_bits(v) };
         for (op, max) in [("fmin", false), ("fmax", true)] {
-            // The bits of `op x, y` plus +0.
-            let want = |x: u64, y: u64| match (is_nan(x), is_nan(y)) {
-                (true, true) => x | quiet,
-                (true, false) => if y == sign { 0 } else { y },
-                (false, true) => if x == sign { 0 } else { x },
-                _ => {
-                    let m = if (as_f64(x) < as_f64(y)) != max { x } else { y };
-                    if m == sign { 0 } else { m }
-                }
+            let want = |x: u64, y: u64, strict: bool| {
+                let m = match (is_nan(x), is_nan(y)) {
+                    (true, true) => x | quiet,
+                    (true, false) => y,
+                    (false, true) => x,
+                    // Opposite zeros in either order: min is -0 and max is +0.
+                    _ if (x | y) == sign && x != y => if max { 0 } else { sign },
+                    _ => if (as_f64(x) < as_f64(y)) != max { x } else { y },
+                };
+                if !strict && m == sign { 0 } else { m }
             };
             for features in ["", " target_features \"avx2\""] {
                 for (guard, dests, known) in guards {
@@ -2379,6 +2408,12 @@ fn branches_that_rule_out_a_nan_leave_one_min_or_max() {
                             let to_bits = |p: &str, v: &str| match int {
                                 "i32" => format!("  {v}i = trunc.i32 {p}\n  {v} = bitcast.f32 {v}i\n"),
                                 _ => format!("  {v} = bitcast.f64 {p}\n"),
+                            };
+                            // Only the relaxed mode may hide the sign of a zero by adding +0.
+                            let (param, normalize) = if strict {
+                                ("s", String::new())
+                            } else {
+                                ("t", format!("  z = fconst.{ty} 0x0\n  s = fadd t, z\n"))
                             };
                             let ret = if int == "i32" { "  i = bitcast.i32 s\n  r = uext.i64 i" } else { "  r = bitcast.i64 s" };
                             format!(
@@ -2393,10 +2428,8 @@ block1:
 block2:
   n = {other}
   jump block3(n)
-block3(t: {ty}):
-  z = fconst.{ty} 0x0
-  s = fadd t, z
-{ret}
+block3({param}: {ty}):
+{normalize}{ret}
   return r
 }}",
                                 if strict { "" } else { "unordered_float_zeros\n" },
@@ -2424,7 +2457,7 @@ block3(t: {ty}):
                         }
                         let f = compile(&ir(&format!("{op} x, y")));
                         let cases = vals.iter().flat_map(|&x| vals.iter().map(move |&y| (x, y)));
-                        funcs.push((f, cases.map(|(x, y)| (x, y, want(x, y))).collect::<Vec<_>>()));
+                        funcs.push((f, cases.map(|(x, y)| (x, y, want(x, y, strict))).collect::<Vec<_>>()));
                     }
                 }
             }
