@@ -28,6 +28,7 @@ use crate::regs::*;
 
 mod asm;
 mod evex;
+mod non_nan;
 mod ops;
 mod shuffle;
 mod switch;
@@ -173,6 +174,8 @@ pub struct LowerCtx {
     const_root: Vec<u32>,
     /// Float value properties (`F_NON_NAN`, `F_NOT_NEG_ZERO`, ...).
     fprop: Vec<u8>,
+    /// Floats that a branch found not to be NaN, for `fmin` and `fmax`.
+    non_nan: non_nan::NonNan,
     /// Per-value flag: non-entry narrow integer block parameter whose incoming
     /// arguments are all known zero-extended in their 64-bit registers.
     param_zext: Vec<bool>,
@@ -818,6 +821,7 @@ impl<'a> Lower<'a> {
         c.last_read.resize(nv, (NONE, 0));
         c.last_read_block = NONE;
         c.fprop.clear();
+        c.non_nan.clear();
         c.param_zext.clear();
         c.alias.clear();
         c.alias.resize(nv, NONE);
@@ -1635,6 +1639,13 @@ impl<'a> Lower<'a> {
         self.c.fprop.get(self.f.resolve(v).index()).copied().unwrap_or(0)
     }
 
+    /// [`Self::fprop`] of an operand of `inst`, with what the branches on
+    /// the way to `inst` show.
+    pub(super) fn fprop_at(&self, v: Value, inst: Inst) -> u8 {
+        let b = Block(self.c.inst_block[inst.index()]);
+        self.fprop(v) | if self.c.non_nan.holds(self.f, v, b) { F_NON_NAN } else { 0 }
+    }
+
     /// Forward dataflow for float value properties (known non-NaN, sign/zero
     /// exclusions) used to lower exact single-instruction `minss`/`maxss`/
     /// `minsd`/`maxsd` and enable commutative `add`/`mul` operand reuse.
@@ -1659,6 +1670,12 @@ impl<'a> Lower<'a> {
         if !has_fbin {
             return;
         }
+        // The other operations gain at most a commuted operand.
+        let is_min_max = |i: Inst| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Fmin | BinaryOp::Fmax, .. });
+        if self.c.order.iter().any(|&b| f.block_insts(b).iter().any(|&i| is_min_max(i))) {
+            self.c.non_nan.compute(f, &self.c.order);
+        }
+        let non_nan = &self.c.non_nan;
         let fprop = &mut self.c.fprop;
         fprop.resize(f.values.len(), 0);
         let mut has_fparam = false;
@@ -1672,11 +1689,17 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // The properties of `v` as an operand in `b`.
+        let prop_in = |fprop: &[u8], v: Value, b: Block| {
+            let p = fprop[f.resolve(v).index()];
+            p | if p & F_NON_NAN == 0 && non_nan.holds(f, v, b) { F_NON_NAN } else { 0 }
+        };
         let max_iters = if has_fparam { 16 } else { 1 };
         let mut converged = false;
         for _ in 0..max_iters {
             let mut changed = false;
             for &b in &self.c.order {
+                let at = |fprop: &[u8], v: Value| prop_in(fprop, v, b);
                 for &i in f.block_insts(b) {
                     if f.num_results(i) == 0 {
                         continue;
@@ -1721,7 +1744,7 @@ impl<'a> Lower<'a> {
                         InstData::Unary { op: UnaryOp::SToF, .. } => F_NON_NAN | F_NOT_NEG_ZERO,
                         InstData::Unary { op: UnaryOp::UToF, .. } => F_NON_NAN | F_NOT_NEG_ZERO | F_NON_NEG,
                         InstData::Unary { op: UnaryOp::Fabs, arg, .. } => {
-                            let pa = fprop[f.resolve(arg).index()];
+                            let pa = at(fprop, arg);
                             let mut m = F_NOT_NEG_ZERO;
                             if pa & F_NON_NAN != 0 {
                                 m |= F_NON_NAN | F_NON_NEG;
@@ -1732,7 +1755,7 @@ impl<'a> Lower<'a> {
                             m
                         }
                         InstData::Unary { op: UnaryOp::Fneg, arg, .. } => {
-                            let pa = fprop[f.resolve(arg).index()];
+                            let pa = at(fprop, arg);
                             let mut m = pa & F_NON_NAN;
                             if pa & F_NOT_NEG_ZERO != 0 { m |= F_NOT_POS_ZERO; }
                             if pa & F_NOT_POS_ZERO != 0 { m |= F_NOT_NEG_ZERO; }
@@ -1740,17 +1763,17 @@ impl<'a> Lower<'a> {
                             if pa & F_NON_POS != 0 { m |= F_NON_NEG; }
                             m
                         }
-                        InstData::Unary { op: UnaryOp::FPromote, arg, .. } => fprop[f.resolve(arg).index()],
+                        InstData::Unary { op: UnaryOp::FPromote, arg, .. } => at(fprop, arg),
                         InstData::Unary { op: UnaryOp::FDemote | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::FTrunc | UnaryOp::Nearest, arg, .. } => {
-                            let pa = fprop[f.resolve(arg).index()];
+                            let pa = at(fprop, arg);
                             let mut m = pa & (F_NON_NAN | F_NON_NEG | F_NON_POS);
                             if m & F_NON_NEG != 0 { m |= F_NOT_NEG_ZERO; }
                             if m & F_NON_POS != 0 { m |= F_NOT_POS_ZERO; }
                             m
                         }
                         InstData::Binary { op: BinaryOp::Fmax, args: [a, b] } => {
-                            let pa = fprop[f.resolve(a).index()];
-                            let pb = fprop[f.resolve(b).index()];
+                            let pa = at(fprop, a);
+                            let pb = at(fprop, b);
                             let non_nan = (pa | pb) & F_NON_NAN;
                             let non_neg = (pa | pb) & F_NON_NEG;
                             let non_pos = pa & pb & F_NON_POS;
@@ -1759,8 +1782,8 @@ impl<'a> Lower<'a> {
                             non_nan | non_neg | non_pos | not_neg_zero | not_pos_zero
                         }
                         InstData::Binary { op: BinaryOp::Fmin, args: [a, b] } => {
-                            let pa = fprop[f.resolve(a).index()];
-                            let pb = fprop[f.resolve(b).index()];
+                            let pa = at(fprop, a);
+                            let pb = at(fprop, b);
                             let non_nan = (pa | pb) & F_NON_NAN;
                             let non_pos = (pa | pb) & F_NON_POS;
                             let non_neg = pa & pb & F_NON_NEG;
@@ -1780,7 +1803,7 @@ impl<'a> Lower<'a> {
                             }
                             m
                         }
-                        InstData::Select { args: [a, b], .. } => fprop[f.resolve(a).index()] & fprop[f.resolve(b).index()],
+                        InstData::Select { args: [a, b], .. } => at(fprop, a) & at(fprop, b),
                         _ => 0,
                     };
                     if fprop[r.index()] != p {
@@ -1800,7 +1823,7 @@ impl<'a> Lower<'a> {
                         let args = f.list(bc.args);
                         for (&par, &arg) in params.iter().zip(args) {
                             if f.value_type(par).is_float() {
-                                let np = fprop[par.index()] & fprop[f.resolve(arg).index()];
+                                let np = fprop[par.index()] & prop_in(fprop, arg, b);
                                 if np != fprop[par.index()] {
                                     fprop[par.index()] = np;
                                     changed = true;

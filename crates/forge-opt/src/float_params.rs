@@ -387,6 +387,86 @@ block5:
         }
     }
 
+    /// A word is an `f64` only if nothing takes it apart or computes with
+    /// it. Two `f32` packed into one `i64` are not one.
+    #[test]
+    fn a_word_used_as_an_integer_stays() {
+        let src = |used: &str| {
+            format!(
+                r#"
+func @f(f64, i32) -> f64 export {{
+  ss0 = slot 16 align 8
+block0(x: f64, n: i32):
+  p = stack_addr ss0
+  store x, p
+  xi = bitcast.i64 x
+  l = load.i64 p
+  c = iconst.i64 0x7ff0000000000001
+  k = iconst.i64 32
+  brif n, block1(l), block2
+block2:
+  jump block1(c)
+block1(a: i64):
+{used}
+  store h, p+8
+  r = load.f64 p+8
+  s = bitcast.f64 a
+  t = fadd r, s
+  return t
+}}
+"#
+            )
+        };
+        let runs: Vec<Vec<Val>> = [1.5f64.to_bits(), (-0.0f64).to_bits(), 1, 0x7ff0_0000_0000_0001, 0x3f80_0000_4000_0000]
+            .iter()
+            .flat_map(|&x| (0..2).map(move |n| vec![Val::new(Type::F64, x.into()), Val::i32(n)]))
+            .collect();
+        let (changed, f) = retyped(&src("  h = bitcast.f64 a"), &runs);
+        assert!(changed);
+        assert_eq!(params(&f), "f64", "{f}");
+        for used in [
+            "  h = ushr a, k",
+            "  h = iadd a, k",
+            "  h0 = trunc.i32 a\n  h = bitcast.f32 h0",
+            "  h0 = icmp eq a, xi\n  h = uext.i64 h0",
+        ] {
+            let (changed, f) = retyped(&src(used), &runs);
+            assert!(!changed, "{used}\n{f}");
+            assert_eq!(params(&f), "i64", "{used}\n{f}");
+        }
+    }
+
+    /// Observe the bits before any arithmetic can quiet a signaling NaN.
+    #[test]
+    fn retyping_preserves_signaling_nan_bits() {
+        let mut m = parse_module(
+            "func @f(f64, i32) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: f64, n: i32):
+  p = stack_addr ss0
+  store x, p
+  l = load.i64 p
+  c = iconst.i64 0x7ff0000000000001
+  brif n, block1(l), block1(c)
+block1(a: i64):
+  s = bitcast.f64 a
+  bits = bitcast.i64 s
+  return bits
+}",
+        ).unwrap();
+        verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(retype(f));
+        assert_eq!(params(f), "f64", "{f}");
+        verify_module(&m).unwrap();
+        let x = Val::new(Type::F64, 0xfff0_0000_0000_0042);
+        for (n, want) in [(0, 0x7ff0_0000_0000_0001), (1, x.bits)] {
+            let result = run_outcome(&m, id, &[x, Val::i32(n)], 1_000).result.unwrap();
+            assert_eq!(result[0].bits, want);
+        }
+    }
+
     /// Without a use as a float there is nothing to gain.
     #[test]
     fn a_web_never_read_as_a_float_stays() {

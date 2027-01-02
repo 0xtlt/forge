@@ -2456,7 +2456,7 @@ impl<'a> Lower<'a> {
             }
             BinaryOp::Fmin | BinaryOp::Fmax => {
                 let max = op == BinaryOp::Fmax;
-                let (pa, pb) = (self.fprop(a), self.fprop(b));
+                let (pa, pb) = (self.fprop_at(a, inst), self.fprop_at(b, inst));
                 let safe_rhs = |pl: u8, pr: u8| {
                     if max {
                         (pr & F_NON_NAN) != 0 && ((pr & F_NOT_NEG_ZERO) != 0 || (pl & F_NOT_POS_ZERO) != 0)
