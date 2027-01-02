@@ -9517,7 +9517,7 @@ fn run_cargo_traced(
     if eager_note.as_ref().is_some_and(|p| p.exists()) && std::env::var_os("FORGE_LAZY_LIBS").is_none() {
         cmd.env("FORGE_LAZY_LIBS", "0");
     }
-    crate::relink::configure(&mut cmd, parsed, kind, dev_dylib);
+    crate::relink::configure(&mut cmd, parsed, kind, dev_dylib, &tc.version);
     set_config_ids(&mut cmd);
     let followed = if elsewhere { None } else { resolve_ws_root() };
     let input_profiles = cached_build_dir.as_ref().and_then(|resolved| {

@@ -257,7 +257,7 @@ Forge uses `FORGE_EXPERIMENTAL_<FEATURE>` environment variables for experimental
 
 ### Relinking dev builds
 
-`FORGE_EXPERIMENTAL_RELINK=1 forge build` can avoid recompiling workspace dependents after an edit they can't observe: a comment, an ordinary function body, or a private function, type, trait, constant or import. The first build records local state. On later builds Cargo still reports the dirty units as `Compiling`; `FORGE_VERBOSE=1` shows `relink: reused` for skipped libraries and `relink: linked` for replayed executable links. Look for `relink: compiled` to see why a crate was compiled, for example `no previous state`, `interface changed: leaf: items` or an ineligible configuration.
+`FORGE_EXPERIMENTAL_RELINK=1 forge build` can avoid recompiling workspace dependents after an edit they can't observe: a comment, an ordinary function body, or a private function, type, trait, constant or import. The first build records local state. On later builds Cargo still reports the dirty units as `Compiling`; `FORGE_VERBOSE=1` shows `relink: reused` for skipped libraries and `relink: linked` for replayed executable links. It works only with the exact rustc Forge was checked against, the one in `rust-toolchain.toml`; any other compiles as without the option. Look for `relink: compiled` to see why a crate was compiled, for example `no previous state`, `interface changed: leaf: items` or an ineligible configuration.
 
 How much counts as observed depends on Cargo incremental:
 
