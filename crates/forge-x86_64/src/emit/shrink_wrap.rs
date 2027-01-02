@@ -167,6 +167,7 @@ fn rewrite_pre_inst(
         | MInst::VexMaskLoad { mem, .. }
         | MInst::VexMaskStore { mem, .. }
         | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
+        | MInst::Mulx { src: PermuteSrc::Mem(mem), .. }
         | MInst::EvexTernMem { mem, .. }
         | MInst::EvexUnMem { mem, .. }
         | MInst::EvexBinMem { mem, .. }
@@ -614,6 +615,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::VexMaskLoad { mem, .. }
             | MInst::VexMaskStore { mem, .. }
             | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
+            | MInst::Mulx { src: PermuteSrc::Mem(mem), .. }
             | MInst::EvexTernMem { mem, .. }
             | MInst::EvexUnMem { mem, .. }
             | MInst::EvexBinMem { mem, .. }
@@ -734,6 +736,7 @@ pub(super) fn plan(
                 | MInst::VexMaskLoad { mem, .. }
                 | MInst::VexMaskStore { mem, .. }
                 | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
+                | MInst::Mulx { src: PermuteSrc::Mem(mem), .. }
                 | MInst::EvexTernMem { mem, .. }
                 | MInst::EvexUnMem { mem, .. }
                 | MInst::EvexBinMem { mem, .. }

@@ -793,6 +793,9 @@ pub enum MInst {
     Div { signed: bool, sz: Sz, rm: Reg },
     /// rdx:rax = rax * rm
     Mul1 { signed: bool, sz: Sz, rm: Reg },
+    /// BMI2 `mulx`: hi:lo = rdx * src, unsigned (`sz` is L or Q). Leaves
+    /// the flags alone.
+    Mulx { sz: Sz, lo: Reg, hi: Reg, src: PermuteSrc },
     Bit { op: BitOp, sz: Sz, rd: Reg, rn: Reg },
     /// BMI1 / BMI2 non-destructive 3-address VEX GPR op (`sz` is L or Q).
     Bmi { op: BmiOp, sz: Sz, rd: Reg, rn: Reg, rm: Reg },
@@ -1328,6 +1331,15 @@ impl MInst {
                 v(&mut rr(RAX), Def);
                 v(&mut rr(RDX), Def)
             }
+            MInst::Mulx { lo, hi, src, .. } => {
+                v(&mut rr(RDX), Use);
+                match src {
+                    PermuteSrc::Reg(r) => v(r, Use),
+                    PermuteSrc::Mem(mem) => amode(mem, &mut v),
+                }
+                v(lo, Def);
+                v(hi, Def)
+            }
             MInst::Mul1 { rm, .. } => {
                 v(&mut rr(RAX), Use);
                 v(rm, Use);
@@ -1501,6 +1513,7 @@ impl MInst {
                 | MInst::CmpBr3 { .. }
                 | MInst::Alu { op: AluOp::Adc | AluOp::Sbb, .. }
                 | MInst::AluImm { op: AluOp::Adc | AluOp::Sbb, .. }
+                | MInst::AluMem { op: AluOp::Adc | AluOp::Sbb, .. }
         )
     }
 
@@ -1577,6 +1590,7 @@ impl MInst {
                 | MInst::StackAddr { .. }
                 | MInst::GprToXmm { .. }
                 | MInst::XmmToGpr { .. }
+                | MInst::Mulx { .. }
                 | MInst::Bmi { op: BmiOp::Pdep | BmiOp::Pext | BmiOp::Shlx | BmiOp::Shrx | BmiOp::Sarx, .. }
                 | MInst::Crc32 { .. }
                 | MInst::Sha256Rnds2 { .. }
