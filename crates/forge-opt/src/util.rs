@@ -1527,6 +1527,41 @@ pub fn analyses_rpo(f: &Function) -> Rc<Analyses> {
     a
 }
 
+/// `one(i)` for every `i` below `n`, in that order. Found `chunk` at a time
+/// on the threads the process has to spare, for the module passes that read
+/// every function before they decide anything.
+pub(crate) fn par_map<T: Send>(n: usize, chunk: usize, one: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let threads = forge_ir::threads::limit().min(n / chunk);
+    if threads <= 1 {
+        return (0..n).map(one).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts = std::sync::Mutex::new(Vec::with_capacity(n.div_ceil(chunk)));
+    forge_ir::threads::run(threads, || {
+        loop {
+            let at = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+            if at >= n {
+                break;
+            }
+            let part: Vec<T> = (at..n.min(at + chunk)).map(&one).collect();
+            parts.lock().unwrap().push((at, part));
+        }
+    });
+    let mut parts = parts.into_inner().unwrap();
+    parts.sort_unstable_by_key(|p| p.0);
+    parts.into_iter().flat_map(|p| p.1).collect()
+}
+
+/// [`par_map`] over the items of `all`, which `one` may change.
+pub(crate) fn par_map_mut<I: Send, T: Send>(all: &mut [I], chunk: usize, one: impl Fn(usize, &mut I) -> T + Sync) -> Vec<T> {
+    let parts: Vec<_> = all.chunks_mut(chunk).map(std::sync::Mutex::new).collect();
+    let found = par_map(parts.len(), 1, |p| {
+        let mut part = parts[p].lock().unwrap();
+        part.iter_mut().enumerate().map(|(k, x)| one(p * chunk + k, x)).collect::<Vec<T>>()
+    });
+    found.into_iter().flatten().collect()
+}
+
 /// [`analyses`] with the dominator tree.
 pub fn analyses_dom(f: &Function) -> Rc<Analyses> {
     let a = analyses(f);
@@ -2875,5 +2910,21 @@ block0(v0: i64):
             "out-of-bounds load at offset 12 must not be marked: {:?}",
             loads[2]
         );
+    }
+
+    #[test]
+    fn parallel_maps_keep_the_order() {
+        for n in [0, 1, 7, 8, 9, 1000] {
+            for chunk in [1, 8, 64] {
+                assert_eq!(par_map(n, chunk, |i| i * 3), (0..n).map(|i| i * 3).collect::<Vec<_>>(), "{n} by {chunk}");
+                let mut all: Vec<usize> = (0..n).collect();
+                let before = par_map_mut(&mut all, chunk, |i, x| {
+                    *x += 1;
+                    (i, *x)
+                });
+                assert_eq!(before, (0..n).map(|i| (i, i + 1)).collect::<Vec<_>>(), "{n} by {chunk}");
+                assert_eq!(all, (1..=n).collect::<Vec<_>>(), "{n} by {chunk}");
+            }
+        }
     }
 }

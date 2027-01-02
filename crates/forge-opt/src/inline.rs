@@ -3610,27 +3610,23 @@ fn grow_on_stack<'a>(
     // `noinline` ones too: `RawVec::grow_one` and `VecDeque::grow` are, and
     // nothing else tells them from a user's. Never one with a guaranteed tail
     // call: in a copy, the rest of the caller follows it.
-    let small: Vec<(FuncId, SmallVec<[FuncId; 4]>)> = m
-        .bodies
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| {
-            let (g, b) = (FuncId::new(i), b.as_ref()?);
-            let d = decls.func(g);
-            if b.layout.len() > GROW_MAX || d.linkage == Linkage::Weak || d.noreturn {
-                return None;
-            }
-            let calls: SmallVec<[FuncId; 4]> = direct_callees(b).collect();
-            (!calls.is_empty()
-                && b.sig.variadic_from.is_none()
-                && b.sig == d.sig
-                && b.entry_block().is_some()
-                && inline_cost(b) <= GROW_MAX
-                && !crate::util::may_have_loops(b)
-                && !b.layout_insts().any(|(_, i)| crate::util::is_musttail_call(b, decls, i)))
-            .then_some((g, calls))
-        })
-        .collect();
+    let small = crate::util::par_map(m.bodies.len(), 64, |i| {
+        let (g, b) = (FuncId::new(i), m.bodies[i].as_ref()?);
+        let d = decls.func(g);
+        if b.layout.len() > GROW_MAX || d.linkage == Linkage::Weak || d.noreturn {
+            return None;
+        }
+        let calls: SmallVec<[FuncId; 4]> = direct_callees(b).collect();
+        (!calls.is_empty()
+            && b.sig.variadic_from.is_none()
+            && b.sig == d.sig
+            && b.entry_block().is_some()
+            && inline_cost(b) <= GROW_MAX
+            && !crate::util::may_have_loops(b)
+            && !b.layout_insts().any(|(_, i)| crate::util::is_musttail_call(b, decls, i)))
+        .then_some((g, calls))
+    });
+    let small: Vec<(FuncId, SmallVec<[FuncId; 4]>)> = small.into_iter().flatten().collect();
     let mut takes: FxHashMap<FuncId, Takes> = FxHashMap::default();
     for _ in 0..GROW_DEPTH {
         for (g, calls) in &small {
@@ -3667,23 +3663,18 @@ fn grow_on_stack<'a>(
         let ctx = call_context(m, level, &succ, &sizes, &BitSet::new(0));
         (ctx.family, ctx.family_size, ctx.loop_called)
     };
-    let wanted: Vec<bool> = m
-        .bodies
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            b.as_ref().is_some_and(|f| {
-                family_size[family[i] as usize] <= 1
-                    && f.opt_size == OptSize::None
-                    && !f.slots.is_empty()
-                    && f.pgo_entry_count != Some(0)
-                    && f.layout_insts().count() <= GROW_CALLER
-                    && crate::capped(level, f) >= OptLevel::O2
-                    && direct_callees(f).any(|g| takes.get(&g) == Some(&Takes::Grows))
-                    && !direct_callees(f).any(|g| g.index() == i)
-            })
+    let wanted: Vec<bool> = crate::util::par_map(m.bodies.len(), 64, |i| {
+        m.bodies[i].as_ref().is_some_and(|f| {
+            family_size[family[i] as usize] <= 1
+                && f.opt_size == OptSize::None
+                && !f.slots.is_empty()
+                && f.pgo_entry_count != Some(0)
+                && f.layout_insts().count() <= GROW_CALLER
+                && crate::capped(level, f) >= OptLevel::O2
+                && direct_callees(f).any(|g| takes.get(&g) == Some(&Takes::Grows))
+                && !direct_callees(f).any(|g| g.index() == i)
         })
-        .collect();
+    });
     // The bodies as they are now, whatever becomes of them below.
     let bodies: FxHashMap<FuncId, Function> =
         takes.keys().map(|&g| (g, m.bodies[g.index()].as_deref().unwrap().clone())).collect();
