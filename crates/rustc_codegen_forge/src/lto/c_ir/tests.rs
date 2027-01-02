@@ -1166,7 +1166,7 @@ fn lto_dependencies_merge_from_their_rlibs_alone() {
             "cdylib" => ("lib.rs", format!("libtiny.{}", if cfg!(target_os = "macos") { "dylib" } else { "so" })),
             _ => ("lib.rs", "libtiny.a".to_owned()),
         };
-        let out = rustc().args([source, "--crate-type", kind, lto, "--extern", "dep=libdep.rlib", "-o", &output]).output().unwrap();
+        let out = rustc().args([source, "--crate-type", kind, lto, "--extern", "dep=libdep.rlib", "-o"]).arg(dir.join(&output)).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(out.status.success(), "{kind} {lto}: {err}");
         if kind != "bin" {
