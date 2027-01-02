@@ -417,6 +417,42 @@ pub fn compile_module_hooked_to<W: std::io::Write>(
     .map(|((), stats)| stats)
 }
 
+/// [`compile_module_hooked`] for a crate whose codegen units were merged into
+/// `module`: one object per unit, and one per set of units that share what
+/// none of them owns (see [`forge_object::split_units`]). `sink` gets each
+/// object with its index in [`ir::units::Units::names`] (past its end: a shared
+/// one), in any order and on several threads. The first unit always has one.
+pub fn compile_module_units(
+    module: ir::Module,
+    opts: &CompileOptions,
+    units: &ir::units::Units,
+    after_inline: Option<&mut dyn FnMut(&ir::Module)>,
+    sink: &(dyn Fn(usize, Vec<u8>) -> Result<(), String> + Sync),
+) -> Result<CompileStats, Error> {
+    // A body shared between two units would tie their objects together: each
+    // object shares its own.
+    let share_bodies = opts.opt_level != OptLevel::O0 && opts.share_bodies;
+    let whole = CompileOptions { share_bodies: false, ..opts.clone() };
+    compile_module_inner(
+        module,
+        &whole,
+        FunctionOptions::default(),
+        after_inline,
+        |triple, decls, funcs, object_opts| {
+            let (decls, funcs) = (std::mem::take(decls), std::mem::take(funcs));
+            let emit = |mut object: forge_object::UnitObject| {
+                if share_bodies {
+                    forge_object::share_bodies(triple, &object.decls, &mut object.funcs);
+                }
+                let bytes = forge_object::write_object(triple, &object.decls, &object.funcs, &object_opts)?;
+                sink(object.index, bytes).map_err(forge_object::ObjectError)
+            };
+            forge_object::split_units(decls, funcs, units, emit).into_iter().collect()
+        },
+    )
+    .map(|((), stats)| stats)
+}
+
 /// Applies a size-focused [`InlinePolicy`] to bodies without an explicit
 /// speed preference, preserving stricter sizes (e.g. from LTO deps).
 /// `InlinePolicy::Default` and `InlinePolicy::ShareCallees` leave existing
@@ -447,8 +483,8 @@ fn compile_module_inner<T>(
     after_inline: Option<&mut dyn FnMut(&ir::Module)>,
     emit_object: impl FnOnce(
         &Triple,
-        &ir::ModuleDecls,
-        &[(ir::FuncId, CompiledFunction)],
+        &mut ir::ModuleDecls,
+        &mut Vec<(ir::FuncId, CompiledFunction)>,
         forge_object::ObjectOptions,
     ) -> Result<T, forge_object::ObjectError>,
 ) -> Result<(T, CompileStats), Error> {
@@ -723,11 +759,11 @@ fn compile_module_inner<T>(
         function_section_names: functions.sections,
         ir_payload: opts.ir_payload.clone(),
     };
-    let obj = emit_object(isa.triple(), &module.decls, &funcs, object_opts)
+    stats.code_bytes = funcs.iter().map(|(_, f)| f.code.len()).sum();
+    let obj = emit_object(isa.triple(), &mut module.decls, &mut funcs, object_opts)
         .map_err(|e| Error(e.to_string()))?;
     add_phase_time(&CODEGEN_NANOS, started);
     lap("object");
-    stats.code_bytes = funcs.iter().map(|(_, f)| f.code.len()).sum();
     // The object is written: remaining declarations and compiled code are
     // freed on another thread (IR bodies were already dropped during codegen).
     // If the thread cannot be started, the closure is dropped here.

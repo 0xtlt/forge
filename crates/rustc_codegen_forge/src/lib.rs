@@ -448,6 +448,8 @@ impl CodegenBackend for ForgeCodegenBackend {
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::ForgeDriver>>()
             .unwrap()
             .join(sess, incr_comp_session, crate_info);
+        // The objects of the CGUs that were compiled as one module.
+        modules.modules.extend(driver::unit_objects());
         // The native code of the dependencies that left it to this link.
         match driver::deferred_objects(outputs) {
             Ok(more) => modules.modules.extend(more),
@@ -1944,7 +1946,8 @@ pub(crate) fn take_collapsed_partition(merged_name: Symbol) -> Option<CollapsedP
 /// its CGUs become one for rustc so the emitted object and sidecar hold the
 /// whole crate, while the original multi-CGU slices are preserved in
 /// `COLLAPSED_PARTITION` so `driver::lower_ahead` lowers them in parallel and
-/// merges the resulting Forge IR modules in memory.
+/// merges the resulting Forge IR modules in memory. They are also what the
+/// library's objects follow (`driver::splits_objects`).
 fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItemPartitions<'_> {
     use rustc_hash::FxHashMap;
     use rustc_middle::mono::{CodegenUnit, MonoItemPartitions};
@@ -1972,8 +1975,7 @@ fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItem
     }
     one.compute_size_estimate();
     one.make_primary();
-    if driver::frontend_threads(tcx) > 1
-        && !env_flag("FORGE_NO_LOWER_AHEAD")
+    if ((driver::frontend_threads(tcx) > 1 && !env_flag("FORGE_NO_LOWER_AHEAD")) || driver::splits_objects(tcx))
         && !tcx.dep_graph.is_fully_enabled()
         && !sess.opts.unstable_opts.no_codegen
         && sess.opts.output_types.should_codegen()

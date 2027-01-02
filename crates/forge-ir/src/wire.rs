@@ -1386,6 +1386,7 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
         addr_significant,
         used,
         comdat: None,
+        local_abi: false,
     })
 }
 

@@ -1313,6 +1313,15 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
             }
             best
         };
+        // Callers from other codegen units now name a function that their
+        // source does not: it must not tie them to the unit of `rep`, whose
+        // object the linker would load with it (see `forge_ir::units`).
+        if !m.decls.whole_program {
+            let home = |id: FuncId| m.decls.home.get(id.index()).copied();
+            if home(rep).is_some() && grp.iter().any(|&id| home(id) != home(rep)) {
+                m.decls.home[rep.index()] = HOME_SHARED;
+            }
+        }
         let rep_canon = canon_blocks.get(&rep).map(Vec::as_slice);
         let mut rep_body = m.bodies[rep.index()].take().unwrap();
         let nb = rep_canon.map_or(rep_body.blocks.len(), |c| c.len());

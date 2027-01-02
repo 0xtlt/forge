@@ -636,7 +636,7 @@ impl SymbolRefs for Function {
 
 /// The symbols a function names: those of its instructions, then the types
 /// its landing pads catch.
-fn function_symbols(f: &Function) -> impl Iterator<Item = Symbol> + '_ {
+pub(crate) fn function_symbols(f: &Function) -> impl Iterator<Item = Symbol> + '_ {
     let types = f.eh.iter().flat_map(|eh| &eh.types).map(|&t| Symbol::Data(t));
     f.insts.iter().filter_map(inst_symbol).chain(types)
 }
@@ -702,7 +702,7 @@ pub struct FunctionCache {
     changed: Mutex<Changes>,
 }
 
-fn hash_value(value: &impl serde::Serialize) -> Digest {
+pub(crate) fn hash_value(value: &impl serde::Serialize) -> Digest {
     use std::io::{BufWriter, Write};
     let mut digest = blake3::Hasher::new();
     let mut writer = BufWriter::with_capacity(4096, &mut digest);

@@ -39,6 +39,7 @@ use rustc_session::BorrowedIncrCompSession;
 use rustc_session::Session;
 use rustc_span::Symbol;
 
+use crate::backend::ir;
 use crate::base::ModuleCx;
 
 /// Whether optimized multi-CGU builds link their CGUs into one module before
@@ -91,6 +92,11 @@ pub(crate) struct ForgeModule {
     /// The module holds the whole crate (its CGUs are linked, or it has
     /// only one).
     whole_crate: bool,
+    /// Whether linking this CGU with the others must not put them in one
+    /// object (see [`splits_objects`]).
+    splits_objects: bool,
+    /// The CGUs linked into this module, each to be written as an object.
+    units: Option<ir::units::Units>,
     /// Stable crate identity (`tcx.stable_crate_id(LOCAL_CRATE).as_u64()`),
     /// used to scope per-CGU body cache files without cross-crate collisions.
     stable_crate_id: u64,
@@ -125,6 +131,8 @@ impl ForgeModule {
             lto: &crate::lto::Role::None,
             lto_private: Vec::new(),
             whole_crate: false,
+            splits_objects: false,
+            units: None,
             stable_crate_id: 0,
             debuginfo: 0,
             target_cpu: String::new(),
@@ -253,18 +261,16 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
     // Reset any per-crate lowering state before entering `codegen_crate`.
     *LOWERED.lock().unwrap() = None;
     *BATCH_LOWER.lock().unwrap() = BatchLowerState::new();
-    let threads = frontend_threads(tcx);
-    if threads <= 1 {
-        return;
-    }
-    if crate::env_flag("FORGE_NO_LOWER_AHEAD")
-        || tcx.dep_graph.is_fully_enabled()
+    if tcx.dep_graph.is_fully_enabled()
         || tcx.sess.opts.unstable_opts.no_codegen
         || !tcx.sess.opts.output_types.should_codegen()
     {
         return;
     }
-    let want_opt_ahead = tcx.sess.opts.optimize != OptLevel::No
+    let threads = frontend_threads(tcx);
+    let parallel = threads > 1 && !crate::env_flag("FORGE_NO_LOWER_AHEAD");
+    let want_opt_ahead = parallel
+        && tcx.sess.opts.optimize != OptLevel::No
         && crate_wide_opt(tcx.sess.opts.incremental.is_some());
     let is_write_lto = matches!(lto_role(tcx), crate::lto::Role::Write(_));
     if !want_opt_ahead && !is_write_lto {
@@ -273,7 +279,8 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
     let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
     // Collapsed `Role::Write` library (`-C linker-plugin-lto` or `Lto::No`):
     // rustc sees 1 CGU, so lower the preserved original CGU slices in parallel
-    // and merge the lowered Forge IR modules in memory.
+    // and merge the lowered Forge IR modules in memory. One by one when not in
+    // parallel: the objects of the library follow the slices.
     if cgus.len() == 1
         && let Some(collapsed) = crate::take_collapsed_partition(cgus[0].name())
         && collapsed.cgus.len() > 1
@@ -307,11 +314,13 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
             // Largest first: the pool's threads take them in this order.
             slices.sort_by_key(|s| std::cmp::Reverse(s.2));
             let count = slices.len();
-            let lowered: Vec<(String, IntoDynSyncSend<ForgeModule>)> = par_map(slices, |(name, is_primary, _, items)| {
+            let lower = |(name, is_primary, _, items): (Symbol, bool, usize, _)| {
                 let m = codegen_mono_items(tcx, name, is_primary, false, items);
                 (name.as_str().to_owned(), IntoDynSyncSend(m))
-            });
-            if forge_ir::time::enabled() {
+            };
+            let lowered: Vec<(String, IntoDynSyncSend<ForgeModule>)> =
+                if parallel { par_map(slices, lower) } else { slices.into_iter().map(lower).collect() };
+            if parallel && forge_ir::time::enabled() {
                 forge_ir::time::print(format_args!("lowered {count} CGUs ahead in {:?}", t0.elapsed()));
             }
             let modules: Vec<(String, ForgeModule)> = lowered.into_iter().map(|(n, m)| (n, m.0)).collect();
@@ -352,6 +361,22 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
 pub(crate) fn lto_role(tcx: TyCtxt<'_>) -> &'static crate::lto::Role {
     static ROLE: std::sync::OnceLock<crate::lto::Role> = std::sync::OnceLock::new();
     ROLE.get_or_init(|| crate::lto::role(tcx))
+}
+
+/// Whether the crate keeps one object per CGU although its CGUs are linked
+/// into one module: an archive's user loads whole members, so one object for
+/// the crate brings in every symbol with any of them. A program that defines
+/// one of those symbols itself, or has a fallback for it in another archive,
+/// then has it twice (#1911).
+///
+/// Not when the crate is an image or an object file rather than an archive,
+/// nor when its module is its whole program.
+pub(crate) fn splits_objects(tcx: TyCtxt<'_>) -> bool {
+    tcx.sess.opts.incremental.is_none()
+        && tcx.crate_types().iter().any(|t| matches!(t, crate::CrateType::Rlib | crate::CrateType::StaticLib))
+        && tcx.sess.lto() != rustc_session::config::Lto::Fat
+        && !tcx.sess.opts.output_types.contains_key(&OutputType::Object)
+        && !matches!(lto_role(tcx), crate::lto::Role::Link { .. })
 }
 
 /// Whether an item rustc gave `Hidden` visibility can only be referenced
@@ -1098,8 +1123,11 @@ fn codegen_mono_items<'tcx>(
             decls.datas[d.index()].linkage = Linkage::Hidden;
         }
     }
+    let splits_objects = !whole_crate && splits_objects(tcx);
     if !crate::env_flag("FORGE_NO_CONST_MERGE") {
-        if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No {
+        // (A constant merged into a static would tie the CGUs that share an
+        // `#[inline]` function to the one with the static.)
+        if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No && !splits_objects {
             crate::backend::ir::merge_identical_consts_with_statics(&mut mcx.module);
         } else {
             crate::backend::ir::merge_identical_consts(&mut mcx.module);
@@ -1142,6 +1170,7 @@ fn codegen_mono_items<'tcx>(
     m.lto = lto;
     m.lto_private = lto_private;
     m.whole_crate = whole_crate;
+    m.splits_objects = splits_objects;
     m.stable_crate_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64();
     m.debuginfo = debuginfo_tag(tcx.sess.opts.debuginfo);
     m.target_cpu = tcx.sess.opts.cg.target_cpu.clone().unwrap_or_default();
@@ -2272,10 +2301,15 @@ fn link_cgus(
     let mut debuginfo = 0u8;
     let mut target_cpu = String::new();
     let mut target_feature = String::new();
+    let splits_objects = modules.len() > 1 && modules.iter().any(|(_, m)| m.splits_objects);
     for (name, mut m) in modules {
         // After the IR merge, imports of the same name are indistinguishable.
         // Keep each global assembly namespace separate, even at -O (#1316).
-        if m.has_global_asm {
+        // And naked functions, and assembly that names a symbol, in an object
+        // of their CGU when it has one. (The other wrappers are weak, and
+        // refer to nothing.)
+        let own_asm = splits_objects && (!m.asm_syms.is_empty() || m.asm.iter().any(|(sym, _)| sym.is_empty()));
+        if m.has_global_asm || own_asm {
             let object = assemble_text(outputs, &format!("{name}.global"), &mut m).unwrap_or_else(|e| dcx.fatal(e));
             asm_objects.extend(object);
             m.asm.clear();
@@ -2314,11 +2348,16 @@ fn link_cgus(
     asm_syms.dedup();
     let asm: Vec<(String, String)> = parts.iter_mut().flat_map(|p| std::mem::take(&mut p.2)).collect();
     let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
-    let mut module = crate::backend::ir::try_merge_modules(parts).unwrap_or_else(|err| dcx.fatal(err));
+    let (mut module, units) = if splits_objects {
+        ir::units::Units::merge(names.clone(), parts, format!("{stable_crate_id:016X}")).map(|(m, units)| (m, Some(units)))
+    } else {
+        ir::try_merge_modules(parts).map(|m| (m, None))
+    }
+    .unwrap_or_else(|err| dcx.fatal(err));
     // Each CGU brought its own copy of the constants it mentions.
     let mut opts = opts.expect("no modules");
     if !crate::env_flag("FORGE_NO_CONST_MERGE") {
-        if opts.opt_level != crate::backend::OptLevel::O0 {
+        if opts.opt_level != crate::backend::OptLevel::O0 && units.is_none() {
             crate::backend::ir::merge_identical_consts_with_statics(&mut module);
         } else {
             crate::backend::ir::merge_identical_consts(&mut module);
@@ -2353,6 +2392,7 @@ fn link_cgus(
     fm.lto = lto;
     fm.lto_private = lto_private;
     fm.whole_crate = true;
+    fm.units = units;
     fm.stable_crate_id = stable_crate_id;
     fm.debuginfo = debuginfo;
     fm.target_cpu = target_cpu;
@@ -4444,6 +4484,70 @@ impl std::io::Write for ObjectStreamWriter<'_> {
     }
 }
 
+/// The objects of a library written by [`write_unit`], but for the
+/// first one: rustc knows of one module.
+static UNIT_OBJECTS: std::sync::Mutex<Vec<(usize, String, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+
+/// The modules to add to the crate for its other objects, in their order.
+pub(crate) fn unit_objects() -> Vec<CompiledModule> {
+    let mut objects = std::mem::take(&mut *UNIT_OBJECTS.lock().unwrap());
+    objects.sort();
+    objects
+        .into_iter()
+        .map(|(_, name, object)| CompiledModule {
+            name,
+            kind: ModuleKind::Regular,
+            object: Some(object),
+            global_asm_object: None,
+            dwarf_object: None,
+            bytecode: None,
+            assembly: None,
+            llvm_ir: None,
+            #[cfg(not(forge_rustc_1_100))]
+            links_from_incr_cache: Vec::new(),
+        })
+        .collect()
+}
+
+/// Writes object `index` of `units` where rustc writes the one of a CGU.
+fn write_unit(
+    outputs: &rustc_session::config::OutputFilenames,
+    units: &ir::units::Units,
+    index: usize,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let name = match units.names.get(index) {
+        Some(name) => name.clone(),
+        None => format!("{}-shared.{}", units.names[0], index - units.names.len()),
+    };
+    let path = outputs.temp_path_for_cgu(OutputType::Object, &name);
+    std::fs::write(&path, bytes)?;
+    if index != 0 {
+        UNIT_OBJECTS.lock().unwrap().push((index, name, path));
+    }
+    Ok(())
+}
+
+/// Compiles a module in memory: to its object, or to the objects of its CGUs
+/// in one piece ([`crate::lto::library::join_objects`]).
+fn compile_in_memory(
+    module: ir::Module,
+    opts: &crate::backend::CompileOptions,
+    units: Option<&ir::units::Units>,
+    hook: Option<&mut dyn FnMut(&ir::Module)>,
+) -> Result<Vec<u8>, String> {
+    let Some(units) = units else {
+        return crate::backend::compile_module_hooked(module, opts, hook).map(|(bytes, _)| bytes).map_err(|e| e.to_string());
+    };
+    let objects = std::sync::Mutex::new(Vec::new());
+    crate::backend::compile_module_units(module, opts, units, hook, &|index, bytes| {
+        objects.lock().unwrap().push((index, bytes));
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(crate::lto::library::join_objects(objects.into_inner().unwrap()))
+}
+
 fn emit_module(
     output_filenames: &rustc_session::config::OutputFilenames,
     save_temps: bool,
@@ -4531,7 +4635,7 @@ fn emit_module(
     let mut library = match module.lto {
         crate::lto::Role::Write(path) if hooked && !module.dump_ir => {
             crate::lto::library::Entry::for_module(
-                &module.module, &module.opts, &name, stub.as_deref(), &module.lto_private, &module.asm_syms,
+                &module.module, &module.opts, &name, stub.as_deref(), &module.lto_private, &module.asm_syms, module.units.as_ref(),
             ).map(|entry| (entry, path))
         }
         _ => None,
@@ -4545,7 +4649,7 @@ fn emit_module(
         && !matches!(module.opts.opt_level, crate::backend::OptLevel::O0)
     {
         crate::lto::library::Entry::for_module(
-            &module.module, &module.opts, &name, None, &module.lto_private, &module.asm_syms,
+            &module.module, &module.opts, &name, None, &module.lto_private, &module.asm_syms, module.units.as_ref(),
         ).map(crate::lto::library::Entry::into_object)
     } else {
         None
@@ -4573,6 +4677,17 @@ fn emit_module(
         Ok::<_, String>(id)
     };
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
+    let mut units = module.units.take();
+    if let Some(names) = units.as_mut().map(|u| &mut u.names) {
+        // The first object is the one rustc expects from this module.
+        let own = names.iter().position(|n| *n == name).unwrap_or(0);
+        names.swap(0, own);
+        names[0] = name.clone();
+    }
+    let write_object = |bytes: &[u8]| match units.as_ref().zip(crate::lto::library::split_objects(bytes)) {
+        Some((units, objects)) => objects.into_iter().try_for_each(|(index, bytes)| write_unit(output_filenames, units, index, bytes)),
+        None => std::fs::write(&tmp_file, bytes),
+    };
     let mut obj_written = false;
     let (bytes, bytes_len) = if let Some((bytes, reuse)) = library.as_ref().and_then(|(entry, path)| entry.restore(path)) {
         library = None;
@@ -4582,7 +4697,10 @@ fn emit_module(
         crate::unit_report::library_reused(&name, reuse.name());
         let len = bytes.len();
         (Some(bytes), len)
-    } else if let Some(bytes) = wasm_object.as_ref().and_then(|entry| entry.read()).filter(|b| crate::lto::complete_object(b)) {
+    } else if let Some(bytes) = wasm_object.as_ref().and_then(|entry| entry.read()).filter(|b| match crate::lto::library::split_objects(b) {
+        Some(objects) => objects.iter().all(|(_, b)| crate::lto::complete_object(b)),
+        None => crate::lto::complete_object(b),
+    }) {
         wasm_object = None;
         if forge_ir::time::enabled() {
             forge_ir::time::print(format_args!("{name}: reused wasm object"));
@@ -4631,7 +4749,21 @@ fn emit_module(
         });
         let verify_module = (verify_cache_path.is_some() || verify_object.is_some()).then(|| module.module.clone());
         let need_bytes_in_memory = verify_module.is_some() || library.is_some() || wasm_object.is_some();
-        if !need_bytes_in_memory {
+        if let Some(units) = units.as_ref().filter(|_| !need_bytes_in_memory) {
+            let len = std::sync::atomic::AtomicUsize::new(0);
+            let (compile_res, cache_stats) = prof.generic_activity_with_arg("forge compile module", &*name)
+                .run(|| forge_ir::body_cache::with_body_cache_opts(body_cache, body_cache_opts, || {
+                    crate::backend::compile_module_units(module.module, &module.opts, units, hook, &|index, bytes| {
+                        len.fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
+                        write_unit(output_filenames, units, index, &bytes).map_err(|e| format!("error writing object file: {e}"))
+                    })
+                }));
+            compile_res.map_err(|e| format!("forge failed to compile {name}: {e}"))?;
+            obj_written = true;
+            print_body_cache_stats(&name, cgu_cache_active, cache_stats);
+            written?;
+            (None, len.into_inner())
+        } else if !need_bytes_in_memory {
             let cache_target = if is_whole_program {
                 cache.as_ref().map(|(object, hint)| (object.as_path(), hint.as_path()))
             } else {
@@ -4681,8 +4813,8 @@ fn emit_module(
             };
             let (compile_res, cache_stats) = prof.generic_activity_with_arg("forge compile module", &*name)
                 .run(|| forge_ir::body_cache::with_body_cache_opts(body_cache, body_cache_opts, || {
-                    let res = crate::backend::compile_module_hooked(module.module, &module.opts, hook);
-                    if let Ok((bytes, _)) = &res {
+                    let res = compile_in_memory(module.module, &module.opts, units.as_ref(), hook);
+                    if let Ok(bytes) = &res {
                         // Under `verify`, the object is stored once it
                         // matches a fresh compile, below.
                         if verify_module.is_none() {
@@ -4692,7 +4824,7 @@ fn emit_module(
                         // background FunctionCache publish threads. `verify`
                         // writes nothing before the comparison.
                         if overlap_write {
-                            match std::fs::write(&tmp_file, bytes) {
+                            match write_object(bytes) {
                                 Ok(()) => obj_written = true,
                                 Err(e) => write_err = Some(e),
                             }
@@ -4700,10 +4832,10 @@ fn emit_module(
                     }
                     res
                 }));
-            let (bytes, _) = compile_res.map_err(|e| format!("forge failed to compile {name}: {e}"))?;
+            let bytes = compile_res.map_err(|e| format!("forge failed to compile {name}: {e}"))?;
             if let Some(fresh_module) = verify_module {
-                let (fresh_bytes, _) = forge_ir::body_cache::with_body_cache(None, || {
-                    crate::backend::compile_module_hooked(fresh_module, &module.opts, None)
+                let fresh_bytes = forge_ir::body_cache::with_body_cache(None, || {
+                    compile_in_memory(fresh_module, &module.opts, units.as_ref(), None)
                 })
                 .map_err(|e| format!("forge failed to compile {name} (verify fresh): {e}"))?;
                 let stored_differs = stored.as_ref().is_some_and(|(object, linked_drop)| {
@@ -4748,7 +4880,7 @@ fn emit_module(
     }
     if !obj_written {
         let bytes = bytes.as_deref().expect("unwritten object keeps bytes");
-        std::fs::write(&tmp_file, bytes).map_err(|e| format!("error writing object file: {e}"))?;
+        write_object(bytes).map_err(|e| format!("error writing object file: {e}"))?;
     }
     let drop_path = crate::lto::linked_drop_path(&tmp_file);
     if let Some(payload) = drop_payload.as_deref() {

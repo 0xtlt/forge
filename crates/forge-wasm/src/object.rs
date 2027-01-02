@@ -409,6 +409,24 @@ pub fn write(
         imported_funcs.push(("env", lc.symbol_name(), tidx));
     }
 
+    // Direct calls keep their multivalue signature. A table entry uses
+    // the sret convention, with a single thunk in the defining object
+    // even when several other objects take the function's address.
+    let thunk_name = |fid| format!("{}.sret", raw_symbol_name(&decls.func(fid).name));
+    let needs_thunk = |fid| {
+        let d = decls.func(fid);
+        multivalue_returns(d) && (addr_taken_map.contains_key(&fid) || libcall_funcs.contains(&fid))
+    };
+    let imported_thunks: Vec<_> = ref_funcs.iter().copied()
+        .filter(|&fid| !defined_func_pos.contains_key(&fid) && decls.func(fid).local_abi && needs_thunk(fid))
+        .map(|fid| (fid, thunk_name(fid)))
+        .collect();
+    let first_thunk_import = imported_funcs.len() as u32;
+    for (fid, name) in &imported_thunks {
+        let tidx = intern_type(lower_sig(&decls.func(*fid).sig).map_err(|e| e.to_string())?.wasm_type);
+        imported_funcs.push(("env", name, tidx));
+    }
+
     // The type of the `__cpp_exception` tag: one `i32`, the address of
     // the `_Unwind_Exception`.
     let cpp_exception_type =
@@ -428,22 +446,14 @@ pub fn write(
         }
     }
 
-    // 3b. A function that returns its results on the operand stack
-    // (`abi::multivalue_returns`) has, for its address (the table) and its
-    // runtime-library name, a thunk with the sret convention that calls it.
-    let mut thunks: Vec<FuncId> = Vec::new();
-    let mut thunk_of: FxHashMap<FuncId, usize> = FxHashMap::default();
-    for &fid in addr_taken_funcs.iter().chain(&libcall_funcs) {
-        if defined_func_pos.contains_key(&fid) && multivalue_returns(decls.func(fid)) && !thunk_of.contains_key(&fid) {
-            thunk_of.insert(fid, thunks.len());
-            thunks.push(fid);
-        }
-    }
-    let mut thunk_wasm_idx: Vec<u32> = Vec::with_capacity(thunks.len());
-    for (t, &fid) in thunks.iter().enumerate() {
+    let thunks: Vec<_> = funcs.iter().map(|&(fid, _)| fid).filter(|&fid| {
+        let d = decls.func(fid);
+        needs_thunk(fid) || (d.local_abi && d.addr_significant && multivalue_returns(d))
+    }).collect();
+    let first_thunk = num_imported_funcs + funcs.len() as u32;
+    for &fid in &thunks {
         let tidx = intern_type(lower_sig(&decls.func(fid).sig).map_err(|e| e.to_string())?.wasm_type);
         defined_func_types.push(tidx);
-        thunk_wasm_idx.push(num_imported_funcs + (funcs.len() + t) as u32);
     }
     let umulhi_wasm_idx: Option<u32> = if uses_umulhi64 {
         let tidx = intern_type(WasmFuncType {
@@ -600,14 +610,20 @@ pub fn write(
             name: Some(sym_name),
         });
     }
-    let mut thunk_sym_idx: Vec<u32> = Vec::with_capacity(thunks.len());
+    let mut thunk_of = FxHashMap::default();
     for (t, &fid) in thunks.iter().enumerate() {
-        thunk_sym_idx.push(syms.len() as u32);
+        let wasm_index = first_thunk + t as u32;
+        thunk_of.insert(fid, (syms.len() as u32, wasm_index));
         syms.push(SymEntry::Func {
-            flags: WASM_SYM_BINDING_LOCAL,
-            wasm_index: thunk_wasm_idx[t],
-            name: Some(format!("{}.sret", raw_symbol_name(&decls.func(fid).name))),
+            flags: if decls.func(fid).local_abi { WASM_SYM_VISIBILITY_HIDDEN } else { WASM_SYM_BINDING_LOCAL },
+            wasm_index,
+            name: Some(thunk_name(fid)),
         });
+    }
+    for (t, &(fid, _)) in imported_thunks.iter().enumerate() {
+        let wasm_index = first_thunk_import + t as u32;
+        thunk_of.insert(fid, (syms.len() as u32, wasm_index));
+        syms.push(SymEntry::Func { flags: WASM_SYM_UNDEFINED, wasm_index, name: None });
     }
     let umulhi_sym_idx: Option<u32> = umulhi_wasm_idx.map(|widx| {
         let sidx = syms.len() as u32;
@@ -732,7 +748,7 @@ pub fn write(
 
     // What the table and a runtime-library call name for a function.
     let table_func = |fid: FuncId| match thunk_of.get(&fid) {
-        Some(&t) => (thunk_sym_idx[t], thunk_wasm_idx[t]),
+        Some(&indices) => indices,
         None => (func_sym_idx[&fid], func_wasm_idx[&fid]),
     };
 

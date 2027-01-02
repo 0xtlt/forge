@@ -59,6 +59,8 @@
 //! bitcode-only `-C linker-plugin-lto` archive) does the executable (or dylib)
 //! fall back to building without the whole-program step.
 
+#[cfg(all(test, unix))]
+mod archive_members;
 pub(crate) mod c_ir;
 pub(crate) mod library;
 mod pruned;

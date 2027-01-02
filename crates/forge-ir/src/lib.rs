@@ -32,6 +32,7 @@ pub mod sidecar;
 pub mod threads;
 pub mod time;
 mod types;
+pub mod units;
 pub mod unwind;
 pub mod verify;
 mod wasm_features;
