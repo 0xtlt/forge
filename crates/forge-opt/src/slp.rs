@@ -45,6 +45,8 @@ use crate::alias::{AliasInfo, Base, Loc, decompose};
 use crate::util::*;
 use crate::vectorize::wasm_simd_ok;
 
+mod field_tests;
+
 /// Node budget per block graph.
 const MAX_NODES: usize = 1024;
 /// Bundle recursion depth.
@@ -70,7 +72,10 @@ fn run_with_v256(f: &mut Function, cx: &PassCtx, v256_enabled: bool) -> bool {
     let allow_v256 = v256_enabled && (has_avx2 || (cx.decls.x86_64 && has_fma));
     let reduce_at_root = cx.level == crate::OptLevel::O3 && f.opt_size == OptSize::None;
     let mut changed = allow_v256 && pack_strict_dots(f, reduce_at_root, has_avx2, has_fma);
-    let packed = slp_inner(f, cx.decls.x86_64, aarch64, has_avx2, has_fma, Some(&mut touched));
+    let mut packed = slp_inner(f, cx.decls.x86_64, aarch64, has_avx2, has_fma, Some(&mut touched));
+    if cx.decls.x86_64 && !f.ptr_32 && f.opt_size == OptSize::None {
+        packed |= field_tests::pack(f, &mut touched);
+    }
     changed |= packed;
     if packed {
         changed |= crate::vecload::run(f);
@@ -5132,6 +5137,121 @@ block5:
             forge_ir::verify::verify_function(f, Some(&decls)).unwrap_or_else(|e| panic!("after slp: {e}\n{f}"));
         }
         (orig, m, changed)
+    }
+
+    // Place the table eight-byte aligned, not necessarily vector aligned.
+    fn field_test_ir(bits: u32, shift: u32, count: usize, all: bool) -> String {
+        let (op, cc) = if all { ("band", "eq") } else { ("bor", "ne") };
+        let ty = format!("i{bits}");
+        let mut src = format!("data @table local data align 8 zero 96\nfunc @scan(i16{}) -> i8 export {{\nblock0(key: i16",
+            format!(", {ty}").repeat(count));
+        for i in 0..count {
+            src.push_str(&format!(", a{i}: {ty}"));
+        }
+        src.push_str(&format!("):\n  p = symbol_addr @table\n  shift = iconst.{ty} {shift}\n"));
+        for i in 0..count {
+            src.push_str(&format!("  store notrap a{i}, p+{}\n", 8 + i * bits as usize / 8));
+        }
+        src.push_str("  jump block1\nblock1:\n");
+        let mut prev = String::new();
+        for i in 0..count {
+            let args = if i % 2 == 0 { format!("key, field{i}") } else { format!("field{i}, key") };
+            src.push_str(&format!("  word{i} = load.{ty} notrap aligned p+{}\n  x{i} = ushr word{i}, shift\n  field{i} = trunc.i16 x{i}\n  c{i} = icmp {cc} {args}\n",
+                8 + i * bits as usize / 8));
+            if i == 0 {
+                prev = "c0".into();
+            } else {
+                src.push_str(&format!("  ok{i} = {op} {prev}, c{i}\n"));
+                prev = format!("ok{i}");
+            }
+        }
+        src.push_str(&format!("  brif {prev}, block2, block3\nblock2:\n  yes = iconst.i8 1\n  return yes\nblock3:\n  no = iconst.i8 0\n  return no\n}}\n"));
+        src
+    }
+
+    #[test]
+    fn x86_packs_all_equal_and_any_unequal_fields() {
+        for (ty, shift, n) in [(Type::I64, 26, 8), (Type::I64, 48, 4), (Type::I32, 3, 8)] {
+            for all in [true, false] {
+                let src = field_test_ir(ty.bits(), shift, n, all);
+                let (orig, m, changed) = run_slp_target(&src, true, false);
+                let id = m.decls.func_by_name("scan").unwrap();
+                let f = m.body(id).unwrap();
+                assert!(changed, "{f}");
+                let mut loads = 0;
+                for (_, i) in f.layout_insts() {
+                    if let InstData::Load { ty, flags, .. } = *f.inst(i) {
+                        assert_eq!(ty, Type::V128, "{f}");
+                        assert!(!flags.contains(MemFlags::ALIGNED));
+                        loads += 1;
+                    }
+                }
+                assert_eq!(loads, n * ty.bytes() as usize / 16);
+                for key in [0u16, 0x8123, u16::MAX] {
+                    for mismatch in 0..=n {
+                        let mut args = vec![Val::i16(key as i16)];
+                        for i in 0..n {
+                            let field = if i == mismatch { !key } else { key };
+                            let other = 0x9e37_79b9_7f4a_7c15u64.rotate_left(i as u32) & !(0xffff << shift);
+                            let word = (other | (u64::from(field) << shift)) & ty.mask();
+                            args.push(Val::new(ty, u128::from(word)));
+                        }
+                        let before = run_outcome(&orig, id, &args, 500);
+                        assert_eq!(before.result.as_ref().unwrap()[0].bits, u128::from(all == (mismatch == n)));
+                        check_refines(&before, &run_outcome(&m, id, &args, 500)).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn field_tests_reuse_only_an_identically_positioned_key() {
+        for n in [17, 26] {
+            let src = field_test_ir(64, 26, 8, true)
+                .replace("block0(key: i16", "block0(unused: i16")
+                .replace("  jump block1", &format!(
+                    "  nth = iconst.i64 {n}\n  s = ushr a0, nth\n  key = trunc.i16 s\n  jump block1"
+                ));
+            let (orig, m, changed) = run_slp_target(&src, true, false);
+            let id = m.decls.func_by_name("scan").unwrap();
+            let f = m.body(id).unwrap();
+            let a0 = f.block_params(f.entry_block().unwrap())[1];
+            assert!(changed, "{f}");
+            assert_eq!(f.layout_insts().any(|(_, i)| matches!(f.inst(i),
+                InstData::Splat { arg, .. } if f.resolve(*arg) == a0)), n == 26);
+            for bit in [0, 26, 41, 63] {
+                let mut args = vec![Val::i16(0)];
+                args.extend([Val::i64(-1); 8]);
+                args[6] = Val::i64(!(1i64 << bit));
+                let before = run_outcome(&orig, id, &args, 500);
+                assert!(before.result.is_ok());
+                check_refines(&before, &run_outcome(&m, id, &args, 500)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn field_tests_respect_memory_boundaries_and_field_width() {
+        let src = field_test_ir(64, 26, 8, true);
+        for input in [
+            src.replace("aligned p+40", "aligned p+72"),
+            src.replace("aligned p+40", "aligned p+48"),
+            src.replace("notrap aligned p+40", "notrap volatile p+40"),
+            src.replace("notrap aligned p+40", "aligned p+40"),
+            src.replace("  word5 =", "  store notrap a1, p+8\n  word5 ="),
+            src.replace("  x2 = ushr word2, shift", "  other = iconst.i64 25\n  x2 = ushr word2, other"),
+            src.replace("  c2 = icmp eq", "  c2 = icmp ne"),
+            src.replace("  c2 = icmp eq key", "  c2 = icmp eq field0"),
+            src.replace("  word6 =", "  jump block4\nblock4:\n  word6 ="),
+            src.replace("  yes = iconst.i8 1", "  store notrap word4, p\n  yes = iconst.i8 1"),
+            field_test_ir(64, 49, 8, true),
+            field_test_ir(64, 26, 7, true),
+        ] {
+            let (_, m, _) = run_slp_target(&input, true, false);
+            let f = m.body(m.decls.func_by_name("scan").unwrap()).unwrap();
+            assert!(!f.to_string().contains("load.v128"), "{f}");
+        }
     }
 
     const PREFIX_SUM_STORES: &str = r#"

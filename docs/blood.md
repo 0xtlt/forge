@@ -138,6 +138,8 @@ Blood v0.0.26 and v0.0.28 can pin their standard store by digest in `backing.sea
 releases use a backing pack. Forge checks the files in the active database
 layout before reusing a build.
 
+`--offline` on `build` and `run` (Blood 0.0.26 and 0.0.28) keeps Forge active. Forge passes it on, and Blood decides whether every dependency is available. These builds do not use the unchanged-build shortcut above.
+
 In Blood 0.0.25, 0.0.26 and 0.0.28, `--read-only-store` requires an accepted head. Run `blood check` after an edit and use `--slot NAME` consistently to select a named store. `--frozen` controls dependency resolution. In Blood 0.0.19, `--frozen` checks the accepted head. Forge leaves these options to Blood and skips its own retained database. A `build` with one of them keeps its compiler driver in the staging directory selected by `TMPDIR`. Select a file system that allows execution. On one mounted with `noexec` the build still works through the alias, but Blood 0.0.25, 0.0.26 and 0.0.28 cannot check the Clang configuration through it, so it can repeat work that a receipt would save. Forge itself must be installed outside such a file system, and a `run` always needs execution there (see [Compiler boundary](#compiler-boundary)). When a workspace run can publish a launcher, Forge keeps that launcher in private staging.
 
 A native PGO build also skips database reuse because Blood cannot inspect a Forge profile.
