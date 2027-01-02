@@ -455,8 +455,8 @@ impl CodegenBackend for ForgeCodegenBackend {
         }
         lto::record::release();
         #[cfg(feature = "backend")]
-        if let Some(symbol) = lto::record::symbol() {
-            match driver::module_record_object(sess, outputs, &symbol) {
+        if let Some((symbol, contents)) = lto::record::take() {
+            match contents.and_then(|c| driver::module_record_object(sess, outputs, &symbol, c)) {
                 Ok(record) => modules.modules.push(record),
                 Err(e) => sess.dcx().fatal(e),
             }

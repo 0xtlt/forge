@@ -739,10 +739,7 @@ fn scan_opaque_rlib_refs_for(rlib: &Path, format: object::BinaryFormat, darwin: 
 /// that cannot accompany the merged Rust module.
 fn assembly_helper(rlib: &Path, ir: &Path, allow_helpers: bool) -> Result<Option<Box<[u8]>>, ()> {
     use object::read::{ReadCache, archive::ArchiveFile};
-    use std::io::{BufRead, Read};
-    let mut line = String::new();
-    let f = std::fs::File::open(ir).map_err(|_| ())?;
-    std::io::BufReader::new(f).take(1024).read_line(&mut line).map_err(|_| ())?;
+    let line = record::first_line(ir).map_err(|_| ())?;
     if parse_header(line.trim_end_matches('\n')).is_none_or(|h| h.asm > 0) {
         return Err(());
     }
