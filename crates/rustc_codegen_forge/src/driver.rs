@@ -2348,8 +2348,12 @@ fn link_cgus(
     asm_syms.dedup();
     let asm: Vec<(String, String)> = parts.iter_mut().flat_map(|p| std::mem::take(&mut p.2)).collect();
     let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
-    let units = splits_objects.then(|| ir::units::Units::from_modules(names.clone(), &parts, format!("{stable_crate_id:016X}")));
-    let mut module = crate::backend::ir::try_merge_modules(parts).unwrap_or_else(|err| dcx.fatal(err));
+    let (mut module, units) = if splits_objects {
+        ir::units::Units::merge(names.clone(), parts, format!("{stable_crate_id:016X}")).map(|(m, units)| (m, Some(units)))
+    } else {
+        ir::try_merge_modules(parts).map(|m| (m, None))
+    }
+    .unwrap_or_else(|err| dcx.fatal(err));
     // Each CGU brought its own copy of the constants it mentions.
     let mut opts = opts.expect("no modules");
     if !crate::env_flag("FORGE_NO_CONST_MERGE") {

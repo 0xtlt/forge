@@ -1792,6 +1792,10 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
 
 /// Like [`merge_modules`], reporting incompatible inputs as an error.
 pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
+    merge_with_users(mods, None)
+}
+
+pub(crate) fn merge_with_users(mods: Vec<Module>, mut users: Option<&mut crate::units::Users>) -> Result<Module, String> {
     let mut out = Module::new();
     out.decls.ptr_32 = mods.first().is_some_and(|m| m.decls.ptr_32);
     // The union: code that needs a feature keeps it wherever it ends up.
@@ -1825,6 +1829,9 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     out.decls.datas.reserve(data);
     out.decls.data_names.reserve(data);
     for (number, m) in mods.into_iter().enumerate() {
+        if let Some(users) = &mut users {
+            users.collect(&m);
+        }
         let Module { mut decls, mut bodies } = m;
         let debug = decls.debug.take();
         if let Some(d) = &debug {
@@ -2168,6 +2175,9 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
             Symbol::Func(f) => Symbol::Func(fmap[f.index()]),
             Symbol::Data(d) => Symbol::Data(dmap[d.index()]),
         };
+        if let Some(users) = &mut users {
+            users.remap(map_sym);
+        }
         for (id, align, bytes, mut relocs) in definitions {
             if !identity_map {
                 for r in &mut relocs { r.target = map_sym(r.target); }

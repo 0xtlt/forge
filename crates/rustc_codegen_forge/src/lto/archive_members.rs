@@ -62,6 +62,66 @@ fn stub_archive(dir: &Path) {
     run(Command::new("ar").current_dir(dir).args(["rcs", "libstub.a", "stub.o"]), "ar");
 }
 
+#[cfg(all(feature = "backend", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn inlined_call_from_defining_unit_extracts_the_archive_member() {
+    use forge::ir::{parse::parse_module, units::Units};
+
+    let parts = [
+        "decl @hook(i64) -> i64 weak_import
+func @probe() -> i64 export {
+block0:
+  p = symbol_addr @hook
+  return p
+}",
+        "func @hook(i64) -> i64 export noinline {
+block0(x: i64):
+  y = iadd x, x
+  return y
+}
+func @helper(i64) -> i64 export alwaysinline {
+block0(x: i64):
+  y = call @hook(x)
+  return y
+}",
+        "decl @helper(i64) -> i64 import
+func @entry(i64) -> i64 export {
+block0(x: i64):
+  y = call @helper(x)
+  z = iadd y, x
+  return z
+}",
+    ]
+    .map(|s| parse_module(s).unwrap());
+    let (module, units) = Units::merge(["a", "b", "c"].map(String::from).into(), parts.into(), "00C0FFEE".into()).unwrap();
+    let opts = forge::CompileOptions { triple: "x86_64-unknown-linux-gnu".into(), opt_level: forge::OptLevel::O2, ..Default::default() };
+    let objects = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    forge::compile_module_units(module, &opts, &units, None, &|index, bytes| {
+        objects.lock().unwrap().insert(index, bytes);
+        Ok(())
+    })
+    .unwrap();
+    let objects = objects.into_inner().unwrap();
+    let caller = object::File::parse(&*objects[&2]).unwrap();
+    assert!(caller.symbol_by_name("helper").is_none(), "helper was not inlined");
+    let hook = caller.symbol_by_name("hook").unwrap();
+    assert!(hook.is_undefined() && !hook.is_weak());
+    let probe = object::File::parse(&*objects[&0]).unwrap();
+    assert!(probe.symbol_by_name("hook").unwrap().is_weak());
+
+    let dir = scratch("archive-members-inlined");
+    for (index, bytes) in objects {
+        std::fs::write(dir.join(format!("{index}.o")), bytes).unwrap();
+    }
+    run(Command::new("ar").current_dir(&dir).args(["rcs", "lib.a", "0.o", "1.o", "2.o"]), "ar");
+    run(Command::new("ld").current_dir(&dir).args(["-r", "-u", "entry", "lib.a", "-o", "linked.o"]), "ld");
+    let linked = std::fs::read(dir.join("linked.o")).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let file = object::File::parse(&*linked).unwrap();
+    assert!(file.symbol_by_name("hook").unwrap().is_definition());
+    assert!(file.symbol_by_name("probe").is_none());
+}
+
 /// The report of #1911: the program takes `accessor_fn` from a fallback
 /// archive, then `used_fn` from the library. The member with `used_fn` must
 /// not define `accessor_fn` again.

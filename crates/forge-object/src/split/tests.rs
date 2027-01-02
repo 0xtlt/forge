@@ -1,10 +1,16 @@
 use super::*;
 use forge_codegen::{CodegenContext, LibCall, Reloc, Triple};
-use forge_ir::{DataReloc, Signature};
+use forge_ir::{DataReloc, Module, Signature};
 use std::process::Command;
 
 fn units(count: usize) -> Units {
     Units::new((0..count).map(|u| format!("unit{u}")).collect(), vec![], "00C0FFEE".into())
+}
+
+fn merge(parts: Vec<Module>) -> (ModuleDecls, Units) {
+    let input = units(parts.len());
+    let (module, units) = Units::merge(input.names, parts, input.tag).unwrap();
+    (module.decls, units)
 }
 
 fn function(d: &mut ModuleDecls, name: &str, home: u32) -> FuncId {
@@ -180,13 +186,12 @@ block0:
 #[test]
 fn shared_imports_keep_the_strength_of_their_consumers() {
     let parts = [Linkage::WeakImport, Linkage::WeakImport, Linkage::Import].map(|linkage| {
-        let mut m = forge_ir::Module::new();
+        let mut m = Module::new();
         m.declare_func("hook", Signature::new(&[], &[]), linkage);
         m.declare_data("flag", linkage, DataKind::ReadOnly);
         m
     });
-    let units = Units::from_modules(units(3).names, &parts, "00C0FFEE".into());
-    let mut d = forge_ir::merge_modules(parts.into()).decls;
+    let (mut d, units) = merge(parts.into());
     let hook = d.func_by_name("hook").unwrap();
     let flag = d.data_by_name("flag").unwrap();
     assert_eq!(d.func(hook).linkage, Linkage::Import);
@@ -231,16 +236,14 @@ fn pointer(target: Symbol) -> DataReloc {
 fn weak_reference_does_not_extract_the_defining_archive_member() {
     use object::{Object, ObjectSymbol};
 
-    let mut a = forge_ir::Module::new();
+    let mut a = Module::new();
     let flag = a.declare_data("flag", Linkage::WeakImport, DataKind::ReadOnly);
     let probe = a.declare_data("probe", Linkage::Export, DataKind::Writable);
     a.decls.define_data(probe, 8, vec![0; 8], vec![pointer(Symbol::Data(flag))]);
-    let mut b = forge_ir::Module::new();
+    let mut b = Module::new();
     let flag = b.declare_data("flag", Linkage::Export, DataKind::ReadOnly);
     b.decls.define_data(flag, 1, vec![1], vec![]);
-    let parts = vec![a, b];
-    let units = Units::from_modules(units(2).names, &parts, "00C0FFEE".into());
-    let d = forge_ir::merge_modules(parts).decls;
+    let (d, units) = merge(vec![a, b]);
     let objects = split_units(d, vec![], &units, |o| {
         crate::write_object(&Triple::host(), &o.decls, &o.funcs, &Default::default()).unwrap()
     });
@@ -275,14 +278,13 @@ fn weak_reference_does_not_extract_the_defining_archive_member() {
 
 #[test]
 fn moved_pointer_cell_keeps_its_weak_import() {
-    let mut a = forge_ir::Module::new();
+    let mut a = Module::new();
     let hook = a.declare_func("hook", Signature::new(&[], &[]), Linkage::WeakImport);
     a.decls.anon_const(8, vec![0; 8], vec![pointer(Symbol::Func(hook))]);
-    let mut b = forge_ir::Module::new();
+    let mut b = Module::new();
     b.declare_func("hook", Signature::new(&[], &[]), Linkage::Import);
-    let parts = vec![a, b, forge_ir::Module::new()];
-    let units = Units::from_modules(units(3).names, &parts, "00C0FFEE".into());
-    let mut d = forge_ir::merge_modules(parts).decls;
+    let parts = vec![a, b, Module::new()];
+    let (mut d, units) = merge(parts);
     let hook = d.func_by_name("hook").unwrap();
     // After inlining, only unit 2 uses the pointer. It never declared hook.
     let code = vec![
@@ -293,6 +295,31 @@ fn moved_pointer_cell_keeps_its_weak_import() {
     for (unit, linkage) in [(1, Linkage::Import), (2, Linkage::WeakImport)] {
         let d = &objects[unit].decls;
         assert_eq!(d.func(d.func_by_name("hook").unwrap()).linkage, linkage);
+    }
+}
+
+#[test]
+fn renamed_writable_cell_keeps_its_weak_import_when_moved() {
+    let cell = |linkage| {
+        let mut m = Module::new();
+        let hook = m.declare_func("hook", Signature::new(&[], &[]), linkage);
+        m.decls.anon_data(DataKind::Writable, 8, vec![0; 8], vec![pointer(Symbol::Func(hook))]);
+        m
+    };
+    let parts = vec![cell(Linkage::Import), cell(Linkage::WeakImport), Module::new(), Module::new()];
+    let (mut d, units) = merge(parts);
+    let strong = d.data_by_name("__forge_anon.0").unwrap();
+    let weak = d.data_by_name("__forge_anon.0.m1").unwrap();
+    let code = vec![
+        (function(&mut d, "required", 3), body(&[RelocTarget::Data(strong)])),
+        (function(&mut d, "inlined", 2), body(&[RelocTarget::Data(weak)])),
+    ];
+    let objects = split_units(d, code, &units, |o| o);
+    // Neither destination declared hook. Only the second cell is optional.
+    for (unit, name, linkage) in [(2, "__forge_anon.0.m1", Linkage::WeakImport), (3, "__forge_anon.0", Linkage::Import)] {
+        let moved = &objects.iter().find(|o| o.index == unit).unwrap().decls;
+        assert!(moved.data(moved.data_by_name(name).unwrap()).linkage.is_definition());
+        assert_eq!(moved.func(moved.func_by_name("hook").unwrap()).linkage, linkage);
     }
 }
 
@@ -316,8 +343,7 @@ fn inlined_imports_keep_the_binding_of_the_original_call_path() {
         caller("a", "optional"),
         caller("b", "required"),
     ];
-    let units = Units::from_modules(units(4).names, &parts, "00C0FFEE".into());
-    let d = forge_ir::merge_modules(parts).decls;
+    let (d, units) = merge(parts);
     let hook = d.func_by_name("hook").unwrap();
     // Both helpers have been inlined. Neither caller declared hook.
     let code = ["a", "b"].map(|name| (d.func_by_name(name).unwrap(), body(&[RelocTarget::Func(hook)])));

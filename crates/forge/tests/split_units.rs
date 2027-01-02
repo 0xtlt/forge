@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use forge::ir::units::Units;
-use forge::ir::{Linkage, Module, merge_modules, parse::parse_module};
+use forge::ir::{Linkage, Module, parse::parse_module};
 use object::{Object as _, ObjectSymbol as _};
 
 /// Two codegen units that only share `@twice`, an inline function that both
@@ -62,8 +62,8 @@ block0(x: i64):
 /// local to the module.
 fn link(units: &[(&str, String)], private: &[&str]) -> (Module, Units) {
     let modules: Vec<Module> = units.iter().map(|(_, src)| parse_module(src).unwrap()).collect();
-    let units = Units::from_modules(units.iter().map(|(name, _)| name.to_string()).collect(), &modules, "00C0FFEE".into());
-    let mut m = merge_modules(modules);
+    let names = units.iter().map(|(name, _)| name.to_string()).collect();
+    let (mut m, units) = Units::merge(names, modules, "00C0FFEE".into()).unwrap();
     for d in m.decls.funcs.iter_mut().filter(|d| private.contains(&d.name.as_str())) {
         assert!(d.linkage.is_definition(), "{}", d.name);
         d.linkage = Linkage::Local;
