@@ -41,7 +41,11 @@ pub(crate) fn configure(cmd: &mut Command, parsed: &CargoArgs, kind: Kind, dev_d
     if cfg!(any(target_os = "macos", target_os = "linux"))
         && !dev_dylib
         && !parsed.llvm
-        && matches!(kind, Kind::Codegen | Kind::Tests)
+        && match kind {
+            Kind::Codegen | Kind::Tests => true,
+            Kind::Check => matches!(parsed.subcommand.as_deref(), Some("check" | "c" | "clippy")),
+            Kind::Plain => false,
+        }
         && matches!(parsed.profile.as_str(), "dev" | "test")
         && let Ok(mode) = env::var(ENV)
         && matches!(mode.as_str(), "1" | "verify")
@@ -113,6 +117,9 @@ struct Archive {
     lib_stamp: String,
     saved_meta: String,
     saved_lib: String,
+    // Of a check, which writes no rlib.
+    #[serde(default)]
+    check: bool,
 }
 
 impl Archive {
@@ -177,6 +184,33 @@ fn stamp(path: &Path) -> Option<String> {
     Some(store::FileIdentity::from_path(path)?.stamp_string())
 }
 
+/// What identifies this metadata. Cargo sets the time of what a check wrote,
+/// perhaps after its dependents have started: rustc's hash of the crate has to
+/// do. A file in its place would be another one.
+fn meta_stamp(meta: &Path, check: bool) -> Option<String> {
+    if !check || meta.extension().is_none_or(|ext| ext != "rmeta") {
+        return stamp(meta);
+    }
+    let id = store::FileIdentity::from_path(meta)?;
+    let svh = items::svh(meta)?;
+    Some(format!("{CHECKED}{}:{}:{}:{svh:x}", id.dev, id.ino, id.len))
+}
+
+const CHECKED: &str = "check:";
+
+/// What identifies it now, in the way of `known`.
+fn restamp(meta: &Path, known: &str) -> Option<String> {
+    meta_stamp(meta, known.starts_with(CHECKED))
+}
+
+/// A check writes no rlib.
+fn lib_stamp(meta: &Path, check: bool) -> Option<String> {
+    if check {
+        return Some(String::new());
+    }
+    stamp(&meta.with_extension("rlib"))
+}
+
 // Cargo clears out/ *before* starting the wrapper, including on an edit.
 // Its per-unit parent survives; never mix classic shared deps/ directories.
 fn directory(out: &Path) -> Option<PathBuf> {
@@ -235,7 +269,7 @@ impl State {
             let (id, digest, actual, candidate, tracked): (String, String, _, _, _) =
                 serde_json::from_str(&body).ok()?;
             // Creating the incremental hardlink changes ctime after publication.
-            if stamp(meta)? == id || hash::matches(&fs::read(meta).ok()?, &digest) {
+            if restamp(meta, &id)? == id || hash::matches(&fs::read(meta).ok()?, &digest) {
                 return Some(Known {
                     actual,
                     candidate,
@@ -247,7 +281,9 @@ impl State {
         let Output::Library(lib) = state.output else {
             return None;
         };
-        if stamp(meta)? != lib.meta_stamp || stamp(&meta.with_extension("rlib"))? != lib.lib_stamp {
+        if meta_stamp(meta, lib.check)? != lib.meta_stamp
+            || lib_stamp(meta, lib.check)? != lib.lib_stamp
+        {
             return None;
         }
         let actual = lib.identity(&state.config);
@@ -265,15 +301,17 @@ impl State {
 
     fn save(&mut self, dir: &Path, meta: &Path, fresh: bool) -> Option<()> {
         if let Output::Library(archive) = &mut self.output {
-            let lib = meta.with_extension("rlib");
-            archive.meta_stamp = stamp(meta)?;
-            archive.lib_stamp = stamp(&lib)?;
+            archive.meta_stamp = meta_stamp(meta, archive.check)?;
+            archive.lib_stamp = lib_stamp(meta, archive.check)?;
             if let Some(instances) = archive.new_instances.take() {
                 fs::write(dir.join("instances"), instances).ok()?;
             }
             if fresh {
                 archive.saved_meta = snapshot(meta, &dir.join("meta"))?;
-                archive.saved_lib = snapshot(&lib, &dir.join("lib"))?;
+                if !archive.check {
+                    let lib = meta.with_extension("rlib");
+                    archive.saved_lib = snapshot(&lib, &dir.join("lib"))?;
+                }
             }
         }
         if let Some(uses) = self.new_uses.take() {
@@ -306,6 +344,9 @@ fn configuration(
     h.field(cwd.to_str().ok_or("non-UTF-8 working directory")?);
     h.field(&ctx.rustc_id);
     h.field(&ctx.backend_id);
+    if let [wrapper, _] = compiler {
+        h.field(stamp(Path::new(wrapper)).ok_or("unreadable compiler wrapper")?);
+    }
     h.field(env::var(inv.config_scope(ctx).env()).map_err(|_| "missing Forge configuration")?);
     let manifest = env::var_os("CARGO_MANIFEST_PATH").ok_or("missing CARGO_MANIFEST_PATH")?;
     h.field(
@@ -420,6 +461,8 @@ pub(crate) struct Unit<'a> {
     // their metadata has to change.
     uses: Option<(Vec<items::Use>, Vec<items::Rehash>)>,
     binary: bool,
+    /// Writes only metadata.
+    check: bool,
     objcopy: Option<(PathBuf, &'static str)>,
     verify_session: Option<&'a Path>,
     verify_link: Option<String>,
@@ -464,6 +507,7 @@ impl<'a> Unit<'a> {
         args: &[String],
         extra: &[String],
         sdkroot: Option<&str>,
+        lint: bool,
     ) -> Result<Self, &'static str> {
         let binary = inv.is_link() && matches!(inv.crate_types.as_slice(), [] | ["bin"]);
         let library = !inv.is_test && matches!(inv.crate_types.as_slice(), ["lib" | "rlib"]);
@@ -480,12 +524,20 @@ impl<'a> Unit<'a> {
         if !(binary || library) {
             return Err("unsupported crate type");
         }
-        if !inv.emit.contains(&"link")
+        let check = library && inv.is_check();
+        if inv.emit.contains(&"link") == check
             || !inv.emit.contains(&"dep-info")
             || inv.emit.contains(&"metadata") != library
-            || inv.emit.len() != 2 + usize::from(library)
+            || inv.emit.len() != 1 + usize::from(!check) + usize::from(library)
         {
             return Err("unsupported --emit outputs");
+        }
+        if check
+            && [args, extra]
+                .into_iter()
+                .any(|args| wrapper::incremental_dir(args).is_some())
+        {
+            return Err("incremental check");
         }
         for arg in args {
             if arg == "-O" {
@@ -548,10 +600,11 @@ impl<'a> Unit<'a> {
                 _ => {}
             }
         }
-        if bitcode {
+        if bitcode && !check {
             return Err("embedded bitcode");
         }
         if library
+            && !check
             && inv
                 .hashed
                 .iter()
@@ -582,9 +635,14 @@ impl<'a> Unit<'a> {
         {
             return Err("cannot retire link command");
         }
-        let mut reason = "no previous state".to_owned();
+        let none = if lint {
+            "linted by Clippy"
+        } else {
+            "no previous state"
+        };
+        let mut reason = none.to_owned();
         let mut uses = None;
-        let mut previous = State::load(&dir).and_then(|old| {
+        let mut previous = State::load(&dir).filter(|_| !lint).and_then(|old| {
             if tracked {
                 // Nothing but the same sources makes the old outputs useful.
                 if let Err(hidden) = old.same_expansions() {
@@ -619,7 +677,8 @@ impl<'a> Unit<'a> {
                         && (!tracked || a.map.is_some())
                         && a.map == items::content(&dir, None)
                         && stamp(&dir.join("meta"))? == a.saved_meta
-                        && stamp(&dir.join("lib"))? == a.saved_lib =>
+                        && a.check == check
+                        && (check || stamp(&dir.join("lib"))? == a.saved_lib) =>
                 {
                     Some(old)
                 }
@@ -684,6 +743,7 @@ impl<'a> Unit<'a> {
             tracked,
             uses,
             binary,
+            check,
             objcopy,
             verify_session,
             verify_link: None,
@@ -748,12 +808,18 @@ impl<'a> Unit<'a> {
         let event = match &old.output {
             Output::Library(library) => {
                 restore(&self.dir.join("meta"), &self.meta).ok()?;
-                restore(&self.dir.join("lib"), &self.meta.with_extension("rlib")).ok()?;
-                for path in [&self.meta, &self.meta.with_extension("rlib")] {
+                let lib = self.meta.with_extension("rlib");
+                if !self.check {
+                    restore(&self.dir.join("lib"), &lib).ok()?;
+                }
+                for path in [Some(&self.meta), (!self.check).then_some(&lib)]
+                    .into_iter()
+                    .flatten()
+                {
                     wrapper::write_macro_records(self.inv, path, stamp(path).as_deref());
                 }
                 if let Some(map) = &library.map {
-                    items::announce(&self.dir, &self.meta, map)?;
+                    items::announce(&self.dir, &self.meta, map, self.check)?;
                 }
                 "relink: reused"
             }
@@ -800,6 +866,7 @@ impl<'a> Unit<'a> {
         Some(Archive {
             metadata: hash::hex_of(meta),
             generation: hash::hex_of(self.ctx.session.as_ref()?.as_os_str().as_encoded_bytes()),
+            check: self.check,
             ..Archive::default()
         })
     }
@@ -834,7 +901,7 @@ impl<'a> Unit<'a> {
         for name in ["numbers", "map"] {
             fs::rename(new(name), self.dir.join(name)).ok()?;
         }
-        items::announce(&self.dir, &self.meta, &content)?;
+        items::announce(&self.dir, &self.meta, &content, self.check)?;
         Some(content)
     }
 
@@ -932,7 +999,9 @@ impl<'a> Unit<'a> {
         let Some(path) = pending(self.ctx, &self.meta) else {
             return;
         };
-        let Some(id) = id else { return };
+        let Some(id) = meta_stamp(&self.meta, self.check) else {
+            return;
+        };
         let cold;
         let archive = if let Some((new, _)) = &self.proposed {
             new
@@ -949,10 +1018,13 @@ impl<'a> Unit<'a> {
     fn verify(&self, old: &State, state: &State, stdout: &[u8]) -> io::Result<()> {
         let what = match (&old.output, &state.output) {
             (Output::Library(a), Output::Library(b)) if self.tracked => {
-                let objects = object_hashes(&fs::read(self.meta.with_extension("rlib"))?);
-                let previous = object_hashes(&fs::read(self.dir.join("lib"))?);
+                let same_objects = self.check || {
+                    let objects = object_hashes(&fs::read(self.meta.with_extension("rlib"))?);
+                    let previous = object_hashes(&fs::read(self.dir.join("lib"))?);
+                    objects.is_some() && previous == objects
+                };
                 let generated = metadata::generated(&fs::read(&self.meta)?);
-                if objects.is_none() || previous != objects {
+                if !same_objects {
                     Some("object contents")
                 } else if a.map.is_none() || a.map != b.map {
                     Some("item map")
@@ -1020,6 +1092,9 @@ impl<'a> Unit<'a> {
     /// binary, define or look for elsewhere.
     fn symbols<T: Ord>(&self, archive: &Path, defined: bool, of: fn(&[u8]) -> T) -> Option<Vec<T>> {
         let mut out = Vec::new();
+        if self.check {
+            return Some(out);
+        }
         if self.binary {
             for entry in fs::read_dir(self.dir.join("objects")).ok()? {
                 let path = entry.ok()?.path();
@@ -1048,7 +1123,7 @@ impl<'a> Unit<'a> {
         let new = self.proof.with_extension("reads");
         let reads = fs::read(&new).ok()?;
         let undefined = self.symbols(&self.meta.with_extension("rlib"), false, items::name)?;
-        let uses = items::capture(self.ctx, &reads, &undefined)?;
+        let uses = items::capture(self.ctx, &reads, &undefined, self.check)?;
         fs::rename(new, self.dir.join("reads")).ok()?;
         Some(uses)
     }
@@ -1091,7 +1166,7 @@ impl<'a> Unit<'a> {
                 "metadata",
             );
         }
-        if !self.binary {
+        if !self.binary && !self.check {
             wrapper::write_macro_records(self.inv, &lib, stamp(&lib).as_deref());
         }
         let capture = || {
@@ -1116,7 +1191,7 @@ impl<'a> Unit<'a> {
                 let (new, svh) = proposed
                     .or_else(|| self.archive(&fs::read(&self.meta).ok()?))
                     .ok_or("no compiler interface proof")?;
-                if !self.retained {
+                if !self.retained && !self.check {
                     let file = fs::File::open(lib).map_err(|_| "unreadable rlib")?;
                     metadata::stub(&file, &svh).ok_or("unexpected rlib metadata stub")?;
                 }

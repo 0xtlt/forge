@@ -6,7 +6,7 @@
 //! everything asked about is unchanged, so are the objects and the metadata,
 //! except that metadata names the crates below it by their hashes.
 
-use super::{State, directory, metadata, stamp};
+use super::{State, directory, meta_stamp, metadata, restamp, stamp};
 use crate::wrapper::{self, Ctx};
 use crate::{hash, size};
 use serde::{Deserialize, Serialize};
@@ -248,20 +248,25 @@ pub(super) type Rehash = (u128, u128);
 
 // Ties the map to the metadata it describes, which Cargo deletes before each
 // build and which therefore never keeps its stamp, and to the item numbers.
-pub(super) fn announce(dir: &Path, meta: &Path, content: &str) -> Option<()> {
+pub(super) fn announce(dir: &Path, meta: &Path, content: &str, check: bool) -> Option<()> {
     let [map, numbers] = ["map", "numbers"].map(|name| stamp(&dir.join(name)));
-    let text = format!("{}\n{content}\n{}\n{}", stamp(meta)?, map?, numbers?);
+    let text = format!(
+        "{}\n{content}\n{}\n{}",
+        meta_stamp(meta, check)?,
+        map?,
+        numbers?
+    );
     wrapper::write_artifact_record(&dir.join("map.stamp"), &text).ok()
 }
 
-/// What the map of this crate is, if it is about metadata with this stamp.
+/// What the map of this crate is, if it is about this metadata.
 /// Without one, the map of the last metadata, if the next can have the same.
-pub(super) fn content(dir: &Path, meta: Option<&str>) -> Option<String> {
+pub(super) fn content(dir: &Path, meta: Option<&Path>) -> Option<String> {
     let text = fs::read_to_string(dir.join("map.stamp")).ok()?;
     let mut lines = text.lines();
     let (of, content, map) = (lines.next()?, lines.next()?, lines.next()?);
     let known = match meta {
-        Some(meta) => meta == of,
+        Some(meta) => restamp(meta, of)? == of,
         None => stamp(&dir.join("numbers"))? == lines.next()?,
     };
     (known && stamp(&dir.join("map"))? == map).then(|| content.to_owned())
@@ -280,7 +285,7 @@ fn load(dir: &Path, content: &str) -> Option<Vec<u8>> {
     (hash::hex(Map::parse(&bytes)?.content) == content).then_some(bytes)
 }
 
-fn svh(meta: &Path) -> Option<u128> {
+pub(super) fn svh(meta: &Path) -> Option<u128> {
     let mut head = [0; metadata::SVH.end];
     fs::File::open(meta).ok()?.read_exact(&mut head).ok()?;
     Some(u128::from_le_bytes(head[metadata::SVH].try_into().ok()?))
@@ -294,13 +299,13 @@ fn identity(ctx: &Ctx, path: &Path, stamp: &str) -> String {
 }
 
 /// `undefined`: the sorted hashes of the symbols its objects look for.
-pub(super) fn capture(ctx: &Ctx, reads: &[u8], undefined: &[u64]) -> Option<Vec<Use>> {
+pub(super) fn capture(ctx: &Ctx, reads: &[u8], undefined: &[u64], check: bool) -> Option<Vec<Use>> {
     let reads = Reads::parse(reads)?;
     let one = |up: &Upstream<'_>| {
         let path = Path::new(up.path);
-        let stamp = stamp(path)?;
+        let stamp = meta_stamp(path, check)?;
         let known = directory(path.parent()?)
-            .and_then(|dir| content(&dir, Some(&stamp)).map(|content| (dir, content)));
+            .and_then(|dir| content(&dir, Some(path)).map(|content| (dir, content)));
         let of = match known {
             Some((dir, content)) => {
                 let bytes = load(&dir, &content)?;
@@ -336,14 +341,15 @@ pub(super) fn compare(ctx: &Ctx, uses: &mut [Use], reads: &Path) -> Result<Vec<R
     let (bytes, parsed) = (OnceCell::new(), OnceCell::new());
     for (i, known) in uses.iter_mut().enumerate() {
         let krate = || wrapper::dylib_crate_name(&known.path);
-        let now = stamp(&known.path).ok_or_else(|| format!("{}: missing", krate()))?;
+        let now =
+            restamp(&known.path, &known.stamp).ok_or_else(|| format!("{}: missing", krate()))?;
         if now == known.stamp {
             continue;
         }
         let dir = known.path.parent().and_then(directory);
         let current = dir
             .as_ref()
-            .and_then(|dir| content(dir, Some(&now)).map(|content| (dir, content)));
+            .and_then(|dir| content(dir, Some(&known.path)).map(|content| (dir, content)));
         match (&mut known.of, current) {
             (
                 Used::Items {

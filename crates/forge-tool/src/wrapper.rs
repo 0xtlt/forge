@@ -1111,7 +1111,7 @@ impl<'a> Invocation<'a> {
 
     /// Does this unit only check (`cargo check`, `cargo clippy`)? It writes
     /// metadata and messages, and generates no code.
-    fn is_check(&self) -> bool {
+    pub(crate) fn is_check(&self) -> bool {
         self.emit.contains(&"metadata") && self.emit.iter().all(|e| matches!(*e, "dep-info" | "metadata"))
     }
 
@@ -8711,7 +8711,7 @@ fn ice_report(stderr: &[u8]) -> Option<PathBuf> {
 
 /// The directory of the last `-C incremental` of these rustc arguments (or
 /// of cargo's response file, when they are one `@path`): rustc's.
-fn incremental_dir(args: &[String]) -> Option<PathBuf> {
+pub(crate) fn incremental_dir(args: &[String]) -> Option<PathBuf> {
     if let [arg] = args
         && let Some(path) = arg.strip_prefix('@')
     {
@@ -11716,7 +11716,8 @@ pub fn run(args: &[String]) -> i32 {
     // No lookup, publication or sharing of sessions for participating units.
     // Keep Cargo's -Cincremental even cold. Registry units still use the store.
     if std::env::var_os(crate::relink::ACTIVE).is_some()
-        && (inv.input_is_relative() || crate::relink::uses_private_outputs(&inv))
+        && ((inv.input_is_relative() && !(inv.is_check() && incremental_dir(expanded).is_some()))
+            || crate::relink::uses_private_outputs(&inv))
     {
         ctx.no_store = true;
     }
@@ -12933,23 +12934,34 @@ fn run_unit(
             let marker_path = linker_fallback_marker_path(&cache_dir, ctx, inv, &spec.primary_tag);
             apply_linker_fallback_if_cached(spec, marker_path, &mut extra, None)
         });
+        let relinking = std::env::var_os(crate::relink::ACTIVE).is_some() && inv.input_is_relative();
+        // A check runs LLVM's backend behind Forge's guard, which writes the records.
+        let check = relinking && !uses_forge && dylib_guard_applies(ctx, inv, uses_forge, clippy);
+        let plain_len = extra.len();
+        if check {
+            extra.push(format!("-Zcodegen-backend={}", ctx.backend.as_deref().unwrap()));
+        }
+        // As clippy-driver decides whether to only check.
+        let linted = clippy
+            && (std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
+                || !std::env::var("CLIPPY_ARGS").is_ok_and(|args| args.split("__CLIPPY_HACKERY__").any(|arg| arg == "--no-deps")));
         let mut opaque = None;
-        let mut relink = if std::env::var_os(crate::relink::ACTIVE).is_some() && inv.input_is_relative() {
+        let mut relink = if relinking {
             let unit = if inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some()) {
                 Err("build script")
             } else if inv.is_proc_macro() {
                 Err("proc macro")
             } else if inv.has_sanitizer() {
                 Err("sanitizer")
-            } else if !uses_forge {
+            } else if !uses_forge && !check {
                 Err("non-Forge backend")
-            } else if clippy {
+            } else if clippy && !check {
                 Err("Clippy")
             } else if is_response_file {
                 Err("response file")
             } else if active_alloc_id.is_some() {
                 Err("Forge allocator")
-            } else if compiler.len() != 1 {
+            } else if compiler.len() != 1 && !(check && clippy) {
                 Err("wrapped compiler")
             } else if ctx.dev_dylib {
                 Err("dev dylib")
@@ -12960,7 +12972,7 @@ fn run_unit(
             } else if inv.has_prefer_dynamic() {
                 Err("prefer-dynamic")
             } else {
-                crate::relink::Unit::begin(ctx, inv, compiler, rargs, &extra, sdkroot)
+                crate::relink::Unit::begin(ctx, inv, compiler, rargs, &extra, sdkroot, linted)
             };
             unit.inspect_err(|reason| {
                 crate::relink::ineligible(ctx, inv.crate_name, reason);
@@ -12970,13 +12982,16 @@ fn run_unit(
         } else {
             None
         };
+        if check && relink.is_none() {
+            extra.truncate(plain_len);
+        }
         if let Some(unit) = &mut relink && unit.reuse(&mut extra) {
             record_rlib_graph_for_unit(ctx, inv);
             return UnitResult { code: 0, backend: initial_backend };
         }
         let job = inv.job_profile();
         // Nothing of Forge's is in this rustc: its failures are its own.
-        if marker.is_none() && !ctx.host_macros && linker_fallback.is_none() && dev_dylib_fallback.is_none() && opaque.is_none() {
+        if marker.is_none() && !ctx.host_macros && linker_fallback.is_none() && dev_dylib_fallback.is_none() && opaque.is_none() && relink.is_none() {
             let code = exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job));
             if code == 0 {
                 record_rlib_graph_for_unit(ctx, inv);
@@ -12994,6 +13009,7 @@ fn run_unit(
             relink_tracked: relink.as_ref().is_some_and(|unit| unit.tracked),
             hold_metadata: relink.as_ref().is_some_and(crate::relink::Unit::await_proof),
             hold_failure: relink.is_some() || inline_retry || linker_fallback.is_some() || dev_dylib_fallback.is_some(),
+            llvm_mode: (check && relink.is_some()).then_some("guard"),
             ..Forward::default()
         };
         let original_len = extra.len();

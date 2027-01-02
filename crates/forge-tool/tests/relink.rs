@@ -2783,3 +2783,126 @@ fn edit_loop() {
         );
     }
 }
+
+impl Project {
+    /// `leaf` <- `middle` <- `app`, all libraries.
+    fn libraries(incremental: bool) -> Self {
+        let p = Self::new(incremental);
+        fs::remove_file(p.0.join("app/src/main.rs")).unwrap();
+        p.write(
+            "middle/src/lib.rs",
+            "pub fn get() -> leaf::Int { leaf::get() + leaf::id(0) }
+            pub fn array() -> usize { [0; leaf::size()].len() }
+            fn unused() {}\n",
+        );
+        p.write(
+            "app/src/lib.rs",
+            "pub fn run() -> usize { middle::get(); middle::array() }\n",
+        );
+        p
+    }
+
+    fn check(&self, cmd: &mut Command) -> String {
+        let out = cmd.output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{log}");
+        log
+    }
+}
+
+const CHECKED: &str = "pub type Int = i32;
+pub fn get() -> Int { 1 }
+pub fn id<T>(t: T) -> T { t }
+pub const fn size() -> usize { 1 }
+";
+
+/// An edit of `CHECKED`, and which dependents have to be checked again.
+const CHECKED_EDITS: [(&str, &str, [bool; 2]); 5] = [
+    ("{ 1 }\npub fn id", "{\n 2 }\npub fn id", [false, false]),
+    ("{ t }", "{ let u = t; u }", [false, false]),
+    ("pub fn get", "pub fn new() {}\npub fn get", [false, false]),
+    ("-> usize { 1 }", "-> usize { 2 }", [true, false]),
+    ("Int = i32", "Int = i64", [true, true]),
+];
+
+#[test]
+fn checks_are_reused() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    for mode in ["1", "verify"] {
+        let p = Project::libraries(false);
+        let check = || p.check(p.forge(mode).arg("check"));
+        let mut leaf = CHECKED.to_owned();
+        p.write("leaf/src/lib.rs", &leaf);
+        check();
+        let event = if mode == "1" { "reused" } else { "verified" };
+        for (from, to, checked) in CHECKED_EDITS {
+            leaf = leaf.replace(from, to);
+            assert!(leaf.contains(to));
+            p.write("leaf/src/lib.rs", &leaf);
+            let log = check();
+            for (name, checked) in ["middle", "app"].into_iter().zip(checked) {
+                let reused = log.contains(&format!("relink: {event} {name}"));
+                assert_eq!(reused, !checked, "{name}, {to}: {log}");
+            }
+            assert!(log.contains("function `unused` is never used"), "{log}");
+        }
+        assert!(!check().contains("Checking"));
+    }
+}
+
+#[test]
+fn clippy_reuses_what_it_does_not_lint() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::libraries(false);
+    // clippy-driver too is given the path of rustc.
+    let driver = p.0.join("clippy-driver");
+    fs::write(&driver, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+    let clippy = |args: &str| {
+        p.check(
+            p.forge("1")
+                .args(["check", "-p", "leaf", "-p", "app"])
+                .env("RUSTC_WORKSPACE_WRAPPER", &driver)
+                .env("CLIPPY_ARGS", args),
+        )
+    };
+    let no_deps = "--no-deps__CLIPPY_HACKERY__";
+    p.write("leaf/src/lib.rs", CHECKED);
+    clippy(no_deps);
+    for (n, args) in [(2, no_deps), (3, ""), (4, no_deps)] {
+        p.write(
+            "leaf/src/lib.rs",
+            &CHECKED.replace("Int { 1 }", &format!("Int {{ {n} }}")),
+        );
+        let log = clippy(args);
+        for name in ["leaf", "middle", "app"] {
+            let linted = log.contains(&format!("relink: compiled {name} 0 0 linted by Clippy"));
+            assert_eq!(linted, name != "middle" || args.is_empty(), "{name}: {log}");
+        }
+        assert_eq!(
+            log.contains("relink: reused middle"),
+            !args.is_empty(),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn incremental_checks_keep_the_shared_store() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::libraries(true);
+    p.write("leaf/src/lib.rs", CHECKED);
+    let check = || p.check(p.forge("1").arg("check"));
+    let log = check();
+    assert!(!log.contains("relink: compiled"), "{log}");
+    fs::remove_dir_all(p.0.join("target")).unwrap();
+    let log = check();
+    assert!(log.contains("hit middle"), "{log}");
+}

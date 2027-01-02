@@ -258,7 +258,12 @@ pub(crate) fn save(tcx: TyCtxt<'_>, path: &std::path::Path) {
     }
     // A shim is at the definition of the item. `locations` notes the others
     // that have a location in them.
-    for unit in tcx.collect_and_partition_mono_items(()).codegen_units {
+    let units = if options.output_types.should_codegen() {
+        tcx.collect_and_partition_mono_items(()).codegen_units
+    } else {
+        &[]
+    };
+    for unit in units {
         for item in unit.items().keys() {
             if let rustc_middle::mono::MonoItem::Fn(instance) = item
                 && !instance.def_id().is_local()

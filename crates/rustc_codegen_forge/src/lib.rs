@@ -1017,6 +1017,24 @@ fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
     }
 }
 
+/// What `codegen_crate` records for relinking, of a check, which has no code.
+#[cfg(forge_rustc_1_102)]
+fn record_check(tcx: TyCtxt<'_>) {
+    if tcx.sess.opts.output_types.should_codegen() {
+        return;
+    }
+    if relink::numbers::unfinished() {
+        tcx.dcx().fatal("forge: rustc did not finish numbering the items of this crate");
+    }
+    let Some(path) = std::env::var_os("__FORGE_RELINK_PROOF") else {
+        return;
+    };
+    let path = std::path::Path::new(&path);
+    relink::record(tcx, path);
+    eprintln!("__FORGE_RELINK_READY");
+    relink::reads::save(tcx, &path.with_extension("reads"));
+}
+
 /// Metadata-only checks keep LLVM's configuration and query providers.
 /// A codegen retry must keep Forge's configuration to match
 /// the metadata already handed to downstream crates.
@@ -1034,6 +1052,8 @@ impl CodegenBackend for GuardedLlvm {
         rustc_middle::ty::tls::with_opt(|tcx| {
             if let Some(tcx) = tcx {
                 unit_report::expanded(tcx);
+                #[cfg(forge_rustc_1_102)]
+                record_check(tcx);
             }
         });
         self.0.target_cpu(sess)
@@ -1098,6 +1118,11 @@ impl CodegenBackend for GuardedLlvm {
 
     fn provide(&self, providers: &mut rustc_middle::util::Providers) {
         self.0.provide(providers);
+        #[cfg(forge_rustc_1_102)]
+        {
+            relink::numbers::provide(providers);
+            relink::reads::provide(providers);
+        }
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
