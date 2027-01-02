@@ -1,0 +1,218 @@
+use super::*;
+use forge_codegen::{CodegenContext, LibCall, Reloc, Triple};
+use forge_ir::{DataReloc, Signature};
+use std::process::Command;
+
+fn units(count: usize) -> Units {
+    Units::new((0..count).map(|u| format!("unit{u}")).collect(), vec![], "00C0FFEE".into())
+}
+
+fn function(d: &mut ModuleDecls, name: &str, home: u32) -> FuncId {
+    let linkage = if home == NONE { Linkage::Local } else { Linkage::Export };
+    let id = d.declare_func(name, Signature::new(&[], &[]), linkage);
+    d.home.push(home);
+    id
+}
+
+fn body(targets: &[RelocTarget]) -> CompiledFunction {
+    let relocs = targets
+        .iter()
+        .map(|&target| Reloc {
+            target,
+            offset: 0,
+            addend: 0,
+            kind: RelocKind::X86PcRel32,
+        })
+        .collect();
+    CompiledFunction {
+        relocs,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn promoted_symbols_distinguish_builds_with_the_same_crate_id() {
+    let build = |value| {
+        let mut d = ModuleDecls::default();
+        let data = d.anon_const(1, vec![value; 32], vec![]);
+        let code = [function(&mut d, "a", 0), function(&mut d, "b", 1)].map(|id| (id, body(&[RelocTarget::Data(data)])));
+        let names = split_units(d, code.into(), &units(2), |o| o.decls.datas[0].name.clone());
+        assert_eq!(names.len(), 3);
+        assert!(names.iter().all(|n| n == &names[0]));
+        assert!(names[0].starts_with("__forge_alloc.0.llvm.00C0FFEE"));
+        names
+    };
+    assert_eq!(build(1), build(1));
+    assert_ne!(build(1), build(2));
+}
+
+#[test]
+fn profile_metadata_follows_shared_counters_instead_of_loading_unit_zero() {
+    let mut d = ModuleDecls::default();
+    let counters = d.declare_data("counters", Linkage::Local, DataKind::Zeroed);
+    let text = d.anon_const(1, vec![42; 32], vec![]);
+    let pointer = DataReloc {
+        offset: 0,
+        target: Symbol::Data(text),
+        addend: 0,
+        rel32: false,
+    };
+    let metadata = d.anon_const(8, vec![0; 8], vec![pointer]);
+    let counter = RelocTarget::Data(counters);
+    let code = vec![
+        (function(&mut d, "accessor_fn", 0), body(&[counter])),
+        (function(&mut d, "used_fn", 1), body(&[counter])),
+        (function(&mut d, "flush", NONE), body(&[RelocTarget::Data(metadata), counter])),
+    ];
+    let objects = split_units(d, code, &units(2), |o| o);
+    assert_eq!(objects.len(), 3);
+    assert_eq!(objects[0].decls.datas.len(), 1);
+    let shared = &objects[2].decls;
+    assert!(shared.func_by_name("flush").is_some());
+    assert_eq!(shared.datas.len(), 3);
+    assert!(shared.datas.iter().all(|d| d.linkage.is_definition()));
+}
+
+#[test]
+fn a_shared_helper_does_not_inherit_another_helpers_libcall() {
+    let mut d = ModuleDecls::default();
+    let ab = function(&mut d, "ab", NONE);
+    let bc = function(&mut d, "bc", NONE);
+    let code = vec![
+        (ab, body(&[])),
+        (bc, body(&[RelocTarget::LibCall(LibCall::Udivti3)])),
+        (function(&mut d, "a", 0), body(&[RelocTarget::Func(ab)])),
+        (
+            function(&mut d, "b", 1),
+            body(&[RelocTarget::Func(ab), RelocTarget::Func(bc)]),
+        ),
+        (function(&mut d, "c", 2), body(&[RelocTarget::Func(bc)])),
+    ];
+    let objects = split_units(d, code, &units(3), |o| o);
+    assert_eq!(objects.len(), 5);
+    let needed = &objects[0].decls.funcs[1].name;
+    let helper = objects
+        .iter()
+        .find(|o| o.index >= 3 && o.decls.func_by_name(needed).is_some())
+        .unwrap();
+    assert_eq!(helper.funcs.len(), 1);
+    assert!(helper.funcs[0].1.relocs.is_empty());
+}
+
+#[test]
+fn wasm_function_addresses_in_two_units_share_one_table_entry() {
+    let ir = r#"ptr32
+func @pair(i32) -> i32, i32 local {
+block0(x: i32):
+  return x, x
+}
+func @ptr_a() -> i32 export {
+block0:
+  p = symbol_addr @pair
+  return p
+}
+func @ptr_b() -> i32 export {
+block0:
+  p = symbol_addr @pair
+  return p
+}
+"#;
+    let mut m = forge_ir::parse::parse_module(ir).unwrap();
+    m.decls.home = vec![0, 1, 2];
+    let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
+    let isa = forge_wasm::isa(triple.clone());
+    let mut ctx = CodegenContext::new();
+    let code = m
+        .defined_funcs()
+        .map(|(id, f)| (id, isa.compile_function(&m.decls, f, &mut ctx).unwrap()))
+        .collect();
+    let objects = split_units(m.decls, code, &units(3), |o| {
+        crate::write_object(&triple, &o.decls, &o.funcs, &Default::default()).unwrap()
+    });
+    assert_eq!(objects.len(), 3);
+    assert!(objects.iter().all(|obj| obj.windows(5).any(|s| s == b".sret")));
+
+    let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
+    let root = String::from_utf8(sysroot.stdout).unwrap();
+    let lld = std::path::Path::new(root.trim())
+        .join("lib/rustlib")
+        .join(Triple::host().text)
+        .join("bin")
+        .join(format!("rust-lld{}", std::env::consts::EXE_SUFFIX));
+    if !lld.is_file()
+        || !Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("forge-wasm-pointer-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut link = Command::new(lld);
+    link.current_dir(&dir).args([
+        "-flavor",
+        "wasm",
+        "--no-entry",
+        "--export=ptr_a",
+        "--export=ptr_b",
+        "-o",
+        "test.wasm",
+    ]);
+    for (i, obj) in objects.iter().enumerate() {
+        let path = dir.join(format!("{i}.o"));
+        std::fs::write(&path, obj).unwrap();
+        link.arg(path);
+    }
+    let output = link.output().unwrap();
+    let js = r#"
+        const mod = new WebAssembly.Module(require('node:fs').readFileSync('test.wasm'));
+        const {ptr_a, ptr_b} = new WebAssembly.Instance(mod).exports;
+        require('node:assert/strict').notEqual(ptr_a(), 0);
+        require('node:assert/strict').equal(ptr_a(), ptr_b());
+    "#;
+    let run = Command::new("node").current_dir(&dir).args(["-e", js]).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn shared_imports_keep_the_strength_of_their_consumers() {
+    let parts = [Linkage::WeakImport, Linkage::WeakImport, Linkage::Import].map(|linkage| {
+        let mut m = forge_ir::Module::new();
+        m.declare_func("hook", Signature::new(&[], &[]), linkage);
+        m.declare_data("flag", linkage, DataKind::ReadOnly);
+        m
+    });
+    let units = Units::from_modules(units(3).names, &parts, "00C0FFEE".into());
+    let mut d = forge_ir::merge_modules(parts.into()).decls;
+    let hook = d.func_by_name("hook").unwrap();
+    let flag = d.data_by_name("flag").unwrap();
+    assert_eq!(d.func(hook).linkage, Linkage::Import);
+    assert_eq!(d.data(flag).linkage, Linkage::Import);
+    let ab = function(&mut d, "ab", NONE);
+    let bc = function(&mut d, "bc", NONE);
+    let imports = [RelocTarget::Func(hook), RelocTarget::Data(flag)];
+    let code = vec![
+        (ab, body(&imports)),
+        (bc, body(&imports)),
+        (function(&mut d, "a", 0), body(&[RelocTarget::Func(ab)])),
+        (
+            function(&mut d, "b", 1),
+            body(&[RelocTarget::Func(ab), RelocTarget::Func(bc)]),
+        ),
+        (function(&mut d, "c", 2), body(&[RelocTarget::Func(bc)])),
+    ];
+    let objects = split_units(d, code, &units, |o| o);
+    assert_eq!(objects.len(), 5);
+    for o in &objects[3..] {
+        let linkage = if o.decls.funcs[0].name.starts_with("ab.") {
+            Linkage::WeakImport
+        } else {
+            Linkage::Import
+        };
+        assert_eq!(o.decls.func(o.decls.func_by_name("hook").unwrap()).linkage, linkage);
+        assert_eq!(o.decls.data(o.decls.data_by_name("flag").unwrap()).linkage, linkage);
+    }
+}

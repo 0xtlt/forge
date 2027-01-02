@@ -62,11 +62,7 @@ block0(x: i64):
 /// local to the module.
 fn link(units: &[(&str, String)], private: &[&str]) -> (Module, Units) {
     let modules: Vec<Module> = units.iter().map(|(_, src)| parse_module(src).unwrap()).collect();
-    let datas = modules.iter().enumerate().flat_map(|(unit, m)| {
-        let own = m.decls.datas.iter().filter(|d| d.linkage.is_definition() && !d.name.starts_with("__forge_alloc."));
-        own.map(move |d| (d.name.clone(), unit as u32))
-    });
-    let units = Units::new(units.iter().map(|(name, _)| name.to_string()).collect(), datas.collect(), "00C0FFEE".into());
+    let units = Units::from_modules(units.iter().map(|(name, _)| name.to_string()).collect(), &modules, "00C0FFEE".into());
     let mut m = merge_modules(modules);
     for d in m.decls.funcs.iter_mut().filter(|d| private.contains(&d.name.as_str())) {
         assert!(d.linkage.is_definition(), "{}", d.name);
@@ -107,6 +103,15 @@ fn names(list: &[&str]) -> BTreeSet<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
 
+fn promoted(defined: &BTreeSet<String>, base: &str) -> String {
+    let prefix = format!("{base}.llvm.00C0FFEE");
+    let name = defined.iter().find(|n| n.starts_with(&prefix)).unwrap();
+    let digest = &name[prefix.len()..];
+    assert_eq!(digest.len(), 32);
+    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase()));
+    name.clone()
+}
+
 const NATIVE: &[&str] =
     &["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"];
 
@@ -138,8 +143,9 @@ fn a_private_symbol_two_units_use_is_hidden_and_unique_to_the_crate() {
         let objects = compile(m, &units, triple, forge::OptLevel::O0);
         let (_, needed) = symbols(&objects[&0]);
         let (defined, _) = symbols(&objects[&1]);
-        assert_eq!(needed, names(&["ext", "b_secret.llvm.00C0FFEE"]), "{triple}");
-        assert_eq!(defined, names(&["b_entry", "b_secret.llvm.00C0FFEE"]), "{triple}");
+        let secret = promoted(&defined, "b_secret");
+        assert_eq!(needed, names(&["ext", &secret]), "{triple}");
+        assert_eq!(defined, names(&["b_entry", &secret]), "{triple}");
         let file = object::File::parse(&*objects[&1]).unwrap();
         let secret = file.symbols().find(|s| s.name().is_ok_and(|n| n.contains("b_secret"))).unwrap();
         if file.format() != object::BinaryFormat::Coff {
@@ -159,9 +165,10 @@ fn what_two_units_share_has_an_object_of_its_own() {
         let (m, units) = link(&[("k.a", one_copy(A.into())), ("k.b", one_copy(b))], &["twice"]);
         let objects = compile(m, &units, triple, forge::OptLevel::O0);
         assert_eq!(objects.keys().copied().collect::<Vec<_>>(), [0, 1, 2], "{triple}");
-        assert_eq!(symbols(&objects[&0]), (names(&["a_entry"]), names(&["twice.llvm.00C0FFEE"])), "{triple}");
-        assert_eq!(symbols(&objects[&1]).1, names(&["ext", "twice.llvm.00C0FFEE"]), "{triple}");
-        assert_eq!(symbols(&objects[&2]), (names(&["twice.llvm.00C0FFEE"]), names(&["ext"])), "{triple}");
+        let twice = promoted(&symbols(&objects[&2]).0, "twice");
+        assert_eq!(symbols(&objects[&0]), (names(&["a_entry"]), names(&[&twice])), "{triple}");
+        assert_eq!(symbols(&objects[&1]).1, names(&["ext", &twice]), "{triple}");
+        assert_eq!(symbols(&objects[&2]), (names(&[&twice]), names(&["ext"])), "{triple}");
     }
 }
 
@@ -190,7 +197,7 @@ fn shared_objects_are_merged_when_no_unit_loads_more() {
         let objects = compile(m, &units, "x86_64-unknown-linux-gnu", forge::OptLevel::O0);
         assert_eq!(objects.len(), 3 + count, "{needs:?}");
         let shared: BTreeSet<String> = objects.range(3..).flat_map(|(_, b)| symbols(b).0).collect();
-        assert_eq!(shared, names(&["ab.llvm.00C0FFEE", "bc.llvm.00C0FFEE"]), "{needs:?}");
+        assert_eq!(shared, names(&[&promoted(&shared, "ab"), &promoted(&shared, "bc")]), "{needs:?}");
     }
 }
 
@@ -274,7 +281,7 @@ fn wasm_units_have_objects_too() {
 
 /// A local function returns two results on the operand stack, and keeps
 /// doing so when another object calls it. Its address is a function with the
-/// usual convention, in each object that takes it.
+/// usual convention, defined once and imported wherever needed.
 #[test]
 fn wasm_private_functions_keep_their_signature_across_objects() {
     let b = "ptr32\nfunc @b_pair(i32) -> i32, i32 hidden {\nblock0(x: i32):\n  y = iadd x, x\n  return y, x\n}\n\
@@ -292,7 +299,9 @@ fn wasm_private_functions_keep_their_signature_across_objects() {
         let (m, units) = link(&[("k.a", a(also, result)), ("k.b", b.into())], &["b_pair"]);
         let objects = compile(m, &units, "wasm32-unknown-unknown", forge::OptLevel::O0);
         assert!(has(&objects[&0], multi) && has(&objects[&1], multi), "{address}");
-        assert_eq!((has(&objects[&0], sret), has(&objects[&1], sret)), (address, false));
-        assert_eq!(has(&objects[&0], b"b_pair.llvm.00C0FFEE.sret"), address);
+        assert_eq!((has(&objects[&0], sret), has(&objects[&1], sret)), (address, address));
+        for object in objects.values() {
+            assert_eq!(has(object, b".sret"), address);
+        }
     }
 }

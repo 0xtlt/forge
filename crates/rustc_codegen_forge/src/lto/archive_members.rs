@@ -11,11 +11,15 @@ use std::process::{Command, Output};
 /// settings must not choose the mode of the test.
 fn forge(plugin: &Path, dir: &Path) -> Command {
     let mut cmd = rustc();
+    // rustc loads the plugin directly. Wrapper flags such as
+    // FORGE_NO_LLVM_FALLBACK are unknown to the backend and disable
+    // the library cache. Pass only the settings each test requests.
+    for key in std::env::vars_os().map(|(key, _)| key) {
+        if key.to_str().is_none_or(|k| k.starts_with("FORGE_") || k.starts_with("__FORGE_")) {
+            cmd.env_remove(key);
+        }
+    }
     cmd.current_dir(dir)
-        .env("FORGE_NO_LLVM_FALLBACK", "1")
-        .env_remove("FORGE_LTO")
-        .env_remove("FORGE_LAZY_LIBS")
-        .env_remove("FORGE_NO_LOWER_AHEAD")
         .arg(format!("-Zcodegen-backend={}", plugin.canonicalize().unwrap().display()))
         .arg("--edition=2024");
     cmd
@@ -83,6 +87,8 @@ fn a_fallback_archive_does_not_collide_with_an_unused_unit() {
         ("lto-off", &["-Copt-level=3", "-Clto=off"], &[]),
         ("linker-plugin-lto", &["-Copt-level=3", "-Clinker-plugin-lto"], &[]),
         ("release", &["-Copt-level=3"], &[]),
+        ("abort", &["-Copt-level=3", "-Cpanic=abort", "-Clto=off"], &[]),
+        ("profile", &["-Copt-level=3", "-Cpanic=abort", "-Clto=off"], &[("FORGE_PGO_GEN", "profiles")]),
         // What cargo passes for a release build without LTO.
         ("cargo-release", &["-Copt-level=3", "-Cembed-bitcode=no"], &[]),
         ("debug", &["-Copt-level=0", "-Cdebuginfo=2"], &[]),
@@ -111,9 +117,12 @@ fn a_fallback_archive_does_not_collide_with_an_unused_unit() {
         assert!(!objects.iter().any(|o| o.contains("used_fn") && o.contains("accessor_fn")), "{tag}: {objects:?}");
 
         let exe = out.join("main");
+        let mut main = forge(&plugin, &out);
+        if flags.contains(&"-Cpanic=abort") {
+            main.args(["-Cpanic=abort", "-Copt-level=3"]);
+        }
         run(
-            forge(&plugin, &out)
-                .args(["--crate-type=bin", "-Clto=off", "-lstatic=stub", "-L"])
+            main.args(["--crate-type=bin", "-Clto=off", "-lstatic=stub", "-L"])
                 .arg(&dir)
                 .arg(dir.join("main.rs"))
                 .arg(format!("--extern=a={}", rlib.display()))
@@ -121,7 +130,11 @@ fn a_fallback_archive_does_not_collide_with_an_unused_unit() {
                 .arg(&exe),
             tag,
         );
-        assert_eq!(run(&mut Command::new(&exe), tag).stdout, b"1\n", "{tag}");
+        assert_eq!(run(Command::new(&exe).current_dir(&out).env_remove("FORGE_PGO_GEN_OUT"), tag).stdout, b"1\n", "{tag}");
+        if tag == "profile" {
+            let mut profiles = std::fs::read_dir(out.join("profiles")).unwrap();
+            assert!(profiles.any(|f| f.unwrap().path().extension().is_some_and(|ext| ext == "fprof")));
+        }
     }
 
     // One codegen unit is one object.
@@ -134,6 +147,59 @@ fn a_fallback_archive_does_not_collide_with_an_unused_unit() {
     );
     assert_eq!(members(&rlib, "one").len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The optional reference is a pointer in a private data cell. The
+/// strong reference in another archive member must not change its binding.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unused_unit_cannot_strengthen_a_weak_import() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("archive-members-weak");
+    std::fs::write(dir.join("weak.rs"), r#"
+#![no_std]
+#![feature(linkage)]
+pub mod optional {
+    unsafe extern "C" {
+        #[linkage = "extern_weak"]
+        static hook: Option<unsafe extern "C" fn() -> u32>;
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn probe() -> u32 {
+        unsafe { match hook { None => 7, Some(f) => f() } }
+    }
+}
+pub mod required {
+    unsafe extern "C" { fn hook() -> u32; }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn call_hook() -> u32 { unsafe { hook() } }
+}
+"#).unwrap();
+    run(
+        forge(&plugin, &dir).args([
+            "--crate-type=rlib", "-Ccodegen-units=16", "-Cpanic=abort", "-Copt-level=3", "-Clto=off", "weak.rs",
+        ]),
+        "compile weak and strong users",
+    );
+    let data = std::fs::read(dir.join("libweak.rlib")).unwrap();
+    let archive = object::read::archive::ArchiveFile::parse(&*data).unwrap();
+    let mut bindings = Vec::new();
+    for member in archive.members() {
+        let member = member.unwrap();
+        if !member.name().ends_with(b".o") {
+            continue;
+        }
+        let file = object::File::parse(member.data(&*data).unwrap()).unwrap();
+        for sym in file.symbols().filter(|s| s.is_undefined() && s.name() == Ok("hook")) {
+            bindings.push(sym.is_weak());
+        }
+    }
+    bindings.sort_unstable();
+    assert_eq!(bindings, [false, true]);
+    std::fs::write(dir.join("main.c"), "unsigned probe(void); int main(void) { return probe() != 7; }").unwrap();
+    run(Command::new("cc").current_dir(&dir).args(["main.c", "libweak.rlib", "-o", "main"]), "link without hook");
+    run(&mut Command::new(dir.join("main")), "run without hook");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Units that share everything the optimizer and the compiler can share:
@@ -303,6 +369,7 @@ fn a_restored_library_has_every_object() {
         let out = run(
             forge(&plugin, &dir)
                 .env("FORGE_TIME", "1")
+                .env("FORGE_LTO", "1")
                 .env("__FORGE_LTO_CACHE", dir.join("cache").join("lto"))
                 .env("__FORGE_LTO_CACHE_ID", "archive-members")
                 .env("__FORGE_LTO_LOCAL", "1")
@@ -310,13 +377,14 @@ fn a_restored_library_has_every_object() {
                 .arg(&rlib),
             tag,
         );
-        (String::from_utf8_lossy(&out.stderr).contains("reused optimized library IR"), members(&rlib, "shared"), std::fs::read(&rlib).unwrap())
+        (String::from_utf8_lossy(&out.stderr).into_owned(), members(&rlib, "shared"), std::fs::read(&rlib).unwrap())
     };
-    let (reused, objects, first) = build("compiled");
-    assert!(!reused && objects.len() > 1, "{objects:?}");
-    let (reused, _, second) = build("restored");
+    let (cold, objects, first) = build("compiled");
+    assert!(!cold.contains("reused optimized library IR") && objects.len() > 1, "{objects:?}\n{cold}");
+    let (warm, restored, second) = build("restored");
     // (Nothing is recorded with the IR verifier on, as in debug builds.)
-    assert!(reused || cfg!(debug_assertions), "compiled again");
+    assert!(cfg!(debug_assertions) || warm.contains("reused optimized library IR (local record)"), "compiled again:\n{warm}");
+    assert_eq!(objects, restored);
     assert!(first == second, "the restored archive differs");
     let _ = std::fs::remove_dir_all(&dir);
 }

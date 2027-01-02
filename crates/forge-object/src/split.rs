@@ -19,13 +19,13 @@
 //! A local symbol that another object refers to becomes a hidden one, with a
 //! name no other crate has.
 
-use forge_codegen::CompiledFunction;
+use forge_codegen::{CompiledFunction, RelocKind, RelocTarget};
 use forge_ir::body_cache::SymbolRefs;
 use forge_ir::units::Units;
 use forge_ir::{
     DataDecl, DataId, DataKind, DebugInfo, FuncDecl, FuncId, Linkage, ModuleDecls, Personality, Symbol, pack_loc, unpack_loc,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::sync::Mutex;
 
@@ -58,7 +58,8 @@ enum Place {
 }
 
 /// The references between the definitions of the module. A node is a
-/// function, or a data object after all the functions.
+/// function, a data object after all the functions, or an external dependency
+/// without its own IR declaration.
 struct Graph {
     funcs: usize,
     targets: Vec<u32>,
@@ -88,6 +89,12 @@ impl Graph {
         self.ranges[node] = (from, self.targets.len() as u32);
     }
 
+    fn external(&mut self) -> u32 {
+        let node = self.ranges.len() as u32;
+        self.ranges.push((0, 0));
+        node
+    }
+
     fn new(decls: &ModuleDecls, funcs: &mut [(FuncId, CompiledFunction)]) -> Self {
         let mut g = Graph {
             funcs: decls.funcs.len(),
@@ -95,6 +102,7 @@ impl Graph {
             ranges: vec![(0, 0); decls.funcs.len() + decls.datas.len()],
         };
         let mut refs = Vec::new();
+        let mut libcalls = FxHashMap::default();
         for (id, cf) in funcs {
             cf.map_symbols(&mut |s| {
                 refs.push(s);
@@ -102,6 +110,15 @@ impl Graph {
             });
             refs.extend(personality(decls, cf).map(Symbol::Func));
             g.add(id.index(), refs.drain(..));
+            // map_symbols only visits IR symbols. A runtime call is a
+            // strong requirement even if a source declaration is weak.
+            for r in &cf.relocs {
+                if let RelocTarget::LibCall(call) = r.target {
+                    let target = *libcalls.entry(call.symbol_name()).or_insert_with(|| g.external());
+                    g.targets.push(target);
+                }
+            }
+            g.ranges[id.index()].1 = g.targets.len() as u32;
         }
         for (i, d) in decls.datas.iter().enumerate() {
             g.add(g.funcs + i, d.relocs.iter().map(|r| r.target));
@@ -126,6 +143,8 @@ struct Plan {
     owner: Vec<u32>,
     /// Per node, whether it is local to the module and not to its object.
     shared: Vec<bool>,
+    /// Per object, imports that were weak before the merge.
+    weak: Vec<FxHashSet<u32>>,
     /// Per object, the constants it has a copy of.
     copies: Vec<Vec<u32>>,
 }
@@ -317,7 +336,50 @@ fn hidden(decls: &ModuleDecls, graph: &Graph, n: usize) -> bool {
     matches!(linkage, Linkage::Local | Linkage::Hidden)
 }
 
-fn plan(decls: &ModuleDecls, graph: &Graph, place: &[Place], count: usize) -> Plan {
+/// Give weak references a separate external node so grouping cannot turn
+/// them into strong requirements. Return the original node of each one.
+fn weak_targets(
+    decls: &ModuleDecls,
+    graph: &mut Graph,
+    units: &Units,
+    place: &[Place],
+    users: &[Vec<u32>],
+) -> FxHashMap<u32, u32> {
+    let mut mixed = FxHashMap::default();
+    let mut original = FxHashMap::default();
+    for (name, by) in units.mixed_imports() {
+        let symbol = decls.func_by_name(name).map(Symbol::Func).or_else(|| decls.data_by_name(name).map(Symbol::Data));
+        let Some(symbol) = symbol else { continue };
+        let node = graph.node(symbol);
+        if place[node] == Place::Absent {
+            let weak = graph.external();
+            mixed.insert(node as u32, (weak, by));
+            original.insert(weak, node as u32);
+        }
+    }
+    if !mixed.is_empty() {
+        for (n, &p) in place.iter().enumerate() {
+            let consumers = match &p {
+                Place::Unit(unit) => std::slice::from_ref(unit),
+                _ => &users[n][..],
+            };
+            let (start, end) = graph.ranges[n];
+            for t in &mut graph.targets[start as usize..end as usize] {
+                if let Some(&(weak, by)) = mixed.get(t) {
+                    let mut strengths = by.iter().filter(|(u, _)| consumers.binary_search(u).is_ok());
+                    if strengths.next().is_some_and(|&(_, w)| w) && strengths.all(|&(_, w)| w) {
+                        *t = weak;
+                    }
+                }
+            }
+        }
+    }
+    original
+}
+
+fn plan(decls: &ModuleDecls, graph: &mut Graph, mut place: Vec<Place>, units: &Units) -> Plan {
+    let count = units.names.len();
+    place.resize(graph.ranges.len(), Place::Absent);
     let nodes = place.len();
     // The units that use each free or copied definition, in order.
     let mut users: Vec<Vec<u32>> = vec![Vec::new(); nodes];
@@ -342,8 +404,12 @@ fn plan(decls: &ModuleDecls, graph: &Graph, place: &[Place], count: usize) -> Pl
         }
     }
 
-    let (shared_object, objects) = share(decls, graph, place, &users, &members);
-    let objects = count + objects;
+    let original = weak_targets(decls, graph, units, &place, &users);
+    let nodes = graph.ranges.len();
+    place.resize(nodes, Place::Absent);
+    users.resize_with(nodes, Vec::new);
+    let (shared_object, objects) = share(decls, graph, &place, &users, &members);
+    let mut objects = count + objects;
     let mut owner = vec![NONE; nodes];
     let mut left = Vec::new();
     for (n, p) in place.iter().enumerate() {
@@ -364,15 +430,33 @@ fn plan(decls: &ModuleDecls, graph: &Graph, place: &[Place], count: usize) -> Pl
         let before = left.len();
         left.retain(|&n| {
             let to = graph.refs(n).iter().map(|&t| owner[t as usize]).find(|&o| o != NONE);
-            owner[n] = to.unwrap_or(NONE);
-            to.is_none()
+            let Some(o) = to else { return true };
+            owner[n] = o;
+            stack.push(n as u32);
+            false
         });
+        // The profile flush routine follows the counters. Its metadata
+        // and any further allocations it reaches must follow it too.
+        while let Some(n) = stack.pop() {
+            for &t in graph.refs(n as usize) {
+                let i = t as usize;
+                if place[i] == Place::Free && owner[i] == NONE {
+                    owner[i] = owner[n as usize];
+                    stack.push(t);
+                }
+            }
+        }
+        left.retain(|&n| owner[n] == NONE);
         if left.len() == before {
             break;
         }
     }
-    for n in left {
-        owner[n] = 0;
+    // Disconnected definitions have no reason to load the first unit.
+    if !left.is_empty() {
+        for n in left {
+            owner[n] = objects as u32;
+        }
+        objects += 1;
     }
 
     let mut of_object: Vec<Vec<u32>> = vec![Vec::new(); objects];
@@ -385,17 +469,25 @@ fn plan(decls: &ModuleDecls, graph: &Graph, place: &[Place], count: usize) -> Pl
         None => decls.funcs[n].linkage == Linkage::Local,
         Some(d) => decls.datas[d].linkage == Linkage::Local,
     };
+    let mut weak = vec![FxHashSet::default(); objects];
     let mut shared = vec![false; nodes];
     let mut seen = vec![NONE; nodes];
     let mut copies: Vec<Vec<u32>> = Vec::with_capacity(of_object.len());
     for (o, own) in of_object.iter().enumerate() {
         let o = o as u32;
         let mut copied = Vec::new();
+        let mut strong = FxHashSet::default();
         stack.extend(own);
         while let Some(n) = stack.pop() {
             for &t in graph.refs(n as usize) {
                 let i = t as usize;
-                if place[i] == Place::Copied {
+                if !original.is_empty() && place[i] == Place::Absent {
+                    if let Some(&symbol) = original.get(&t) {
+                        weak[o as usize].insert(symbol);
+                    } else {
+                        strong.insert(t);
+                    }
+                } else if place[i] == Place::Copied {
                     if std::mem::replace(&mut seen[i], o) != o {
                         copied.push(t);
                         stack.push(t);
@@ -405,10 +497,11 @@ fn plan(decls: &ModuleDecls, graph: &Graph, place: &[Place], count: usize) -> Pl
                 }
             }
         }
+        weak[o as usize].retain(|t| !strong.contains(t));
         copied.sort_unstable();
         copies.push(copied);
     }
-    Plan { owner, shared, copies }
+    Plan { owner, shared, weak, copies }
 }
 
 /// An object being put together, whose declarations have numbers of their own.
@@ -416,6 +509,7 @@ struct Builder<'a> {
     from: &'a ModuleDecls,
     shared: &'a [bool],
     tag: &'a str,
+    weak: &'a FxHashSet<u32>,
     out: ModuleDecls,
     funcs: FxHashMap<FuncId, FuncId>,
     datas: FxHashMap<DataId, DataId>,
@@ -424,6 +518,16 @@ struct Builder<'a> {
 impl Builder<'_> {
     fn name(&self, node: usize, name: &str) -> String {
         if self.shared[node] { format!("{name}.llvm.{}", self.tag) } else { name.to_owned() }
+    }
+
+    fn import(&self, node: usize, linkage: Linkage) -> Linkage {
+        if linkage.is_definition() {
+            Linkage::Import
+        } else if self.weak.contains(&(node as u32)) {
+            Linkage::WeakImport
+        } else {
+            linkage
+        }
     }
 
     fn define_func(&mut self, id: FuncId) {
@@ -445,7 +549,7 @@ impl Builder<'_> {
             return f;
         }
         let d = self.from.func(id);
-        let linkage = if d.linkage.is_definition() { Linkage::Import } else { d.linkage };
+        let linkage = self.import(id.index(), d.linkage);
         let name = self.name(id.index(), &d.name);
         self.add_func(id, FuncDecl { name, linkage, used: false, comdat: None, local_abi: self.shared[id.index()], ..d.clone() })
     }
@@ -473,7 +577,7 @@ impl Builder<'_> {
         let d = self.from.data(id);
         let import = DataDecl {
             name: self.name(self.from.funcs.len() + id.index(), &d.name),
-            linkage: if d.linkage.is_definition() { Linkage::Import } else { d.linkage },
+            linkage: self.import(self.from.funcs.len() + id.index(), d.linkage),
             kind: d.kind,
             align: d.align,
             bytes: Vec::new(),
@@ -518,10 +622,33 @@ pub fn split_units<T: Send>(
     units: &Units,
     emit: impl Fn(UnitObject) -> T + Sync,
 ) -> Vec<T> {
-    let graph = Graph::new(&decls, &mut funcs);
+    let mut graph = Graph::new(&decls, &mut funcs);
     let place = places(&decls, &funcs, units);
-    let Plan { owner, shared, copies } = plan(&decls, &graph, &place, units.names.len());
-    drop((graph, place));
+    let Plan { owner, shared, weak, copies } = plan(&decls, &mut graph, place, units);
+    drop(graph);
+    let tag = if shared.contains(&true) { units.promotion_tag(&decls, &funcs) } else { String::new() };
+
+    // A promoted Wasm function needs one table entry even if only
+    // other objects take its address. Keep its entry through folding
+    // and tell the writer to define the return-pointer thunk here.
+    if decls.ptr_32 {
+        let mut address = |id: FuncId| {
+            let d = &mut decls.funcs[id.index()];
+            if shared[id.index()] && forge_wasm::abi::multivalue_returns(d) {
+                d.addr_significant = true;
+            }
+        };
+        for r in funcs.iter().flat_map(|(_, cf)| &cf.relocs) {
+            if let (RelocKind::WasmTableIndexSleb, RelocTarget::Func(id)) = (r.kind, r.target) {
+                address(id);
+            }
+        }
+        for r in decls.datas.iter().flat_map(|d| &d.relocs) {
+            if let Symbol::Func(id) = r.target {
+                address(id);
+            }
+        }
+    }
 
     let nf = decls.funcs.len();
     let mut contents: Vec<Contents> = Vec::new();
@@ -576,7 +703,8 @@ pub fn split_units<T: Send>(
         let b = Builder {
             from: &decls,
             shared: &shared,
-            tag: &units.tag,
+            tag: &tag,
+            weak: &weak[*index],
             out,
             funcs: FxHashMap::default(),
             datas: FxHashMap::default(),
@@ -668,3 +796,6 @@ fn build(mut b: Builder<'_>, contents: Contents, debug: Option<&DebugInfo>, name
     }
     UnitObject { index, decls: b.out, funcs }
 }
+
+#[cfg(test)]
+mod tests;

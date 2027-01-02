@@ -148,8 +148,8 @@ pub fn lower_sig(sig: &Signature) -> Result<WasmSig, CodegenError> {
 /// Whether calls of `decl` take its results on the operand stack
 /// (`+multivalue`) instead of through a hidden sret pointer: a function
 /// local to its module with more than one result slot. Every direct call is
-/// in the module. An object that needs its address (the table) or its
-/// runtime-library name has a thunk with the sret convention for it
+/// in the module. The defining object supplies the sret thunk used
+/// for its address (the table) and its runtime-library name
 /// ([`crate::object::write`]).
 pub fn multivalue_returns(decl: &FuncDecl) -> bool {
     (decl.linkage == Linkage::Local || decl.local_abi)

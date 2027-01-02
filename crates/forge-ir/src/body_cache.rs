@@ -702,7 +702,7 @@ pub struct FunctionCache {
     changed: Mutex<Changes>,
 }
 
-fn hash_value(value: &impl serde::Serialize) -> Digest {
+pub(crate) fn hash_value(value: &impl serde::Serialize) -> Digest {
     use std::io::{BufWriter, Write};
     let mut digest = blake3::Hasher::new();
     let mut writer = BufWriter::with_capacity(4096, &mut digest);
