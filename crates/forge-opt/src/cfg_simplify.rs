@@ -2056,15 +2056,19 @@ fn remove_trivial_params_bloom(f: &mut Function, alias_bloom: &mut u64) -> bool 
                     }
                     same = Some(a);
                 }
-                // Cloning a loop can send distinct copies of one TLS address
-                // to its exit. Inline asm needs the literal symbol for @tpoff.
-                if !trivial && let Some(&addr @ InstData::TlsAddr { .. }) = same.and_then(|v| f.value_inst_data(v))
+                // Equal literals from different predecessors need not dominate
+                // the join. Materialize one there so loop passes see constant
+                // steps, and inline asm sees the literal TLS symbol for @tpoff.
+                if !trivial && let Some(&data @ (InstData::Iconst { .. } | InstData::TlsAddr { .. })) = same.and_then(|v| f.value_inst_data(v))
                     && inc.iter().all(|&(t, e)| {
                         let a = f.resolve(f.list(edge(f, t, e as usize).args)[pi]);
-                        a == p || f.value_inst_data(a) == Some(&addr)
+                        a == p || f.value_inst_data(a) == Some(&data)
                     })
                 {
-                    let (i, v) = make1(f, addr, f.value_type(p));
+                    let (i, v) = make1(f, data, f.value_type(p));
+                    if let Some((_, inst_block)) = &mut dom_cache {
+                        inst_block.push(b);
+                    }
                     let at = usize::from(matches!(f.block_insts(b).first().map(|&i| f.inst(i)), Some(InstData::LandingPad)));
                     f.blocks[b.index()].insts.insert(at, i);
                     same = Some(v);
@@ -4217,6 +4221,69 @@ block4:
         assert!(sw.cases.len() >= 20, "range 32..=42 should be absorbed into switch cases, got {}", sw.cases.len());
         for x in 0u8..=255 {
             check_refines(&run_outcome(&orig, id, &[Val::i8(x as i8)], 100), &run_outcome(&m, id, &[Val::i8(x as i8)], 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn equal_literals_at_join_expose_vector_loop_step() {
+        // Neither definition of 1 dominates the loop. A block parameter
+        // hiding the step used to prevent vectorization of the widening stores.
+        let src = r#"
+data @bytes local rodata align 8 = "abcdefghijklmnop"
+data @cells local data align 8 zero 128
+func @write(i64, i64) export {
+block0(side: i64, len: i64):
+  src = symbol_addr @bytes
+  dst = symbol_addr @cells
+  zero = iconst.i64 0
+  brif side, block1, block2
+block1:
+  left = iconst.i64 1
+  jump block3(left)
+block2:
+  right = iconst.i64 1
+  jump block3(right)
+block3(step: i64):
+  jump block4(zero)
+block4(i: i64):
+  more = icmp ult i, len
+  brif more, block5, block6
+block5:
+  p = iadd src, i
+  byte = load.i8 notrap p
+  wide = uext.i64 byte
+  two = iconst.i64 2
+  bits = ishl wide, two
+  three = iconst.i64 3
+  off = ishl i, three
+  q = iadd dst, off
+  store notrap bits, q
+  next = iadd i, step
+  jump block4(next)
+block6:
+  return
+}
+"#;
+        for (right, same) in [(1, true), (2, false)] {
+            let input = src.replace("right = iconst.i64 1", &format!("right = iconst.i64 {right}"));
+            let orig = parse_module(&input).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("write").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(remove_trivial_params(f), same);
+            if same {
+                assert!(crate::vectorize::loop_vectorize(f));
+            }
+            verify_module(&m).unwrap();
+            for side in [0, 1] {
+                for n in [0, 1, 3, 4, 7, 16] {
+                    let args = [Val::i64(side), Val::i64(n)];
+                    let before = run_outcome(&orig, id, &args, 1000);
+                    assert!(before.result.is_ok());
+                    check_refines(&before, &run_outcome(&m, id, &args, 1000)).unwrap();
+                }
+            }
         }
     }
 
