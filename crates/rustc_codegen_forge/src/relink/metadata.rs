@@ -8,6 +8,8 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::config::OutputType;
 use rustc_span::BytePos;
 
+pub(super) mod sites;
+
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -147,7 +149,8 @@ fn field(h: &mut blake3::Hasher, bytes: &[u8]) {
 /// generic instances. The first byte tells whether the metadata is older than
 /// the sources: such a proof can confirm a previous one, not replace it.
 ///
-/// With stable numbers, also a map of the same by item.
+/// With per-item comparison, also a map, with the numbers of items and macro
+/// calls.
 pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let options = &tcx.sess.opts.unstable_opts;
     if options.incremental_ignore_spans || options.debug_info_type_line_numbers {
@@ -186,8 +189,10 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     r.take(6)?;
     let flags = data.get(root..r.pos)?;
     let mut last = 0;
-    for i in 0..16 {
+    let mut arrays = [(0, 0); 22];
+    for (i, entry) in arrays[..17].iter_mut().enumerate() {
         let n = r.array(&mut last, root)?;
+        *entry = (last, n);
         // Externally implementable items, dylib formats, library features,
         // stability implications and impls for foreign types are only used by
         // the standard library and dylibs.
@@ -195,14 +200,13 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
             return None;
         }
     }
-    r.array(&mut last, root)?; // allocations
     if r.number()? != 0 {
         return None;
     } // proc macros
     let tables = (0..82)
         .map(|_| r.table(&mut last))
         .collect::<Option<Vec<_>>>()?;
-    let by_hash: FxHashMap<_, _> = tcx
+    let mut by_hash: FxHashMap<_, _> = tcx
         .iter_local_def_id()
         .map(|id| {
             (
@@ -218,32 +222,23 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
         if idx != ids.len() {
             return None;
         }
-        let used = match &numbers {
-            Some(numbers) => match numbers.hashes.get(idx)? {
-                Some(known) if *known != hash as u64 => return None,
-                known => known.is_some(),
-            },
-            None => true,
-        };
-        ids.push(if used {
-            Some(*by_hash.get(&hash)?)
-        } else {
-            None
-        });
+        ids.push(by_hash.remove(&hash)?);
         Some(())
     })?;
-    if ids.len() != tables[4].len {
+    if ids.len() != tables[4].len || numbers.is_some() && !by_hash.is_empty() {
         return None;
     }
-    for i in 0..5 {
+    for (i, entry) in arrays[17..].iter_mut().enumerate() {
         // Visualizers, exportable items and their order, exported symbols.
-        if r.array(&mut last, root)? != 0 && matches!(i, 1 | 2) {
+        let n = r.array(&mut last, root)?;
+        *entry = (last, n);
+        if n != 0 && matches!(i, 1 | 2) {
             return None;
         }
     }
-    for _ in 0..3 {
-        r.table(&mut last)?; // syntax contexts, expansions and their hashes
-    }
+    let contexts = r.table(&mut last)?;
+    let expansions = r.table(&mut last)?;
+    let hashes = r.table(&mut last)?;
     last = last.checked_add(r.number()?)?; // path hash map
     let files = r.table(&mut last)?;
     let (fresh_sources, places, files) = written_from_these_sources(tcx, data, &files)?;
@@ -272,13 +267,35 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     }
     let proof = Walk::new(tcx, &tables, &ids, numbers.is_some().then_some(places)).prove()?;
     let map = match &numbers {
-        Some(numbers) if !old => Some(super::map::write(
-            tcx,
-            numbers.lineage,
-            header.clone().finalize().as_bytes(),
-            &files,
-            &proof,
-        )),
+        Some(lineage) if !old => {
+            let hygiene = [&contexts, &expansions, &hashes];
+            let sites = sites::find(tcx, data, &ids, &tables, &arrays, hygiene)?;
+            super::reads::sites(sites);
+            let mut numbers: Vec<_> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    [
+                        tcx.def_path_hash(id.to_def_id()).local_hash().as_u64(),
+                        i as u64,
+                    ]
+                })
+                .collect();
+            hashes.slots(|i, at| {
+                let hash = data.get(little(at)?..)?.get(8..16)?;
+                numbers.push([little(hash)? as u64, i as u64]);
+                Some(())
+            })?;
+            numbers.sort_unstable();
+            Some(super::map::write(
+                tcx,
+                *lineage,
+                header.clone().finalize().as_bytes(),
+                &files,
+                &proof,
+                numbers,
+            ))
+        }
         _ => None,
     };
     let parts = [

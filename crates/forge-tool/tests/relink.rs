@@ -2044,6 +2044,135 @@ fn edits_can_change_what_a_method_call_means() {
 }
 
 #[test]
+fn reused_metadata_points_to_the_right_foreign_items() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(false);
+    p.write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['leaf','middle','upper','app']\nresolver='2'\n",
+    );
+    fs::create_dir_all(p.0.join("upper/src")).unwrap();
+    p.write(
+        "upper/Cargo.toml",
+        "[package]\nname='upper'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmiddle={path='../middle'}\n",
+    );
+    p.write(
+        "upper/src/lib.rs",
+        "pub use middle::{Record, Number, Wrapper, MAKE, make};",
+    );
+    p.write(
+        "app/Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nupper={path='../upper'}\n",
+    );
+    p.write(
+        "middle/src/lib.rs",
+        "pub mod other;
+         pub use leaf::{Record, Number};
+         pub struct Wrapper(pub Record);
+         impl Number for Wrapper { fn number(self) -> i32 { self.0.value } }
+         pub static MAKE: fn() -> Record = leaf::produce;
+         pub fn make<T>(_: T) -> Record { leaf::produce() }",
+    );
+    let padding: String = (0..150)
+        .map(|n| format!("pub fn pad{n}() {{}}\n"))
+        .collect();
+    p.write("middle/src/other.rs", &padding);
+    for (i, mode) in ["1", "verify", "1", "1", "verify", "1", "verify", "1"]
+        .into_iter()
+        .enumerate()
+    {
+        let extra: String = (0..i)
+            .map(|n| format!("pub fn extra{n}() {{}}\n"))
+            .collect();
+        let wide = if i >= 5 { &padding[..] } else { "" };
+        p.write(
+            "leaf/src/lib.rs",
+            &format!(
+                "{wide}{extra}pub struct Record {{ pub value: i32 }}
+                 pub trait Number {{ fn number(self) -> i32; }}
+                 pub fn produce() -> Record {{ Record {{ value: {i} }} }}"
+            ),
+        );
+        // Force rustc to decode the saved metadata, including a re-export,
+        // the trait impl, an allocation, a signature and exported MIR.
+        p.write(
+            "app/src/main.rs",
+            &format!(
+                "use upper::{{Record, Number, Wrapper, MAKE, make}};
+                 fn main() {{
+                     let r: Record = make({i}u32);
+                     println!(\"{{}}\", Wrapper(r).number() + MAKE().value);
+                 }}"
+            ),
+        );
+        let log = p.run(
+            p.command(mode)
+                .env("RUSTFLAGS", "-Zthreads=1 -Zshare-generics=y"),
+            &(2 * i).to_string(),
+        );
+        if i == 5 {
+            // A one-byte index no longer fits. Both libraries have their
+            // own references to leaf; both must be compiled.
+            assert!(
+                log.contains("interface changed: leaf: item numbers"),
+                "{log}"
+            );
+            assert!(
+                !log.contains("relink: reused middle") && !log.contains("relink: reused upper"),
+                "{log}"
+            );
+        } else if i != 0 {
+            let event = if mode == "1" { "reused" } else { "verified" };
+            assert!(log.contains(&format!("relink: {event} middle")), "{log}");
+            assert!(log.contains(&format!("relink: {event} upper")), "{log}");
+        }
+    }
+}
+
+/// Macro calls are numbered too. What a dependent copies can name one.
+#[test]
+fn more_macro_calls_do_not_confuse_reused_metadata() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(false);
+    p.write(
+        "middle/src/lib.rs",
+        "pub struct M<'a, T>(pub leaf::R<'a, T>);
+         pub fn id<T: leaf::Tr>(t: T) -> T { leaf::inline(t) }
+         pub type Extra = leaf::R<'static, u8>;
+         pub fn get() -> i32 { let n = leaf::get(); id(M(leaf::R(&n)).0.0.to_owned()) }",
+    );
+    for (i, mode) in ["1", "verify", "1", "verify"].into_iter().enumerate() {
+        let calls: String = (0..i)
+            .map(|n| {
+                format!("item!(Extra{n}); fn f{n}() {{ println!(\"{{}}\", vec![{n}].len()) }}\n")
+            })
+            .collect();
+        p.write(
+            "leaf/src/extra.rs",
+            &format!("use super::*;\n{calls}pub fn value() -> i32 {{ {i} }}\n"),
+        );
+        p.write(
+            "leaf/src/lib.rs",
+                "#[macro_export] macro_rules! item { ($name:ident) => { #[derive(Clone, Debug)] pub struct $name(pub u8); } }
+                 macro_rules! bound { ($name:ident) => { pub struct $name<'a, T: 'a>(pub &'a T); } }
+                 mod extra; bound!(R);
+                 pub trait Tr: Copy {} impl Tr for i32 {}
+                 #[inline(always)] pub fn inline<T: Tr>(t: T) -> T { assert!(size_of::<T>() > 0, \"{}\", 1); t }
+                 pub fn get() -> i32 { extra::value() }"
+        );
+        let log = p.build(mode, &i.to_string());
+        if i > 0 {
+            let event = if mode == "1" { "reused" } else { "verified" };
+            assert!(log.contains(&format!("relink: {event} middle")), "{log}");
+        }
+    }
+}
+
+#[test]
 fn damaged_item_numbers_start_afresh() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;

@@ -4,6 +4,7 @@
 //! every name the crate mentions counts.
 
 use super::map::{file_key, name, path_hash};
+use super::metadata::sites::Site;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def::Res;
 use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE, LocalDefId, ModId};
@@ -21,7 +22,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-pub(super) const MAGIC: &[u8; 8] = b"forgerd3";
+pub(super) const MAGIC: &[u8; 8] = b"forgerd4";
 
 // The columns of an item in a map.
 const OUTLINE: u8 = 1;
@@ -38,6 +39,12 @@ static DEFAULT: OnceLock<ExternProviders> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static READS: [Mutex<Option<FxHashMap<DefId, u8>>>; 16] = [const { Mutex::new(None) }; 16];
 static FILES: Mutex<BTreeSet<(CrateNum, u32)>> = Mutex::new(BTreeSet::new());
+static SITES: Mutex<Vec<Site>> = Mutex::new(Vec::new());
+
+/// Where the metadata just written has numbers from other crates.
+pub(super) fn sites(sites: Vec<Site>) {
+    *SITES.lock().unwrap() = sites;
+}
 
 fn note(id: DefId, groups: u8) {
     let shard = (id.index.as_u32() ^ id.krate.as_u32()) as usize % READS.len();
@@ -325,6 +332,11 @@ pub(crate) fn save(tcx: TyCtxt<'_>, path: &std::path::Path) {
         reads.entry(krate).or_default().push(read);
     }
 
+    let mut sites: FxHashMap<CrateNum, Vec<[u64; 3]>> = FxHashMap::default();
+    for (krate, hash, pos, number) in SITES.lock().unwrap().drain(..) {
+        let site = [hash, pos as u64, number.into()];
+        sites.entry(krate).or_default().push(site);
+    }
     let mut out = MAGIC.to_vec();
     out.push(names.everything.into());
     let count = |out: &mut Vec<u8>, n: usize| out.extend((n as u32).to_le_bytes());
@@ -345,6 +357,9 @@ pub(crate) fn save(tcx: TyCtxt<'_>, path: &std::path::Path) {
         items.sort_unstable();
         count(&mut out, items.len());
         out.extend(items.iter().flatten().flat_map(|n| n.to_le_bytes()));
+        let sites = sites.remove(&krate).unwrap_or_default();
+        count(&mut out, sites.len());
+        out.extend(sites.iter().flatten().flat_map(|n| n.to_le_bytes()));
     }
     let mut words: Vec<u64> = words.into_iter().collect();
     words.sort_unstable();
@@ -354,5 +369,7 @@ pub(crate) fn save(tcx: TyCtxt<'_>, path: &std::path::Path) {
         count(&mut out, modules.len());
         out.extend(modules.as_flattened());
     }
-    let _ = super::create(path, &out);
+    if sites.is_empty() {
+        let _ = super::create(path, &out);
+    }
 }

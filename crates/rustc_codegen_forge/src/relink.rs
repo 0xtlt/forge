@@ -2,6 +2,8 @@
 //! so that a build can keep their objects and the metadata they compiled
 //! against. rustc's own hash covers every private item and location.
 
+#![forbid(unsafe_code)]
+
 mod encoder;
 mod impls;
 pub(crate) mod locations;

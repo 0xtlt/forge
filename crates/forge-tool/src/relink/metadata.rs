@@ -148,6 +148,25 @@ pub(super) fn generated(bytes: &[u8]) -> Option<String> {
     dependencies.verification(count)
 }
 
+/// Replace only the LEB128 integers found by rustc's encoders. Changing
+/// their width would move other data and invalidate offsets throughout.
+pub(super) fn renumber(bytes: &mut [u8], changes: &[(usize, u32)]) -> Option<()> {
+    for &(at, mut number) in changes {
+        for byte in bytes.get_mut(at..at.checked_add(5)?)? {
+            let more = number >= 128;
+            if (*byte >= 128) != more {
+                return None;
+            }
+            *byte = (number & 127) as u8 | (u8::from(more) << 7);
+            if !more {
+                break;
+            }
+            number >>= 7;
+        }
+    }
+    Some(())
+}
+
 /// Replace the hashes of crates below this one. All of them must be there.
 pub(super) fn rehash(bytes: &mut [u8], changes: &[(u128, u128)]) -> Option<()> {
     let (mut dependencies, count) = dependencies(bytes)?;

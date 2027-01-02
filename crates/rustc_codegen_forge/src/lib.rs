@@ -414,10 +414,6 @@ impl CodegenBackend for ForgeCodegenBackend {
             timings::backend_started(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
         }
         unit_report::expanded(tcx);
-        #[cfg(forge_relink)]
-        if relink::numbers::unfinished() {
-            tcx.dcx().fatal("forge: rustc did not finish numbering the items of this crate");
-        }
         if let Some(_path) = std::env::var_os("__FORGE_RELINK_PROOF") {
             #[cfg(forge_relink)]
             unit_report::relinking(|| relink::record(tcx, _path.as_ref()));
@@ -1022,9 +1018,6 @@ fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
 fn record_check(tcx: TyCtxt<'_>) {
     if tcx.sess.opts.output_types.should_codegen() {
         return;
-    }
-    if relink::numbers::unfinished() {
-        tcx.dcx().fatal("forge: rustc did not finish numbering the items of this crate");
     }
     let Some(path) = std::env::var_os("__FORGE_RELINK_PROOF") else {
         return;

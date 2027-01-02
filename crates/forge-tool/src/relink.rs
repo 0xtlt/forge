@@ -22,8 +22,8 @@ use std::time::SystemTime;
 pub(crate) const ENV: &str = "FORGE_EXPERIMENTAL_RELINK";
 pub(crate) const ACTIVE: &str = "__FORGE_RELINK";
 pub(crate) const PROOF: &str = "__FORGE_RELINK_PROOF";
-/// Where the backend keeps the number of each item, so that an edit elsewhere
-/// in a crate doesn't renumber it. Also asks for what it uses of other crates.
+/// Where the backend keeps the identities of items and the file numbers.
+/// Also asks for what it uses of other crates.
 pub(crate) const NUMBERS: &str = "__FORGE_RELINK_NUMBERS";
 const VERIFY: &str = "__FORGE_RELINK_VERIFY";
 const DIRECTORY: &str = ".forge-relink";
@@ -494,9 +494,8 @@ pub(crate) struct Unit<'a> {
     /// Not an incremental build: dependents compare what they use instead of
     /// the whole interface, so nothing keeps the metadata of older sources.
     pub(crate) tracked: bool,
-    // What the previous outputs use, as it is now, and which crate hashes
-    // their metadata has to change.
-    uses: Option<(Vec<items::Use>, Vec<items::Rehash>)>,
+    // What the previous outputs use now and what to patch in their metadata.
+    uses: Option<(Vec<items::Use>, items::Changes)>,
     binary: bool,
     /// Writes only metadata.
     check: bool,
@@ -697,7 +696,7 @@ impl<'a> Unit<'a> {
                     return None;
                 }
                 match items::compare(ctx, &mut known, &dir.join("reads")) {
-                    Ok(rehash) => uses = Some((known, rehash)),
+                    Ok(changes) => uses = Some((known, changes)),
                     Err(what) => {
                         reason = format!("interface changed: {what}");
                         return None;
@@ -828,15 +827,16 @@ impl<'a> Unit<'a> {
 
     fn restore(&mut self) -> Option<()> {
         let old = self.previous.as_mut()?;
-        if let Some((uses, rehash)) = self.uses.take() {
+        if let Some((uses, changes)) = self.uses.take() {
             old.config.clone_from(&self.config);
             old.new_uses = Some(uses);
             if let Output::Library(library) = &mut old.output
-                && !rehash.is_empty()
+                && !(changes.hashes.is_empty() && changes.numbers.is_empty())
             {
                 let saved = self.dir.join("meta");
                 let mut bytes = fs::read(&saved).ok()?;
-                metadata::rehash(&mut bytes, &rehash)?;
+                metadata::rehash(&mut bytes, &changes.hashes)?;
+                metadata::renumber(&mut bytes, &changes.numbers)?;
                 wrapper::write_artifact_record(&saved, &bytes).ok()?;
                 library.saved_meta = stamp(&saved)?;
                 library.metadata = hash::hex_of(&bytes);
@@ -930,8 +930,7 @@ impl<'a> Unit<'a> {
             })
     }
 
-    // Dependents may number the items of a crate only as its map says, and a
-    // number once given stays what it is.
+    // The map includes the numbers in the metadata being announced.
     fn publish_map(&self) -> Option<String> {
         let new = |name: &str| self.proof.with_extension(name);
         let content = items::check(&new("map"))?;
@@ -1061,12 +1060,17 @@ impl<'a> Unit<'a> {
                     objects.is_some() && previous == objects
                 };
                 let generated = metadata::generated(&fs::read(&self.meta)?);
+                let mut saved = fs::read(self.dir.join("meta"))?;
+                let translated = self.uses.as_ref().is_none_or(|(_, changes)| {
+                    metadata::renumber(&mut saved, &changes.numbers).is_some()
+                });
                 if !same_objects {
                     Some("object contents")
                 } else if a.map.is_none() || a.map != b.map {
                     Some("item map")
-                } else if generated.is_none()
-                    || generated != metadata::generated(&fs::read(self.dir.join("meta"))?)
+                } else if !translated
+                    || generated.is_none()
+                    || generated != metadata::generated(&saved)
                 {
                     Some("metadata")
                 } else {

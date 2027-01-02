@@ -12,7 +12,7 @@ use rustc_middle::traits::specialization_graph;
 use rustc_middle::ty::fast_reject::{SimplifiedType, TreatParams, simplify_type};
 use rustc_middle::ty::{AssocContainer, TyCtxt};
 
-pub(super) const MAGIC: &[u8; 8] = b"forgemp4";
+pub(super) const MAGIC: &[u8; 8] = b"forgemp5";
 
 /// A name, in a list or in a dependent's source.
 pub(super) fn name(name: &str) -> u64 {
@@ -302,6 +302,7 @@ pub(super) fn write(
     header: &[u8; 32],
     files: &[u64],
     proof: &Proof,
+    numbers: Vec<[u64; 2]>,
 ) -> Vec<u8> {
     let mut out = Sections::default();
     for id in tcx.iter_local_def_id() {
@@ -351,6 +352,7 @@ pub(super) fn write(
     section(&mut bytes, out.inherent);
     section(&mut bytes, out.impls);
     section(&mut bytes, out.exports);
+    section(&mut bytes, numbers);
     let content = blake3::hash(&bytes);
     [MAGIC, &content.as_bytes()[..16], &bytes].concat()
 }

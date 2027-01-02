@@ -71,7 +71,7 @@ impl<'a, 'tcx> Walk<'a, 'tcx> {
     pub(super) fn new(
         tcx: TyCtxt<'tcx>,
         tables: &'a [Table<'a>],
-        ids: &[Option<LocalDefId>],
+        ids: &[LocalDefId],
         numbered: Option<FxHashMap<BytePos, u32>>,
     ) -> Self {
         let mut cx = Observer::new(tcx);
@@ -80,7 +80,7 @@ impl<'a, 'tcx> Walk<'a, 'tcx> {
         Self {
             cx,
             tables,
-            indexes: ids.filter_map(|(i, id)| Some(((*id)?, i))).collect(),
+            indexes: ids.map(|(i, &id)| (id, i)).collect(),
             roots: LocalDefIdSet::default(),
             transparent: false,
             waiting: Vec::new(),

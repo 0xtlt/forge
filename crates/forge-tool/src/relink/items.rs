@@ -4,7 +4,7 @@
 //! observable item (the map, `relink/map.rs`), and what rustc asked about
 //! items of other crates while it compiled this one (`relink/reads.rs`). If
 //! everything asked about is unchanged, so are the objects and the metadata,
-//! except that metadata names the crates below it by their hashes.
+//! except for the crate hashes and item numbers of its dependencies.
 
 use super::{State, directory, meta_stamp, metadata, restamp, stamp};
 use crate::wrapper::{self, Ctx};
@@ -16,8 +16,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const MAP: &[u8] = b"forgemp4";
-const READS: &[u8] = b"forgerd3";
+const MAP: &[u8] = b"forgemp5";
+const READS: &[u8] = b"forgerd4";
 
 // The bits of a read, as in `relink/reads.rs`. The first four are columns of
 // the map's table of items.
@@ -65,7 +65,7 @@ pub(super) fn name(name: &[u8]) -> u64 {
 
 struct Map<'a> {
     content: &'a [u8],
-    // The lineage of the item numbers, and what applies to the whole crate.
+    // The lineage and what applies to the whole crate.
     shared: &'a [u8],
     // Names in its macros resolve where they were written.
     transparent: bool,
@@ -74,6 +74,9 @@ struct Map<'a> {
     inherent: &'a [[u8; 24]],
     impls: &'a [[u8; 40]],
     exports: &'a [[u8; 8]],
+    // Everything above, excluding the physical numbers used for translation.
+    interface: &'a [u8],
+    numbers: &'a [[u8; 16]],
 }
 
 impl<'a> Map<'a> {
@@ -88,6 +91,8 @@ impl<'a> Map<'a> {
             inherent: input.table()?,
             impls: input.table()?,
             exports: input.table()?,
+            interface: &bytes[MAP.len() + 16..bytes.len() - input.0.len()],
+            numbers: input.table()?,
         };
         input.0.is_empty().then_some(map)
     }
@@ -98,6 +103,7 @@ struct Upstream<'a> {
     svh: u128,
     path: &'a str,
     items: &'a [[u8; 16]],
+    sites: &'a [[u8; 24]],
 }
 
 struct Reads<'a> {
@@ -125,6 +131,7 @@ impl<'a> Reads<'a> {
                 svh,
                 path: std::str::from_utf8(input.take(len)?).ok()?,
                 items: input.table()?,
+                sites: input.table()?,
             });
         }
         let index = crates.iter().enumerate().map(|(i, up)| (up.krate, i));
@@ -147,10 +154,10 @@ impl<'a> Reads<'a> {
     }
 
     /// Digests of everything in `map` that this crate could tell apart, in
-    /// the order of `GROUPS`, or one of the whole map.
+    /// the order of `GROUPS`, or one of the whole interface.
     fn project(&self, up: &Upstream<'_>, map: &Map<'_>) -> Vec<u64> {
         self.groups(up, map)
-            .unwrap_or_else(|| vec![word(map.content, 0)])
+            .unwrap_or_else(|| vec![name(map.interface)])
     }
 
     fn groups(&self, up: &Upstream<'_>, map: &Map<'_>) -> Option<Vec<u64>> {
@@ -243,8 +250,28 @@ enum Used {
     Whole(String),
 }
 
-/// A crate hash in saved metadata, and what it is now.
-pub(super) type Rehash = (u128, u128);
+#[derive(Default)]
+pub(super) struct Changes {
+    pub hashes: Vec<(u128, u128)>,
+    pub numbers: Vec<(usize, u32)>,
+}
+
+impl Changes {
+    /// The same references can be patched again after further edits: their
+    /// offsets and widths are unchanged. Otherwise compile instead.
+    fn translate(&mut self, up: &Upstream<'_>, map: &Map<'_>) -> Option<()> {
+        let width = |i: u64| (64 - i.leading_zeros()).max(1).div_ceil(7);
+        for site in up.sites {
+            let number = word(find(map.numbers, word(site, 0))?, 1);
+            if width(number) != width(word(site, 2)) {
+                return None;
+            }
+            self.numbers
+                .push((word(site, 1).try_into().ok()?, number.try_into().ok()?));
+        }
+        Some(())
+    }
+}
 
 // Ties the map to the metadata it describes, which Cargo deletes before each
 // build and which therefore never keeps its stamp, and to the item numbers.
@@ -336,8 +363,8 @@ pub(super) fn capture(ctx: &Ctx, reads: &[u8], undefined: &[u64], check: bool) -
 
 /// Bring `uses` up to date with the crates they are of, or say what changed
 /// for the one who uses them.
-pub(super) fn compare(ctx: &Ctx, uses: &mut [Use], reads: &Path) -> Result<Vec<Rehash>, String> {
-    let mut rehash = Vec::new();
+pub(super) fn compare(ctx: &Ctx, uses: &mut [Use], reads: &Path) -> Result<Changes, String> {
+    let mut changes = Changes::default();
     let (bytes, parsed) = (OnceCell::new(), OnceCell::new());
     for (i, known) in uses.iter_mut().enumerate() {
         let krate = || wrapper::dylib_crate_name(&known.path);
@@ -386,6 +413,9 @@ pub(super) fn compare(ctx: &Ctx, uses: &mut [Use], reads: &Path) -> Result<Vec<R
                     {
                         return Err(format!("{}: shared generic instances", krate()));
                     }
+                    changes
+                        .translate(up, &map)
+                        .ok_or_else(|| format!("{}: item numbers", krate()))?;
                     *content = current;
                 }
             }
@@ -398,12 +428,12 @@ pub(super) fn compare(ctx: &Ctx, uses: &mut [Use], reads: &Path) -> Result<Vec<R
         }
         let hash = svh(&known.path).ok_or_else(|| format!("{}: unreadable", krate()))?;
         if hash != known.svh {
-            rehash.push((known.svh, hash));
+            changes.hashes.push((known.svh, hash));
             known.svh = hash;
         }
         known.stamp = now;
     }
-    Ok(rehash)
+    Ok(changes)
 }
 
 /// A symbol's hash, and that of the same instance whichever crate has it.
