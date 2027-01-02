@@ -1758,6 +1758,68 @@ fn edit_items(optimized: bool) {
     }
 }
 
+/// rustc makes an item of its own, which has no visibility, for a value behind
+/// a static. The static only points to it.
+#[test]
+fn a_value_behind_a_static_is_an_item() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    for (description, leaf, middle, rebuilt) in [
+        (
+            "used here",
+            "pub static mut N: &mut i32 = &mut VALUE; pub fn get() -> i32 { unsafe { *N } }",
+            "leaf::get()",
+            false,
+        ),
+        (
+            "used there when it runs",
+            "pub static mut N: &mut i32 = &mut VALUE;",
+            "unsafe { *leaf::N }",
+            false,
+        ),
+        (
+            "copied there by the compiler",
+            "pub static N: &i32 = &{ VALUE };",
+            "{ const COPY: i32 = *leaf::N; COPY }",
+            true,
+        ),
+        (
+            "two levels down",
+            "pub static N: &&i32 = &{ &{ VALUE } };",
+            "{ const COPY: i32 = **leaf::N; COPY }",
+            true,
+        ),
+        (
+            "registered by a macro",
+            "struct Node { value: &'static (dyn Fn() -> i32 + Sync), next: std::sync::atomic::AtomicUsize }
+            static NODE: Node = Node { value: &{ || VALUE }, next: std::sync::atomic::AtomicUsize::new(0) };
+            pub fn get() -> i32 { NODE.next.load(std::sync::atomic::Ordering::Relaxed); (NODE.value)() }",
+            "leaf::get()",
+            false,
+        ),
+    ] {
+        let p = Project::new(false);
+        p.write(
+            "middle/src/lib.rs",
+            &format!("pub fn get() -> i32 {{ {middle} }}\n"),
+        );
+        for (mode, value) in [("1", 1), ("1", 2), ("verify", 3)] {
+            p.write("leaf/src/lib.rs", &leaf.replace("VALUE", &value.to_string()));
+            let log = p.build(mode, &value.to_string());
+            assert!(!log.contains("llvm"), "{description}: {log}");
+            if value > 1 {
+                let event = if mode == "1" { "reused" } else { "verified" };
+                assert!(
+                    log.contains(&format!("relink: {event} middle")) != rebuilt
+                        && log.contains("interface changed: leaf") == rebuilt,
+                    "{description}: {log}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn edits_can_change_what_a_method_call_means() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
@@ -2792,7 +2854,7 @@ impl Project {
         p.write(
             "middle/src/lib.rs",
             "pub fn get() -> leaf::Int { leaf::get() + leaf::id(0) }
-            pub fn array() -> usize { [0; leaf::size()].len() }
+            pub fn array() -> usize { [0; leaf::size()].len() + [0; *leaf::SIZE].len() }
             fn unused() {}\n",
         );
         p.write(
@@ -2814,14 +2876,18 @@ const CHECKED: &str = "pub type Int = i32;
 pub fn get() -> Int { 1 }
 pub fn id<T>(t: T) -> T { t }
 pub const fn size() -> usize { 1 }
+pub static mut COUNT: &mut i32 = &mut 1;
+pub static SIZE: &usize = &{ 1 };
 ";
 
 /// An edit of `CHECKED`, and which dependents have to be checked again.
-const CHECKED_EDITS: [(&str, &str, [bool; 2]); 5] = [
+const CHECKED_EDITS: [(&str, &str, [bool; 2]); 7] = [
     ("{ 1 }\npub fn id", "{\n 2 }\npub fn id", [false, false]),
     ("{ t }", "{ let u = t; u }", [false, false]),
     ("pub fn get", "pub fn new() {}\npub fn get", [false, false]),
     ("-> usize { 1 }", "-> usize { 2 }", [true, false]),
+    ("&mut 1", "&mut 2", [false, false]),
+    ("&{ 1 }", "&{ 2 }", [true, false]),
     ("Int = i32", "Int = i64", [true, true]),
 ];
 

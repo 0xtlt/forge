@@ -52,13 +52,53 @@ impl Digest {
     }
 }
 
+/// As `should_encode_visibility` of rustc's metadata encoder: dependents can't
+/// ask for that of the others, and rustc fails when asked for that of a value
+/// behind a static, which it made an item without one.
+fn has_visibility(kind: DefKind) -> bool {
+    match kind {
+        DefKind::Mod
+        | DefKind::Struct
+        | DefKind::Union
+        | DefKind::Enum
+        | DefKind::Variant
+        | DefKind::Trait
+        | DefKind::TyAlias
+        | DefKind::ForeignTy
+        | DefKind::TraitAlias
+        | DefKind::AssocTy
+        | DefKind::Fn
+        | DefKind::Const
+        | DefKind::Static { nested: false, .. }
+        | DefKind::Ctor(..)
+        | DefKind::AssocFn
+        | DefKind::AssocConst
+        | DefKind::Macro(..)
+        | DefKind::Field => true,
+        DefKind::Use
+        | DefKind::ForeignMod
+        | DefKind::TyParam
+        | DefKind::ConstParam
+        | DefKind::LifetimeParam
+        | DefKind::AnonConst
+        | DefKind::Static { nested: true, .. }
+        | DefKind::OpaqueTy
+        | DefKind::GlobalAsm
+        | DefKind::Impl { .. }
+        | DefKind::Closure
+        | DefKind::ExternCrate
+        | DefKind::SyntheticCoroutineBody
+        | DefKind::TestBinderConstraints => false,
+    }
+}
+
 /// What a dependent sees of an item it only passes by: another method of the
 /// same type, or the module of something it uses.
 fn outline(tcx: TyCtxt<'_>, id: LocalDefId) -> u64 {
     let mut digest = Digest::default();
     let kind = tcx.def_kind(id);
     digest.add(format!("{kind:?}").as_bytes());
-    digest.number(tcx.local_visibility(id).is_public().into());
+    digest.number((has_visibility(kind) && tcx.local_visibility(id).is_public()).into());
     if matches!(
         kind,
         DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy
