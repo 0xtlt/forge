@@ -81,7 +81,13 @@ pub(crate) fn take() -> Option<(String, Result<Vec<u8>, String>)> {
 #[cfg(feature = "backend")]
 fn copy_of(out: &Output) -> Result<Vec<u8>, String> {
     let read = |module: &Option<(PathBuf, blake3::Hash)>| match module {
-        Some((path, _)) => std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display())),
+        Some((path, digest)) => {
+            let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            if blake3::hash(&bytes) != *digest {
+                return Err(format!("{} changed before it could be embedded in the rlib", path.display()));
+            }
+            Ok(bytes)
+        }
         None => Ok(Vec::new()),
     };
     let (rust, native) = (read(&out.rust)?, read(&out.native)?);
@@ -95,10 +101,15 @@ struct Library {
     id: u64,
 }
 
+struct Digests {
+    rust: Option<blake3::Hash>,
+    native: Option<blake3::Hash>,
+}
+
 impl Library {
-    /// Calls `f` with what the record's symbol says after the crate's id, and
-    /// with a function that reads the member that defines it.
-    fn record<T>(&self, f: impl FnOnce(&str, &dyn Fn() -> Option<Vec<u8>>) -> Option<T>) -> Option<T> {
+    /// Calls `f` with the digests from the first valid record for this crate
+    /// and a function that reads the member that defines it.
+    fn record<T>(&self, f: impl FnOnce(Digests, &dyn Fn() -> Option<Vec<u8>>) -> Option<T>) -> Option<T> {
         use object::read::{ReadCache, archive::ArchiveFile};
         let file = ReadCache::new(std::fs::File::open(&self.rlib).ok()?);
         let archive = ArchiveFile::parse(&file).ok()?;
@@ -108,18 +119,12 @@ impl Library {
             let name = symbol.name();
             // Mach-O decorates the exported symbol with one more underscore.
             let record = name.strip_prefix(prefix).or_else(|| name.strip_prefix(b"_")?.strip_prefix(prefix))?;
-            Some((std::str::from_utf8(record).ok()?, symbol.offset()))
+            let (rust, native) = std::str::from_utf8(record).ok()?.split_once('_')?;
+            let parse = |s: &str| if s.is_empty() { Some(None) } else { blake3::Hash::from_hex(s).ok().map(Some) };
+            let digests = Digests { rust: parse(rust)?, native: parse(native)? };
+            Some((digests, symbol.offset()))
         })?;
         f(record, &|| Some(archive.member(offset).ok()?.data(&file).ok()?.to_vec()))
-    }
-
-    /// The digests of the Rust and the C module the library wrote.
-    fn expected(&self) -> Option<(Option<blake3::Hash>, Option<blake3::Hash>)> {
-        self.record(|record, _| {
-            let (rust, native) = record.split_once('_')?;
-            let parse = |s: &str| if s.is_empty() { Some(None) } else { blake3::Hash::from_hex(s).ok().map(Some) };
-            Some((parse(rust)?, parse(native)?))
-        })
     }
 
     /// The rlib's own copy of the module that belongs at `path`. Found by its
@@ -249,16 +254,19 @@ fn check(path: &Path, identity: Identity, library: Library) -> Result<Option<Ver
 
 /// Check before considering a cached link. A damaged dependency in auto
 /// mode follows the same native boundary scan as a library without IR.
+/// Return those dependencies and the C module, if any, for each Rust module.
 pub(super) fn verify(
     tcx: TyCtxt<'_>,
     rlibs: Vec<(CrateNum, PathBuf, u64)>,
     include_native: bool,
-) -> FxHashSet<CrateNum> {
+) -> (FxHashSet<CrateNum>, FxHashMap<PathBuf, PathBuf>) {
     let mut opaque = FxHashSet::default();
+    let mut native = FxHashMap::default();
     let mut files = FxHashMap::default();
     let checked = par_map(rlibs, |_, (cnum, rlib, id)| {
         let library = || Library { rlib: rlib.clone(), id };
-        let (rust, native) = library().expected().unwrap_or_default();
+        let record = library().record(|digests, _| Some(digests));
+        let rust = record.as_ref().and_then(|r| r.rust);
         let mut modules = Vec::new();
         let path = sidecar(&rlib);
         let deferred = archive_id(&path).filter(|id| !id.is_empty()).map(Identity::Deferred);
@@ -266,10 +274,18 @@ pub(super) fn verify(
             let result = check(&path, identity, library());
             modules.push((path, result));
         }
-        if include_native && let Some(hash) = native {
+        if include_native {
             let path = c_ir::beside(&rlib);
-            let result = check(&path, Identity::File(hash), library());
-            modules.push((path, result));
+            // Only libraries without a record discover C IR by filename.
+            // An empty digest means this build left all of its C native.
+            match record {
+                Some(Digests { native: Some(hash), .. }) => {
+                    let result = check(&path, Identity::File(hash), library());
+                    modules.push((path, result));
+                }
+                None if path.is_file() => modules.push((path, Ok(None))),
+                _ => {}
+            }
         }
         (cnum, modules)
     });
@@ -277,6 +293,9 @@ pub(super) fn verify(
         let Some((cnum, modules)) = result else { tcx.dcx().fatal("FORGE_LTO: checking a library module panicked") };
         let usable = modules.iter().all(|(_, module)| module.is_ok());
         for (path, module) in modules {
+            if usable && c_ir::is_c(&path) {
+                native.insert(sidecar(&path), path.clone());
+            }
             match module {
                 Ok(None) => {}
                 Ok(Some(verified)) => {
@@ -309,7 +328,18 @@ pub(super) fn verify(
         }
     }
     let _ = VERIFIED.set(files);
-    opaque
+    (opaque, native)
+}
+
+#[cfg(feature = "backend")]
+#[test]
+fn embedding_rejects_a_replaced_sidecar() {
+    let path = std::env::temp_dir().join(format!("forge-record-copy-{}.forge-lto", std::process::id()));
+    let out = Output { id: 0, copy: true, rust: Some((path.clone(), blake3::hash(b"first"))), native: None };
+    std::fs::write(&path, b"later").unwrap();
+    let err = copy_of(&out).unwrap_err();
+    std::fs::remove_file(path).unwrap();
+    assert!(err.contains("changed"), "{err}");
 }
 
 #[test]

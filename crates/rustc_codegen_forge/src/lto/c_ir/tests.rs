@@ -1204,6 +1204,50 @@ fn lto_dependencies_merge_from_their_rlibs_alone() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// Restoring only the new rlib must not resurrect C code from an older build.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn recorded_absence_of_c_ir_overrides_a_stale_sidecar() {
+    use super::super::clean_rustc_cmd;
+    use std::fs;
+
+    let Some(plugin) = crate::source_tests::plugin() else { return };
+    let version = String::from_utf8(run(clean_rustc_cmd().arg("-vV"))).unwrap();
+    let host = version.lines().find_map(|s| s.strip_prefix("host: ")).unwrap();
+    let dir = std::env::temp_dir().join(format!("forge-stale-c-ir-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("new")).unwrap();
+    let rustc = || {
+        let mut cmd = clean_rustc_cmd();
+        cmd.current_dir(&dir)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-O", "-Cpanic=abort", "-Lnative=."]);
+        cmd
+    };
+    fs::write(dir.join("dep.rs"), r#"#[link(name = "native", kind = "static")]
+        unsafe extern "C" { fn native_value() -> i32; }
+        #[inline(never)] pub fn value() -> i32 { unsafe { native_value() } }"#).unwrap();
+    let build = |out: &str, native: &[u8]| {
+        fs::write(dir.join("libnative.a"), archive(Style::Gnu, &[("native.o", native)])).unwrap();
+        run(rustc().args(["--crate-type=rlib", "-Clinker-plugin-lto", "dep.rs", "--out-dir", out]));
+    };
+    build(".", &object(host, &function("native_value", 37), true));
+    fs::remove_file(dir.join("libdep.forge-lto")).unwrap();
+    fs::write(dir.join("native.c"), "int native_value(void) { return 99; }").unwrap();
+    run(Command::new("cc").current_dir(&dir).args(["-c", "native.c", "-o", "native.o"]));
+    build("new", &fs::read(dir.join("native.o")).unwrap());
+    assert!(!dir.join("new/libdep.forge-c-ir").exists());
+    fs::copy(dir.join("new/libdep.rlib"), dir.join("libdep.rlib")).unwrap();
+    fs::remove_file(dir.join("libnative.a")).unwrap();
+    assert!(dir.join("libdep.forge-c-ir").is_file());
+    assert!(!dir.join("libdep.forge-lto").exists());
+
+    fs::write(dir.join("app.rs"), "fn main() { assert_eq!(dep::value(), 99); }").unwrap();
+    run(rustc().args(["app.rs", "-Clto=fat", "--extern", "dep=libdep.rlib"]));
+    run(&mut Command::new(dir.join("app")));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// The signatures the plugin gives `extern "C"` functions against the ones the
 /// C front end gives their definitions: equal, or with a conversion that makes
 /// every call between the two direct. The values are checked by running the

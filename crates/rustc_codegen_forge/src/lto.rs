@@ -1143,7 +1143,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
             (!rlib.starts_with(&sysroot_libs)).then(|| (cnum, rlib.clone(), tcx.stable_crate_id(cnum).as_u64()))
         })
         .collect();
-    let damaged = record::verify(tcx, rlibs, include_native);
+    let (damaged, mut native) = record::verify(tcx, rlibs, include_native);
     for &cnum in tcx.crates(()) {
         match list.get(cnum) {
             Some(Linkage::Static) => {}
@@ -1216,7 +1216,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     }
     // (A staticlib's archive holds every object of the libraries it bundles.)
     if include_native {
-        let c: Vec<PathBuf> = deps.iter().map(|p| c_ir::beside(p)).filter(|p| record::available(p)).collect();
+        let c: Vec<PathBuf> = deps.iter().filter_map(|p| native.remove(p)).collect();
         deps.extend(c);
         if !dylib
             && let rustc_session::config::OutFileName::Real(output) =
