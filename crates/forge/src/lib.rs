@@ -220,6 +220,18 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
     lookup_isa_with_tls(triple, TlsOptions::default())
 }
 
+/// [`lookup_isa`] for code that goes into another compiler's function: see
+/// `X64Isa::with_embedded`.
+pub fn lookup_isa_embedded(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
+    use codegen::{Arch, OperatingSystem as Os};
+    let t = Triple::parse(triple).map_err(Error)?;
+    if !matches!((t.arch, t.os), (Arch::X86_64, Os::Darwin | Os::Linux)) {
+        return lookup_isa(triple);
+    }
+    let ra = codegen::regalloc::RaOptions::from_env();
+    Ok(Box::new(forge_x86_64::X64Isa::new(t).with_embedded(true).with_ra_options(ra)))
+}
+
 /// [`lookup_isa`] for an output whose thread-locals may use the models `tls` allows.
 pub fn lookup_isa_with_tls(triple: &str, tls: TlsOptions) -> Result<Box<dyn TargetIsa>, Error> {
     lookup_isa_with(triple, tls, FramePointers::default())

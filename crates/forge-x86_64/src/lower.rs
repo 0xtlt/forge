@@ -135,6 +135,8 @@ pub struct LowerCtx {
     pub frame_pointers: forge_codegen::FramePointers,
     /// Disables the System V x86-64 128-byte red zone (`-C no-redzone`).
     pub disable_redzone: bool,
+    /// See `X64Isa::with_embedded`.
+    pub embedded: bool,
     /// An inline asm block uses the stack or names the frame pointer: the
     /// function keeps its frame record.
     pub asm_stack: bool,

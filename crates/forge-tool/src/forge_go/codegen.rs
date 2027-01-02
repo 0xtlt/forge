@@ -619,7 +619,7 @@ fn compile(ir: &str, goos: &str, arch: Arch, passes: Passes) -> Result<Code, Str
     }
     forge::ir::verify::verify_module(&module).map_err(|e| format!("optimized IR: {e}"))?;
     let fused = named_fused(&module);
-    let isa = forge::lookup_isa(triple).map_err(|e| e.to_string())?;
+    let isa = forge::lookup_isa_embedded(triple).map_err(|e| e.to_string())?;
     let (funcs, _) = forge::compile_functions(&*isa, &module, 1).map_err(|e| e.to_string())?;
     let [(_, f)] = <[_; 1]>::try_from(funcs).map_err(|f: Vec<_>| format!("{} functions", f.len()))?;
     let links = f.relocs.iter().map(|r| link(&module, r).map(|link| (r.offset, link))).collect::<Result<_, _>>()?;

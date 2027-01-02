@@ -305,7 +305,7 @@ impl<'a> Lower<'a> {
                         return Ok(());
                     }
                     let rn = self.reg(src);
-                    self.emit(MInst::VPsadbwZero { wide256: wide, rd, rn });
+                    self.sum_bytes(wide, rd, rn);
                     return Ok(());
                 }
                 // Bitwise select `a ^ ((a ^ b) & m)` / `(b & m) | (a & ~m)` with AVX512VL: `vpternlogq`.
@@ -712,7 +712,7 @@ impl<'a> Lower<'a> {
         acc = fold(self, acc, hi)?;
         if op == BinaryOp::Iadd && lane_bits == 8 {
             let sum = self.new_vec();
-            self.emit(MInst::VPsadbwZero { wide256: false, rd: sum, rn: acc });
+            self.sum_bytes(false, sum, acc);
             acc = sum;
         } else {
             if lane_bits <= 32 {
@@ -825,6 +825,23 @@ impl<'a> Lower<'a> {
                 None
             }
             _ => None,
+        }
+    }
+
+    /// `rd` = the sums of each eight bytes of `rn`.
+    fn sum_bytes(&mut self, wide256: bool, rd: Reg, rn: Reg) {
+        if !self.c.embedded {
+            self.emit(MInst::VPsadbwZero { wide256, rd, rn });
+            return;
+        }
+        // (That one may zero xmm15.)
+        let zero = self.new_vec();
+        if wide256 {
+            self.emit(MInst::VConst256 { rd: zero, bits: [0; 4] });
+            self.emit(MInst::VexAlu256 { op: sse::PSADBW, rd, rn, rm: zero });
+        } else {
+            self.emit(MInst::VConst { rd: zero, bits: [0, 0] });
+            self.emit(MInst::VAlu { op: sse::PSADBW, comm: true, rd, rn, rm: zero });
         }
     }
 

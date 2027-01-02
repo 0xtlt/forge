@@ -8721,6 +8721,7 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
             // Wave 19.3a: Global-liveness fold of dead/overwritten `Remat(VConst)` /
             // `Remat(VConst256)` into `VAluPoolV` / `VexAluPool256` (`wave19` §3 T17–T19).
             if e.class != RegClass::Int
+                && !lc.embedded
                 && let (Loc::Remat(v), Loc::Reg(p)) = (e.from, e.to)
                 && is_ra_preg(p)
                 && is_xmm(p)
@@ -8929,7 +8930,8 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                         // Wave 19.3a: Immediately preceding dead/overwritten `VConst` / `VConst256`
                                         // folded into `VAluPoolV` / `VexAluPool256` (`wave19` §3 T17–T19).
                                         MInst::VConst { rd, bits }
-                                            if let Some(p) = rd.as_preg()
+                                            if !lc.embedded
+                                                && let Some(p) = rd.as_preg()
                                                 && is_ra_preg(p)
                                                 && is_xmm(p)
                                                 && !is_upper(p)
@@ -8947,7 +8949,8 @@ fn compute_dead_insts(lc: &mut LowerCtx, ec: &mut EmitCtx) {
                                             newly_dead = true;
                                         }
                                         MInst::VConst256 { rd, bits }
-                                            if let Some(p) = rd.as_preg()
+                                            if !lc.embedded
+                                                && let Some(p) = rd.as_preg()
                                                 && is_ra_preg(p)
                                                 && is_xmm(p)
                                                 && !is_upper(p)

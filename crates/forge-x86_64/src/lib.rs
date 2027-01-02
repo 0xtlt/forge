@@ -100,6 +100,8 @@ pub struct X64Isa {
     disable_redzone: bool,
     /// See [`X64Isa::with_rbp_gpr`].
     rbp_gpr: bool,
+    /// See [`X64Isa::with_embedded`].
+    embedded: bool,
     ra_options: RaOptions,
 }
 
@@ -290,6 +292,7 @@ impl X64Isa {
             frame_pointers: FramePointers::default(),
             disable_redzone: false,
             rbp_gpr: false,
+            embedded: false,
             ra_options: RaOptions::default(),
         }
     }
@@ -344,6 +347,16 @@ impl X64Isa {
         self
     }
 
+    /// The code goes into another compiler's function (Go's), which has no
+    /// place for literals and keeps a zero in xmm15: a vector constant that
+    /// instructions can make is not read from the literals instead, and a
+    /// byte sum takes its zero from the allocator, not from xmm15. What
+    /// breaks these rules all the same is for the caller to refuse.
+    pub fn with_embedded(mut self, on: bool) -> Self {
+        self.embedded = on;
+        self
+    }
+
     /// The register allocator's opt-in choices.
     pub fn with_ra_options(mut self, options: RaOptions) -> Self {
         self.ra_options = options;
@@ -369,7 +382,7 @@ impl TargetIsa for X64Isa {
         // `gfni`, `avxvnni` and `avx512vnni` select instructions (Wave 32),
         // so code cached by a backend that ignored those names never hits.
         let base = if self.elf() { self.tls.cache_bits() | self.frame_pointers.cache_bits() << 16 | u64::from(self.rbp_gpr) << 18 } else { 0 };
-        Some(base | u64::from(self.disable_redzone) << 24 | X86_FEATURE_GENERATION << 25 | self.ra_options.cache_bits() << 32)
+        Some(base | u64::from(self.embedded) << 23 | u64::from(self.disable_redzone) << 24 | X86_FEATURE_GENERATION << 25 | self.ra_options.cache_bits() << 32)
     }
     fn compile_function(
         &self,
@@ -446,6 +459,7 @@ impl TargetIsa for X64Isa {
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             s.lower.frame_pointers = self.frame_pointers;
             s.lower.disable_redzone = self.disable_redzone;
+            s.lower.embedded = self.embedded || func.sig.call_conv == forge_ir::CallConv::Go;
             s.lower.fast = ctx.fast;
             s.lower.cold_padding = Some(cold_padding);
             s.emit.relocatable_jump_tables = self.elf() && ctx.relocatable_jump_tables;
@@ -655,6 +669,7 @@ impl X64Isa {
             s.lower.tls = None;
             s.lower.frame_pointers = FramePointers::Always;
             s.lower.disable_redzone = true;
+            s.lower.embedded = false;
             s.lower.allow_rbp = false;
             s.lower.rbp_on_loop_spill = false;
             s.lower.fast = ctx.fast;
@@ -835,7 +850,35 @@ mod wide_vector_tests {
             assert_eq!(key >> 25 & 0x7f, X86_FEATURE_GENERATION, "{t}");
             let red = X64Isa::new(Triple::parse(t).unwrap()).with_disable_redzone(true).cache_features().unwrap();
             assert_ne!(key, red, "{t}");
+            let embedded = X64Isa::new(Triple::parse(t).unwrap()).with_embedded(true).cache_features().unwrap();
+            assert!(embedded != key && embedded != red, "{t}");
+            assert_eq!(embedded >> 25 & 0x7f, X86_FEATURE_GENERATION, "{t}");
         }
+    }
+
+    /// Code for another compiler's function makes its constants and leaves
+    /// xmm15 alone. Other code may read them, and use it.
+    #[test]
+    fn embedded_code_has_no_literals_and_leaves_xmm15() {
+        let code = |ir: &str, embedded: bool| {
+            let m = forge_ir::parse::parse_module(ir).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let isa = X64Isa::new(Triple::parse("x86_64-unknown-linux-gnu").unwrap()).with_embedded(embedded);
+            isa.compile_function(&m.decls, f, &mut CodegenContext::new()).unwrap()
+        };
+        let ones = "vconst 0xffffffffffffffff, 0xffffffffffffffff";
+        for (ty, lanes, features, ones) in [
+            ("v128", "i64x2", "", format!("n = {ones}")),
+            ("v256", "i64x4", " target_features \"avx2\"", format!("h = {ones}\n  n = vconcat h, h")),
+        ] {
+            let ir = format!("func @not(i64) export{features} {{\nblock0(p: i64):\n  a = load.{ty} notrap p\n  b = viadd.{lanes} a, a\n  {ones}\n  r = vbxor.{lanes} b, n\n  store.{ty} notrap r, p\n  return\n}}\n");
+            let reads = |embedded| !code(&ir, embedded).constants.is_empty();
+            assert!(!reads(true) && reads(false), "{ty}: {:02x?} {:02x?}", code(&ir, true).code, code(&ir, false).code);
+        }
+        let ir = "func @sum(v256) -> i8 export target_features \"avx2\" {\nblock0(a: v256):\n  r = vreduce_iadd.i8x32 a\n  return r\n}\n";
+        // vxorps xmm15, xmm15, xmm15
+        let zeroes = |embedded| code(ir, embedded).code.windows(5).any(|w| w == [0xc4, 0x41, 0x00, 0x57, 0xff]);
+        assert!(!zeroes(true) && zeroes(false), "{:02x?} {:02x?}", code(ir, true).code, code(ir, false).code);
     }
 
     #[test]

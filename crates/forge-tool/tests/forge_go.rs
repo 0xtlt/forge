@@ -1570,10 +1570,11 @@ fn official_go_runs_forges_verified_fast_paths() {
     assert!(!stock.contains("codegen:"), "{stock}");
     let forge = &c.first;
     assert!(forge.contains("with Forge's code generation, built in "), "{forge}");
-    // Every kernel is verified and emitted. Forge vectorizes sums and 32-bit
-    // dot products in a kernel of their own; the xor, or and and loops, the
-    // 64-bit products (neither NEON nor AVX2 multiplies 64-bit lanes) and the
-    // changed kernels it compiles as whole functions.
+    // Every kernel is verified and emitted. Forge vectorizes sums, 32-bit dot
+    // products and, on x86-64, the xor, or and and loops in a kernel of their
+    // own. The 64-bit products (neither NEON nor SSE2 multiplies 64-bit lanes)
+    // and the changed kernels it compiles as whole functions; x86-64 has
+    // vectors in the one of a sum plus a constant.
     assert!(forge.contains(&emitted(&c.goarch, "v1", "diff", forge)), "{forge}");
     assert_eq!(count_before(forge, "stock fallbacks"), 0, "{forge}");
     // The same results, for every length, offset and kernel.
@@ -1584,19 +1585,22 @@ fn official_go_runs_forges_verified_fast_paths() {
     let panics: Vec<&str> = want.lines().filter_map(|line| line.strip_prefix("recovered: runtime error: index out of range ")).collect();
     assert_eq!(panics, ["[50] with length 50", "[4095] with length 4095", "[50] with length 50"]);
     assert_same("diff", &c.run("diff.forge", &[], &[]), &want);
-    // Forge's vector code is in the binary, in the kernels only.
-    for func in ["SumU32", "SumU64", "SumI32", "SumU8", "SumWide", "Dot", "DotI32"] {
+    // Forge's vector code is in the binary, in those only.
+    let on_amd64 = ["XorU8", "OrU64", "AndU32", "SumPlusOne"];
+    let (more, fewer) = if c.goarch == "amd64" { (&on_amd64[..], &[][..]) } else { (&[][..], &on_amd64[..]) };
+    for func in ["SumU32", "SumU64", "SumI32", "SumU8", "SumWide", "Dot", "DotI32"].iter().chain(more) {
         assert!(has_vectors(&c.objdump("diff.forge", func)), "{func}: {}", c.objdump("diff.forge", func));
         assert!(!has_vectors(&c.objdump("diff.cache", func)), "{func}");
     }
-    for func in ["XorU8", "OrU64", "AndU32", "DotU64", "DotN", "SumPlusOne", "SumSide", "SumStore", "SumStride", "SumNext", "SumCall"] {
+    for func in ["DotU64", "DotN", "SumSide", "SumStore", "SumStride", "SumNext", "SumCall"].iter().chain(fewer) {
         assert!(!has_vectors(&c.objdump("diff.forge", func)), "{func}: {}", c.objdump("diff.forge", func));
     }
     // No loop keeps the processor for long: a whole function has Go's
     // prologue, which grows the stack, and asks the scheduler between two
     // parts of its loop; a kernel calls itself for each part of a long slice,
     // and asks there.
-    for (func, asks) in [("XorU8", "runtime.goschedguarded(SB)"), ("SumStore", "runtime.goschedguarded(SB)"), ("SumU32", "k.SumU32(SB)"), ("Dot", "k.Dot(SB)")] {
+    let xor = if c.goarch == "amd64" { "k.XorU8(SB)" } else { "runtime.goschedguarded(SB)" };
+    for (func, asks) in [("XorU8", xor), ("SumStore", "runtime.goschedguarded(SB)"), ("SumU32", "k.SumU32(SB)"), ("Dot", "k.Dot(SB)")] {
         let calls = |exe: &str| c.objdump(exe, func).lines().any(|line| line.contains("CALL ") && line.contains(asks));
         assert!(calls("diff.forge") && !calls("diff.cache"), "{func}: {}", c.objdump("diff.forge", func));
         assert!(c.objdump("diff.forge", func).contains("runtime.morestack"), "{func}");
@@ -1648,18 +1652,19 @@ fn has_cc() -> bool {
 /// What the report says became of package `k` and of the program `cmd`. On
 /// x86-64 a count of two conditions needs more registers than Go's calls have
 /// left, and 64-bit compares came with SSE4.2 (v2): those loops are whole
-/// functions (`general`) there. Go keeps the `min` and `max` of floats, which
-/// are not one instruction.
+/// functions (`general`) there. The xor, or and and loops are kernels there
+/// and whole functions on arm64, and so are the 64-bit products with AVX2. Go
+/// keeps the `min` and `max` of floats, which are not one instruction.
 fn emitted(goarch: &str, level: &str, cmd: &str, report: &str) -> String {
     let kinds = match (goarch, level) {
         // Two functions of `main` in cmd/lanes are whole functions too.
-        ("amd64", "v1") if cmd != "lanes" => "map 31, general 30, minmax 17, count 11, reduce 5, scalar 5, dot 2",
+        ("amd64", "v1") if cmd != "lanes" => "map 31, general 27, minmax 17, count 11, reduce 8, scalar 5, dot 2",
         // Go 1.24 fuses no float32, so it keeps three loops that would.
-        (_, "v3") if report.contains("Go's compiler for go1.24") => "map 28, general 26, minmax 21, count 12, reduce 5, scalar 5, dot 2",
+        (_, "v3") if report.contains("Go's compiler for go1.24") => "map 28, general 21, minmax 21, count 12, reduce 8, scalar 5, dot 4",
         ("arm64", _) => "map 32, general 26, minmax 21, count 13, reduce 5, scalar 5, dot 2",
-        (_, "v1") => "general 32, map 31, minmax 17, count 11, reduce 5, scalar 5, dot 2",
-        (_, "v2") => "map 31, general 28, minmax 21, count 12, reduce 5, scalar 5, dot 2",
-        _ => "map 31, general 26, minmax 21, count 12, reduce 5, scalar 5, dot 2",
+        (_, "v1") => "map 31, general 29, minmax 17, count 11, reduce 8, scalar 5, dot 2",
+        (_, "v2") => "map 31, general 25, minmax 21, count 12, reduce 8, scalar 5, dot 2",
+        _ => "map 31, general 21, minmax 21, count 12, reduce 8, scalar 5, dot 4",
     };
     let sum: u32 = kinds.split([' ', ',']).filter_map(|n| n.parse::<u32>().ok()).sum();
     format!("{sum} verified and emitted ({kinds}), 0 skipped as cold")
@@ -1722,10 +1727,10 @@ fn maps_counts_and_limits_are_gos_on_both_architectures() {
                 }
                 // Sums of floats keep Go's order; the rest has an order too,
                 // or no vector instruction (only arm64 counts the bits of a
-                // vector).
+                // vector, and products of 64 bits pay off with AVX2).
                 for func in ["SumF64", "Shifted", "SomeStores", "CountBits", "MulU64", "Reverse"] {
                     let code = c.objdump(&lanes, func);
-                    let vectors = goarch == "arm64" && func == "CountBits";
+                    let vectors = matches!((goarch, level, func), ("arm64", _, "CountBits") | ("amd64", "v3", "MulU64"));
                     assert_eq!(has_vectors(&code), vectors, "{goarch} {level} {func}: {code}");
                 }
                 // Rosetta, QEMU, or the processor itself: Go's program says
