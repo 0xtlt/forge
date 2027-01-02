@@ -8,6 +8,49 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Files [`read_ahead`] asks for at once.
+const READERS: usize = 8;
+
+/// Has the system load these files while the linker starts on them. Linkers
+/// map their inputs and then load what isn't in memory one page fault per
+/// thread at a time, and the libraries of a large program are gigabytes
+/// that earlier work often pushed out. Costs nothing for files in memory.
+fn read_ahead(files: &[&Path], next: &AtomicUsize, done: &AtomicBool) {
+    while !done.load(Ordering::Relaxed)
+        && let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed))
+    {
+        if let Ok(file) = fs::File::open(path) {
+            will_need(&file);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn will_need(file: &fs::File) {
+    use std::os::fd::AsRawFd;
+    const CHUNK: i32 = 1 << 30;
+    let len = file.metadata().map_or(0, |m| m.len()) as libc::off_t;
+    for offset in (0..len).step_by(CHUNK as usize) {
+        let range = libc::radvisory {
+            ra_offset: offset,
+            ra_count: (len - offset).min(CHUNK.into()) as i32,
+        };
+        // SAFETY: the descriptor is open and `range` outlives the call.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &raw const range) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn will_need(file: &fs::File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open; the call takes no pointers.
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED) };
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn will_need(_: &fs::File) {}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Plan {
@@ -140,10 +183,26 @@ impl Plan {
         }
         cmd.envs(self.set.iter().map(|(k, v)| (k, v)))
             .args(&self.args);
-        // Like rustc, suppress the native linker's own chatter on success.
-        // On failure fall through to rustc for its full linker diagnostics.
-        cmd.output()
-            .is_ok_and(|r| r.status.success() && bin.is_file())
+        let libraries: Vec<&Path> = self
+            .args
+            .iter()
+            .map(Path::new)
+            .filter(|path| path.extension().is_some_and(|ext| ext == "rlib"))
+            .collect();
+        let (next, done) = (AtomicUsize::new(0), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            for _ in 0..READERS.min(libraries.len()) {
+                let _ = std::thread::Builder::new()
+                    .spawn_scoped(scope, || read_ahead(&libraries, &next, &done));
+            }
+            // Like rustc, suppress the native linker's own chatter on success.
+            // On failure fall through to rustc for its full linker diagnostics.
+            let linked = cmd
+                .output()
+                .is_ok_and(|r| r.status.success() && bin.is_file());
+            done.store(true, Ordering::Relaxed);
+            linked
+        })
     }
 
     // Verification reads objects only, never the (potentially huge) binary.

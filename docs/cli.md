@@ -290,7 +290,7 @@ Two such macro crates are supported, as published on crates.io, because Forge kn
 
 A path dependency or fork with the same name isn't recognized. Forge only checks the macro crate itself, so don't turn relinking on with a `[patch]` for `askama_derive` or `sqlx-macros-core`. `relink: compiled` says `unknown inputs of a macro` when one of these rules applied.
 
-Link replay targets binaries, tests and examples using the native `cc` driver. Other link kinds such as `cdylib`, packed debug information and separate Linux DWARF files fall back to rustc. On macOS this mode keeps local linker labels instead of computing a temporary strip list; an explicit profile `strip` setting still applies.
+Link replay targets binaries, tests and examples using the native `cc` driver. On macOS and Linux, Forge asks the system to load the libraries while the linker starts, because a large program's libraries often aren't in memory anymore. Other link kinds such as `cdylib`, packed debug information and separate Linux DWARF files fall back to rustc. On macOS this mode keeps local linker labels instead of computing a temporary strip list; an explicit profile `strip` setting still applies.
 
 Forge keeps private snapshots and link inputs alongside Cargo's `out/` under `.forge-relink/`. This trades disk space and cold build time for faster edits: local workspace units and consumers of their private outputs bypass the shared store, while unrelated registry dependencies can still use it. Unset the variable to return to ordinary builds.
 
