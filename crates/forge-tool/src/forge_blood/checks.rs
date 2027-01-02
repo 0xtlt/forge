@@ -2,6 +2,7 @@
 //! in input order so neither native link order nor cache keys depend on
 //! scheduling. A failed check rejects the entire batch.
 use crate::ir_front_end::env_var;
+use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,25 @@ const PATIENCE: Duration = Duration::from_millis(5);
 /// Such a check waits far more than it computes, so more of them than usual
 /// can overlap.
 pub(super) fn look_up<T: Sync, U: Send>(
+    begun: Instant,
+    dirs: &[T],
+    check: impl Fn(&T) -> io::Result<U> + Sync,
+) -> Vec<io::Result<U>> {
+    // Overlapping probes can exhaust descriptors that a serial search
+    // would reuse. Retry only after the scoped workers have all exited.
+    let probe = |dir: &T| match check(dir) {
+        Err(e) if resource_exhausted(&e) => None,
+        result => Some(result),
+    };
+    try_look_up(begun, dirs, probe).unwrap_or_else(|| dirs.iter().map(check).collect())
+}
+
+pub(super) fn resource_exhausted(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+        || error.kind() == io::ErrorKind::WouldBlock
+}
+
+fn try_look_up<T: Sync, U: Send>(
     begun: Instant,
     dirs: &[T],
     check: impl Fn(&T) -> Option<U> + Sync,
@@ -103,6 +123,20 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_path_errors_do_not_restart_the_search() {
+        let errors = [libc::ENOENT, libc::ENOTDIR, libc::EACCES];
+        let calls = AtomicUsize::new(0);
+        let results = look_up(Instant::now(), &errors, |&errno| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err::<(), _>(io::Error::from_raw_os_error(errno))
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), errors.len());
+        for (result, errno) in results.into_iter().zip(errors) {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+        }
+    }
+
+    #[test]
     fn a_slow_search_overlaps_and_keeps_its_order() {
         let items: Vec<_> = (0..40).collect();
         let caller = std::thread::current().id();
@@ -116,10 +150,10 @@ mod tests {
             }
             Some(i)
         };
-        assert_eq!(look_up(Instant::now(), &items, slow).unwrap(), items);
+        assert_eq!(try_look_up(Instant::now(), &items, slow).unwrap(), items);
         assert_eq!(others.load(Ordering::Relaxed) > 0, workers_up_to(16) > 1);
         let fails = |&i: &u64| slow(&i).filter(|i| *i != 27);
-        assert!(look_up(Instant::now(), &items, fails).is_none());
-        assert_eq!(look_up(Instant::now(), &[], slow), Some(Vec::new()));
+        assert!(try_look_up(Instant::now(), &items, fails).is_none());
+        assert_eq!(try_look_up(Instant::now(), &[], slow), Some(Vec::new()));
     }
 }

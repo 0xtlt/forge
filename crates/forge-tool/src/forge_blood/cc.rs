@@ -146,7 +146,6 @@ fn find_clang() -> PathBuf {
 
 /// The first executable of the highest major version on `path`.
 fn newest_clang(path: &OsStr) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     let begun = std::time::Instant::now();
     let mut dirs: Vec<_> = std::env::split_paths(path).collect();
     // On merged systems /bin and /usr/bin name the same directory. Scan it
@@ -158,10 +157,18 @@ fn newest_clang(path: &OsStr) -> Option<PathBuf> {
         let real = near.next().and_then(|_| dir.canonicalize().ok());
         seen.insert(real.unwrap_or_else(|| dir.clone()))
     });
-    let drivers = checks::look_up(begun, &dirs, |dir| Some(clang_drivers(dir)))
-        .unwrap_or_else(|| dirs.iter().map(|dir| clang_drivers(dir)).collect());
+    select_clang(begun, &dirs, |dir| fs::read_dir(dir))
+}
+
+fn select_clang(
+    begun: std::time::Instant,
+    dirs: &[PathBuf],
+    read_dir: impl Fn(&Path) -> io::Result<fs::ReadDir> + Sync,
+) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let drivers = checks::look_up(begun, dirs, |dir| clang_drivers(read_dir(dir)?));
     let mut newest = None;
-    for (major, file) in drivers.into_iter().flatten() {
+    for (major, file) in drivers.into_iter().flatten().flatten() {
         if newest.as_ref().is_some_and(|(best, _)| major <= *best) {
             continue;
         }
@@ -172,24 +179,26 @@ fn newest_clang(path: &OsStr) -> Option<PathBuf> {
     newest.map(|(_, file)| file)
 }
 
-/// What is called `clang-<major>` in `dir`, executable or not.
-fn clang_drivers(dir: &Path) -> Vec<(u32, PathBuf)> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|file| {
-            let name = file.file_name();
-            let major = name
-                .to_str()?
-                .strip_prefix("clang-")
-                .filter(|s| !s.starts_with(['0', '+']))?
-                .parse()
-                .ok()?;
-            Some((major, file.path()))
-        })
-        .collect()
+/// Entries named `clang-<major>`, executable or not.
+fn clang_drivers(entries: fs::ReadDir) -> io::Result<Vec<(u32, PathBuf)>> {
+    let mut drivers = Vec::new();
+    for entry in entries {
+        let file = match entry {
+            Ok(file) => file,
+            Err(e) if checks::resource_exhausted(&e) => return Err(e),
+            Err(_) => continue,
+        };
+        let name = file.file_name();
+        if let Some(major) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("clang-"))
+            .filter(|s| !s.starts_with(['0', '+']))
+            .and_then(|s| s.parse().ok())
+        {
+            drivers.push((major, file.path()));
+        }
+    }
+    Ok(drivers)
 }
 
 /// A lock that this process alone has: the kernel releases it even when
@@ -1561,6 +1570,36 @@ mod tests {
             assert_eq!(newest_clang(path).as_ref(), Some(&chosen));
         }
         assert_eq!(newest_clang(root.join("shadow").as_os_str()), None);
+    }
+
+    #[test]
+    fn descriptor_exhaustion_retries_the_first_clang_in_path() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let temp = PrivateDir::new("discovery").unwrap();
+        let dirs = ["first", "second"].map(|name| temp.path().join(name));
+        for dir in &dirs {
+            fs::create_dir(dir).unwrap();
+            symlink("/bin/sh", dir.join("clang-23")).unwrap();
+        }
+        let caller = std::thread::current().id();
+        for errno in [libc::EMFILE, libc::ENFILE, libc::EAGAIN] {
+            let attempts = AtomicUsize::new(0);
+            let begun = Instant::now() - Duration::from_secs(1);
+            let chosen = select_clang(begun, &dirs, |dir| {
+                if dir == dirs[0] {
+                    if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                        return Err(io::Error::from_raw_os_error(errno));
+                    }
+                    assert_eq!(std::thread::current().id(), caller);
+                }
+                fs::read_dir(dir)
+            });
+            assert_eq!(chosen, Some(dirs[0].join("clang-23")));
+            assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        }
     }
 
     #[cfg(target_os = "linux")]

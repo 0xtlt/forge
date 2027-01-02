@@ -67,7 +67,11 @@ fn files(path: &Path) -> Option<Vec<PathBuf>> {
 // takes the first nonempty regular file of that name. Decline ambiguous
 // shadows and inaccessible candidates instead of guessing which one ran.
 fn executable(path: &Path) -> Option<bool> {
-    match fs::metadata(path) {
+    is_executable(fs::metadata(path))
+}
+
+fn is_executable(metadata: std::io::Result<fs::Metadata>) -> Option<bool> {
+    match metadata {
         Ok(m) if m.is_file() && m.len() > 0 && m.mode() & 0o111 != 0 => Some(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
         _ => None,
@@ -101,9 +105,9 @@ fn linker_on(path: &str) -> Option<PathBuf> {
         }
         // Keep the order of a serial search: a candidate that is not clear
         // only matters if no earlier directory has the linker.
-        let found = look_up(begun, rest, |dir| Some(executable(&dir.join(&name))))?;
+        let found = look_up(begun, rest, |dir| fs::metadata(dir.join(&name)));
         for (dir, found) in rest.iter().zip(found) {
-            if found? {
+            if is_executable(found)? {
                 return Some(dir.join(&name));
             }
         }
