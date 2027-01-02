@@ -31,6 +31,7 @@
 
 extern crate rustc_abi;
 extern crate rustc_ast;
+extern crate rustc_ast_pretty;
 extern crate rustc_attr_ir;
 extern crate rustc_codegen_llvm;
 extern crate rustc_codegen_ssa;

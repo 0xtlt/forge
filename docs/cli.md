@@ -276,7 +276,6 @@ A private item still counts when something public leads to it. These edits rebui
 - an impl of a public trait for a public type, even one which names a private type such as `impl From<Private> for Public`;
 - a `#[no_mangle]`, `#[used]` or other externally visible symbol (always every dependent);
 - any item of a crate that defines a macros 2.0 `macro`, because its expansions can name private items;
-- an impl added above other impls in the same module: rustc numbers them, so the symbols of the later ones change;
 - removing the last use of a generic instance that the library shares with dependents;
 - moving the body of a generic, `#[inline]` or `async` function to another line, for dependents that compile it, because panic messages hold the line. Per item this rebuilds nothing if the library is at opt-level 0, has no debug info and isn't built with LLVM: then the library itself keeps the locations. `file!()`, `line!()` and `column!()` in such a function are still a change of its body.
 

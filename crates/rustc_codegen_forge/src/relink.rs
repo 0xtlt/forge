@@ -3,6 +3,7 @@
 //! against. rustc's own hash covers every private item and location.
 
 mod encoder;
+mod impls;
 pub(crate) mod locations;
 mod map;
 mod metadata;

@@ -22,7 +22,6 @@ use rustc_ast::attr::data_structures::CfgEntry;
 use rustc_attr_ir::StrippedCfgItem;
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_data_structures::sorted_map::SortedMap;
-use rustc_data_structures::stable_hash::StableHasher;
 use rustc_data_structures::sync::{FreezeLock, par_for_each_in};
 use rustc_data_structures::unhash::UnhashMap;
 use rustc_hashes::Hash64;
@@ -38,7 +37,6 @@ use rustc_span::def_id::{CRATE_MOD_ID, LocalModId};
 use rustc_span::hygiene::{HygieneRemapper, LocalExpnIdRemapper, SyntaxContextRemapper};
 use rustc_span::{BytePos, FileName, Ident, RemapPathScopeComponents, Span, Symbol};
 use std::fmt::Write;
-use std::hash::Hash;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -120,14 +118,10 @@ impl Search {
         &self.name
     }
 
-    /// As `DefKey::compute_stable_hash`, without a symbol for each name.
     fn hash(&mut self, entry: &Entry) -> u64 {
-        let mut hasher = StableHasher::new();
-        self.root.hash(&mut hasher);
-        std::mem::discriminant(&DefPathData::TypeNs(rustc_span::sym::dummy)).hash(&mut hasher);
-        self.name(entry).hash(&mut hasher);
-        0u32.hash(&mut hasher);
-        hasher.finish::<Hash64>().as_u64()
+        let root = self.root;
+        let data = DefPathData::TypeNs(rustc_span::sym::dummy);
+        super::impls::path_hash(root, data, Some(self.name(entry)), 0)
     }
 
     fn entry(&mut self, hash: u64, generation: u32) -> Option<Entry> {
@@ -149,6 +143,16 @@ pub(crate) fn provide(providers: &mut Providers) {
     providers.queries.analysis = |tcx, key| {
         (DEFAULT.get().unwrap().queries.analysis)(tcx, key);
         begin(tcx);
+    };
+    providers.queries.resolver_for_lowering_raw = |tcx, key| {
+        let found = (DEFAULT.get().unwrap().queries.resolver_for_lowering_raw)(tcx, key);
+        if let Some(path) = wanted(tcx) {
+            let seen = read(&path, tcx.stable_crate_id(LOCAL_CRATE).as_u64())
+                .map(|known| known.entries.iter().map(|e| e.hash).collect())
+                .unwrap_or_default();
+            super::impls::rename(tcx, &found.0.borrow(), &found.1.borrow(), &seen);
+        }
+        found
     };
     // rustc asks for the first of these right after the sort, and for none
     // of them before it.
@@ -384,15 +388,20 @@ fn assign(
     Some(entries)
 }
 
+/// Where the numbers of this crate are, if it is to have stable ones.
+fn wanted(tcx: TyCtxt<'_>) -> Option<PathBuf> {
+    let path = std::env::var_os(PATH).map(PathBuf::from)?;
+    (tcx.sess.opts.incremental.is_none()
+        && tcx.crate_types() == [crate::CrateType::Rlib]
+        && tcx.sess.dcx().has_errors_or_delayed_bugs().is_none())
+    .then_some(path)
+}
+
 fn begin(tcx: TyCtxt<'_>) {
-    let Some(path) = std::env::var_os(PATH).map(PathBuf::from) else {
+    let Some(path) = wanted(tcx) else {
         return;
     };
-    if tcx.sess.opts.incremental.is_some()
-        || tcx.crate_types() != [crate::CrateType::Rlib]
-        || tcx.sess.dcx().has_errors_or_delayed_bugs().is_some()
-        || !tcx.untracked().definitions.is_frozen()
-    {
+    if !tcx.untracked().definitions.is_frozen() {
         return;
     }
     prefetch(tcx);

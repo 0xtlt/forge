@@ -1689,8 +1689,22 @@ fn edit_items(optimized: bool) {
             "derive added above other impls",
             "#[derive(Clone)] pub struct S(pub i32); pub struct U; impl U { pub fn one(&self) -> i32 { 1 } } pub fn one() -> i32 { 1 }",
             "#[derive(Debug, Clone)] pub struct S(pub i32); pub struct U; impl U { pub fn one(&self) -> i32 { 1 } } pub fn one() -> i32 { 1 }",
-            "leaf::one()",
             "leaf::U.one() * leaf::S(1).clone().0",
+            "{ struct W<T>(T); trait A { fn a(&self) -> i32 { 1 } } impl<T: std::fmt::Debug> A for W<T> {}
+            trait B { fn a(&self) -> i32 { 1 } } impl<T> B for &W<T> {} (&W(leaf::S(1))).a() }",
+        ),
+        (
+            "impls added above others",
+            "pub trait T { fn t(&self) -> i32 { 1 } } pub trait V { fn v(&self) -> i32 { 1 } } pub struct S;
+            impl S { pub fn one(&self) -> i32 { 1 } } impl S { pub fn two(&self) -> i32 { 1 } }
+            impl T for S {} const _: () = { impl V for S {} };",
+            "pub trait T { fn t(&self) -> i32 { 1 } } pub trait V { fn v(&self) -> i32 { 1 } } pub struct S;
+            #[derive(Clone, Debug)] pub struct N; impl N { pub fn one(&self) -> i32 { 2 } }
+            impl T for N {} const _: () = { impl V for N {} }; impl S { pub fn zero(&self) -> i32 { 0 } }
+            impl S { fn new(&self) -> i32 { 0 } pub fn one(&self) -> i32 { 1 } } impl S { pub fn two(&self) -> i32 { 1 } }
+            impl T for S {} const _: () = { impl V for S {} };",
+            "leaf::S.one() * leaf::S.two() * leaf::T::t(&leaf::S) * leaf::V::v(&leaf::S)",
+            "1 }\npub use leaf::*;\nfn f() -> i32 { 1",
         ),
         (
             "line moved above a bound copied to another type",
