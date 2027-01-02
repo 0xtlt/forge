@@ -103,7 +103,9 @@ struct Upstream<'a> {
     svh: u128,
     path: &'a str,
     items: &'a [[u8; 16]],
-    sites: &'a [[u8; 24]],
+    /// The hash, position and number of each of its items in this metadata, or
+    /// `None` if it had no map then.
+    sites: Option<&'a [[u8; 16]]>,
 }
 
 struct Reads<'a> {
@@ -131,7 +133,10 @@ impl<'a> Reads<'a> {
                 svh,
                 path: std::str::from_utf8(input.take(len)?).ok()?,
                 items: input.table()?,
-                sites: input.table()?,
+                sites: match input.take(1)? {
+                    [0] => None,
+                    _ => Some(input.table()?),
+                },
             });
         }
         let index = crates.iter().enumerate().map(|(i, up)| (up.krate, i));
@@ -261,13 +266,13 @@ impl Changes {
     /// offsets and widths are unchanged. Otherwise compile instead.
     fn translate(&mut self, up: &Upstream<'_>, map: &Map<'_>) -> Option<()> {
         let width = |i: u64| (64 - i.leading_zeros()).max(1).div_ceil(7);
-        for site in up.sites {
+        for site in up.sites? {
             let number = word(find(map.numbers, word(site, 0))?, 1);
-            if width(number) != width(word(site, 2)) {
+            let (at, before) = (word(site, 1) >> 32, word(site, 1) & 0xffff_ffff);
+            if width(number) != width(before) {
                 return None;
             }
-            self.numbers
-                .push((word(site, 1).try_into().ok()?, number.try_into().ok()?));
+            self.numbers.push((at as usize, number.try_into().ok()?));
         }
         Some(())
     }

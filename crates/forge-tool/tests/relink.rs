@@ -2076,9 +2076,9 @@ fn reused_metadata_points_to_the_right_foreign_items() {
          pub fn make<T>(_: T) -> Record { leaf::produce() }",
     );
     let padding: String = (0..150)
-        .map(|n| format!("pub fn pad{n}() {{}}\n"))
+        .map(|n| format!("pub fn leaf_pad{n}() {{}}\n"))
         .collect();
-    p.write("middle/src/other.rs", &padding);
+    p.write("middle/src/other.rs", &padding.replace("leaf", "middle"));
     for (i, mode) in ["1", "verify", "1", "1", "verify", "1", "verify", "1"]
         .into_iter()
         .enumerate()
@@ -2086,6 +2086,7 @@ fn reused_metadata_points_to_the_right_foreign_items() {
         let extra: String = (0..i)
             .map(|n| format!("pub fn extra{n}() {{}}\n"))
             .collect();
+        // These numbers need two bytes. No item had one which needs less.
         let wide = if i >= 5 { &padding[..] } else { "" };
         p.write(
             "leaf/src/lib.rs",
@@ -2112,18 +2113,7 @@ fn reused_metadata_points_to_the_right_foreign_items() {
                 .env("RUSTFLAGS", "-Zthreads=1 -Zshare-generics=y"),
             &(2 * i).to_string(),
         );
-        if i == 5 {
-            // A one-byte index no longer fits. Both libraries have their
-            // own references to leaf; both must be compiled.
-            assert!(
-                log.contains("interface changed: leaf: item numbers"),
-                "{log}"
-            );
-            assert!(
-                !log.contains("relink: reused middle") && !log.contains("relink: reused upper"),
-                "{log}"
-            );
-        } else if i != 0 {
+        if i != 0 {
             let event = if mode == "1" { "reused" } else { "verified" };
             assert!(log.contains(&format!("relink: {event} middle")), "{log}");
             assert!(log.contains(&format!("relink: {event} upper")), "{log}");

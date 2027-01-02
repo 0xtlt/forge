@@ -332,9 +332,12 @@ pub(crate) fn save(tcx: TyCtxt<'_>, path: &std::path::Path) {
         reads.entry(krate).or_default().push(read);
     }
 
-    let mut sites: FxHashMap<CrateNum, Vec<[u64; 3]>> = FxHashMap::default();
+    let mut sites: FxHashMap<CrateNum, Vec<[u64; 2]>> = FxHashMap::default();
     for (krate, hash, pos, number) in SITES.lock().unwrap().drain(..) {
-        let site = [hash, pos as u64, number.into()];
+        let Ok(pos) = u32::try_from(pos) else {
+            return;
+        };
+        let site = [hash, u64::from(pos) << 32 | u64::from(number)];
         sites.entry(krate).or_default().push(site);
     }
     let mut out = MAGIC.to_vec();
@@ -350,6 +353,11 @@ pub(crate) fn save(tcx: TyCtxt<'_>, path: &std::path::Path) {
             .as_ref()
             .or(source.rlib.as_ref())
             .or(source.dylib.as_ref());
+        // Without a map its numbers can't change under this crate. Those of
+        // the standard library and the registry are most there are.
+        let mapped = path
+            .and_then(|path| path.parent())
+            .is_some_and(|out| out.with_file_name(".forge-relink").join("map").is_file());
         let path = path.map_or(&[][..], |path| path.as_os_str().as_encoded_bytes());
         count(&mut out, path.len());
         out.extend(path);
@@ -358,8 +366,11 @@ pub(crate) fn save(tcx: TyCtxt<'_>, path: &std::path::Path) {
         count(&mut out, items.len());
         out.extend(items.iter().flatten().flat_map(|n| n.to_le_bytes()));
         let sites = sites.remove(&krate).unwrap_or_default();
-        count(&mut out, sites.len());
-        out.extend(sites.iter().flatten().flat_map(|n| n.to_le_bytes()));
+        out.push(mapped.into());
+        if mapped {
+            count(&mut out, sites.len());
+            out.extend(sites.iter().flatten().flat_map(|n| n.to_le_bytes()));
+        }
     }
     let mut words: Vec<u64> = words.into_iter().collect();
     words.sort_unstable();

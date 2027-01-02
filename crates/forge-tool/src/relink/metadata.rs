@@ -249,3 +249,29 @@ pub(super) fn stub(file: &std::fs::File, svh: &[u8; 16]) -> Option<u64> {
     }
     found
 }
+
+#[cfg(test)]
+mod tests {
+    use super::renumber;
+
+    #[test]
+    fn a_number_is_only_replaced_by_one_as_long() {
+        let bytes = [7, 127, 0x80, 1, 0xff, 0x7f, 9, 0, 0, 0, 0];
+        let change = |at, number| {
+            let mut bytes = bytes;
+            renumber(&mut bytes, &[(at, number)]).map(|()| bytes)
+        };
+        for (at, number, at_that) in [
+            (1, 0, &[0][..]),
+            (2, 16383, &[0xff, 0x7f]),
+            (4, 128, &[0x80, 1]),
+        ] {
+            let mut expected = bytes;
+            expected[at..][..at_that.len()].copy_from_slice(at_that);
+            assert_eq!(change(at, number), Some(expected));
+        }
+        for (at, number) in [(1, 128), (2, 127), (4, 16384), (9, 1)] {
+            assert_eq!(change(at, number), None, "{at} {number}");
+        }
+    }
+}

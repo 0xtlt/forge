@@ -1,6 +1,8 @@
-//! Keep the path hashes of the definitions of this lineage, including removed
-//! ones, so that `impls` can recognize them again. rustc chooses the actual
-//! numbers in metadata; `map` records them by path hash.
+//! Keep the path hashes of the definitions in the last build, so that `impls`
+//! can recognize them again. rustc chooses the actual
+//! numbers in metadata; `map` records them by path hash. Most follow the order
+//! of the sources. A dependent is only reused while they need as many bytes, so
+//! the first 127, which need one, go to definitions that stand for nothing.
 //!
 //! Locations refer to source files by number as well. rustc gives those out
 //! as it first meets a file while it encodes metadata, so one more module
@@ -10,15 +12,16 @@
 use rustc_ast::attr::data_structures::CfgEntry;
 use rustc_attr_ir::StrippedCfgItem;
 use rustc_data_structures::fx::FxIndexMap;
-use rustc_data_structures::unhash::UnhashSet;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CRATE_DEF_ID, LOCAL_CRATE, LocalDefId, LocalDefIdSet};
+use rustc_hir::definitions::{DefPathData, PerParentDisambiguatorState};
 use rustc_middle::query::LocalCrate;
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::util::Providers;
 use rustc_span::def_id::{CRATE_MOD_ID, LocalModId};
 use rustc_span::{BytePos, FileName, Ident, RemapPathScopeComponents, Span, Symbol};
 use std::hash::{BuildHasher, RandomState};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -26,6 +29,8 @@ pub(super) const PATH: &str = "__FORGE_RELINK_NUMBERS";
 const HEADER: &[u8; 8] = b"forgenm4";
 
 static DEFAULT: OnceLock<Providers> = OnceLock::new();
+/// The definitions which stand for nothing.
+static RESERVED: OnceLock<Range<u32>> = OnceLock::new();
 static ACTIVE: Mutex<Option<(u64, Vec<Span>)>> = Mutex::new(None);
 
 /// This session's lineage, if it has one.
@@ -42,6 +47,9 @@ pub(crate) fn provide(providers: &mut Providers) {
         crate::unit_report::relinking(|| save(tcx));
     };
     providers.queries.resolver_for_lowering_raw = |tcx, key| {
+        if wanted(tcx).is_some() {
+            reserve(tcx);
+        }
         let found = (DEFAULT.get().unwrap().queries.resolver_for_lowering_raw)(tcx, key);
         if let Some(path) = wanted(tcx) {
             let seen = read(&path, tcx.stable_crate_id(LOCAL_CRATE).as_u64())
@@ -69,6 +77,25 @@ pub(crate) fn provide(providers: &mut Providers) {
         let items: Vec<_> = markers.chain(items.iter().cloned()).collect();
         tcx.arena.alloc_from_iter(items)
     };
+    // Metadata holds nothing but the name of one of these.
+    providers.queries.def_kind = |tcx, key: LocalDefId| {
+        let number = key.local_def_index.as_u32();
+        if RESERVED.get().is_some_and(|ids| ids.contains(&number)) {
+            return DefKind::GlobalAsm;
+        }
+        (DEFAULT.get().unwrap().queries.def_kind)(tcx, key)
+    };
+}
+
+fn reserve(tcx: TyCtxt<'_>) {
+    let mut table = tcx.untracked().definitions.write();
+    let first = table.num_definitions() as u32;
+    let mut names = PerParentDisambiguatorState::new(CRATE_DEF_ID);
+    let name = DefPathData::TypeNs(Symbol::intern("reserved by forge"));
+    for _ in first..128 {
+        table.create_def(CRATE_DEF_ID, name, &mut names);
+    }
+    let _ = RESERVED.set(first..table.num_definitions() as u32);
 }
 
 struct Known {
@@ -112,28 +139,21 @@ fn save(tcx: TyCtxt<'_>) -> Option<()> {
     let krate = tcx.stable_crate_id(LOCAL_CRATE).as_u64();
     // `tcx.definitions` would wait for the analysis this is a part of.
     let real = tcx.untracked().definitions.get()?;
-    let mut hashes: UnhashSet<_> = real
+    let hashes: Vec<u64> = real
         .enumerated_keys_and_path_hashes()
         .map(|(_, _, hash)| hash.local_hash().as_u64())
         .collect();
-    let mut known = read(&path, krate)
-        .filter(|old| old.hashes.iter().filter(|h| !hashes.contains(*h)).count() <= hashes.len())
-        .unwrap_or_else(|| Known {
-            lineage: RandomState::new()
-                .hash_one((std::process::id(), std::time::SystemTime::now())),
-            hashes: Vec::new(),
-            files: Vec::new(),
-        });
-    for hash in &known.hashes {
-        hashes.remove(hash);
-    }
-    known.hashes.extend(hashes);
+    let known = read(&path, krate).unwrap_or_else(|| Known {
+        lineage: RandomState::new().hash_one((std::process::id(), std::time::SystemTime::now())),
+        hashes: Vec::new(),
+        files: Vec::new(),
+    });
     let files = modules(tcx, known.files);
-    let mut rest = Vec::with_capacity(8 * (known.hashes.len() + 3));
+    let mut rest = Vec::with_capacity(8 * (hashes.len() + 3));
     rest.extend(krate.to_le_bytes());
     rest.extend(known.lineage.to_le_bytes());
-    rest.extend((known.hashes.len() as u64).to_le_bytes());
-    for hash in known.hashes {
+    rest.extend((hashes.len() as u64).to_le_bytes());
+    for hash in hashes {
         rest.extend(hash.to_le_bytes());
     }
     for name in files.keys() {
