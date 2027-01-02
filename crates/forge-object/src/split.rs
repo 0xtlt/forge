@@ -345,19 +345,17 @@ fn weak_targets(
     place: &[Place],
     users: &[Vec<u32>],
 ) -> FxHashMap<u32, u32> {
-    let mut mixed = FxHashMap::default();
+    let mut targets = FxHashMap::default();
     let mut original = FxHashMap::default();
-    for (name, by) in units.mixed_imports() {
+    for (name, uses) in units.weak_imports() {
         let symbol = decls.func_by_name(name).map(Symbol::Func).or_else(|| decls.data_by_name(name).map(Symbol::Data));
         let Some(symbol) = symbol else { continue };
         let node = graph.node(symbol);
-        if place[node] == Place::Absent {
-            let weak = graph.external();
-            mixed.insert(node as u32, (weak, by));
-            original.insert(weak, node as u32);
-        }
+        let weak = graph.external();
+        targets.insert(node as u32, (weak, uses));
+        original.insert(weak, node as u32);
     }
-    if !mixed.is_empty() {
+    if !targets.is_empty() {
         for (n, &p) in place.iter().enumerate() {
             let consumers = match &p {
                 Place::Unit(unit) => std::slice::from_ref(unit),
@@ -365,9 +363,12 @@ fn weak_targets(
             };
             let (start, end) = graph.ranges[n];
             for t in &mut graph.targets[start as usize..end as usize] {
-                if let Some(&(weak, by)) = mixed.get(t) {
-                    let mut strengths = by.iter().filter(|(u, _)| consumers.binary_search(u).is_ok());
-                    if strengths.next().is_some_and(|&(_, w)| w) && strengths.all(|&(_, w)| w) {
+                if let Some(&(weak, uses)) = targets.get(t) {
+                    let source = match n.checked_sub(graph.funcs) {
+                        None => &decls.funcs[n].name,
+                        Some(d) => &decls.datas[d].name,
+                    };
+                    if uses.is_weak(source, consumers) {
                         *t = weak;
                     }
                 }
@@ -476,28 +477,30 @@ fn plan(decls: &ModuleDecls, graph: &mut Graph, mut place: Vec<Place>, units: &U
     for (o, own) in of_object.iter().enumerate() {
         let o = o as u32;
         let mut copied = Vec::new();
-        let mut strong = FxHashSet::default();
         stack.extend(own);
         while let Some(n) = stack.pop() {
             for &t in graph.refs(n as usize) {
-                let i = t as usize;
-                if !original.is_empty() && place[i] == Place::Absent {
-                    if let Some(&symbol) = original.get(&t) {
-                        weak[o as usize].insert(symbol);
-                    } else {
-                        strong.insert(t);
-                    }
-                } else if place[i] == Place::Copied {
-                    if std::mem::replace(&mut seen[i], o) != o {
-                        copied.push(t);
-                        stack.push(t);
-                    }
+                // A weak edge visits its own node. Visiting the original
+                // node as well makes the import strong in this object.
+                if std::mem::replace(&mut seen[t as usize], o) == o {
+                    continue;
+                }
+                let symbol = if let Some(&symbol) = original.get(&t) {
+                    weak[o as usize].insert(symbol);
+                    symbol
+                } else {
+                    t
+                };
+                let i = symbol as usize;
+                if place[i] == Place::Copied {
+                    copied.push(symbol);
+                    stack.push(symbol);
                 } else if owner[i] != NONE && owner[i] != o && local(i) {
                     shared[i] = true;
                 }
             }
         }
-        weak[o as usize].retain(|t| !strong.contains(t));
+        weak[o as usize].retain(|&t| seen[t as usize] != o);
         copied.sort_unstable();
         copies.push(copied);
     }
@@ -521,10 +524,10 @@ impl Builder<'_> {
     }
 
     fn import(&self, node: usize, linkage: Linkage) -> Linkage {
-        if linkage.is_definition() {
-            Linkage::Import
-        } else if self.weak.contains(&(node as u32)) {
+        if self.weak.contains(&(node as u32)) {
             Linkage::WeakImport
+        } else if linkage.is_definition() {
+            Linkage::Import
         } else {
             linkage
         }

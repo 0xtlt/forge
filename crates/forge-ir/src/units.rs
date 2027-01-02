@@ -1,8 +1,9 @@
 //! Where the definitions of a merged module come from, to write it as one
 //! object per codegen unit again.
 
-use crate::{Linkage, Module, ModuleDecls};
-use std::collections::BTreeMap;
+use crate::{Linkage, Module, ModuleDecls, Symbol};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The codegen units that were merged into a module.
 ///
@@ -19,13 +20,42 @@ pub struct Units {
     /// The unit of each data object, sorted by name. Not in it: anonymous
     /// constants, and names that several units define.
     datas: Vec<(String, u32)>,
-    /// Only names imported both weakly and strongly need fixing after merge.
-    /// Each entry records (unit, weak) in unit order.
-    imports: BTreeMap<String, Vec<(u32, bool)>>,
+    /// Names imported weakly by at least one unit, even if another defines them.
+    imports: BTreeMap<String, ImportUses>,
     /// What keeps the names of this crate's local symbols apart from other
     /// crates' once several of its objects share them. Upper case
     /// hexadecimal digits: demanglers drop a `.llvm.` suffix made of them.
     pub tag: String,
+}
+
+/// The binding of a symbol before merging its declarations.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
+pub struct ImportUses {
+    /// (unit, weak) in unit order.
+    declarations: Vec<(u32, bool)>,
+    /// Definitions from which only weak uses were reachable before inlining.
+    weak_sources: BTreeSet<String>,
+}
+
+impl ImportUses {
+    /// A strong consumer takes precedence for a shared definition. If none
+    /// declared the symbol, follow the original reference through inlining.
+    pub fn is_weak(&self, source: &str, consumers: &[u32]) -> bool {
+        let mut matched = false;
+        for &(unit, weak) in &self.declarations {
+            if consumers.binary_search(&unit).is_ok() {
+                if !weak {
+                    return false;
+                }
+                matched = true;
+            }
+        }
+        matched || self.only_weak() || self.weak_sources.contains(source)
+    }
+
+    fn only_weak(&self) -> bool {
+        self.declarations.iter().all(|&(_, weak)| weak)
+    }
 }
 
 impl Units {
@@ -64,17 +94,65 @@ impl Units {
         if !units.imports.is_empty() {
             for (name, unit, weak) in imports {
                 if let Some(by) = units.imports.get_mut(name) {
-                    by.push((unit, weak));
+                    by.declarations.push((unit, weak));
                 }
             }
-            units.imports.retain(|_, by| by.iter().any(|&(_, weak)| !weak));
+            if units.imports.values().any(|uses| !uses.only_weak()) {
+                units.record_sources(modules);
+            }
         }
         units
     }
 
-    /// Imports whose strength varies between units.
-    pub fn mixed_imports(&self) -> impl Iterator<Item = (&str, &[(u32, bool)])> {
-        self.imports.iter().map(|(name, by)| (name.as_str(), by.as_slice()))
+    /// Inlining can replace a reference to a helper or a pointer cell with
+    /// a reference to the import itself. Walk backwards from mixed imports
+    /// while each original edge still has its binding.
+    fn record_sources(&mut self, modules: &[Module]) {
+        let mut users: FxHashMap<&str, Vec<(&str, bool)>> = FxHashMap::default();
+        for m in modules {
+            let mut record = |source, target| {
+                let weak = match target {
+                    Symbol::Func(f) => m.decls.func(f).linkage,
+                    Symbol::Data(d) => m.decls.data(d).linkage,
+                } == Linkage::WeakImport;
+                users.entry(m.decls.symbol_name(target)).or_default().push((source, weak));
+            };
+            for (id, body) in m.defined_funcs() {
+                for target in crate::body_cache::function_symbols(body) {
+                    record(m.decls.func(id).name.as_str(), target);
+                }
+            }
+            for d in &m.decls.datas {
+                for r in &d.relocs {
+                    record(d.name.as_str(), r.target);
+                }
+            }
+        }
+        for (name, uses) in &mut self.imports {
+            if uses.only_weak() {
+                continue;
+            }
+            let Some(direct) = users.get(name.as_str()) else { continue };
+            let mut stack = direct.clone();
+            let mut seen = FxHashSet::default();
+            while let Some((source, weak)) = stack.pop() {
+                if seen.insert((source, weak))
+                    && let Some(by) = users.get(source)
+                {
+                    stack.extend(by.iter().map(|&(caller, _)| (caller, weak)));
+                }
+            }
+            for &(source, weak) in &seen {
+                if weak && !seen.contains(&(source, false)) {
+                    uses.weak_sources.insert(source.to_owned());
+                }
+            }
+        }
+    }
+
+    /// Symbols imported weakly by one or more units.
+    pub fn weak_imports(&self) -> impl Iterator<Item = (&str, &ImportUses)> {
+        self.imports.iter().map(|(name, uses)| (name.as_str(), uses))
     }
 
     /// Separately built static libraries can have the same stable crate ID.

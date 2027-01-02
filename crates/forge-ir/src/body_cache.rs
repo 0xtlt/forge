@@ -636,7 +636,7 @@ impl SymbolRefs for Function {
 
 /// The symbols a function names: those of its instructions, then the types
 /// its landing pads catch.
-fn function_symbols(f: &Function) -> impl Iterator<Item = Symbol> + '_ {
+pub(crate) fn function_symbols(f: &Function) -> impl Iterator<Item = Symbol> + '_ {
     let types = f.eh.iter().flat_map(|eh| &eh.types).map(|&t| Symbol::Data(t));
     f.insts.iter().filter_map(inst_symbol).chain(types)
 }
