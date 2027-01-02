@@ -3708,18 +3708,11 @@ fn wave32_vnni_gfni_maskmov_gather_encodings_match_clang() {
     }
 
     // ------------------------------------------------ AVX2 gathers (VSIB), with the destination and mask copies
-    let gathers = [
-        (GatherOp::Dd, "dword"),
-        (GatherOp::Dq, "qword"),
-        (GatherOp::Qd, "dword"),
-        (GatherOp::Qq, "qword"),
-        (GatherOp::Dps, "dword"),
-        (GatherOp::Dpd, "qword"),
-        (GatherOp::Qps, "dword"),
-        (GatherOp::Qpd, "qword"),
-    ];
+    // The operands have no size: clang 18 and Xcode's refuse the one of an
+    // element, which later ones want.
+    let gathers = [GatherOp::Dd, GatherOp::Dq, GatherOp::Qd, GatherOp::Qq, GatherOp::Dps, GatherOp::Dpd, GatherOp::Qps, GatherOp::Qpd];
     let bases = [0u8, 1, 4, 5, 7, 8, 12, 13, 15];
-    for (gi, &(op, sz)) in gathers.iter().enumerate() {
+    for (gi, &op) in gathers.iter().enumerate() {
         for wide in [false, true] {
             let dn = |r: Reg| if op.dst_wide(wide) { yn(r) } else { xn(r) };
             let inr = |r: Reg| if op.idx_wide(wide) { yn(r) } else { xn(r) };
@@ -3743,7 +3736,7 @@ fn wave32_vnni_gfni_maskmov_gather_encodings_match_clang() {
                         v if v < 0 => format!(" - {}", -v),
                         v => format!(" + {v}"),
                     };
-                    asm += &format!("{} {}, {sz} ptr [{} + {mul}*{}{d}], {}", op.name(), dn(rd), q(b), inr(idx), dn(mt));
+                    asm += &format!("{} {}, [{} + {mul}*{}{d}], {}", op.name(), dn(rd), q(b), inr(idx), dn(mt));
                     push(
                         MInst::VexGather { op, wide, rd, src, base: b, idx, scale, disp, mask, mt },
                         true,
