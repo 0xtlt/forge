@@ -795,7 +795,7 @@ pub struct Invocation<'a> {
 /// Whether a compilation unit can load an impure proc-macro (directly or
 /// transitively through a re-exporting library).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ImpureDep {
+pub(crate) enum ImpureDep {
     Clean,
     /// Detected via a verified `--extern` sidecar or direct dylib inspection;
     /// propagates a `1` sidecar onto this unit's extern-able outputs.
@@ -807,7 +807,7 @@ enum ImpureDep {
 }
 
 impl ImpureDep {
-    fn is_impure(self) -> bool {
+    pub(crate) fn is_impure(self) -> bool {
         self != ImpureDep::Clean
     }
 
@@ -1158,7 +1158,7 @@ impl<'a> Invocation<'a> {
     }
 
     /// Does rustc write debug info for this unit? Yes if in doubt.
-    fn has_debuginfo(&self) -> bool {
+    pub(crate) fn has_debuginfo(&self) -> bool {
         let options = codegen_options(self.hashed.iter().copied()).filter(|(key, _)| key == "debuginfo");
         self.hashed.iter().any(|(flag, _)| *flag == "-g") || options.last().is_some_and(|(_, level)| !matches!(level, Some("0" | "none")))
     }
@@ -1676,7 +1676,7 @@ impl<'a> Invocation<'a> {
     ///   `--extern` is not matched to a verified-clean dylib, or `-L all=` /
     ///   `-L crate=` search dirs are present, do we conservatively fall back to
     ///   scanning `-L` directories.
-    fn loads_manifest_reader(&self) -> bool {
+    pub(crate) fn loads_manifest_reader(&self) -> bool {
         *self.loads_manifest_reader.get_or_init(|| self.compute_loads_manifest_reader())
     }
 
@@ -1776,7 +1776,7 @@ impl<'a> Invocation<'a> {
     /// Uses the same verified sidecar propagation graph as
     /// [`Invocation::loads_manifest_reader`] so unrelated crates sharing a
     /// `deps/` directory keep hitting the shared store normally.
-    fn loads_impure_macro(&self) -> ImpureDep {
+    pub(crate) fn loads_impure_macro(&self) -> ImpureDep {
         *self.loads_impure_macro.get_or_init(|| self.compute_loads_impure_macro())
     }
 
@@ -1921,7 +1921,7 @@ impl<'a> Invocation<'a> {
         self.is_link() && !self.can_be_extern() && !self.crate_name.starts_with("build_script_")
     }
 
-    fn output_stem(&self) -> String {
+    pub(crate) fn output_stem(&self) -> String {
         format!("{}{}", self.crate_name, self.extra_filename)
     }
 
@@ -2845,6 +2845,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", HOST_LINKER_ENV, "FORGE_DEV_DYLIB", "FORGE_ALLOCATOR", "FORGE_ALLOC_ARCHIVE", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
     crate::cargo_shim::ENABLE_ENV, crate::cargo_shim::DEPTH_ENV,
+    crate::relink::ENV,
     crate::test_cache::ENABLE_ENV, crate::test_cache::EXCLUDE_ENV, crate::test_cache::MAX_BYTES_ENV,
     "FORGE_TURBO", "FORGE_AUTO_SEED", crate::android_ndk::API_ENV,
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
@@ -4212,7 +4213,7 @@ fn retire_artifact_records(artifact: &Path) {
     let _ = fs::remove_file(crate::dev_dylib::graph_file(artifact));
 }
 
-fn retire_warm_incr_records(inv: &Invocation) {
+pub(crate) fn retire_warm_incr_records(inv: &Invocation) {
     let stem = inv.output_stem();
     retire_artifact_records(&inv.out_dir.join(format!("lib{stem}.rmeta")));
     retire_artifact_records(&inv.out_dir.join(format!("lib{stem}.rlib")));
@@ -4230,6 +4231,10 @@ fn retire_warm_incr_records(inv: &Invocation) {
 
 fn write_warm_incr_records(inv: &Invocation, path: &Path, stamp: Option<&str>) {
     write_warm_incr_id_with_stamp(path, stamp);
+    write_macro_records(inv, path, stamp);
+}
+
+pub(crate) fn write_macro_records(inv: &Invocation, path: &Path, stamp: Option<&str>) {
     write_manifest_reader_stamp_only(path, inv.loads_manifest_reader(), stamp);
     write_impure_macro_stamp_only(path, inv.loads_impure_macro(), stamp);
     note_impure_provenance(path, inv, None);
@@ -5803,7 +5808,7 @@ fn session_log(ctx: &Ctx, kind: &str, inv: &Invocation, bytes: u64, ms: u64, det
     session_line(ctx, kind, inv.crate_name, bytes, ms, detail);
 }
 
-fn session_line(ctx: &Ctx, kind: &str, crate_name: &str, bytes: u64, ms: u64, detail: &str) {
+pub(crate) fn session_line(ctx: &Ctx, kind: &str, crate_name: &str, bytes: u64, ms: u64, detail: &str) {
     crate::timings::note(kind, detail);
     let Some(path) = &ctx.session else { return };
     if let Ok(mut f) = fs::File::options().create(!cfg!(windows)).append(true).open(path) {
@@ -6104,6 +6109,7 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     // Only run_rustc may select an LLVM mode for this invocation. An
     // inherited switch could store LLVM's code under the keys of Forge's.
     cmd.env_remove(LLVM_CODEGEN_ENV);
+    crate::relink::strip(&mut cmd);
     // `forge timings`: the plugin tags its lines with this wrapper's id.
     if crate::timings::enabled() {
         cmd.env(crate::timings::ID_ENV, crate::timings::invocation_id());
@@ -7137,6 +7143,7 @@ struct Exit {
 /// as it comes.
 #[derive(Default)]
 struct Forward<'a> {
+    relink_proof: Option<(&'a Path, &'a UnitReport)>,
     /// The unit is compiled again with LLVM if the backend fails on it
     /// ([`retry_with_llvm`]): from the first line that says rustc failed
     /// ([`starts_failure`]) on, nothing goes to cargo until the wrapper
@@ -7242,6 +7249,11 @@ fn run_rustc<T>(
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire_for(job);
     let (mut cmd, _args_file) = command(compiler, args, extra, sdkroot, bootstrap);
+    if let Some((path, report)) = forward.relink_proof {
+        cmd.env(crate::relink::PROOF, path)
+            .env("__FORGE_UNIT_REPORT", &report.path)
+            .env("__FORGE_UNIT_TOKEN", &report.token);
+    }
     if let Some(mode) = forward.llvm_mode {
         cmd.env(LLVM_CODEGEN_ENV, mode);
     }
@@ -7277,6 +7289,18 @@ fn run_rustc<T>(
         match reader.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
+        }
+        if forward.relink_proof.is_some() && line == b"__FORGE_RELINK_READY\n" {
+            forward.hold_metadata = false;
+            if let Some(held) = forward.held.take() {
+                held.kept(&stderr_all).split_inclusive(|&b| b == b'\n').for_each(&mut tell);
+            }
+            continue;
+        }
+        if forward.relink_proof.is_some() && announces_metadata(&line)
+            && let Some(at) = memchr::memmem::rfind(&line, b".rmeta.forge\"")
+        {
+            line.drain(at + 6..at + 12);
         }
         if let Some((rel, abs)) = rel_out_dir
             && let Some(expanded) = expand_rel_out_dir_in_artifact(&line, rel, abs)
@@ -9284,6 +9308,26 @@ impl UnitReport {
         match fs::read_to_string(&self.path) {
             Ok(text) => parse_unit_report(&text, &self.token),
             Err(_) => ReportOutcome::default(),
+        }
+    }
+
+    // Relinking requires a complete expansion record even if no dylib was
+    // queried. An actual manifest reader can have inputs absent from dep-info.
+    fn relink_guard(&self) -> Result<(), String> {
+        let unknown = || "macro expansions unproven".to_owned();
+        let text = fs::read_to_string(&self.path).map_err(|_| unknown())?;
+        match parse_unit_report(&text, &self.token).guard {
+            GuardVerdict::Clean if text.lines().any(|l| l.strip_prefix("expanded ") == Some(self.token.as_str())) => Ok(()),
+            GuardVerdict::Expanded(paths) => {
+                if let Some(path) = impure_expansion(&paths) {
+                    return Err(format!("impure macro expanded: {}", dylib_crate_name(Path::new(path))));
+                }
+                if let Some(path) = paths.iter().map(Path::new).find(|p| dylib_reads_manifest(p)) {
+                    return Err(format!("manifest-reader macro expanded: {}", dylib_crate_name(path)));
+                }
+                Ok(())
+            }
+            _ => Err(unknown()),
         }
     }
 }
@@ -11656,6 +11700,13 @@ pub fn run(args: &[String]) -> i32 {
     let Some(mut inv) = Invocation::parse(expanded.iter().map(String::as_str)) else {
         return exec_plain(compiler, rargs, &[], None, false);
     };
+    // No lookup, publication or sharing of sessions for participating units.
+    // Keep Cargo's -Cincremental even cold. Registry units still use the store.
+    if std::env::var_os(crate::relink::ACTIVE).is_some()
+        && (inv.input_is_relative() || crate::relink::uses_private_outputs(&inv))
+    {
+        ctx.no_store = true;
+    }
     // Native PGO is for the program. Before the unit's key is made, so that
     // host code is the same unit of the store with and without PGO.
     if inv.pgo_host_code(&ctx, std::env::var_os("CARGO_BIN_NAME").is_some(), std::env::var(PGO_HOST_ENV).ok().as_deref()) {
@@ -12923,9 +12974,50 @@ fn run_unit(
             let marker_path = linker_fallback_marker_path(&cache_dir, ctx, inv, &spec.primary_tag);
             apply_linker_fallback_if_cached(spec, marker_path, &mut extra, None)
         });
+        let mut opaque = None;
+        let mut relink = if std::env::var_os(crate::relink::ACTIVE).is_some() && inv.input_is_relative() {
+            let unit = if inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some()) {
+                Err("build script")
+            } else if inv.is_proc_macro() {
+                Err("proc macro")
+            } else if inv.has_sanitizer() {
+                Err("sanitizer")
+            } else if !uses_forge {
+                Err("non-Forge backend")
+            } else if clippy {
+                Err("Clippy")
+            } else if is_response_file {
+                Err("response file")
+            } else if active_alloc_id.is_some() {
+                Err("Forge allocator")
+            } else if compiler.len() != 1 {
+                Err("wrapped compiler")
+            } else if ctx.dev_dylib {
+                Err("dev dylib")
+            } else if planned_test {
+                Err("test plan")
+            } else if ctx.cross {
+                Err("cross compilation")
+            } else if inv.has_prefer_dynamic() {
+                Err("prefer-dynamic")
+            } else {
+                crate::relink::Unit::begin(ctx, inv, compiler, rargs, &extra, sdkroot)
+            };
+            unit.inspect_err(|reason| {
+                crate::relink::ineligible(ctx, inv.crate_name, reason);
+                opaque = crate::relink::Opaque::begin(ctx, inv, compiler, rargs, &extra, sdkroot);
+            })
+            .ok()
+        } else {
+            None
+        };
+        if let Some(unit) = &mut relink && unit.reuse(&mut extra) {
+            record_rlib_graph_for_unit(ctx, inv);
+            return UnitResult { code: 0, backend: initial_backend };
+        }
         let job = inv.job_profile();
         // Nothing of Forge's is in this rustc: its failures are its own.
-        if marker.is_none() && !ctx.host_macros && linker_fallback.is_none() && dev_dylib_fallback.is_none() {
+        if marker.is_none() && !ctx.host_macros && linker_fallback.is_none() && dev_dylib_fallback.is_none() && opaque.is_none() {
             let code = exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job));
             if code == 0 {
                 record_rlib_graph_for_unit(ctx, inv);
@@ -12933,11 +13025,43 @@ fn run_unit(
             return UnitResult { code, backend: initial_backend };
         }
         let started = SystemTime::now();
-        let mut forward = Forward { hold_failure: inline_retry || linker_fallback.is_some() || dev_dylib_fallback.is_some(), ..Forward::default() };
-        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |_| {}, |_| {});
+        let proof = relink.as_ref().map(|unit| unit.proof.clone());
+        let report = proof.as_ref().map(|path| UnitReport {
+            path: store::temp_sibling(path),
+            token: format!("{:032x}", crate::private_tmp::random_u128()),
+        });
+        let mut forward = Forward {
+            relink_proof: proof.as_deref().zip(report.as_ref()),
+            hold_metadata: relink.as_ref().is_some_and(crate::relink::Unit::await_proof),
+            hold_failure: relink.is_some() || inline_retry || linker_fallback.is_some() || dev_dylib_fallback.is_some(),
+            ..Forward::default()
+        };
+        let original_len = extra.len();
+        extra.extend(relink.as_ref().and_then(crate::relink::Unit::redirect));
+        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |line| {
+            if announces_metadata(line) {
+                if let Some(unit) = &mut relink {
+                    unit.publish();
+                } else if let Some(library) = &opaque {
+                    library.publish(started);
+                }
+            }
+        }, |_| {});
+        extra.truncate(original_len);
+        // A replacement compiler cannot retract the SVH Cargo has consumed.
+        if relink.as_ref().is_some_and(|unit| unit.retained)
+            && !matches!(&run, Ok((Exit { code: Some(0), .. }, ..)))
+        {
+            if let Ok((_, stderr, _)) = &run {
+                release_held(stderr, forward.held.as_ref());
+            }
+            return UnitResult { code: 1, backend: initial_backend };
+        }
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(ctx, inv, *exit, stderr, started)
         {
+            relink = None;
+            forward.relink_proof = None;
             let first = *exit;
             run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |_| {}, |_| {});
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
@@ -12945,7 +13069,15 @@ fn run_unit(
             }
         }
         return match run {
-            Ok((Exit { code: Some(0), .. }, stderr, _)) => {
+            Ok((Exit { code: Some(0), .. }, stderr, stdout)) => {
+                if let Some(unit) = &mut relink
+                    && let Err(error) = unit.finish(&stderr, &stdout, started, report.as_ref().unwrap().relink_guard())
+                {
+                    eprintln!("forge: relink: {}: {error}", inv.crate_name);
+                    return UnitResult { code: 1, backend: initial_backend };
+                }
+                // Without a record, dependents compile.
+                let _ = opaque.as_ref().and_then(|library| library.finish(started));
                 release_held(&stderr, forward.held.as_ref());
                 record_rlib_graph_for_unit(ctx, inv);
                 UnitResult { code: 0, backend: initial_backend }

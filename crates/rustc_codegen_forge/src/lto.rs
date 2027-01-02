@@ -2686,7 +2686,7 @@ fn is_known_forge_env(name: &str) -> bool {
         "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_BUILD_STD", "FORGE_EXPERIMENTAL_WINDOWS",
         // The wrapper selects generic sharing before lowering. The cache
         // already keys on the resulting executable and dependency modules.
-        "FORGE_EXPERIMENTAL_SHARE_GENERICS",
+        "FORGE_EXPERIMENTAL_SHARE_GENERICS", "FORGE_EXPERIMENTAL_RELINK",
         // These configure Cargo's native compiler cache or the Docker linker
         // and runner. The cached object precedes native assembly and linking.
         "FORGE_NATIVE_CACHE", "FORGE_NATIVE_ALLOW", "FORGE_NATIVE_TIMEOUT",

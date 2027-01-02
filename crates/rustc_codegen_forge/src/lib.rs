@@ -44,7 +44,6 @@ extern crate rustc_index;
 extern crate rustc_lint_defs;
 extern crate rustc_metadata;
 extern crate rustc_middle;
-#[cfg(test)]
 extern crate rustc_serialize;
 extern crate rustc_session;
 extern crate rustc_span;
@@ -68,6 +67,9 @@ mod lto;
 mod memory;
 mod num;
 mod place;
+// Reads the metadata encoding of the pinned compiler. Others have no proof.
+#[cfg(forge_relink)]
+mod relink;
 mod shims;
 mod simd;
 #[cfg(all(test, unix))]
@@ -402,6 +404,13 @@ impl CodegenBackend for ForgeCodegenBackend {
             timings::backend_started(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
         }
         unit_report::expanded(tcx);
+        if let Some(_path) = std::env::var_os("__FORGE_RELINK_PROOF") {
+            #[cfg(forge_relink)]
+            relink::record(tcx, _path.as_ref());
+            // The wrapper may already have rustc's metadata notification.
+            // Wake it even when no proof was possible, without polling.
+            eprintln!("__FORGE_RELINK_READY");
+        }
         driver::note_deferred_deps(tcx);
         if let lto::Role::Write(path) = driver::lto_role(tcx) {
             lto::record::begin(tcx);
@@ -496,7 +505,9 @@ impl CodegenBackend for ForgeCodegenBackend {
             Ok(more) => compiled_modules.modules.extend(more),
             Err(e) => sess.dcx().fatal(e),
         }
-        let strip_list = if apple_ld {
+        // A saved link must not rely on a temporary strip list derived
+        // from the previous build's folded aliases.
+        let strip_list = if apple_ld && std::env::var_os("__FORGE_RELINK_PROOF").is_none() {
             strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs)
         } else {
             None

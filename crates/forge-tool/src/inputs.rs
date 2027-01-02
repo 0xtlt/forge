@@ -436,7 +436,7 @@ fn changed_runs(
 
 /// What the script printed, in either layout of the target directory, and
 /// the date that Cargo gave this file: when the script started.
-fn transcript(out: &Path) -> Option<(PathBuf, SystemTime)> {
+pub(crate) fn transcript(out: &Path) -> Option<(PathBuf, SystemTime)> {
     let unit = out.parent()?;
     let path = [unit.join("run/stdout"), unit.join("output")].into_iter().find(|p| p.is_file())?;
     let at = fs::metadata(&path).ok()?.modified().ok()?;

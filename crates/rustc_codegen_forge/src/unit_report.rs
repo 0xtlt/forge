@@ -43,6 +43,7 @@ use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
 use rustc_metadata::creader::{MetadataLoader, MetadataLoaderDyn};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::LocalExpnId;
+use rustc_span::hygiene::{ExpnKind, MacroKind};
 use rustc_target::spec::Target;
 
 /// The report file and the token of this invocation, when the wrapper
@@ -149,12 +150,24 @@ fn expanded_dylibs(tcx: TyCtxt<'_>) -> Option<BTreeSet<String>> {
     // all, and too late to show anywhere: the metadata is already encoded.
     let end = LocalExpnId::fresh_empty().as_u32();
     let mut crates = BTreeSet::new();
+    let relink = std::env::var_os("__FORGE_RELINK_PROOF").is_some();
     for id in (1..end).map(LocalExpnId::from_u32) {
         // Nobody knows what an id without data stands for.
         if id.to_expn_id().expn_hash().is_root() {
             return None;
         }
-        crates.extend(id.expn_data().macro_def_id.map(|macro_| macro_.krate.as_u32()));
+        let data = id.expn_data();
+        if let Some(def) = data.macro_def_id {
+            crates.insert(def.krate.as_u32());
+        } else if relink && let ExpnKind::Macro(kind, _) = data.kind {
+            // In rustc_resolve::macros, a successfully resolved attribute
+            // is either Def(Macro, id) or NonMacroAttr. The latter includes
+            // inert derive helpers and tool attributes, not macro calls.
+            if kind == MacroKind::Attr && data.def_site.is_dummy() && data.parent_module.is_none() {
+                continue;
+            }
+            return None;
+        }
     }
     let mut dylibs = BTreeSet::new();
     for krate in crates.into_iter().map(CrateNum::from_u32).filter(|&krate| krate != LOCAL_CRATE) {
