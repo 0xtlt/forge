@@ -95,7 +95,7 @@ pub(crate) fn run(m: &mut Module, level: OptLevel) -> Vec<FuncId> {
     }
     // The calls to replace, by caller.
     let shared = &*m;
-    let sites = crate::util::par_map(m.bodies.len(), 64, |i| {
+    let sites = forge_ir::threads::par_map(m.bodies.len(), 64, |i| {
         let f = shared.bodies[i].as_ref()?;
         let found = (eligible(f, level) && may_have(f, &shared.decls)).then(|| partial_calls(f, shared, &allocates, level))?;
         (!found.is_empty()).then_some((i, found))

@@ -47,7 +47,7 @@
 //!   leaves without a reference are removed too.
 
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -1729,13 +1729,12 @@ fn call_context(m: &Module, level: OptLevel, succ: &[Vec<FuncId>], sizes: &[usiz
     if level >= OptLevel::O3 {
         // Only functions that call at least one defined callee and can contain
         // a loop can contribute to `loop_called` (queried only on defined funcs).
-        let loop_cands: Vec<usize> = (0..nf)
-            .filter(|&f| {
-                !unreferenced.contains(f)
-                    && !succ[f].is_empty()
-                    && m.bodies[f].as_deref().is_some_and(crate::util::may_have_loops)
-            })
-            .collect();
+        let may_loop = forge_ir::threads::par_map(nf, 64, |f| {
+            !unreferenced.contains(f)
+                && !succ[f].is_empty()
+                && m.bodies[f].as_deref().is_some_and(crate::util::may_have_loops)
+        });
+        let loop_cands: Vec<usize> = (0..nf).filter(|&f| may_loop[f]).collect();
         let lc_threads = forge_ir::threads::limit().min(loop_cands.len() / 16 + 1);
         if lc_threads <= 1 {
             for f in loop_cands {
@@ -2005,7 +2004,7 @@ pub(crate) fn optimize_module_staged_owned(
         dead_f
     };
     let decls = &m.decls;
-    let sizes: Vec<usize> = (0..nf).map(|f| m.bodies[f].as_deref().map_or(0, code_insts)).collect();
+    let sizes: Vec<usize> = forge_ir::threads::par_map(nf, 64, |f| m.bodies[f].as_deref().map_or(0, code_insts));
     let CallContext { family, family_size, rec_called, loop_called } = call_context(m, level, &succ, &sizes, &unreferenced);
     let mut entry_member = BitSet::new(nf);
     for f in 0..nf {
@@ -3314,23 +3313,15 @@ fn inline_late_calls<'a>(
     // cannot inflate the site count of a hot devirtualized closure.
     let live_f: Option<BitSet> = allow_o3_few.then(|| reachable(m).0);
     let direct_sites: Vec<u8> = if let Some(ref live) = live_f {
-        let mut counts = vec![0u8; m.decls.funcs.len()];
-        let sat = LATE_LOOP_FEW_MAX_SITES + 1;
-        for (i, body) in m.bodies.iter().enumerate() {
-            if !live.contains(i) {
-                continue;
+        let counts: Vec<AtomicU32> = (0..m.decls.funcs.len()).map(|_| AtomicU32::new(0)).collect();
+        forge_ir::threads::par_map(m.bodies.len(), 64, |i| {
+            let Some(body) = m.bodies[i].as_ref().filter(|_| live.contains(i)) else { return };
+            for callee in direct_callees(body) {
+                counts[callee.index()].fetch_add(1, Ordering::Relaxed);
             }
-            let Some(body) = body.as_ref() else { continue };
-            for (_, inst) in body.layout_insts() {
-                if let InstData::Call { callee, .. } = *body.inst(inst) {
-                    let c = &mut counts[callee.index()];
-                    if *c < sat {
-                        *c += 1;
-                    }
-                }
-            }
-        }
-        counts
+        });
+        let most = u32::from(LATE_LOOP_FEW_MAX_SITES + 1);
+        counts.into_iter().map(|c| c.into_inner().min(most) as u8).collect()
     } else {
         Vec::new()
     };
@@ -3610,7 +3601,7 @@ fn grow_on_stack<'a>(
     // `noinline` ones too: `RawVec::grow_one` and `VecDeque::grow` are, and
     // nothing else tells them from a user's. Never one with a guaranteed tail
     // call: in a copy, the rest of the caller follows it.
-    let small = crate::util::par_map(m.bodies.len(), 64, |i| {
+    let small = forge_ir::threads::par_map(m.bodies.len(), 64, |i| {
         let (g, b) = (FuncId::new(i), m.bodies[i].as_ref()?);
         let d = decls.func(g);
         if b.layout.len() > GROW_MAX || d.linkage == Linkage::Weak || d.noreturn {
@@ -3663,7 +3654,7 @@ fn grow_on_stack<'a>(
         let ctx = call_context(m, level, &succ, &sizes, &BitSet::new(0));
         (ctx.family, ctx.family_size, ctx.loop_called)
     };
-    let wanted: Vec<bool> = crate::util::par_map(m.bodies.len(), 64, |i| {
+    let wanted: Vec<bool> = forge_ir::threads::par_map(m.bodies.len(), 64, |i| {
         m.bodies[i].as_ref().is_some_and(|f| {
             family_size[family[i] as usize] <= 1
                 && f.opt_size == OptSize::None

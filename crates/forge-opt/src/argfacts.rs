@@ -23,7 +23,7 @@ use forge_ir::*;
 use smallvec::SmallVec;
 
 use crate::alias::{Base, decompose};
-use crate::util::par_map;
+use forge_ir::threads::par_map;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum State {

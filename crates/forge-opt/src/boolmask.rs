@@ -26,10 +26,11 @@
 //! runs may be another object's), an indirect call, the parameters of a
 //! function that is exported or whose address is taken.
 
+use forge_ir::threads::{par_map, par_map_mut};
 use forge_ir::*;
 use smallvec::SmallVec;
 
-use crate::util::{IncomingEdges, edge, iconst_of, par_map, par_map_mut};
+use crate::util::{IncomingEdges, edge, iconst_of};
 
 /// Result lanes tracked per function (bit `k` of a [`RetBool`] mask).
 const MAX_LANES: usize = 8;

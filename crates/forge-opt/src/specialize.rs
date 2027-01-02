@@ -140,7 +140,7 @@ pub(crate) fn run<'a>(m: &mut Module, level: OptLevel, waiting: &BitSet, attrs: 
     let mut calls = vec![0u32; nf];
     let mut sites: Vec<Vec<Site>> = (0..nf).map(|_| Vec::new()).collect();
     let mut addr_taken = BitSet::new(nf);
-    let seen = crate::util::par_map(nf, 64, |id| {
+    let seen = forge_ir::threads::par_map(nf, 64, |id| {
         let f = m.bodies[id].as_ref()?;
         let (mut next, mut itself) = (Vec::new(), false);
         let mut named: SmallVec<[FuncId; 4]> = SmallVec::new();
