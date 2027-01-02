@@ -2332,6 +2332,152 @@ block0(p: i64, q: i64):
     run("unordered_float_zeros", &runs);
 }
 
+/// A branch that rules out a NaN in one operand leaves one `minss`/`maxss`
+/// and no NaN check of its own, with that operand second. The other way out
+/// of the branch and an operand that was not tested keep theirs. Every form
+/// runs on both zeros, subnormals, infinities and NaNs of both kinds.
+#[test]
+fn branches_that_rule_out_a_nan_leave_one_min_or_max() {
+    // A tested operand, an untested one, and the wrong side of the test.
+    let guards = [
+        ("  c = fcmp ne x, x", "block2, block1", true),
+        ("  c = fcmp ne y, y", "block2, block1", true),
+        ("  c = fcmp uno x, y", "block2, block1", true),
+        ("  c = fcmp eq x, x", "block1, block2", true),
+        ("  c = fcmp le x, k", "block1, block2", true),
+        ("  a = fabs.T y\n  c = fcmp lt a, k", "block1, block2", true),
+        ("  d = fcmp ne x, x\n  e = fcmp ne y, y\n  c = bor d, e", "block2, block1", true),
+        ("  d = fcmp gt x, k\n  e = fcmp ge y, k\n  c = band d, e", "block1, block2", true),
+        ("  d = fcmp ne x, x\n  e = fcmp ne y, y\n  c = band d, e", "block2, block1", false),
+        ("  d = fcmp gt x, k\n  e = fcmp ge y, k\n  c = bor d, e", "block1, block2", false),
+        ("  c = fcmp ne x, x", "block1, block2", false),
+        ("  c = fcmp le x, k", "block2, block1", false),
+        ("  c = fcmp eq k, k", "block1, block2", false),
+    ];
+    let mut funcs = Vec::new();
+    for (ty, int, bits, exp) in [("f32", "i32", 32, 0x7f80_0000u64), ("f64", "i64", 64, 0x7ff0_0000_0000_0000)] {
+        let (sign, quiet, one) = (1u64 << (bits - 1), (exp >> 1) & !exp | exp, exp >> 1 & exp);
+        let mut vals = vec![0, 1, one, exp - 1, exp, exp | 1, quiet | 5];
+        vals.extend(vals.clone().iter().map(|v| v | sign));
+        let is_nan = |v: u64| v & !sign > exp;
+        let as_f64 = |v: u64| if bits == 32 { f32::from_bits(v as u32) as f64 } else { f64::from_bits(v) };
+        for (op, max) in [("fmin", false), ("fmax", true)] {
+            // The bits of `op x, y` plus +0.
+            let want = |x: u64, y: u64| match (is_nan(x), is_nan(y)) {
+                (true, true) => x | quiet,
+                (true, false) => if y == sign { 0 } else { y },
+                (false, true) => if x == sign { 0 } else { x },
+                _ => {
+                    let m = if (as_f64(x) < as_f64(y)) != max { x } else { y };
+                    if m == sign { 0 } else { m }
+                }
+            };
+            for features in ["", " target_features \"avx2\""] {
+                for (guard, dests, known) in guards {
+                    for strict in [false, true] {
+                        let ir = |other: &str| {
+                            let to_bits = |p: &str, v: &str| match int {
+                                "i32" => format!("  {v}i = trunc.i32 {p}\n  {v} = bitcast.f32 {v}i\n"),
+                                _ => format!("  {v} = bitcast.f64 {p}\n"),
+                            };
+                            let ret = if int == "i32" { "  i = bitcast.i32 s\n  r = uext.i64 i" } else { "  r = bitcast.i64 s" };
+                            format!(
+                                "{}func @f(i64, i64) -> i64 export{features} {{
+block0(p: i64, q: i64):
+{}{}  k = fconst.{ty} {one:#x}
+{}
+  brif c, {dests}
+block1:
+  m = {op} x, y
+  jump block3(m)
+block2:
+  n = {other}
+  jump block3(n)
+block3(t: {ty}):
+  z = fconst.{ty} 0x0
+  s = fadd t, z
+{ret}
+  return r
+}}",
+                                if strict { "" } else { "unordered_float_zeros\n" },
+                                to_bits("p", "x"),
+                                to_bits("q", "y"),
+                                guard.replace(".T", &format!(".{ty}")),
+                            )
+                        };
+                        let what = format!("{op}.{ty}{features} strict={strict} `{guard}` to {dests}");
+                        // `minss`/`maxss` and `ucomiss`, as SSE and as VEX.
+                        let shape = |f: &CompiledFunction| {
+                            let opcode = if max { 0x5f } else { 0x5d };
+                            let tests = f.code.windows(2).filter(|w| matches!(w[0], 0x0f | 0xf8..=0xfb | 0x78..=0x7b) && w[1] == 0x2e).count();
+                            (f.code.iter().filter(|&&b| b == opcode).count(), tests)
+                        };
+                        let f = compile(&ir("fneg.T k".replace(".T", &format!(".{ty}")).as_str()));
+                        let own = guard.matches("fcmp").count();
+                        let (ops, tests) = shape(&f);
+                        if !strict {
+                            assert_eq!(ops, 1, "{what}: {:02x?}", f.code);
+                            assert_eq!(tests <= own, known, "{what}: {tests} tests: {:02x?}", f.code);
+                        } else {
+                            // The zeros have an order, which takes both ways round.
+                            assert_eq!(ops, 2, "{what}: {:02x?}", f.code);
+                        }
+                        let f = compile(&ir(&format!("{op} x, y")));
+                        let cases = vals.iter().flat_map(|&x| vals.iter().map(move |&y| (x, y)));
+                        funcs.push((f, cases.map(|(x, y)| (x, y, want(x, y))).collect::<Vec<_>>()));
+                    }
+                }
+            }
+        }
+    }
+    let runs: Vec<_> = funcs.iter().map(|(f, values)| (f, Run::Values(values.clone()))).collect();
+    run("branch_non_nan_min_max", &runs);
+}
+
+/// What a branch shows carries through `fmin` and `fmax`: of a clamp of a
+/// number to unknown limits, neither has a NaN check.
+#[test]
+fn a_ruled_out_nan_carries_through_min_and_max() {
+    let ir = |guard: &str| {
+        format!(
+            "unordered_float_zeros
+func @f(i64, i64) -> i64 export {{
+block0(p: i64, q: i64):
+  x = bitcast.f64 p
+  lo = bitcast.f64 q
+  hi = load.f64 p2
+  c = fcmp {guard}
+  brif c, block2, block1
+block1:
+  m = fmax lo, x
+  n = fmin hi, m
+  r = bitcast.i64 n
+  return r
+block2:
+  o = iconst.i64 7
+  return o
+}}"
+        )
+        .replace("  hi = load.f64 p2\n", "  two = iconst.i64 0x4000000000000000\n  hq = bxor q, two\n  hi = bitcast.f64 hq\n")
+    };
+    let tests = |f: &CompiledFunction| count(&f.code, &[0x66, 0x0f, 0x2e]);
+    let known = compile(&ir("ne x, x"));
+    assert_eq!(tests(&known), 1, "{:02x?}", known.code);
+    let unknown = compile(&ir("ne hi, hi"));
+    assert!(tests(&unknown) > 1, "{:02x?}", unknown.code);
+    let vals = [1.5f64, -2.5, 1e300, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN].map(f64::to_bits);
+    let cases = |on_x: bool| -> Vec<_> {
+        let pairs = vals.iter().flat_map(|&p| vals.iter().map(move |&q| (p, q)));
+        let want = |(p, q): (u64, u64)| {
+            let (x, lo, hi) = (f64::from_bits(p), f64::from_bits(q), f64::from_bits(q ^ 0x4000_0000_0000_0000));
+            let out = if on_x { x.is_nan() } else { hi.is_nan() };
+            (p, q, if out { 7 } else { hi.min(lo.max(x)).to_bits() })
+        };
+        pairs.map(want).collect()
+    };
+    run("non_nan_clamp", &[(&known, Run::Values(cases(true))), (&unknown, Run::Values(cases(false)))]);
+}
+
 #[test]
 fn value_switch_join_param_fprop() {
     let value_switch_ir = |trap_default: bool, ybits: u64| {
