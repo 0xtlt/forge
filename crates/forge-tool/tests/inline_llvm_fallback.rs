@@ -325,3 +325,45 @@ fn an_ignored_llvm_pin_is_compiled_with_forge() {
         assert!(!ok && stderr.contains("forge: error: workspace.metadata.forge: `ignore-llvm-pins` is not a list of strings"), "{env:?}\n{stderr}");
     }
 }
+
+/// Only the profile of this build is ignored: the user's own flags keep the
+/// crate on LLVM, whether or not a profile pins it too.
+#[test]
+fn an_ignored_llvm_pin_leaves_the_flags_of_the_user() {
+    let Some(plugin) = backend() else { return };
+    const LLVM: &str = "-Zcodegen-backend=llvm";
+    for argfile in [&[][..], &[("__CARGO_TEST_FORCE_ARGFILE", "1")]] {
+        let sb = Sandbox::new("pin-user", "");
+        let manifest = sb.0.join("ws/Cargo.toml");
+        let workspace = fs::read_to_string(&manifest).unwrap();
+        let text = format!(
+            "cargo-features = [\"codegen-backend\"]\n{workspace}\n[profile.dev.package.dep]\ncodegen-backend = \"llvm\"\n\n\
+             [workspace.metadata.forge]\nignore-llvm-pins = [\"dep\"]\n"
+        );
+        fs::write(&manifest, text).unwrap();
+        // `release` has no pin: the flag of the user is the only one.
+        for (args, rustflags, backend) in [
+            (&["build"][..], "", "forge"),
+            (&["build"], LLVM, "llvm"),
+            (&["build", "--release"], "", "forge"),
+            (&["build", "--release"], LLVM, "llvm"),
+            (&["rustc", "-p", "dep", "--", LLVM], "", "llvm"),
+            (&["rustc", "-p", "dep", "--release", "--", LLVM], "", "llvm"),
+        ] {
+            let env = [argfile, &[("RUSTFLAGS", rustflags)]].concat();
+            for strict in [false, true] {
+                for dir in ["ws/target", "home"] {
+                    let _ = fs::remove_dir_all(sb.0.join(dir));
+                }
+                let args = if strict { [&["--no-llvm-fallback"], args].concat() } else { args.to_vec() };
+                let out = sb.forge(&args, &plugin, &env);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if strict && backend == "llvm" {
+                    assert!(!out.status.success() && stderr.contains("--no-llvm-fallback forbids that"), "{args:?} {env:?}\n{stderr}");
+                } else {
+                    assert!(out.status.success() && sb.calls("dep") == [backend], "{args:?} {env:?} {:?}\n{stderr}", sb.calls("dep"));
+                }
+            }
+        }
+    }
+}

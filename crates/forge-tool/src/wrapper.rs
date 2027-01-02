@@ -11781,21 +11781,26 @@ fn without_ignored_llvm_pin(args: &[String]) -> Option<Vec<String>> {
     packages.split(',').any(|name| name == package).then(|| without_llvm_backend(args)).flatten()
 }
 
-/// Cargo puts the profile's backend before the user's flags: only the first
-/// one goes, and only if it is LLVM.
+/// Cargo writes what comes from the profile before its own `-C metadata`, and
+/// the flags of the user (`RUSTFLAGS`, `cargo rustc -- ...`) after it. Without
+/// that mark, or a pin before it, nothing goes.
 fn without_llvm_backend(args: &[String]) -> Option<Vec<String>> {
-    for (i, arg) in args.iter().enumerate() {
-        let (option, len) = match arg.strip_prefix("-Z") {
-            Some("") => (args.get(i + 1)?.as_str(), 2),
+    let profile = args.windows(2).position(|pair| pair[0] == "-C" && pair[1].starts_with("metadata="))?;
+    let mut kept = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < profile {
+        let (option, len) = match args[i].strip_prefix("-Z") {
+            Some("") => (args[i + 1].as_str(), 2),
             Some(option) => (option, 1),
-            None => continue,
+            None => ("", 1),
         };
-        let Some((name, backend)) = option.split_once('=') else { continue };
-        if same_flag_name(name, "codegen-backend") {
-            return (backend == "llvm").then(|| [&args[..i], &args[i + len..]].concat());
+        let pin = option.split_once('=').is_some_and(|(name, backend)| same_flag_name(name, "codegen-backend") && backend == "llvm");
+        if !pin {
+            kept.extend_from_slice(&args[i..i + len]);
         }
+        i += len;
     }
-    None
+    (kept.len() < i).then(|| [&kept, &args[i..]].concat())
 }
 
 /// Do the user's flags in the environment name an incremental directory?
@@ -15539,19 +15544,20 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_llvm_backend_is_dropped() {
+    fn only_the_llvm_backend_of_the_profile_is_dropped() {
         let drop = |line: &str| {
             let args: Vec<String> = line.split(' ').map(str::to_string).collect();
             without_llvm_backend(&args).map(|args| args.join(" "))
         };
-        for pin in ["-Zcodegen-backend=llvm", "-Z codegen-backend=llvm", "-Zcodegen_backend=llvm"] {
-            assert_eq!(drop(&format!("--crate-name a {pin} -C debuginfo=0")).as_deref(), Some("--crate-name a -C debuginfo=0"), "{pin}");
+        let user = "-C metadata=1 --out-dir o -Zcodegen-backend=llvm";
+        for pin in ["-Zcodegen-backend=llvm", "-Z codegen-backend=llvm", "-Zcodegen_backend=llvm", "-Z codegen-backend=llvm -Zcodegen-backend=llvm"] {
+            assert_eq!(drop(&format!("--crate-name a {pin} -C debuginfo=0 {user}")), Some(format!("--crate-name a -C debuginfo=0 {user}")), "{pin}");
         }
-        // The user's own flag comes last and wins.
-        assert_eq!(drop("-Zcodegen-backend=llvm -Zcodegen-backend=llvm").as_deref(), Some("-Zcodegen-backend=llvm"));
-        for kept in ["-Zcodegen-backend=cranelift", "-Zcodegen-backend=cranelift -Zcodegen-backend=llvm", "-Zthreads=8 -C codegen-units=1", "-Z"] {
-            assert_eq!(drop(kept), None, "{kept}");
+        for kept in ["-g", "-Z codegen-backend=cranelift", "-Zthreads=8 -C codegen-units=1", "-Z"] {
+            assert_eq!(drop(&format!("--crate-name a {kept} {user}")), None, "{kept}");
         }
+        // Not a command line of Cargo: no telling whose flag it is.
+        assert_eq!(drop("--crate-name a -Zcodegen-backend=llvm"), None);
     }
 
     #[test]
