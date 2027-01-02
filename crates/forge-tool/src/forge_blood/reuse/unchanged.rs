@@ -1,7 +1,7 @@
 //! Avoid a second frontend invocation for a self-contained release build.
 //! A miss is only a request for Blood to decide. Never use this for a run,
 //! an external input or a diagnostic mode.
-use super::super::{Job, cc::Link};
+use super::super::{Job, cc::Link, checks::look_up};
 use super::{FileIdentity, Hasher, Members, Product, State, write};
 use std::fs;
 use std::io::Read;
@@ -78,8 +78,12 @@ fn executable(path: &Path) -> Option<bool> {
 // /bin the proof still requires a PATH match. An LLVM installation outside
 // PATH can also win via --ld-path, in which case Blood uses that exact path.
 fn linker() -> Option<PathBuf> {
-    let path = std::env::var("PATH").ok()?;
-    let dirs: Vec<_> = std::env::split_paths(&path).collect();
+    linker_on(&std::env::var("PATH").ok()?)
+}
+
+fn linker_on(path: &str) -> Option<PathBuf> {
+    let begun = std::time::Instant::now();
+    let dirs: Vec<_> = std::env::split_paths(path).collect();
     if dirs.iter().any(|d| !d.is_absolute()) {
         return None;
     }
@@ -87,11 +91,20 @@ fn linker() -> Option<PathBuf> {
         .rev()
         .map(|n| format!("ld.lld-{n}"))
         .chain(["ld.lld".to_string(), "ld".to_string()]);
+    let (first, rest) = dirs.split_at(dirs.len().min(super::super::NEAR));
     for name in names {
-        for dir in &dirs {
+        for dir in first {
             let path = dir.join(&name);
             if executable(&path)? {
                 return Some(path);
+            }
+        }
+        // Keep the order of a serial search: a candidate that is not clear
+        // only matters if no earlier directory has the linker.
+        let found = look_up(begun, rest, |dir| Some(executable(&dir.join(&name))))?;
+        for (dir, found) in rest.iter().zip(found) {
+            if found? {
+                return Some(dir.join(&name));
             }
         }
         for dir in ["/usr/bin", "/bin"] {
@@ -725,5 +738,37 @@ impl Inputs {
     pub(in crate::forge_blood) fn report(&self) {
         use std::io::Write;
         let _ = std::io::stdout().write_all(self.message.as_bytes());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_long_path_keeps_the_order_of_the_linker_search() {
+        let temp = crate::private_tmp::PrivateDir::new("linkers").unwrap();
+        let root = temp.path();
+        let put = |dir: &str, mode: u32| {
+            let file = root.join(dir).join("ld.lld-23");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "linker").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            file
+        };
+        let first = put("first", 0o755);
+        put("second", 0o755);
+        put("shadow", 0o644);
+        for missing in [0, 50] {
+            let search = |dirs: &[&str]| {
+                let missing = (0..missing).map(|i| root.join(format!("missing {i}")));
+                let dirs = missing.chain(dirs.iter().map(|dir| root.join(dir)));
+                linker_on(std::env::join_paths(dirs).unwrap().to_str().unwrap())
+            };
+            assert_eq!(search(&["first", "second"]).as_ref(), Some(&first));
+            assert_eq!(search(&["first", "shadow"]).as_ref(), Some(&first));
+            assert_eq!(search(&["shadow", "first"]), None);
+        }
     }
 }

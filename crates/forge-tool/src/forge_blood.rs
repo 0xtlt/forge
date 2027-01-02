@@ -26,6 +26,10 @@ pub(crate) use cc::stand_in;
 const MODE_ENV: &str = "FORGE_BLOOD";
 const BIN_ENV: &str = "FORGE_BLOOD_BIN";
 const UNDER: &str = "__FORGE_BLOOD_UNDER";
+/// The system directories are mostly among the first ones of a `PATH`. WSL
+/// appends dozens of slow ones.
+#[cfg(unix)]
+const NEAR: usize = 8;
 
 const HELP: &str = "usage: forge blood [--forge-mode=off|cache|forge] [--forge-explain]
                    [--forge-frontend=BLOOD] [--forge-no-embed-ir] <blood arguments>

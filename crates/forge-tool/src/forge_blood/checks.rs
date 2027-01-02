@@ -3,15 +3,20 @@
 //! scheduling. A failed check rejects the entire batch.
 use crate::ir_front_end::env_var;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 pub(super) fn workers() -> usize {
+    workers_up_to(4)
+}
+
+fn workers_up_to(most: usize) -> usize {
     let mut jobs = std::thread::available_parallelism().map_or(1, usize::from);
     for key in ["FORGE_JOBS", "FORGE_THREADS", "BLOOD_JOBS"] {
         if let Some(limit) = env_var(key).and_then(|v| v.parse::<usize>().ok()) {
             jobs = jobs.min(limit);
         }
     }
-    jobs.clamp(1, 4)
+    jobs.clamp(1, most)
 }
 
 pub(super) fn collect<T: Sync, U: Send>(
@@ -19,7 +24,40 @@ pub(super) fn collect<T: Sync, U: Send>(
     check: impl Fn(&T) -> Option<U> + Sync,
 ) -> Option<Vec<U>> {
     let jobs = if items.len() < 8 { 1 } else { workers() };
-    if jobs == 1 {
+    collect_on(jobs, items, check)
+}
+
+/// How long a search of `PATH` may take before it starts threads.
+const PATIENCE: Duration = Duration::from_millis(5);
+
+/// Look into directories of `PATH`, in order, for a search that began at
+/// `begun`. Local ones take less time than the start of a few threads. WSL
+/// appends those of Windows, where each lookup is a round trip to the host.
+/// Such a check waits far more than it computes, so more of them than usual
+/// can overlap.
+pub(super) fn look_up<T: Sync, U: Send>(
+    begun: Instant,
+    dirs: &[T],
+    check: impl Fn(&T) -> Option<U> + Sync,
+) -> Option<Vec<U>> {
+    let mut found = Vec::with_capacity(dirs.len());
+    for (i, dir) in dirs.iter().enumerate() {
+        if begun.elapsed() > PATIENCE {
+            let rest = &dirs[i..];
+            found.extend(collect_on(workers_up_to(16).min(rest.len()), rest, &check)?);
+            break;
+        }
+        found.push(check(dir)?);
+    }
+    Some(found)
+}
+
+fn collect_on<T: Sync, U: Send>(
+    jobs: usize,
+    items: &[T],
+    check: impl Fn(&T) -> Option<U> + Sync,
+) -> Option<Vec<U>> {
+    if jobs <= 1 {
         return items.iter().map(check).collect();
     }
     let next = AtomicUsize::new(0);
@@ -62,5 +100,26 @@ mod tests {
         let items: Vec<_> = (0..100).collect();
         assert_eq!(collect(&items, |&i| Some(i)).unwrap(), items);
         assert!(collect(&items, |&i| (i != 27).then_some(i)).is_none());
+    }
+
+    #[test]
+    fn a_slow_search_overlaps_and_keeps_its_order() {
+        let items: Vec<_> = (0..40).collect();
+        let caller = std::thread::current().id();
+        // The first check uses up the patience. The later ones take longer
+        // at the start of the list, so that they end out of order.
+        let others = AtomicUsize::new(0);
+        let slow = |&i: &u64| {
+            std::thread::sleep(PATIENCE + Duration::from_millis((40 - i) / 4));
+            if std::thread::current().id() != caller {
+                others.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(i)
+        };
+        assert_eq!(look_up(Instant::now(), &items, slow).unwrap(), items);
+        assert_eq!(others.load(Ordering::Relaxed) > 0, workers_up_to(16) > 1);
+        let fails = |&i: &u64| slow(&i).filter(|i| *i != 27);
+        assert!(look_up(Instant::now(), &items, fails).is_none());
+        assert_eq!(look_up(Instant::now(), &[], slow), Some(Vec::new()));
     }
 }

@@ -2,7 +2,7 @@
 //! native link. The shared directory and its receipts live for one build,
 //! what `reuse.rs` keeps for the next ones.
 use super::reuse::{self, Members, State};
-use super::{Job, Pgo, space};
+use super::{Job, Pgo, checks, space};
 use crate::file_lock::LockedFile;
 use crate::hash::{self, Hasher};
 use crate::ir_front_end::{
@@ -132,51 +132,64 @@ fn find_clang() -> PathBuf {
     if path.is_empty() {
         return "/usr/bin/clang".into();
     }
-    if cfg!(target_os = "linux") {
-        use std::os::unix::fs::PermissionsExt;
-        // On merged systems /bin and /usr/bin name the same directory.
-        // Scan it once and keep the first executable for each major version.
-        let mut seen = std::collections::HashSet::new();
-        let mut newest = None;
-        for dir in std::env::split_paths(&path) {
-            if let Ok(real) = dir.canonicalize()
-                && !seen.insert(real)
-            {
-                continue;
-            }
-            let Ok(entries) = fs::read_dir(dir) else {
-                continue;
-            };
-            for file in entries.flatten() {
-                let name = file.file_name();
-                let Some(major) = name
-                    .to_str()
-                    .and_then(|s| s.strip_prefix("clang-"))
-                    .filter(|s| !s.starts_with(['0', '+']))
-                    .and_then(|s| s.parse::<u32>().ok())
-                else {
-                    continue;
-                };
-                if newest.as_ref().is_some_and(|(best, _)| major <= *best) {
-                    continue;
-                }
-                let candidate = file.path();
-                if fs::metadata(&candidate)
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                {
-                    newest = Some((major, candidate));
-                }
-            }
-        }
-        // Resolving the basename again could select a non-executable shadow.
-        if let Some((_, file)) = newest {
-            return match file.to_str() {
-                Some(name) => program("clang", Some(name)),
-                None => file,
-            };
-        }
+    // Resolving the basename again could select a non-executable shadow.
+    if cfg!(target_os = "linux")
+        && let Some(file) = newest_clang(&path)
+    {
+        return match file.to_str() {
+            Some(name) => program("clang", Some(name)),
+            None => file,
+        };
     }
     program("clang", None)
+}
+
+/// The first executable of the highest major version on `path`.
+fn newest_clang(path: &OsStr) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let begun = std::time::Instant::now();
+    let mut dirs: Vec<_> = std::env::split_paths(path).collect();
+    // On merged systems /bin and /usr/bin name the same directory. Scan it
+    // once. To resolve a slow directory can cost more than to read one
+    // twice, and its second name never has a newer driver.
+    let mut seen = std::collections::HashSet::new();
+    let mut near = 0..super::NEAR;
+    dirs.retain(|dir| {
+        let real = near.next().and_then(|_| dir.canonicalize().ok());
+        seen.insert(real.unwrap_or_else(|| dir.clone()))
+    });
+    let drivers = checks::look_up(begun, &dirs, |dir| Some(clang_drivers(dir)))
+        .unwrap_or_else(|| dirs.iter().map(|dir| clang_drivers(dir)).collect());
+    let mut newest = None;
+    for (major, file) in drivers.into_iter().flatten() {
+        if newest.as_ref().is_some_and(|(best, _)| major <= *best) {
+            continue;
+        }
+        if fs::metadata(&file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+            newest = Some((major, file));
+        }
+    }
+    newest.map(|(_, file)| file)
+}
+
+/// What is called `clang-<major>` in `dir`, executable or not.
+fn clang_drivers(dir: &Path) -> Vec<(u32, PathBuf)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|file| {
+            let name = file.file_name();
+            let major = name
+                .to_str()?
+                .strip_prefix("clang-")
+                .filter(|s| !s.starts_with(['0', '+']))?
+                .parse()
+                .ok()?;
+            Some((major, file.path()))
+        })
+        .collect()
 }
 
 /// A lock that this process alone has: the kernel releases it even when
@@ -1505,6 +1518,50 @@ pub(super) fn verify_staticlib(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_long_path_selects_the_same_clang_as_a_short_one() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = PrivateDir::new("discovery").unwrap();
+        let root = temp.path();
+        let driver = |dir: &str, name: &str, mode: u32| {
+            let file = root.join(dir).join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            file
+        };
+        driver("old", "clang-9", 0o755);
+        driver("shadow", "clang-21", 0o644);
+        for name in ["clang-", "clang-023", "clang-+23", "clang-23.exe", "clang-cpp-23"] {
+            driver("shadow", name, 0o755);
+        }
+        fs::create_dir(root.join("shadow/clang-22")).unwrap();
+        let chosen = driver("first", "clang-21", 0o755);
+        driver("second", "clang-21", 0o755);
+        symlink(root.join("first"), root.join("alias")).unwrap();
+        let fill = |count: usize| {
+            let missing = (0..count).map(|i| root.join(format!("missing {i}")));
+            let real = ["old", "shadow", "first", "alias", "second", "first", "late"];
+            let dirs = missing.chain(real.map(|dir| root.join(dir)));
+            std::env::join_paths(dirs).unwrap()
+        };
+        let paths = [fill(0), fill(50)];
+        for path in &paths {
+            assert_eq!(newest_clang(path).as_ref(), Some(&chosen));
+        }
+        // Nothing is kept between two searches.
+        let new = driver("late", "clang-22", 0o755);
+        for path in &paths {
+            assert_eq!(newest_clang(path).as_ref(), Some(&new));
+        }
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o644)).unwrap();
+        for path in &paths {
+            assert_eq!(newest_clang(path).as_ref(), Some(&chosen));
+        }
+        assert_eq!(newest_clang(root.join("shadow").as_os_str()), None);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
