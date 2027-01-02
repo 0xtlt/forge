@@ -20868,7 +20868,9 @@ mod tests {
         let _ = take_extern_hash_count();
         assert_eq!(extern_id(&lib), (unit_id("k1", &sha), true));
         assert_eq!(cached_manifest_reader(&lib), Some(false));
-        assert_eq!(take_extern_hash_count(), 0, "the id of a restored file must hold");
+        // A copy is read once more: nothing proved its bytes.
+        let reads = usize::from(!store::clones_files(&f.dir));
+        assert_eq!(take_extern_hash_count(), reads, "the id of a restored file must hold");
 
         let date = fs::metadata(&lib).unwrap().modified().unwrap();
         let file = fs::File::options().write(true).open(&lib).unwrap();

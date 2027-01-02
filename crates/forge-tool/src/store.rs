@@ -9043,6 +9043,19 @@ pub(crate) fn test_dir_on_disk(name: &str) -> PathBuf {
     dir
 }
 
+/// Does the filesystem of `dir` clone files? Where it does not (ext4), a
+/// restored file is a copy, and nothing proves its bytes.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn clones_files(dir: &Path) -> bool {
+    let [from, to] = ["clone-from", "clone-to"].map(|name| dir.join(name));
+    fs::write(&from, b"x").unwrap();
+    let cloned = clone_file(&from, &to).is_ok();
+    for path in [from, to] {
+        let _ = fs::remove_file(path);
+    }
+    cloned
+}
+
 /// Two new subvolumes of one btrfs filesystem, in a [`test_dir`]. None if
 /// those are on another one: set `TMPDIR` to a btrfs to run such a test.
 #[cfg(all(test, target_os = "linux"))]
@@ -9658,7 +9671,8 @@ mod tests {
                 let staged = store.stage_output(&output, dest.clone(), &mut Vec::new()).unwrap();
                 let (_, method, stamp) = staged.publish_with_stamp().unwrap();
                 let holds = || FileIdentity::from_path(&dest).unwrap().holds(stamp.as_deref().unwrap(), SystemTime::now());
-                assert!(holds(), "{name} by {} in {}", method.name(), dir.display());
+                // Nobody read a copy again after it was written.
+                assert_eq!(holds(), method != Method::Copy, "{name} by {} in {}", method.name(), dir.display());
                 // Nobody waits for the lease once the file is published.
                 let started = Instant::now();
                 if method != Method::Hardlink {
@@ -9683,10 +9697,13 @@ mod tests {
             let dest = dir.join("a.rmeta");
             let output = Output { rel: "a.rmeta".into(), sha, size: 8, exec: false };
             let staged = store.stage_output(&output, dest.clone(), &mut Vec::new()).unwrap();
-            let mut writing = fs::File::options();
-            std::os::unix::fs::OpenOptionsExt::custom_flags(writing.write(true), libc::O_NONBLOCK);
-            let refused = writing.open(&staged.tmp).unwrap_err();
-            assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+            // (A copy has no lease to break.)
+            if staged.method != Method::Copy {
+                let mut writing = fs::File::options();
+                std::os::unix::fs::OpenOptionsExt::custom_flags(writing.write(true), libc::O_NONBLOCK);
+                let refused = writing.open(&staged.tmp).unwrap_err();
+                assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+            }
             let (_, _, stamp) = staged.publish_with_stamp().unwrap();
             let id = FileIdentity::from_path(&dest).unwrap();
             assert!(!id.holds(&stamp.unwrap(), SystemTime::now() + Duration::from_secs(60)));

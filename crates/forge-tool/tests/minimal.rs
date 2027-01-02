@@ -72,13 +72,14 @@ fn success_is_silent_failures_keep_their_status_and_private_log() {
     assert!(ok.status.success(), "{ok:?}");
     assert!(ok.stdout.is_empty() && ok.stderr.is_empty(), "{ok:?}");
     assert!(p.logs().is_empty());
+    let source = PathBuf::from("src").join("main.rs").display().to_string() + ":";
     for (args, status) in [(&["test", "--minimal"][..], 101), (&["test", "--fast", "--minimal"], 100)] {
         let out = p.run(args);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(status), "{err}");
         assert!(out.stdout.is_empty());
         assert!(
-            err.contains("bad") && err.contains("src/main.rs:") && err.contains("left: 21") && err.contains("right: 22"),
+            err.contains("bad") && err.contains(&source) && err.contains("left: 21") && err.contains("right: 22"),
             "{err}"
         );
         assert!(
