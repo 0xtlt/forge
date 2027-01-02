@@ -25,6 +25,9 @@
 //!   the crate if it knows them all to be pure. A missing line or a wrong
 //!   token means the guard proved nothing.
 //!
+//! * `relinking <token>` and `relinked <token>` around what is done only for
+//!   relinking, and `called <token>` for macros which another crate's called.
+//!
 //! * The identity of rustc's locked working session before finalization.
 //!
 //! * Reused backend outputs (`reuse library <store|local> <module>`), so a
@@ -43,6 +46,7 @@ use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
 use rustc_metadata::creader::{MetadataLoader, MetadataLoaderDyn};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::LocalExpnId;
+use rustc_span::hygiene::{ExpnKind, MacroKind};
 use rustc_target::spec::Target;
 
 /// The report file and the token of this invocation, when the wrapper
@@ -129,10 +133,12 @@ fn finish(report: &Report) {
 pub(crate) fn expanded(tcx: TyCtxt<'_>) {
     if let Some(report) = report()
         && ARMED.load(Ordering::SeqCst)
-        && let Some(dylibs) = expanded_dylibs(tcx)
+        && let Some((dylibs, calls)) = expanded_dylibs(tcx)
     {
+        let token = &report.token;
+        let calls: String = calls.iter().map(|call| format!("called {token}{call}\n")).collect();
         let paths: String = dylibs.iter().flat_map(|path| ["\t", path]).collect();
-        let _ = append(report, &format!("expanded {}{paths}\n", report.token));
+        let _ = append(report, &format!("{calls}expanded {token}{paths}\n"));
     }
 }
 
@@ -140,7 +146,10 @@ pub(crate) fn expanded(tcx: TyCtxt<'_>) {
 /// the macro, whether the call was written there or is itself the output of
 /// a macro, and keeps it when the output is thrown away. The data of the id
 /// names the macro's definition, and so its crate.
-fn expanded_dylibs(tcx: TyCtxt<'_>) -> Option<BTreeSet<String>> {
+///
+/// Then, for relinking, the calls which are not (only) this crate's own: the
+/// dylib, the macro and who made them (`relink::foreign_call`).
+fn expanded_dylibs(tcx: TyCtxt<'_>) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
     // With these a proc-macro has a second dylib, which is the one that runs.
     if tcx.sess.opts.unstable_opts.dual_proc_macros {
         return None;
@@ -149,12 +158,30 @@ fn expanded_dylibs(tcx: TyCtxt<'_>) -> Option<BTreeSet<String>> {
     // all, and too late to show anywhere: the metadata is already encoded.
     let end = LocalExpnId::fresh_empty().as_u32();
     let mut crates = BTreeSet::new();
+    #[cfg_attr(not(forge_relink), expect(unused_mut))]
+    let mut calls = BTreeSet::new();
+    let relink = std::env::var_os("__FORGE_RELINK_PROOF").is_some();
     for id in (1..end).map(LocalExpnId::from_u32) {
         // Nobody knows what an id without data stands for.
         if id.to_expn_id().expn_hash().is_root() {
             return None;
         }
-        crates.extend(id.expn_data().macro_def_id.map(|macro_| macro_.krate.as_u32()));
+        let data = id.expn_data();
+        if let Some(def) = data.macro_def_id {
+            crates.insert(def.krate.as_u32());
+            #[cfg(forge_relink)]
+            if relink {
+                calls.extend(crate::relink::foreign_call(tcx, id, def)?);
+            }
+        } else if relink && let ExpnKind::Macro(kind, _) = data.kind {
+            // In rustc_resolve::macros, a successfully resolved attribute
+            // is either Def(Macro, id) or NonMacroAttr. The latter includes
+            // inert derive helpers and tool attributes, not macro calls.
+            if kind == MacroKind::Attr && data.def_site.is_dummy() && data.parent_module.is_none() {
+                continue;
+            }
+            return None;
+        }
     }
     let mut dylibs = BTreeSet::new();
     for krate in crates.into_iter().map(CrateNum::from_u32).filter(|&krate| krate != LOCAL_CRATE) {
@@ -170,7 +197,7 @@ fn expanded_dylibs(tcx: TyCtxt<'_>) -> Option<BTreeSet<String>> {
             (None, None, None) => return None,
         }
     }
-    Some(dylibs)
+    Some((dylibs, calls))
 }
 
 /// rustc renames this directory on success. Report its identity while rustc
@@ -197,6 +224,17 @@ pub(crate) fn library_reused(module: &str, source: &str) {
     let Some(report) = report() else { return };
     let module = module.replace(['\n', '\r', '\t', ' '], "_");
     let _ = append(report, &format!("reuse library {source} {module}\n"));
+}
+
+/// Around what is only done for relinking. If rustc dies in between, `forge`
+/// runs it again without that, and blames nothing else.
+#[cfg(forge_relink)]
+pub(crate) fn relinking<T>(work: impl FnOnce() -> T) -> T {
+    let note = |what| report().map(|report| append(report, &format!("{what} {}\n", report.token)));
+    let _ = note("relinking");
+    let done = work();
+    let _ = note("relinked");
+    done
 }
 
 /// The metadata loader rustc gets from this backend: the default one,

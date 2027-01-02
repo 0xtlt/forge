@@ -16,13 +16,26 @@ fn rustc_minor_version() -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// Relinking relies on details of one compiler, which both halves of it name by
+/// commit: this plugin, and `forge` before it uses any record.
+fn relinks() -> bool {
+    let commit = include_str!("src/relink/rustc-commit").trim();
+    let rustc = std::env::var_os("RUSTC").and_then(|rustc| std::process::Command::new(rustc).arg("-vV").output().ok());
+    rustc.is_some_and(|out| String::from_utf8_lossy(&out.stdout).lines().any(|line| line.strip_prefix("commit-hash: ") == Some(commit)))
+}
+
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(forge_sectioned_std)");
     println!("cargo::rustc-check-cfg=cfg(forge_rustc_1_100)");
     println!("cargo::rustc-check-cfg=cfg(forge_rustc_1_101)");
     println!("cargo::rustc-check-cfg=cfg(forge_rustc_1_102)");
+    println!("cargo::rustc-check-cfg=cfg(forge_relink)");
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=src/relink/rustc-commit");
     println!("cargo::rerun-if-changed=build/windows_std.rs");
+    if relinks() {
+        println!("cargo::rustc-cfg=forge_relink");
+    }
     match rustc_minor_version() {
         Some(v) => {
             if v >= (1, 100) {

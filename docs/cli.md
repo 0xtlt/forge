@@ -255,6 +255,59 @@ Always ignored: target directories (anything with a `CACHEDIR.TAG`), `.git`, `.h
 
 Forge uses `FORGE_EXPERIMENTAL_<FEATURE>` environment variables for experimental features. They are **off by default** and may change or be removed. Set the variable to `1` to opt in for a command. Unset it or set it to `0` to opt out.
 
+### Relinking dev builds
+
+`FORGE_EXPERIMENTAL_RELINK=1 forge build` can avoid recompiling workspace dependents after an edit they can't observe: a comment, an ordinary function body, or a private function, type, trait, constant or import. The first build records local state. On later builds Cargo still reports the dirty units as `Compiling`; `FORGE_VERBOSE=1` shows `relink: reused` for skipped libraries and `relink: linked` for replayed executable links. It works only with the exact rustc Forge was checked against, the one in `rust-toolchain.toml`; any other compiles as without the option. Look for `relink: compiled` to see why a crate was compiled, for example `no previous state`, `interface changed: leaf: items` or an ineligible configuration.
+
+How much counts as observed depends on Cargo incremental:
+
+- **Off** (`CARGO_INCREMENTAL=0` or `incremental = false`): Forge compares **per item**. It records which items, names, methods and trait impls of each library a crate used. So a new public function, or a changed type that only one crate uses, usually doesn't rebuild the others. Forge updates references in saved metadata if rustc renumbered the items. In a crate with over 16,000 definitions, one of those numbers can come to need another byte. Then the libraries that stored it compile again.
+- **On**: Forge compares the **whole interface** of the library. Any change to it rebuilds every dependent; `relink: retained` marks a library whose interface didn't change.
+
+To check the decision, run `FORGE_EXPERIMENTAL_RELINK=verify forge build` before and after an edit. Forge recompiles would-be hits against fresh metadata. It fails on a mismatch in object contents (not archive member names), metadata, link command, dep-info or diagnostics. Per item, a library that would be reused must come out with the same metadata after updating the item numbers and hashes of its dependencies, and the same record of its items. With Cargo incremental on, the metadata check covers everything a dependent can observe; it leaves out the fresh crate hashes, private items and the positions of definitions without exported code. If the edit made a library share more generic instances, fresh dependents link to the new instances instead of keeping their own copies. Forge can't compare those, and reports them as `relink: unverified` instead of failing. It checks the executable's link inputs, not the final binary byte for byte. With Cargo incremental on, it can also report an object that rustc itself had left stale: rustc's cache doesn't notice code that moves by a multiple of 256 columns on its line.
+
+This is for native Forge dev/test units on macOS and Linux with the pinned nightly and Cargo's per-unit output directories. Binaries, tests and incremental libraries must be at opt-level 0; libraries compared per item can have any. It does not apply to release, LTO, embedded bitcode, docs, LLVM units or `FORGE_DEV_DYLIB`. For `check` and Clippy, see below. Missing state, uncertain metadata and changes to externally compiled bodies (including generics and `#[inline]`) mean normal compilation.
+
+A private item still counts when something public leads to it. These edits rebuild dependents, or per item those that use what changed:
+
+- a new, removed or changed public item. Per item, a new one only matters to crates that could now mean it: those that mention its name or re-export the module with a glob, and for a trait also those that import the module with a glob;
+- a private type used in a public type, signature or `impl Trait`, or its `Drop`;
+- a private constant, `#[inline]` or generic function, or the signature of any private function, used by generic or inlinable code;
+- an impl of a public trait for a public type, even one which names a private type such as `impl From<Private> for Public`;
+- a `#[no_mangle]`, `#[used]` or other externally visible symbol (always every dependent);
+- any item of a crate that defines a macros 2.0 `macro`, because its expansions can name private items;
+- removing the last use of a generic instance that the library shares with dependents;
+- moving the body of a generic, `#[inline]` or `async` function to another line, for dependents that compile it, because panic messages hold the line. Per item this rebuilds nothing if the library is at opt-level 0, has no debug info and isn't built with LLVM: then the library itself keeps the locations. `file!()`, `line!()` and `column!()` in such a function are still a change of its body.
+
+A workspace library that is built with LLVM, or optimized with Cargo incremental on (for example by `[profile.dev.package.<name>] opt-level = 3`), compiles again after an edit below it. If its metadata comes out the same, the crates above it can still be reused.
+
+`forge check` and `forge clippy` reuse the checks of workspace libraries in the same way, but only per item, so with Cargo incremental off. A dependent's check never looks at the body of an ordinary generic or `#[inline]` function, so changing one doesn't repeat it. A crate that Clippy lints always runs, because lints can look at more than Forge records. Name the crates to lint and add `--no-deps` (`forge clippy -p one -p two -- --no-deps`): those in between are then only checked, or reused. Binaries and tests are always checked. With Cargo incremental on, checks run as if the variable weren't set.
+
+Build scripts, proc macros and libraries that bundle native archives still compile normally. A crate that **expanded** a known impure or manifest-reading proc macro must run rustc again, even if the macro emitted nothing. So must a crate whose expansion record is missing or inconclusive. Its library interface can still be retained after that compile. Merely depending on a library that exposes such a macro doesn't prevent reuse or relinking.
+
+Two such macro crates are supported, as published on crates.io, because Forge knows which files they look for:
+
+- **askama 0.15**, with the default configuration. Any change below `templates/` expands the crate again. An `askama.toml`, a `config = "…"` argument, a symlink in `templates/` or an include that can leave that directory means a normal compile.
+- **sqlx 0.9** with `SQLX_OFFLINE=true`. Forge watches the `.sqlx` directories, `.env` and the migration directories that the sources name. A `sqlx.toml`, `query_file!` and its variants, a renamed `migrate` import, a migration path that isn't a plain string literal or a crate outside its workspace's directory means a normal compile.
+
+Forge looks for these in the sources of the crate that expands the macros, so a macro of another crate that calls them means a normal compile too, also when it is an attribute around the call (`#[tokio::main]` around `migrate!`). sqlx's own macros and those of the standard library don't count, and neither does anything around `query!` and its variants without a file: every saved query is an input anyway.
+
+A path dependency or fork with the same name isn't recognized. Forge only checks the macro crate itself, so don't turn relinking on with a `[patch]` for `askama_derive` or `sqlx-macros-core`. `relink: compiled` says `unknown inputs of a macro` when one of these rules applied.
+
+If rustc crashes in what Forge does only for relinking, Forge runs it again without that, and warns with `no record of ... for relinking`. The crates that depend on it are then compiled.
+
+Link replay targets binaries, tests and examples using the native `cc` driver. On macOS and Linux, Forge asks the system to load the libraries while the linker starts, because a large program's libraries often aren't in memory anymore. Other link kinds such as `cdylib`, packed debug information and separate Linux DWARF files fall back to rustc. On macOS this mode keeps local linker labels instead of computing a temporary strip list; an explicit profile `strip` setting still applies.
+
+Forge keeps private snapshots and link inputs alongside Cargo's `out/` under `.forge-relink/`. This trades disk space and cold build time for faster edits: local workspace units (checks only with Cargo incremental off) and consumers of their private outputs bypass the shared store, while unrelated registry dependencies can still use it. Unset the variable to return to ordinary builds.
+
+With Cargo incremental on, retained metadata can be stale in later diagnostics: they can show old definition locations and documentation, and leave out a new private item, for example in a hint about why a name isn't accessible. `forge check` and other commands that don't relink are unaffected.
+
+With the whole interface, inserting lines can still be a hit if it only moves definitions without exported code. Widening a line can also be a hit when it changes only the byte offsets of later lines. Moving a protected position to a different line or column forces a rebuild. Protected positions are those of exported functions whose code dependents compile (generic, `#[inline]`, `async` and derived ones), macros and `#[track_caller]` shims. Constants and `const fn`s can move, unless their value can depend on their location.
+
+Edits in files that supply public macro tokens force a rebuild: downstream proc macros can observe file offsets and source text.
+
+A retained library offers dependents only the shared generic instances it had when they were compiled. A dependent that needs a newer one generates its own copy, so the executable can contain a few more copies than a clean build.
+
 ### Sharing generic instantiations
 
 For whole-program LTO, Forge leaves generic sharing to rustc at `opt-level = 2` or `3`. Set `FORGE_EXPERIMENTAL_SHARE_GENERICS=1` to request `-Zshare-generics=yes` at these levels. Sharing can reduce compile time and binary size, but calls to shared code can prevent inlining and leave more heap allocations at runtime. Measure both build and runtime performance on your workload.
@@ -1338,6 +1391,7 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_STORE_INCR_MAX_SIZE` | Override `[store] incr_max_size` LRU budget for `v2/incr-packs/` (e.g. `512M`, `1G`, or `0` to disable pack caching; default 384 MiB). Excluded from cache keys |
 | `FORGE_ALLOW_UNTRUSTED_BACKEND=1` | Load a plugin that other users could have replaced (with a warning) |
 | `FORGE_EXPERIMENTAL_WINDOWS=1` | Enable the x64 Windows targets and hosts |
+| `FORGE_EXPERIMENTAL_RELINK=1` | [Relink dev builds](#relinking-dev-builds) after edits that dependents don't observe; `verify` recompiles and checks the would-be hits |
 | `FORGE_EXPERIMENTAL_SHARE_GENERICS=1` | Request [shared generic instantiations](#sharing-generic-instantiations) at optimization levels 2 and 3 under whole-program LTO |
 | `FORGE_EXPERIMENTAL_CARGO_SHIM=1` | Let a link named `cargo` to `forge` stand in for Cargo. See [Cargo shim](#cargo-shim) |
 | `FORGE_RELOCATE_WORKSPACE=0` | Keep workspace crates tied to their checkout (no sharing across worktrees) |

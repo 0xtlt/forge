@@ -190,7 +190,7 @@ const MAX_PUNYCODE_LEN: usize = 128;
 
 /// Demangles the part of a v0 symbol after `_R`.
 fn v0(s: &str) -> Option<Demangled> {
-    let mut p = V0 { s: s.as_bytes(), pos: 0, out: String::new(), krate: None, depth: 0, steps: 0, bound_lifetimes: 0 };
+    let mut p = V0::new(s);
     // An encoding version (decimal) precedes the path when not 0.
     if p.peek()?.is_ascii_digit() {
         return None;
@@ -286,6 +286,19 @@ fn punycode_decode(text: &str) -> Option<String> {
     }
 }
 
+/// The v0 symbol `name` without the crate which made this instance: the same
+/// for every crate.
+pub(crate) fn instance(name: &str) -> &str {
+    let end = |s: &str| {
+        let mut p = V0 { backrefs: false, ..V0::new(s) };
+        p.path(true)?;
+        let end = p.pos;
+        p.path(false)?;
+        (p.pos == s.len()).then_some(end)
+    };
+    name.strip_prefix("_R").and_then(end).map_or(name, |end| &name[..2 + end])
+}
+
 struct V0<'a> {
     s: &'a [u8],
     pos: usize,
@@ -296,9 +309,15 @@ struct V0<'a> {
     steps: u32,
     /// Late-bound lifetimes in scope (`for<...>`), innermost last.
     bound_lifetimes: u32,
+    /// Whether to print what a backreference names.
+    backrefs: bool,
 }
 
-impl V0<'_> {
+impl<'a> V0<'a> {
+    fn new(s: &'a str) -> Self {
+        V0 { s: s.as_bytes(), pos: 0, out: String::new(), krate: None, depth: 0, steps: 0, bound_lifetimes: 0, backrefs: true }
+    }
+
     fn peek(&self) -> Option<u8> {
         self.s.get(self.pos).copied()
     }
@@ -392,6 +411,9 @@ impl V0<'_> {
         // The position counts from the start of the symbol, after `_R`.
         if target >= self.pos {
             return None;
+        }
+        if !self.backrefs {
+            return Some(());
         }
         let saved = self.pos;
         self.pos = target;

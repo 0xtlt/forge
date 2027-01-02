@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 pub use binfmt::{Binary, SectionKind, parse};
 pub use demangle::demangle;
+pub(crate) use demangle::instance;
 
 /// What `forge size` measured, and what a baseline holds.
 #[derive(Debug, Clone, Default, PartialEq)]

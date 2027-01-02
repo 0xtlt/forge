@@ -951,8 +951,25 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     // whenever any item is added or removed. Whole-program LTO is already off
     // for incremental builds.
     let whole_crate = tcx.sess.opts.incremental.is_none()
-        && tcx.collect_and_partition_mono_items(()).codegen_units.len() == 1;
+        && tcx
+            .collect_and_partition_mono_items(())
+            .codegen_units
+            .iter()
+            .filter(|unit| !has_locations(tcx, unit.name()))
+            .count()
+            == 1;
     codegen_mono_items(tcx, cgu_name, cgu.is_primary(), whole_crate, mono_items)
+}
+
+/// Whether the unit has no items but the locations other crates refer to.
+fn has_locations(tcx: TyCtxt<'_>, cgu_name: Symbol) -> bool {
+    #[cfg(forge_relink)]
+    return crate::relink::locations::is_unit(tcx, cgu_name);
+    #[cfg(not(forge_relink))]
+    {
+        let _ = (tcx, cgu_name);
+        false
+    }
 }
 
 fn codegen_mono_items<'tcx>(
@@ -1086,6 +1103,10 @@ fn codegen_mono_items<'tcx>(
         crate::shims::codegen_fn_alias(&mut mcx, alias_id, aliasee_id);
     }
     crate::shims::maybe_create_entry_wrapper(&mut mcx, is_primary);
+    #[cfg(forge_relink)]
+    if has_locations(tcx, cgu_name) {
+        crate::relink::locations::define(&mut mcx);
+    }
     mcx.finalize_constants();
     // What the assembly names is referenced from another object.
     for name in &mcx.asm_syms {
