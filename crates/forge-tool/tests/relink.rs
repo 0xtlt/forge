@@ -210,7 +210,7 @@ fn native_bundles_are_not_reused() {
     p.leaf(2);
     let log = p.build("1", "2");
     assert!(
-        log.contains("relink: retained leaf") && !log.contains("relink: reused middle"),
+        log.contains("no compiler interface proof") && !log.contains("relink: reused middle"),
         "{log}"
     );
 }
@@ -319,6 +319,28 @@ exec "$REAL_RUSTC" "$@"
         p
     }
 
+    /// Has `expanded` use a macro crate which looks like this published one.
+    fn with_published(name: &str, version: &str, source: &str, user: &str) -> Self {
+        let p = Self::with_macros();
+        let dir = format!("registry/src/index.crates.io-0/{name}-{version}");
+        fs::create_dir_all(p.0.join(&dir).join("src")).unwrap();
+        p.write(&format!("{dir}/Cargo.toml"), &format!("[package]\nname='{name}'\nversion='{version}'\nedition='2021'\n[lib]\nproc-macro=true\n"));
+        p.write(&format!("{dir}/src/lib.rs"), source);
+        p.write("expanded/Cargo.toml", &format!("[package]\nname='expanded'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmiddle={{path='../middle'}}\n{name}={{path='../{dir}'}}\n"));
+        p.write("expanded/src/lib.rs", user);
+        p.write("app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nexpanded={path='../expanded'}\n");
+        p.write(
+            "app/src/main.rs",
+            "fn main() { println!(\"{}\", expanded::get()); }\n",
+        );
+        p
+    }
+
+    fn pipe(&self, path: &str) {
+        let mut cmd = Command::new("mkfifo");
+        assert!(cmd.arg(self.0.join(path)).status().unwrap().success());
+    }
+
     fn counted(&self, mode: &str) -> Command {
         let sysroot = Command::new("rustc")
             .args(["--print", "sysroot"])
@@ -328,6 +350,7 @@ exec "$REAL_RUSTC" "$@"
         let mut cmd = self.forge(mode);
         cmd.env("FORGE_RUSTC", self.0.join("rustc"))
             .env("REAL_RUSTC", format!("{}/bin/rustc", sysroot.trim()))
+            .env("CARGO_HOME", &self.0)
             // The counting proxy has no sibling rust-objcopy on Darwin.
             .env("CARGO_PROFILE_DEV_STRIP", "none")
             .env(
@@ -457,8 +480,322 @@ pub fn read(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
         log.contains("manifest-reader macro expanded: effect"),
         "{log}"
     );
-    assert!(log.contains("relink: retained middle"), "{log}");
     assert!(log.contains("relink: linked app"), "{log}");
+}
+
+#[test]
+fn saved_queries_are_inputs_of_the_macros_which_read_them() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::with_published(
+        "sqlx-macros",
+        "0.9.1",
+        r#"extern crate proc_macro;
+#[proc_macro]
+pub fn query(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    std::fs::read_to_string(path.join("../.sqlx/query-1.json")).unwrap().parse().unwrap()
+}
+"#,
+        "pub fn get() -> i32 { middle::get() * sqlx_macros::query!() }\n",
+    );
+    fs::create_dir(p.0.join(".sqlx")).unwrap();
+    fs::create_dir(p.0.join("expanded/migrations")).unwrap();
+    p.write(".sqlx/query-1.json", "1");
+    let build = |mode, offline, answer| {
+        let mut cmd = p.counted(mode);
+        cmd.args(["-p", "app"]).env("SQLX_OFFLINE", offline);
+        let log = p.run(&mut cmd, answer);
+        (p.calls(), log)
+    };
+    build("1", "true", "1");
+    p.leaf(2);
+    let (calls, log) = build("1", "true", "2");
+    assert_eq!(calls, ["leaf"], "{log}");
+    p.leaf(3);
+    build("verify", "true", "3");
+    p.write(".sqlx/query-1.json", "10");
+    p.leaf(4);
+    let (calls, log) = build("1", "true", "40");
+    assert_eq!(calls, ["expanded", "leaf"], "{log}");
+    assert!(log.contains("other files for sqlx_macros"), "{log}");
+    p.write("expanded/migrations/1.sql", "");
+    p.leaf(5);
+    let (calls, log) = build("1", "true", "50");
+    assert_eq!(calls, ["expanded", "leaf"], "{log}");
+    // There can be a database.
+    p.leaf(6);
+    let (calls, log) = build("1", "false", "60");
+    assert_eq!(calls, ["expanded", "leaf"], "{log}");
+    assert!(
+        log.contains("unknown inputs of a macro: sqlx_macros"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_template_which_hides_another_is_an_input_of_the_macro_which_looks_for_it() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::with_published(
+        "askama_macros",
+        "0.15.6",
+        r#"extern crate proc_macro;
+#[proc_macro]
+pub fn template(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let names = ["templates/first", "templates/a/one", "templates/a/one.rs", "templates/one", "one"];
+    let path = names.iter().map(|name| root.join(name)).find(|path| path.exists()).unwrap();
+    let path = path.canonicalize().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    format!("{{ const _: &[u8] = include_bytes!({path:?}); {} }}", &text[..1]).parse().unwrap()
+}
+"#,
+        "pub fn get() -> i32 { middle::get() * askama_macros::template!() }\n",
+    );
+    fs::create_dir_all(p.0.join("expanded/templates/a")).unwrap();
+    let n = std::cell::Cell::new(1);
+    let build = |rebuilt: bool, reason: &str, factor: i32| {
+        n.set(n.get() + 1);
+        p.leaf(n.get());
+        let mut cmd = p.counted("1");
+        let log = p.run(cmd.args(["-p", "app"]), &(n.get() * factor).to_string());
+        assert_eq!(p.calls().contains(&"expanded".to_owned()), rebuilt, "{log}");
+        assert!(log.contains(reason), "{log}");
+    };
+    p.write(
+        "expanded/templates/one",
+        "1 {{ x }} {% if x %}../{% endif %}",
+    );
+    build(true, "", 1);
+    build(false, "", 1);
+    p.write("expanded/templates/a/one", "2");
+    build(true, "other files for askama_macros", 2);
+    build(false, "", 2);
+    // Each of these can make another lookup possible.
+    let unknown = "unknown inputs of a macro: askama_macros";
+    p.write("expanded/askama.toml", "");
+    build(true, unknown, 2);
+    fs::remove_file(p.0.join("expanded/askama.toml")).unwrap();
+    build(true, unknown, 2);
+    build(false, "", 2);
+    let user = fs::read_to_string(p.0.join("expanded/src/lib.rs")).unwrap();
+    for (argument, known) in [
+        ("/* config = \"../elsewhere.toml\" */", true),
+        ("config /* */ = r\"../elsewhere.toml\"", false),
+        ("source = \"{% include 'one.rs' %}\"", false),
+    ] {
+        p.write(
+            "expanded/src/lib.rs",
+            &user.replace("!()", &format!("!({argument})")),
+        );
+        build(true, "", 2);
+        build(!known, if known { "" } else { unknown }, 2);
+    }
+    p.write("expanded/src/lib.rs", &user);
+    build(true, "", 2);
+    // What was a template can become something to wait for.
+    fs::remove_file(p.0.join("expanded/templates/a/one")).unwrap();
+    p.pipe("expanded/templates/a/one");
+    p.write("expanded/templates/first", "2");
+    build(true, unknown, 2);
+    build(false, "", 2);
+    fs::remove_file(p.0.join("expanded/templates/first")).unwrap();
+    fs::remove_file(p.0.join("expanded/templates/a/one")).unwrap();
+    for name in ["one", "one.rs"] {
+        let path = format!("expanded/templates/a/{name}");
+        p.write(&path, "3 {% include '../two' %}");
+        build(true, "", 3);
+        build(true, unknown, 3);
+        fs::remove_file(p.0.join(path)).unwrap();
+    }
+    fs::remove_file(p.0.join("expanded/templates/one")).unwrap();
+    p.write("expanded/one", "4 {{ x }}");
+    build(true, unknown, 4);
+    p.write("expanded/one", "5");
+    build(true, "", 5);
+    build(false, "", 5);
+    // rustc hears only where a link leads.
+    p.write("six", "6");
+    p.write("seven", "7");
+    let link = p.0.join("expanded/templates/one");
+    std::os::unix::fs::symlink("../../six", &link).unwrap();
+    build(true, unknown, 6);
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("../../seven", &link).unwrap();
+    build(true, unknown, 7);
+    // The same for all of them.
+    fs::remove_dir_all(p.0.join("expanded/templates")).unwrap();
+    for n in [8, 9] {
+        fs::create_dir(p.0.join(format!("templates{n}"))).unwrap();
+        p.write(&format!("templates{n}/one"), &n.to_string());
+    }
+    let link = p.0.join("expanded/templates");
+    std::os::unix::fs::symlink("../templates8", &link).unwrap();
+    build(true, "", 8);
+    build(false, "", 8);
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("../templates9", &link).unwrap();
+    build(true, "other files for askama_macros", 9);
+}
+
+#[test]
+fn migrations_can_be_anywhere() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::with_published(
+        "sqlx-macros",
+        "0.9.1",
+        r#"extern crate proc_macro;
+#[proc_macro]
+pub fn migrate(dir: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let dir = root.join(dir.to_string().trim_matches('"'));
+    (1 + std::fs::read_dir(dir).unwrap().count()).to_string().parse().unwrap()
+}
+"#,
+        "/// Like `sqlx::migrate!`.\npub fn get() -> i32 { middle::get() * sqlx_macros::migrate!(\"../elsewhere\") }\n",
+    );
+    fs::create_dir(p.0.join("elsewhere")).unwrap();
+    let n = std::cell::Cell::new(1);
+    let build = |rebuilt: bool, reason: &str, factor: i32| {
+        n.set(n.get() + 1);
+        p.leaf(n.get());
+        let mut cmd = p.counted("1");
+        cmd.args(["-p", "app"]).env("SQLX_OFFLINE", "true");
+        let log = p.run(&mut cmd, &(n.get() * factor).to_string());
+        assert_eq!(p.calls().contains(&"expanded".to_owned()), rebuilt, "{log}");
+        assert!(log.contains(reason), "{log}");
+    };
+    build(true, "", 1);
+    build(false, "", 1);
+    p.write("elsewhere/1.sql", "");
+    build(true, "other files for sqlx_macros", 2);
+    build(false, "", 2);
+    let unknown = "unknown inputs of a macro: sqlx_macros";
+    p.write("expanded/sqlx.toml", "");
+    build(true, unknown, 2);
+    fs::remove_file(p.0.join("expanded/sqlx.toml")).unwrap();
+    build(true, unknown, 2);
+    build(false, "", 2);
+    p.write(
+        "expanded/src/lib.rs",
+        "macro_rules! m { ($dir:tt) => { sqlx_macros::migrate!($dir) } }\npub fn get() -> i32 { middle::get() * m!(\"../elsewhere\") }\n",
+    );
+    build(true, unknown, 2);
+    build(true, unknown, 2);
+    p.write(
+        "expanded/src/lib.rs",
+        "use sqlx_macros::{migrate as load};\npub fn get() -> i32 { middle::get() * load!(\"../elsewhere\") }\n",
+    );
+    build(true, unknown, 2);
+    build(true, unknown, 2);
+    p.write(
+        "expanded/src/lib.rs",
+        "pub fn get() -> i32 { middle::get() * sqlx_macros::migrate /* ! */ ! /* () */ (\"../elsewhere\") }\n",
+    );
+    build(true, "", 2);
+    p.pipe(".env");
+    build(false, "", 2);
+    p.write("elsewhere/2.sql", "");
+    build(true, "other files for sqlx_macros", 3);
+    // Saved queries can also be at the root of the workspace.
+    let manifest = fs::read_to_string(p.0.join("expanded/Cargo.toml")).unwrap();
+    p.write(
+        "expanded/Cargo.toml",
+        &manifest.replace("[package]", "[package]\nworkspace='..'"),
+    );
+    build(true, "", 3);
+    build(true, unknown, 3);
+}
+
+#[test]
+fn a_query_in_a_file_can_be_unknown_to_rustc() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::with_published(
+        "sqlx-macros",
+        "0.9.1",
+        r#"extern crate proc_macro;
+#[proc_macro]
+pub fn query_file_scalar(file: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let file = root.join(file.to_string().trim_matches('"'));
+    std::fs::read_to_string(file).unwrap().parse().unwrap()
+}
+"#,
+        "pub fn get() -> i32 { middle::get() * sqlx_macros::query_file_scalar!(\"src/one.sql\") }\n",
+    );
+    for (n, sql, answer) in [(1, "1", "1"), (2, "10", "20")] {
+        p.leaf(n);
+        p.write("expanded/src/one.sql", sql);
+        let mut cmd = p.counted("1");
+        cmd.args(["-p", "app"]).env("SQLX_OFFLINE", "true");
+        p.run(&mut cmd, answer);
+    }
+}
+
+#[test]
+fn a_macro_is_published_only_in_the_registry_of_cargo() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    for known in [true, false] {
+        let p = Project::with_published(
+            "askama_macros",
+            "0.15.6",
+            "extern crate proc_macro;\n#[proc_macro]\npub fn one(_: proc_macro::TokenStream) -> proc_macro::TokenStream { (std::env::var_os(\"CARGO_MANIFEST_DIR\").is_some() as i32).to_string().parse().unwrap() }\n",
+            "pub fn get() -> i32 { middle::get() * askama_macros::one!() }\n",
+        );
+        let home = p.0.join(if known { "" } else { "elsewhere" });
+        fs::create_dir_all(home.join("registry/src")).unwrap();
+        for n in [1, 2] {
+            p.leaf(n);
+            let mut cmd = p.counted("1");
+            let log = p.run(
+                cmd.args(["-p", "app"]).env("CARGO_HOME", &home),
+                &n.to_string(),
+            );
+            let rebuilt = p.calls().contains(&"expanded".to_owned());
+            assert_eq!(rebuilt, n == 1 || !known, "{log}");
+        }
+    }
+}
+
+#[test]
+fn only_the_published_macro_is_known_by_its_name() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::with_macros();
+    for path in [
+        "effect/Cargo.toml",
+        "expanded/Cargo.toml",
+        "expanded/src/lib.rs",
+    ] {
+        let text = fs::read_to_string(p.0.join(path)).unwrap();
+        p.write(
+            path,
+            &text
+                .replace("effect", "askama_macros")
+                .replace("../askama_macros", "../effect"),
+        );
+    }
+    p.write("app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nexpanded={path='../expanded'}\n");
+    p.write(
+        "app/src/main.rs",
+        "fn main() { println!(\"{}\", expanded::get()); }\n",
+    );
+    p.run(p.counted("1").args(["-p", "app"]), "1");
+    p.calls();
+    p.leaf(2);
+    let log = p.run(p.counted("1").args(["-p", "app"]), "2");
+    assert_eq!(p.calls(), ["expanded", "leaf"], "{log}");
+    assert!(log.contains("macro expanded: askama_macros"), "{log}");
 }
 
 #[test]
@@ -934,7 +1271,7 @@ fn interface_and_shared_instances_invalidate_the_whole_chain() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;
     }
-    let p = Project::new(false);
+    let p = Project::new(true);
     p.write(
         "middle/src/lib.rs",
         "pub fn get() -> i32 { std::hint::black_box(leaf::get() as u32) as i32 }\n",
@@ -1007,6 +1344,439 @@ fn interface_and_shared_instances_invalidate_the_whole_chain() {
             "{description}: {log}"
         );
     }
+}
+
+#[test]
+fn only_users_of_a_changed_item_are_rebuilt() {
+    if std::env::var_os("FORGE_BACKEND").is_some() {
+        edit_items(false);
+    }
+}
+
+#[test]
+fn only_optimized_users_of_a_changed_item_are_rebuilt() {
+    if std::env::var_os("FORGE_BACKEND").is_some() {
+        edit_items(true);
+    }
+}
+
+fn edit_items(optimized: bool) {
+    // Each edit of `leaf`, one `middle` which does not see it, and one which does.
+    let p = Project::new(false);
+    if optimized {
+        p.write(
+            "Cargo.toml",
+            "[workspace]\nmembers=['leaf','middle','app']\nresolver='2'\n[profile.dev.package.middle]\nopt-level=3\n",
+        );
+    }
+    for (description, before, after, blind, user) in [
+        (
+            "function added",
+            "pub fn one() -> i32 { 1 }",
+            "pub fn zero() -> i32 { 0 }\npub fn one() -> i32 { 1 }",
+            "leaf::one()",
+            "{ mod m { pub fn zero() -> i32 { 0 } } use leaf::*; use m::*; one() }",
+        ),
+        (
+            "signature",
+            "pub fn one() -> i32 { 1 } pub fn two() -> i32 { 1 }",
+            "pub fn one() -> i32 { 1 } pub fn two() -> i64 { 1 }",
+            "leaf::one()",
+            "leaf::two() as i32",
+        ),
+        (
+            "generic body",
+            "pub fn one() -> i32 { 1 } pub fn id<T>(t: T) -> T { t }",
+            "pub fn one() -> i32 { 1 } pub fn id<T>(t: T) -> T { let u = t; u }",
+            "leaf::one()",
+            "leaf::id(1)",
+        ),
+        (
+            "inline body",
+            "pub fn one() -> i32 { 1 } #[inline] pub fn two() -> i32 { 1 }",
+            "pub fn one() -> i32 { 1 } #[inline] pub fn two() -> i32 { 3 - 2 }",
+            "leaf::one()",
+            "leaf::two()",
+        ),
+        (
+            "line moved above an inline function",
+            "pub fn one() -> i32 { 1 }\n#[inline] pub fn two() -> i32 { 1 }",
+            "pub fn one() -> i32 { 1 }\n\n#[inline] pub fn two() -> i32 { 1 }",
+            "leaf::one()",
+            "leaf::two()",
+        ),
+        (
+            "async body",
+            "pub fn one() -> i32 { 1 } pub async fn two() -> i32 { 1 }",
+            "pub fn one() -> i32 { 1 } pub async fn two() -> i32 { let n = 1; async {}.await; n }",
+            "leaf::one()",
+            "std::mem::size_of_val(&leaf::two()).min(1) as i32",
+        ),
+        (
+            "constant",
+            "pub fn one() -> i32 { 1 } pub const N: i32 = 1;",
+            "pub fn one() -> i32 { 1 } pub const N: i32 = 2 - 1;",
+            "leaf::one()",
+            "leaf::N",
+        ),
+        (
+            "field",
+            "pub struct S { pub a: i32 } pub struct U { pub a: i32 }
+            impl S { pub fn new() -> S { S { a: 1 } } } impl U { pub fn new() -> U { U { a: 1 } } }",
+            "pub struct S { pub a: i32 } pub struct U { pub a: i32, pub b: u8 }
+            impl S { pub fn new() -> S { S { a: 1 } } } impl U { pub fn new() -> U { U { a: 1, b: 1 } } }",
+            "leaf::S::new().a",
+            "leaf::U::new().a",
+        ),
+        (
+            "field added to a variant",
+            "pub struct S; #[derive(Default)] pub enum E { A {}, #[default] B }",
+            "pub struct S; #[derive(Default)] pub enum E { A { n: u64 }, #[default] B }",
+            "(std::mem::size_of::<leaf::S>() + 1) as i32",
+            "(std::mem::size_of_val(&leaf::E::default()) != 100) as i32",
+        ),
+        (
+            "number of a variant not named",
+            "pub fn one() -> i32 { 1 } pub enum E { A, B } pub fn e() -> E { E::B }",
+            "pub fn one() -> i32 { 1 } pub enum E { A = 7, B } pub fn e() -> E { E::B }",
+            "leaf::one()",
+            "(leaf::e() as i32).min(1)",
+        ),
+        (
+            "attribute of a constructor",
+            "pub fn one() -> i32 { 1 } pub struct S(pub i32);",
+            "pub fn one() -> i32 { 1 } #[must_use] pub struct S(pub i32);",
+            "leaf::one()",
+            "{ leaf::S(1); 1 }",
+        ),
+        (
+            "method added to an impl",
+            "pub struct S; pub struct U; impl S { pub fn one(&self) -> i32 { 1 } } impl U { pub fn one(&self) -> i32 { 1 } }",
+            "pub struct S; pub struct U; impl S { pub fn one(&self) -> i32 { 1 } } impl U { pub fn one(&self) -> i32 { 1 } pub fn two(&self) -> i32 { 2 } }",
+            "leaf::S.one() * { trait T { fn two(&self) -> i32; } impl T for leaf::S { fn two(&self) -> i32 { 1 } } leaf::S.two() }",
+            "leaf::U.one() * { trait T { fn two(&self) -> i32; } impl T for &leaf::U { fn two(&self) -> i32 { 1 } } (&&leaf::U).two().min(1) }",
+        ),
+        (
+            "type with derives added below",
+            "#[derive(Clone)] pub struct S; impl S { pub fn one(&self) -> i32 { 1 } } pub fn n(_: &dyn std::fmt::Debug) -> i32 { 1 }",
+            "#[derive(Clone)] pub struct S; impl S { pub fn one(&self) -> i32 { 1 } } pub fn n(_: &dyn std::fmt::Debug) -> i32 { 1 }
+            #[derive(Clone, Debug, Default, PartialEq)] pub enum E { #[default] A, B(u8) }",
+            "leaf::S.clone().one() * leaf::n(&1)",
+            "1 }\npub use leaf::*;\nfn f() -> i32 { 1",
+        ),
+        (
+            "impl added",
+            "pub struct S; pub struct U; pub trait T { fn t(&self) -> i32 { 1 } } impl T for S {} impl T for U {} pub trait V { fn v(&self) -> i32 { 1 } } impl V for S {}",
+            "pub struct S; pub struct U; pub trait T { fn t(&self) -> i32 { 1 } } impl T for S {} impl T for U {} pub trait V { fn v(&self) -> i32 { 1 } } impl V for S {} impl V for U {}",
+            "leaf::T::t(&leaf::S)",
+            "leaf::V::v(&leaf::S) * { fn f<X: leaf::T>(x: X) -> i32 { x.t() } f(leaf::U) }",
+        ),
+        (
+            "macro",
+            "#[macro_export] macro_rules! n { () => {1} } pub fn one() -> i32 { 1 }",
+            "#[macro_export] macro_rules! n { () => {(1)} } pub fn one() -> i32 { 1 }",
+            "leaf::one()",
+            "leaf::n!()",
+        ),
+        (
+            "method added to a trait in scope",
+            "pub trait T { fn t(&self) -> i32 { 1 } } impl T for u8 {} pub struct S; impl S { pub fn one(&self) -> i32 { 1 } }",
+            "pub trait T { fn t(&self) -> i32 { 1 } fn u(&self) -> i32 { 2 } } impl T for u8 {} pub struct S; impl S { pub fn one(&self) -> i32 { 1 } }",
+            "leaf::S.one()",
+            "{ use leaf::*; trait U { fn u(&self) -> i32 { 1 } } impl U for u16 {} 1u16.u() }",
+        ),
+        (
+            "type held across an await",
+            "pub fn one() -> i32 { 1 } pub struct S(u8); impl S { pub fn new() -> S { S(1) } } impl Drop for S { fn drop(&mut self) {} }",
+            "pub fn one() -> i32 { 1 } pub struct S(u64); impl S { pub fn new() -> S { S(1) } } impl Drop for S { fn drop(&mut self) {} }",
+            "leaf::one()",
+            "{ let f = async { let s = leaf::S::new(); async {}.await; drop(s); }; std::mem::size_of_val(&f).min(1) as i32 }",
+        ),
+        (
+            "drop glue added to a field",
+            "pub fn one() -> i32 { 1 } pub struct S(P); struct P(u8); impl S { pub fn new() -> S { S(P(1)) } }",
+            "pub fn one() -> i32 { 1 } pub struct S(P); struct P(u8); impl Drop for P { fn drop(&mut self) {} } impl S { pub fn new() -> S { S(P(1)) } }",
+            "leaf::one()",
+            "{ leaf::S::new(); 1 }",
+        ),
+        (
+            "auto trait lost by a private field",
+            "pub fn one() -> i32 { 1 } pub struct S(P); struct P(u8); impl S { pub const fn new() -> S { S(P(1)) } }",
+            "pub fn one() -> i32 { 1 } pub struct S(P); struct P(u8, std::marker::PhantomData<std::rc::Rc<u8>>); impl S { pub const fn new() -> S { S(P(1, std::marker::PhantomData)) } }",
+            "leaf::one()",
+            "{ trait A { fn a(&self) -> i32 { 1 } } impl<T> A for &T {} (&leaf::S::new()).a() }",
+        ),
+        (
+            "async function calling another changed one",
+            "pub fn one() -> i32 { 1 } async fn in_() -> u8 { 1 } pub async fn two() -> u8 { in_().await }",
+            "pub fn one() -> i32 { 1 } async fn in_() -> u8 { let n = [1u8; 64]; async {}.await; n[3] } pub async fn two() -> u8 { in_().await }",
+            "leaf::one()",
+            "(std::mem::size_of_val(&leaf::two()) > 0) as i32",
+        ),
+        (
+            "private method renamed",
+            "pub struct S; impl S { fn p(&self) -> i32 { 1 } pub fn one(&self) -> i32 { self.p() } } #[inline] pub fn two() -> i32 { S.p() }",
+            "pub struct S; impl S { fn q(&self) -> i32 { 1 } pub fn one(&self) -> i32 { self.q() } } #[inline] pub fn two() -> i32 { S.q() }",
+            "leaf::S.one()",
+            "leaf::two()",
+        ),
+        (
+            "derive added above other impls",
+            "#[derive(Clone)] pub struct S(pub i32); pub struct U; impl U { pub fn one(&self) -> i32 { 1 } } pub fn one() -> i32 { 1 }",
+            "#[derive(Debug, Clone)] pub struct S(pub i32); pub struct U; impl U { pub fn one(&self) -> i32 { 1 } } pub fn one() -> i32 { 1 }",
+            "leaf::one()",
+            "leaf::U.one() * leaf::S(1).clone().0",
+        ),
+        (
+            "line moved above a bound copied to another type",
+            "pub fn one() -> i32 { 1 }\npub struct R<'a, T: 'a>(pub &'a T);",
+            "pub fn one() -> i32 { 1 }\n\npub struct R<'a, T: 'a>(pub &'a T);",
+            "leaf::one()",
+            "1 } pub struct M<'a, T>(pub leaf::R<'a, T>); pub fn m() -> i32 { 1",
+        ),
+        (
+            "exported symbol added",
+            "pub fn one() -> i32 { 1 }",
+            "pub fn one() -> i32 { 1 } #[unsafe(no_mangle)] extern \"C\" fn forge_test_symbol() {}",
+            "",
+            "leaf::one()",
+        ),
+        (
+            "re-export",
+            "mod a { pub fn f() -> i32 { 1 } } mod b { pub fn f() -> i32 { 1 } } pub use a::f; pub fn one() -> i32 { a::f() * b::f() }",
+            "mod a { pub fn f() -> i32 { 1 } } mod b { pub fn f() -> i32 { 1 } } pub use b::f; pub fn one() -> i32 { a::f() * b::f() }",
+            "leaf::one()",
+            "leaf::f()",
+        ),
+    ] {
+        for (expression, rebuilt) in [(blind, false), (user, true)] {
+            if expression.is_empty() {
+                continue;
+            }
+            p.write(
+                "middle/src/lib.rs",
+                &format!("#![allow(warnings)]\npub fn get() -> i32 {{ {expression} }}\n"),
+            );
+            p.write("leaf/src/lib.rs", before);
+            p.build("1", "1");
+            p.write("leaf/src/lib.rs", after);
+            let log = p.build("1", "1");
+            let found = log.contains("interface changed: leaf");
+            assert!(
+                found != log.contains("relink: reused middle")
+                    // Optimized, each can have a copy of something in the
+                    // file that was edited.
+                    && (found == rebuilt || optimized && !rebuilt)
+                    && (optimized || log.contains("relink: linked app") != blind.is_empty()),
+                "{description}, {expression}: {log}"
+            );
+            // And back, against a full build.
+            p.write("leaf/src/lib.rs", before);
+            p.build("verify", "1");
+        }
+    }
+}
+
+#[test]
+fn edits_can_change_what_a_method_call_means() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(false);
+    // `A` is found one step later than `B`, which an unchanged `middle` never names.
+    let traits = "pub trait A { fn go(self) -> i32; } impl A for &u8 { fn go(self) -> i32 { 1 } }
+        pub trait B { fn go(self) -> i32; } impl B for u8 { fn go(self) -> i32 { 2 } }";
+    let empty = traits.replace("pub trait B { fn go(self) -> i32; }", "pub trait B {}");
+    let empty = empty.replace("{ fn go(self) -> i32 { 2 } }", "{}");
+    let method = traits.replace(
+        "impl B for u8 { fn go(self) -> i32 { 2 } }",
+        "impl B for u8 {}",
+    );
+    let method = method.replace(
+        "pub trait B { fn go(self) -> i32; }",
+        "pub trait B: Sized { fn go(self) -> i32 { 2 } }",
+    );
+    let both = "pub mod prelude { pub use crate::{A, B}; }";
+    for (description, before, after, scope) in [
+        (
+            "trait added to a module",
+            format!("{traits} pub mod prelude {{ pub use crate::A; }}"),
+            format!("{traits} {both}"),
+            "use leaf::prelude::*;",
+        ),
+        (
+            "trait added to a module, anonymously",
+            format!("{traits} pub mod prelude {{ pub use crate::A; }}"),
+            format!("{traits} pub mod prelude {{ pub use crate::A; pub use crate::B as _; }}"),
+            "use leaf::prelude::*;",
+        ),
+        (
+            "trait added to a module within",
+            format!(
+                "{traits} mod m {{ pub use crate::A; }} pub mod prelude {{ pub use crate::m::*; }}"
+            ),
+            format!(
+                "{traits} mod m {{ pub use crate::{{A, B}}; }} pub mod prelude {{ pub use crate::m::*; }}"
+            ),
+            "pub(crate) use leaf::prelude::*;",
+        ),
+        (
+            "method added to a trait in scope through its module",
+            format!("{empty} {both}"),
+            format!("{method} {both}"),
+            "use leaf::prelude::*;",
+        ),
+        (
+            "method added to a trait in scope",
+            empty.clone(),
+            method.clone(),
+            "use leaf::{A, B};",
+        ),
+    ] {
+        p.write(
+            "middle/src/lib.rs",
+            &format!("#![allow(warnings)]\n{scope}\npub fn get() -> i32 {{ 1u8.go() }}\n"),
+        );
+        let leaf = |source: &str, n: i32| {
+            p.write(
+                "leaf/src/lib.rs",
+                &format!("#![allow(warnings)]\npub fn other() -> i32 {{ {n} }}\n{source}"),
+            );
+        };
+        leaf(&before, 1);
+        p.build("1", "1");
+        leaf(&before, 2);
+        let log = p.build("1", "1");
+        assert!(
+            log.contains("relink: reused middle"),
+            "{description}: {log}"
+        );
+        leaf(&after, 2);
+        let log = p.build("1", "2");
+        assert!(
+            !log.contains("relink: reused middle"),
+            "{description}: {log}"
+        );
+    }
+    // What was clear becomes ambiguous.
+    p.write(
+        "middle/src/lib.rs",
+        "use leaf::prelude::*;\npub fn get() -> i32 { 1u8.go() }\n",
+    );
+    p.write("leaf/src/lib.rs", &format!("{traits} {both}"));
+    p.build("1", "2");
+    p.write(
+        "leaf/src/lib.rs",
+        &format!("{} {both}", traits.replace("for &u8", "for u8")),
+    );
+    let out = p.command("1").output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && log.contains("multiple applicable items"),
+        "{log}"
+    );
+    // A failed build leaves nothing behind that a later one could take for its own.
+    p.write("leaf/src/lib.rs", &format!("{traits} {both}"));
+    p.build("1", "2");
+    p.write("leaf/src/lib.rs", "pub fn");
+    assert!(!p.command("1").status().unwrap().success());
+    p.write(
+        "leaf/src/lib.rs",
+        &format!("{traits} pub mod prelude {{ pub use crate::A; }}"),
+    );
+    p.build("1", "1");
+}
+
+#[test]
+fn damaged_item_numbers_start_afresh() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(false);
+    p.leaf(1);
+    p.build("1", "1");
+    p.leaf(2);
+    let log = p.build("1", "2");
+    assert!(log.contains("relink: reused middle"), "{log}");
+    let path = p.unit("leaf").join(".forge-relink/numbers");
+    let numbers = fs::read(&path).unwrap();
+    fs::write(&path, &numbers[..numbers.len() - 16]).unwrap();
+    p.leaf(3);
+    let log = p.build("1", "3");
+    assert!(
+        log.contains("interface changed: leaf: crate attributes"),
+        "{log}"
+    );
+    p.leaf(4);
+    let log = p.build("1", "4");
+    assert!(log.contains("relink: reused middle"), "{log}");
+    // The old outputs of an unchanged crate are of no use without them.
+    fs::remove_file(p.unit("middle").join(".forge-relink/numbers")).unwrap();
+    p.leaf(5);
+    let log = p.build("verify", "5");
+    let missing = "ineligible: missing or modified saved outputs";
+    assert!(log.contains(missing), "{log}");
+    p.leaf(6);
+    p.build("verify", "6");
+}
+
+#[test]
+fn copied_locations_depend_on_one_file() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(false);
+    p.write("Cargo.toml", "[workspace]\nmembers=['leaf','middle','app']\nresolver='2'\n[profile.dev.package.middle]\nopt-level=3\n");
+    p.write(
+        "leaf/src/lib.rs",
+        "#[macro_use] mod used; mod other; pub use used::*; pub use other::*;",
+    );
+    p.write(
+        "leaf/src/used.rs",
+        "pub fn id<T>(t: T) -> T { t }\n#[macro_export] macro_rules! line { () => { line!() } }\n",
+    );
+    p.write("leaf/src/other.rs", "pub fn two() -> i32 { 2 }\n");
+    p.write(
+        "middle/src/lib.rs",
+        "pub fn get() -> i32 { leaf::id(1) * leaf::line!() as i32 }\n",
+    );
+    p.build("1", "1");
+    p.write("leaf/src/other.rs", "\npub fn two() -> i64 { 2 }\n");
+    let log = p.build("1", "1");
+    assert!(log.contains("relink: reused middle"), "{log}");
+    p.write("leaf/src/new.rs", "pub fn three() -> i32 { 3 }\n");
+    p.write(
+        "leaf/src/other.rs",
+        "#[path = \"new.rs\"] mod new; pub use new::*;",
+    );
+    let log = p.build("1", "1");
+    assert!(log.contains("relink: reused middle"), "{log}");
+    p.write("leaf/src/new.rs", "pub fn three() -> i32 { 4 }\n");
+    p.build("verify", "1");
+    // Files before it come and go.
+    p.write("leaf/src/first.rs", "pub fn zero() -> i32 { 0 }\n");
+    p.write(
+        "leaf/src/lib.rs",
+        "mod first; pub use first::*; #[macro_use] mod used; mod other; pub use used::*; pub use other::*;",
+    );
+    let log = p.build("1", "1");
+    assert!(log.contains("relink: reused middle"), "{log}");
+    p.write("leaf/src/first.rs", "pub fn zero() -> i64 { 0 }\n");
+    p.build("verify", "1");
+    for name in ["other", "new"] {
+        fs::remove_file(p.0.join(format!("leaf/src/{name}.rs"))).unwrap();
+    }
+    p.write(
+        "leaf/src/lib.rs",
+        "mod first; #[macro_use] mod used; pub use used::*; pub use first::*;",
+    );
+    let log = p.build("1", "1");
+    assert!(log.contains("relink: reused middle"), "{log}");
+    p.write("leaf/src/first.rs", "pub fn zero() -> i32 { 0 }\n");
+    p.build("verify", "1");
+    p.write("leaf/src/used.rs", "pub fn id<T>(t: T) -> T { t }\n/*  */ #[macro_export] macro_rules! line { () => { line!() } }\n");
+    let log = p.build("1", "1");
+    assert!(log.contains("interface changed: leaf: items"), "{log}");
 }
 
 #[test]
@@ -1206,33 +1976,47 @@ fn a_kept_library_still_offers_only_the_instances_it_had() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
         return;
     }
-    let p = Project::new(false);
-    p.write(
-        "middle/src/lib.rs",
-        "pub fn get() -> i32 { std::hint::black_box(leaf::get() as u32) as i32 }\n",
-    );
-    let build = |mode: &str, n: i32, more: &str| {
+    for (incremental, unverified, changed) in [
+        (
+            false,
+            "relink: unverified middle 0 0 new shared generic instances",
+            "interface changed: leaf",
+        ),
+        (
+            true,
+            "cannot verify dependents",
+            "interface changed: shared generic instances",
+        ),
+    ] {
+        let p = Project::new(incremental);
         p.write(
-            "leaf/src/lib.rs",
-            &format!("pub fn get() -> i32 {{ (std::hint::black_box({n}u32) + {more}) as i32 }}\n"),
+            "middle/src/lib.rs",
+            "pub fn get() -> i32 { std::hint::black_box(leaf::get() as i64) as i32 }\n",
         );
-        p.build(mode, &n.to_string())
-    };
-    let more = "std::hint::black_box(0i64) as u32";
-    build("1", 1, "0");
-    let log = build("1", 2, more);
-    assert!(log.contains("relink: reused middle"), "{log}");
-    // Nothing above has seen the other instance. It can go again.
-    let log = build("1", 3, "0");
-    assert!(log.contains("relink: reused middle"), "{log}");
-    let log = build("verify", 4, more);
-    assert!(log.contains("cannot verify dependents"), "{log}");
-    let log = build("1", 5, "0");
-    assert!(
-        log.contains("interface changed: shared generic instances")
-            && !log.contains("relink: reused middle"),
-        "{log}"
-    );
+        let build = |mode: &str, n: i32, more: &str| {
+            p.write(
+                "leaf/src/lib.rs",
+                &format!(
+                    "pub fn get() -> i32 {{ (std::hint::black_box({n}u32) + {more}) as i32 }}\n"
+                ),
+            );
+            p.build(mode, &n.to_string())
+        };
+        let more = "std::hint::black_box(0i64) as u32";
+        build("1", 1, "0");
+        let log = build("1", 2, more);
+        assert!(log.contains("relink: reused middle"), "{log}");
+        // Nothing above has seen the other instance. It can go again.
+        let log = build("1", 3, "0");
+        assert!(log.contains("relink: reused middle"), "{log}");
+        let log = build("verify", 4, more);
+        assert!(log.contains(unverified), "{log}");
+        let log = build("1", 5, "0");
+        assert!(
+            log.contains(changed) && !log.contains("relink: reused middle"),
+            "{log}"
+        );
+    }
 }
 
 #[test]
@@ -1382,6 +2166,10 @@ fn libraries_that_always_compile_do_not_rebuild_their_dependents() {
         ("codegen-backend='llvm'", "non-Forge backend"),
     ] {
         for incremental in [true, false] {
+            // Without rustc's incremental cache, what optimized code uses is known.
+            if !incremental && reason == "nonzero opt-level" {
+                continue;
+            }
             let p = Project::below_upper(incremental, profile);
             p.leaf(1);
             p.build("1", "1");
@@ -1389,8 +2177,7 @@ fn libraries_that_always_compile_do_not_rebuild_their_dependents() {
             let log = p.build("1", "2");
             assert!(log.contains(&format!("ineligible: {reason}")), "{log}");
             assert!(
-                log.contains("relink: retained leaf")
-                    && !log.contains("relink: reused middle")
+                !log.contains("relink: reused middle")
                     && log.contains("relink: reused upper")
                     && log.contains("relink: linked app"),
                 "{log}"
@@ -1663,9 +2450,7 @@ fn consumers_outside_the_workspace_do_not_publish_retained_hashes() {
     );
     let log = build("2");
     assert!(
-        log.contains("relink: retained leaf")
-            && !log.contains("miss middle")
-            && !log.contains("hit middle"),
+        !log.contains("miss middle") && !log.contains("hit middle"),
         "{log}"
     );
 }

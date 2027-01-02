@@ -1,7 +1,9 @@
 //! Checkout-local dev edit loop. Never publish a retained SVH (or a unit
 //! compiled against one) as the result of a clean build.
 
+mod items;
 mod link;
+pub(crate) mod macros;
 mod metadata;
 
 use crate::front::{CargoArgs, Kind};
@@ -9,6 +11,7 @@ use crate::hash::{self, Hasher};
 use crate::wrapper::{self, Ctx, Invocation};
 use crate::{inputs, store};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{self, Seek, SeekFrom, Write};
@@ -19,6 +22,9 @@ use std::time::SystemTime;
 pub(crate) const ENV: &str = "FORGE_EXPERIMENTAL_RELINK";
 pub(crate) const ACTIVE: &str = "__FORGE_RELINK";
 pub(crate) const PROOF: &str = "__FORGE_RELINK_PROOF";
+/// Where the backend keeps the number of each item, so that an edit elsewhere
+/// in a crate doesn't renumber it. Also asks for what it uses of other crates.
+pub(crate) const NUMBERS: &str = "__FORGE_RELINK_NUMBERS";
 const VERIFY: &str = "__FORGE_RELINK_VERIFY";
 const DIRECTORY: &str = ".forge-relink";
 
@@ -26,6 +32,7 @@ pub(crate) fn strip(cmd: &mut Command) {
     cmd.env_remove(ACTIVE)
         .env_remove(VERIFY)
         .env_remove(PROOF)
+        .env_remove(NUMBERS)
         .env_remove(ENV);
 }
 
@@ -49,13 +56,26 @@ pub(crate) fn configure(cmd: &mut Command, parsed: &CargoArgs, kind: Kind, dev_d
 #[derive(Serialize, Deserialize)]
 struct State {
     config: String,
+    // The same without the dependencies, and what was used of those.
+    common: String,
+    uses: Option<Uses>,
+    #[serde(skip)]
+    new_uses: Option<Vec<items::Use>>,
     inputs: String,
     depinfo: String,
     stderr: String,
     // Required even for a link plan. An absent record (including older
     // state formats) must never be interpreted as a clean expansion.
-    expansions: Result<(), String>,
+    // `Ok` has a digest of what the macros read which dep-info leaves out.
+    expansions: Result<BTreeMap<String, String>, String>,
     output: Output,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Uses {
+    digest: String,
+    // Of the file with every read, which only a changed dependency needs.
+    reads: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,6 +102,10 @@ struct Archive {
     // column changes. Carry the generation across proven matches only.
     generation: String,
     generated: String,
+    // What a dependent that tracks items goes by if this has no item map.
+    tracked: Option<String>,
+    // The content hash of the item map.
+    map: Option<String>,
     // Verify builds present fresh metadata to rustc. For just this Cargo
     // invocation, also propagate the identity we *would* have retained.
     candidate: Option<(PathBuf, String)>,
@@ -111,10 +135,30 @@ fn pending(ctx: &Ctx, meta: &Path) -> Option<PathBuf> {
 fn announce(path: &Path, id: &str, archive: &Archive, config: &str) {
     let actual = archive.identity(config);
     let candidate = archive.candidate.as_ref().map_or(&actual, |(_, key)| key);
-    if let Ok(body) = serde_json::to_string(&(id, &archive.metadata, &actual, candidate)) {
-        let text = format!("{}\n{body}", hash::hex_of(body.as_bytes()));
-        let _ = wrapper::write_artifact_record(path, &text);
+    let tracked = archive.tracked.as_ref().unwrap_or(&actual);
+    if let Ok(body) = serde_json::to_string(&(id, &archive.metadata, &actual, candidate, tracked)) {
+        let _ = write_checked(path, &body);
     }
+}
+
+fn write_checked(path: &Path, body: &str) -> Option<String> {
+    let digest = hash::hex_of(body.as_bytes());
+    wrapper::write_artifact_record(path, &format!("{digest}\n{body}")).ok()?;
+    Some(digest)
+}
+
+fn read_checked(path: &Path) -> Option<(String, String)> {
+    let text = fs::read_to_string(path).ok()?;
+    let (digest, body) = text.split_once('\n')?;
+    hash::matches(body.as_bytes(), digest).then(|| (digest.to_owned(), body.to_owned()))
+}
+
+/// What identifies a dependency: now, had verification retained it, and for
+/// dependents that track items.
+struct Known {
+    actual: String,
+    candidate: String,
+    tracked: String,
 }
 
 fn miss(ctx: &Ctx, name: &str, reason: &str) {
@@ -155,27 +199,48 @@ pub(crate) fn uses_private_outputs(inv: &Invocation<'_>) -> bool {
 }
 
 impl State {
-    fn load(dir: &Path) -> Option<Self> {
-        let text = fs::read_to_string(dir.join("state")).ok()?;
-        let (digest, body) = text.split_once('\n')?;
-        if !hash::matches(body.as_bytes(), digest) {
-            return None;
+    /// Would the macros of this unit still see the same files?
+    fn same_expansions(&self) -> Result<(), String> {
+        let known = self
+            .expansions
+            .as_ref()
+            .map_err(|hidden| format!("ineligible: {hidden}"))?;
+        for (krate, digest) in known {
+            match macros::inputs(krate, &self.depinfo, inputs::now()) {
+                Some(today) if today == *digest => {}
+                Some(_) => return Err(format!("other files for {krate}")),
+                None => return Err(format!("ineligible: unknown inputs of a macro: {krate}")),
+            }
         }
-        serde_json::from_str(body).ok()
+        Ok(())
     }
 
-    fn dependency(ctx: &Ctx, meta: &Path, verify: Option<&Path>) -> Option<(String, String)> {
+    fn load(dir: &Path) -> Option<Self> {
+        serde_json::from_str(&read_checked(&dir.join("state"))?.1).ok()
+    }
+
+    fn uses(&self, dir: &Path) -> Option<Vec<items::Use>> {
+        let known = self.uses.as_ref()?;
+        let (digest, body) = read_checked(&dir.join("uses"))?;
+        if digest != known.digest || stamp(&dir.join("reads"))? != known.reads {
+            return None;
+        }
+        serde_json::from_str(&body).ok()
+    }
+
+    fn dependency(ctx: &Ctx, meta: &Path, verify: Option<&Path>) -> Option<Known> {
         if let Some(path) = pending(ctx, meta)
-            && let Ok(text) = fs::read_to_string(path)
+            && let Some((_, body)) = read_checked(&path)
         {
-            let (checksum, body) = text.split_once('\n')?;
-            let (id, digest, actual, candidate): (String, String, String, String) =
-                serde_json::from_str(body).ok()?;
+            let (id, digest, actual, candidate, tracked): (String, String, _, _, _) =
+                serde_json::from_str(&body).ok()?;
             // Creating the incremental hardlink changes ctime after publication.
-            if hash::matches(body.as_bytes(), checksum)
-                && (stamp(meta)? == id || hash::matches(&fs::read(meta).ok()?, &digest))
-            {
-                return Some((actual, candidate));
+            if stamp(meta)? == id || hash::matches(&fs::read(meta).ok()?, &digest) {
+                return Some(Known {
+                    actual,
+                    candidate,
+                    tracked,
+                });
             }
         }
         let state = Self::load(&directory(meta.parent()?)?)?;
@@ -190,7 +255,12 @@ impl State {
             Some((session, key)) if verify == Some(&session) => key,
             _ => actual.clone(),
         };
-        Some((actual, candidate))
+        let tracked = lib.tracked.unwrap_or_else(|| actual.clone());
+        Some(Known {
+            actual,
+            candidate,
+            tracked,
+        })
     }
 
     fn save(&mut self, dir: &Path, meta: &Path, fresh: bool) -> Option<()> {
@@ -206,10 +276,20 @@ impl State {
                 archive.saved_lib = snapshot(&lib, &dir.join("lib"))?;
             }
         }
-        let body = serde_json::to_string(self).ok()?;
-        let text = format!("{}\n{body}", hash::hex_of(body.as_bytes()));
-        wrapper::write_artifact_record(&dir.join("state"), &text).ok()
+        if let Some(uses) = self.new_uses.take() {
+            let digest = write_checked(&dir.join("uses"), &serde_json::to_string(&uses).ok()?)?;
+            let reads = stamp(&dir.join("reads"))?;
+            self.uses = Some(Uses { digest, reads });
+        }
+        write_checked(&dir.join("state"), &serde_json::to_string(self).ok()?)?;
+        Some(())
     }
+}
+
+struct Key {
+    common: String,
+    actual: String,
+    candidate: String,
 }
 
 fn configuration(
@@ -220,7 +300,7 @@ fn configuration(
     extra: &[String],
     sdkroot: Option<&str>,
     verify: Option<&Path>,
-) -> Result<(String, String), &'static str> {
+) -> Result<Key, &'static str> {
     let mut h = Hasher::derive_key("forge relink invocation v1");
     let cwd = env::current_dir().map_err(|_| "unknown working directory")?;
     h.field(cwd.to_str().ok_or("non-UTF-8 working directory")?);
@@ -266,20 +346,23 @@ fn configuration(
             .and_then(|s| s.to_str())
             .ok_or("unknown --extern file type")?;
         if matches!(ext, "rlib" | "rmeta")
-            && let Some((fresh, previous)) =
-                State::dependency(ctx, &path.with_extension("rmeta"), verify)
+            && let Some(known) = State::dependency(ctx, &path.with_extension("rmeta"), verify)
         {
             // Propagate even a changed proc macro re-exported through an
             // otherwise identical library. A relink changes no Rust SVH.
-            actual.field(fresh);
-            candidate.field(previous);
+            actual.field(known.actual);
+            candidate.field(known.candidate);
         } else {
             let id = stamp(path).ok_or("unreadable --extern file")?;
             actual.field(&id);
             candidate.field(id);
         }
     }
-    Ok((actual.hex(), candidate.hex()))
+    Ok(Key {
+        common,
+        actual: actual.hex(),
+        candidate: candidate.hex(),
+    })
 }
 
 fn source_key(depinfo: &str, at: SystemTime) -> Option<String> {
@@ -328,11 +411,20 @@ pub(crate) struct Unit<'a> {
     dep: PathBuf,
     dir: PathBuf,
     config: String,
+    common: String,
     previous: Option<State>,
+    /// Not an incremental build: dependents compare what they use instead of
+    /// the whole interface, so nothing keeps the metadata of older sources.
+    pub(crate) tracked: bool,
+    // What the previous outputs use, as it is now, and which crate hashes
+    // their metadata has to change.
+    uses: Option<(Vec<items::Use>, Vec<items::Rehash>)>,
     binary: bool,
     objcopy: Option<(PathBuf, &'static str)>,
     verify_session: Option<&'a Path>,
     verify_link: Option<String>,
+    // The symbols of the objects to verify.
+    verify_symbols: Vec<items::Symbol>,
     unchanged: bool,
     proposed: Option<(Archive, [u8; 16])>,
     redirect: bool,
@@ -341,9 +433,16 @@ pub(crate) struct Unit<'a> {
     pub(crate) retained: bool,
 }
 
+/// The files in which rustc tells about a unit.
+fn records(proof: &Path) -> [PathBuf; 4] {
+    ["", "numbers", "map", "reads"].map(|ext| proof.with_extension(ext))
+}
+
 impl Drop for Unit<'_> {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.proof);
+        for path in records(&self.proof) {
+            let _ = fs::remove_file(path);
+        }
         if self.redirect {
             let _ = fs::remove_file(self.meta.with_extension("rmeta.forge"));
         }
@@ -403,9 +502,14 @@ impl<'a> Unit<'a> {
         // sidecars, which are not part of our snapshots.
         let mut bitcode = true;
         let mut objcopy = None;
+        let tracked = inv.uncacheable.is_none();
         for (key, value) in wrapper::codegen_options(inv.hashed.iter().copied()) {
             match (key.as_ref(), value) {
-                ("opt-level", v) if v != Some("0") => return Err("nonzero opt-level"),
+                // Optimized code holds more of other crates than their
+                // interfaces promise. What it used is known item by item.
+                ("opt-level", v) if v != Some("0") && !(tracked && library) => {
+                    return Err("nonzero opt-level");
+                }
                 ("linker-plugin-lto", _) => return Err("linker-plugin LTO"),
                 ("profile-generate" | "profile-use", _) => {
                     return Err("profile-guided optimization");
@@ -466,8 +570,7 @@ impl<'a> Unit<'a> {
         } else {
             None
         };
-        let (config, candidate) =
-            configuration(ctx, inv, compiler, args, extra, sdkroot, verify_session)?;
+        let key = configuration(ctx, inv, compiler, args, extra, sdkroot, verify_session)?;
         let stem = inv.output_stem();
         let meta = inv.out_dir.join(format!("lib{stem}.rmeta"));
         let dep = inv.out_dir.join(format!("{stem}.d"));
@@ -479,16 +582,42 @@ impl<'a> Unit<'a> {
         {
             return Err("cannot retire link command");
         }
-        let mut reason = "no previous state";
-        let previous = State::load(&dir).and_then(|old| {
-            if old.config != candidate {
-                reason = "interface changed: configuration or dependency";
+        let mut reason = "no previous state".to_owned();
+        let mut uses = None;
+        let mut previous = State::load(&dir).and_then(|old| {
+            if tracked {
+                // Nothing but the same sources makes the old outputs useful.
+                if let Err(hidden) = old.same_expansions() {
+                    reason = hidden;
+                    return None;
+                }
+                if source_key(&old.depinfo, inputs::now()).as_ref() != Some(&old.inputs) {
+                    reason = "sources changed".into();
+                    return None;
+                }
+            }
+            if tracked && let Some(mut known) = old.uses(&dir) {
+                if old.common != key.common {
+                    reason = "interface changed: configuration".into();
+                    return None;
+                }
+                match items::compare(ctx, &mut known, &dir.join("reads")) {
+                    Ok(rehash) => uses = Some((known, rehash)),
+                    Err(what) => {
+                        reason = format!("interface changed: {what}");
+                        return None;
+                    }
+                }
+            } else if old.config != key.candidate {
+                reason = "interface changed: configuration or dependency".into();
                 return None;
             }
-            reason = "ineligible: missing or modified saved outputs";
+            reason = "ineligible: missing or modified saved outputs".into();
             match &old.output {
                 Output::Library(a)
                     if library
+                        && (!tracked || a.map.is_some())
+                        && a.map == items::content(&dir, None)
                         && stamp(&dir.join("meta"))? == a.saved_meta
                         && stamp(&dir.join("lib"))? == a.saved_lib =>
                 {
@@ -498,11 +627,14 @@ impl<'a> Unit<'a> {
                 _ => None,
             }
         });
-        let unchanged = previous.as_ref().is_some_and(|old| {
+        let mut unchanged = previous.as_ref().is_some_and(|old| {
+            if tracked {
+                return true;
+            }
             // This blocks only skipping rustc, not comparing its fresh
             // metadata against the previous interface after expansion.
-            if let Err(reason) = &old.expansions {
-                ineligible(ctx, inv.crate_name, reason);
+            if let Err(reason) = old.same_expansions() {
+                miss(ctx, inv.crate_name, &reason);
                 return false;
             }
             source_key(&old.depinfo, inputs::now()).as_ref() == Some(&old.inputs)
@@ -513,30 +645,49 @@ impl<'a> Unit<'a> {
         if redirect && meta.to_str().is_none_or(|s| s.contains(',')) {
             return Err("metadata path cannot be passed to --emit");
         }
-        if let Err(error) = fs::remove_file(dir.join("state"))
-            && error.kind() != io::ErrorKind::NotFound
+        retire(&dir).map_err(|_| "cannot retire previous state")?;
+        let proof = store::temp_sibling(&meta);
+        // What rustc does not write must not be taken for its output.
+        for path in records(&proof) {
+            match fs::remove_file(path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err("cannot clear the place for records of rustc");
+                }
+                _ => {}
+            }
+        }
+        if tracked
+            && library
+            && store::copy_new(&dir.join("numbers"), &proof.with_extension("numbers")).is_err()
+            && previous.take().is_some()
         {
-            return Err("cannot retire previous state");
+            // With other numbers the metadata would differ from the saved one.
+            unchanged = false;
+            reason = "ineligible: missing or modified saved outputs".into();
         }
         if library {
             wrapper::retire_warm_incr_records(inv);
         }
         if previous.is_none() {
-            miss(ctx, inv.crate_name, reason);
+            miss(ctx, inv.crate_name, &reason);
         }
         Ok(Self {
             ctx,
-            proof: store::temp_sibling(&meta),
+            proof,
             inv,
             meta,
             dep,
             dir,
-            config,
+            config: key.actual,
+            common: key.common,
             previous,
+            tracked,
+            uses,
             binary,
             objcopy,
             verify_session,
             verify_link: None,
+            verify_symbols: Vec::new(),
             unchanged,
             proposed: None,
             redirect,
@@ -559,6 +710,11 @@ impl<'a> Unit<'a> {
             );
             self.unchanged = false;
         }
+        if self.unchanged
+            && let Some(symbols) = self.symbols(&self.dir.join("lib"), true, items::symbol)
+        {
+            self.verify_symbols = symbols;
+        }
         if self.binary {
             if self.unchanged
                 && let Some(State {
@@ -575,12 +731,29 @@ impl<'a> Unit<'a> {
 
     fn restore(&mut self) -> Option<()> {
         let old = self.previous.as_mut()?;
+        if let Some((uses, rehash)) = self.uses.take() {
+            old.config.clone_from(&self.config);
+            old.new_uses = Some(uses);
+            if let Output::Library(library) = &mut old.output
+                && !rehash.is_empty()
+            {
+                let saved = self.dir.join("meta");
+                let mut bytes = fs::read(&saved).ok()?;
+                metadata::rehash(&mut bytes, &rehash)?;
+                wrapper::write_artifact_record(&saved, &bytes).ok()?;
+                library.saved_meta = stamp(&saved)?;
+                library.metadata = hash::hex_of(&bytes);
+            }
+        }
         let event = match &old.output {
-            Output::Library(_) => {
+            Output::Library(library) => {
                 restore(&self.dir.join("meta"), &self.meta).ok()?;
                 restore(&self.dir.join("lib"), &self.meta.with_extension("rlib")).ok()?;
                 for path in [&self.meta, &self.meta.with_extension("rlib")] {
                     wrapper::write_macro_records(self.inv, path, stamp(path).as_deref());
+                }
+                if let Some(map) = &library.map {
+                    items::announce(&self.dir, &self.meta, map)?;
                 }
                 "relink: reused"
             }
@@ -589,7 +762,9 @@ impl<'a> Unit<'a> {
                 if bin.exists() || !plan.run(&bin) {
                     return None;
                 }
-                if let Some((tool, flag)) = &self.objcopy {
+                if let Some((tool, flag)) = &self.objcopy
+                    && !(*flag == "--strip-debug" && plan.strips_debug())
+                {
                     let mut cmd = Command::new(tool);
                     strip(&mut cmd);
                     crate::s3::strip_child_env(&mut cmd);
@@ -608,7 +783,7 @@ impl<'a> Unit<'a> {
     }
 
     pub(crate) fn await_proof(&self) -> bool {
-        !self.binary && self.previous.is_some()
+        !self.binary && (self.tracked || self.previous.is_some())
     }
 
     pub(crate) fn redirect(&self) -> Option<String> {
@@ -651,6 +826,18 @@ impl<'a> Unit<'a> {
             })
     }
 
+    // Dependents may number the items of a crate only as its map says, and a
+    // number once given stays what it is.
+    fn publish_map(&self) -> Option<String> {
+        let new = |name: &str| self.proof.with_extension(name);
+        let content = items::check(&new("map"))?;
+        for name in ["numbers", "map"] {
+            fs::rename(new(name), self.dir.join(name)).ok()?;
+        }
+        items::announce(&self.dir, &self.meta, &content)?;
+        Some(content)
+    }
+
     // Called exactly before the artifact notification reaches Cargo. Never
     // change .rmeta in place: rustc hardlinks it to its incremental cache.
     pub(crate) fn publish(&mut self) {
@@ -660,7 +847,20 @@ impl<'a> Unit<'a> {
         let Ok(meta) = fs::read(&self.meta) else {
             return;
         };
-        if let Some(old) = &self.previous
+        if self.tracked {
+            let map = self.publish_map();
+            if map.is_none() {
+                ineligible(self.ctx, self.inv.crate_name, "no item map");
+            }
+            self.proposed = self.archive(&meta).map(|(mut new, svh)| {
+                new.new_instances = None;
+                if let Some(map) = map {
+                    new.generation.clone_from(&map);
+                    new.map = Some(map);
+                }
+                (new, svh)
+            });
+        } else if let Some(old) = &self.previous
             && let Output::Library(prev) = &old.output
             && let Some((mut new, svh)) = self.archive(&meta)
         {
@@ -748,6 +948,22 @@ impl<'a> Unit<'a> {
 
     fn verify(&self, old: &State, state: &State, stdout: &[u8]) -> io::Result<()> {
         let what = match (&old.output, &state.output) {
+            (Output::Library(a), Output::Library(b)) if self.tracked => {
+                let objects = object_hashes(&fs::read(self.meta.with_extension("rlib"))?);
+                let previous = object_hashes(&fs::read(self.dir.join("lib"))?);
+                let generated = metadata::generated(&fs::read(&self.meta)?);
+                if objects.is_none() || previous != objects {
+                    Some("object contents")
+                } else if a.map.is_none() || a.map != b.map {
+                    Some("item map")
+                } else if generated.is_none()
+                    || generated != metadata::generated(&fs::read(self.dir.join("meta"))?)
+                {
+                    Some("metadata")
+                } else {
+                    None
+                }
+            }
             (Output::Library(a), Output::Library(b)) => {
                 let objects = object_hashes(&fs::read(self.meta.with_extension("rlib"))?);
                 let previous = object_hashes(&fs::read(self.dir.join("lib"))?);
@@ -773,6 +989,25 @@ impl<'a> Unit<'a> {
                 (old.stderr != state.stderr || !stdout.is_empty()).then_some("diagnostics")
             });
         if let Some(what) = what {
+            // Given a new instance, rustc leaves its own copy out of objects
+            // which rightly have it.
+            if let Some((old, _)) = &self.uses
+                && let Some(new) = &state.new_uses
+                && let lib = self.meta.with_extension("rlib")
+                && let Some(undefined) = self.symbols(&lib, false, items::symbol)
+                && items::takes_instances(old, new, &self.verify_symbols, &undefined)
+            {
+                let why = "new shared generic instances";
+                wrapper::session_line(
+                    self.ctx,
+                    "relink: unverified",
+                    self.inv.crate_name,
+                    0,
+                    0,
+                    why,
+                );
+                return Ok(());
+            }
             return Err(io::Error::other(format!(
                 "verification failed: {what} differ"
             )));
@@ -781,12 +1016,49 @@ impl<'a> Unit<'a> {
         Ok(())
     }
 
+    /// The symbols that the objects, those in `archive` unless this is a
+    /// binary, define or look for elsewhere.
+    fn symbols<T: Ord>(&self, archive: &Path, defined: bool, of: fn(&[u8]) -> T) -> Option<Vec<T>> {
+        let mut out = Vec::new();
+        if self.binary {
+            for entry in fs::read_dir(self.dir.join("objects")).ok()? {
+                let path = entry.ok()?.path();
+                if path.extension().is_some_and(|ext| ext == "o") {
+                    items::symbols(&fs::read(path).ok()?, defined, of, &mut out)?;
+                }
+            }
+        } else {
+            let archive = fs::read(archive).ok()?;
+            for member in object::read::archive::ArchiveFile::parse(&*archive)
+                .ok()?
+                .members()
+            {
+                let member = member.ok()?;
+                if member.name().ends_with(b".o") {
+                    items::symbols(member.data(&*archive).ok()?, defined, of, &mut out)?;
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
+    fn capture_uses(&self) -> Option<Vec<items::Use>> {
+        let new = self.proof.with_extension("reads");
+        let reads = fs::read(&new).ok()?;
+        let undefined = self.symbols(&self.meta.with_extension("rlib"), false, items::name)?;
+        let uses = items::capture(self.ctx, &reads, &undefined)?;
+        fs::rename(new, self.dir.join("reads")).ok()?;
+        Some(uses)
+    }
+
     pub(crate) fn finish(
         &mut self,
         stderr: &[u8],
         stdout: &[u8],
         started: SystemTime,
-        expansions: Result<(), String>,
+        expansions: Result<BTreeSet<&'static str>, String>,
     ) -> io::Result<()> {
         let lib = self.meta.with_extension("rlib");
         if self.redirect {
@@ -853,8 +1125,26 @@ impl<'a> Unit<'a> {
             let stderr = std::str::from_utf8(stderr)
                 .map_err(|_| "non-UTF-8 diagnostics")?
                 .to_owned();
+            let new_uses = if self.tracked {
+                self.capture_uses()
+            } else {
+                None
+            };
+            if self.tracked && new_uses.is_none() {
+                ineligible(self.ctx, self.inv.crate_name, "no record of what it uses");
+            }
+            let expansions = expansions.and_then(|known| {
+                let digest = |krate: &str| match macros::inputs(krate, &depinfo, started) {
+                    Some(digest) => Ok((krate.to_owned(), digest)),
+                    None => Err(format!("unknown inputs of a macro: {krate}")),
+                };
+                known.into_iter().map(digest).collect()
+            });
             let state = State {
                 config: self.config.clone(),
+                common: self.common.clone(),
+                uses: None,
+                new_uses,
                 inputs,
                 depinfo,
                 stderr,
@@ -905,6 +1195,7 @@ pub(crate) struct Opaque<'a> {
     dep: PathBuf,
     dir: PathBuf,
     config: String,
+    common: String,
     previous: Option<(PathBuf, State)>,
     // Expands no macro with hidden inputs.
     plain: bool,
@@ -936,27 +1227,23 @@ impl<'a> Opaque<'a> {
             return None;
         }
         let verify = env::var_os(VERIFY).and(ctx.session.as_deref());
-        let (config, previous) =
-            configuration(ctx, inv, compiler, args, extra, sdkroot, verify).ok()?;
+        let key = configuration(ctx, inv, compiler, args, extra, sdkroot, verify).ok()?;
         let dir = directory(inv.out_dir)?;
         fs::create_dir_all(&dir).ok()?;
-        let substituted = config != previous;
+        let substituted = key.actual != key.candidate;
         let previous = verify.filter(|_| substituted).and_then(|session| {
             let old = State::load(&dir)?;
-            (old.config == previous).then(|| (session.to_owned(), old))
+            (old.config == key.candidate).then(|| (session.to_owned(), old))
         });
-        if let Err(error) = fs::remove_file(dir.join("state"))
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return None;
-        }
+        retire(&dir).ok()?;
         let stem = inv.output_stem();
         Some(Self {
             ctx,
             meta: inv.out_dir.join(format!("lib{stem}.rmeta")),
             dep: inv.out_dir.join(format!("{stem}.d")),
             dir,
-            config,
+            config: key.actual,
+            common: key.common,
             previous,
             plain: !inv.loads_impure_macro().is_impure() && !inv.loads_manifest_reader(),
         })
@@ -978,8 +1265,17 @@ impl<'a> Opaque<'a> {
             (old.inputs == inputs && (self.plain || lib.generated == generated))
                 .then(|| (session.clone(), lib.identity(&old.config)))
         });
+        // Not its crate hash, nor those of the crates below it, which a
+        // dependent that tracks items compares one by one.
+        let mut tracked = Hasher::derive_key("forge relink opaque dependency v1");
+        tracked.field(&self.common);
+        tracked.field(&generated);
+        tracked.field(&inputs);
         Some(State {
             config: self.config.clone(),
+            common: self.common.clone(),
+            uses: None,
+            new_uses: None,
             depinfo,
             stderr: String::new(),
             expansions: Err("not relinked".into()),
@@ -987,6 +1283,7 @@ impl<'a> Opaque<'a> {
                 metadata: hash::hex_of(&meta),
                 generation: inputs.clone(),
                 generated,
+                tracked: Some(tracked.hex()),
                 candidate,
                 ..Archive::default()
             })),
@@ -1009,6 +1306,18 @@ impl<'a> Opaque<'a> {
     pub(crate) fn finish(&self, started: SystemTime) -> Option<()> {
         self.state(started)?.save(&self.dir, &self.meta, false)
     }
+}
+
+// After a failed build, neither may describe its outputs.
+fn retire(dir: &Path) -> io::Result<()> {
+    for name in ["state", "map.stamp"] {
+        if let Err(error) = fs::remove_file(dir.join(name))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn snapshot(src: &Path, dest: &Path) -> Option<String> {

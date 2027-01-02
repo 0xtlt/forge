@@ -16,6 +16,7 @@ use rustc_middle::mir::interpret::GlobalId;
 use rustc_middle::mir::{Body, TerminatorKind};
 use rustc_middle::ty::{self, InstanceKind, TyCtxt};
 use rustc_serialize::{Encodable, Encoder};
+use rustc_span::BytePos;
 
 pub(super) struct Proof {
     pub(super) definitions: [u8; 32],
@@ -23,6 +24,27 @@ pub(super) struct Proof {
     pub(super) symbols: [u8; 32],
     /// Shared generic instances a dependent may have used.
     pub(super) instances: Vec<[u8; 8]>,
+    /// The same, by item.
+    pub(super) items: FxHashMap<LocalDefId, Item>,
+    pub(super) crate_items: [u8; 32],
+    /// Every item of the crate is visible to dependents.
+    pub(super) transparent: bool,
+}
+
+/// One observed item. A module doesn't include what it contains, nor a type
+/// its inherent impls: those are looked up by name.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Item {
+    pub(super) definition: u64,
+    /// Its MIR, without locations.
+    pub(super) body: u64,
+    /// The same with locations, or the tokens of a macro.
+    pub(super) located: u64,
+}
+
+/// Zero is for what doesn't exist.
+pub(super) fn short(digest: [u8; 32]) -> u64 {
+    u64::from_le_bytes(digest[..8].try_into().unwrap()).max(1)
 }
 
 pub(super) struct Walk<'a, 'tcx> {
@@ -36,23 +58,36 @@ pub(super) struct Walk<'a, 'tcx> {
     waiting: Vec<(LocalDefId, [Option<LocalDefId>; 2])>,
     defined: usize,
     compiled: usize,
+    items: FxHashMap<LocalDefId, Item>,
+    /// What is looked up by name, for the items that have any.
+    lists: FxHashMap<LocalDefId, [u8; 32]>,
 }
 
-fn extern_symbol(info: &SymbolExportInfo) -> bool {
+pub(super) fn extern_symbol(info: &SymbolExportInfo) -> bool {
     info.used || info.level == SymbolExportLevel::C
 }
 
 impl<'a, 'tcx> Walk<'a, 'tcx> {
-    pub(super) fn new(tcx: TyCtxt<'tcx>, tables: &'a [Table<'a>], ids: &[LocalDefId]) -> Self {
+    pub(super) fn new(
+        tcx: TyCtxt<'tcx>,
+        tables: &'a [Table<'a>],
+        ids: &[Option<LocalDefId>],
+        numbered: Option<FxHashMap<BytePos, u32>>,
+    ) -> Self {
+        let mut cx = Observer::new(tcx);
+        cx.numbered = numbered;
+        let ids = ids.iter().enumerate();
         Self {
-            cx: Observer::new(tcx),
+            cx,
             tables,
-            indexes: ids.iter().enumerate().map(|(i, &id)| (id, i)).collect(),
+            indexes: ids.filter_map(|(i, id)| Some(((*id)?, i))).collect(),
             roots: LocalDefIdSet::default(),
             transparent: false,
             waiting: Vec::new(),
             defined: 0,
             compiled: 0,
+            items: FxHashMap::default(),
+            lists: FxHashMap::default(),
         }
     }
 
@@ -60,23 +95,21 @@ impl<'a, 'tcx> Walk<'a, 'tcx> {
         let tcx = self.cx.tcx;
         self.roots()?;
         self.crate_items();
-        while self.defined < self.cx.observed.len() {
-            self.define(Stream::Definitions)?;
-        }
-        let definitions = self.cx.digest(Stream::Definitions);
+        self.cx.drain();
+        let crate_items = self.cx.digest(Stream::Definitions);
+        self.define()?;
+        let definitions = self.combined(0, |item| item.definition, &crate_items);
+        let first = self.defined;
         // A body can lead to more definitions, and those to more bodies.
         while self.compiled < self.cx.observed.len() {
-            self.cx.select(Stream::Bodies);
             while let Some(&id) = self.cx.observed.get_index(self.compiled) {
                 self.compiled += 1;
                 self.body(id)?;
             }
-            self.cx.drain();
-            self.define(Stream::BodyDefinitions)?;
+            self.define()?;
         }
-        let mut bodies = blake3::Hasher::new();
-        bodies.update(&self.cx.digest(Stream::Bodies));
-        bodies.update(&self.cx.digest(Stream::BodyDefinitions));
+        let bodies = self.combined(first, |item| item.definition, &[]);
+        let bodies = self.combined(0, |item| item.located, &bodies);
 
         let mut symbols = blake3::Hasher::new();
         for symbol in tcx.exported_non_generic_symbols(LOCAL_CRATE) {
@@ -96,10 +129,34 @@ impl<'a, 'tcx> Walk<'a, 'tcx> {
         instances.dedup();
         self.cx.valid.then(|| Proof {
             definitions,
-            bodies: *bodies.finalize().as_bytes(),
+            bodies,
             symbols: *symbols.finalize().as_bytes(),
             instances,
+            items: self.items,
+            crate_items,
+            transparent: self.transparent,
         })
+    }
+
+    /// The items observed from the given one on, in an order that doesn't
+    /// depend on how they were reached.
+    fn combined(&self, from: usize, part: impl Fn(&Item) -> u64, seed: &[u8]) -> [u8; 32] {
+        let tcx = self.cx.tcx;
+        let mut items: Vec<_> = self.cx.observed[from..]
+            .iter()
+            .map(|id| (tcx.def_path_hash(id.to_def_id()).local_hash(), id))
+            .collect();
+        items.sort_unstable_by_key(|(hash, _)| *hash);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(seed);
+        for (hash, id) in items {
+            hasher.update(&hash.as_u64().to_le_bytes());
+            hasher.update(&part(&self.items[id]).to_le_bytes());
+            if let Some(list) = self.lists.get(id) {
+                hasher.update(list);
+            }
+        }
+        *hasher.finalize().as_bytes()
     }
 
     fn slot(&self, id: LocalDefId, table: usize) -> Option<&'a [u8]> {
@@ -128,7 +185,7 @@ impl<'a, 'tcx> Walk<'a, 'tcx> {
             .iter_local_def_id()
             .filter(|&id| {
                 id == CRATE_DEF_ID
-                    || self.transparent
+                    || self.transparent && self.indexes.contains_key(&id)
                     || visible.is_public_at_level(id, Level::ReachableThroughImplTrait)
             })
             .collect();
@@ -210,25 +267,40 @@ impl<'a, 'tcx> Walk<'a, 'tcx> {
     }
 
     /// Everything but the locations and MIR of what has been observed.
-    fn define(&mut self, stream: Stream) -> Option<()> {
+    fn define(&mut self) -> Option<()> {
         let tcx = self.cx.tcx;
-        self.cx.select(stream);
+        self.cx.select(Stream::Definitions);
         loop {
             while let Some(&id) = self.cx.observed.get_index(self.defined) {
                 self.defined += 1;
-                id.encode(&mut self.cx);
                 if let Some(parent) = tcx.opt_local_parent(id) {
                     parent.encode(&mut self.cx);
                 }
-                for table in 0..self.tables.len() {
-                    if let Some(value) = self.slot(id, table) {
-                        self.cx.emit_usize(table);
-                        self.definition(table, id, value)?;
+                let kind = tcx.def_kind(id);
+                let listed = |table| match table {
+                    11 => true,
+                    13 | 14 | 23 => kind == DefKind::Mod,
+                    24 => kind == (DefKind::Impl { of_trait: false }),
+                    _ => false,
+                };
+                for lists in [false, true] {
+                    let mut any = false;
+                    for table in (0..self.tables.len()).filter(|&i| listed(i) == lists) {
+                        if let Some(value) = self.slot(id, table) {
+                            any = true;
+                            self.cx.emit_usize(table);
+                            self.definition(table, id, value)?;
+                        }
+                    }
+                    self.cx.drain();
+                    let digest = self.cx.digest(Stream::Definitions);
+                    if !lists {
+                        self.items.entry(id).or_default().definition = short(digest);
+                    } else if any {
+                        self.lists.insert(id, digest);
                     }
                 }
-                self.cx.emit_usize(usize::MAX);
             }
-            self.cx.drain();
             let Self { cx, waiting, .. } = self;
             let ready = waiting.extract_if(.., |(_, needs)| {
                 needs.iter().flatten().all(|id| cx.observed.contains(id))
@@ -348,6 +420,7 @@ impl<'a, 'tcx> Walk<'a, 'tcx> {
                 encode!(field.default?.def_id);
             }
             65 => encode!(tcx.params_in_repr(did)),
+            // The variants and fields are a part of its type.
             66 => encode!(tcx.adt_def(did).repr()),
             68 => {
                 let variant = variant();
@@ -415,23 +488,68 @@ impl<'a, 'tcx> Walk<'a, 'tcx> {
         cx.emit_u8(0);
     }
 
-    /// What dependents compile, with the locations they can end up in: panic
-    /// messages, `Location::caller()` and debug info.
+    /// What dependents compile, without and with the locations it can end up
+    /// in: panic messages, `Location::caller()` and debug info.
     fn body(&mut self, id: LocalDefId) -> Option<()> {
-        let tcx = self.cx.tcx;
-        let did = id.to_def_id();
-        id.encode(&mut self.cx);
         let value = self.value(id);
-        if value {
+        if self.cx.numbered.is_none() && !value {
+            return self.located_body(id);
+        }
+        self.cx.select(Stream::BodyDefinitions);
+        let mut any = self.compiled_values(id)?;
+        if value && self.evaluated(id) {
             self.constant(id)?;
         }
-        if self.located(id, value) {
-            tcx.def_span(id).encode(&mut self.cx);
+        self.cx.drain();
+        let body = short(self.cx.digest(Stream::BodyDefinitions));
+        let mut located = body;
+        let definition = self.located(id, value);
+        if definition || any && !value {
+            any = true;
+            self.cx.select(Stream::Bodies);
+            if definition {
+                self.cx.tcx.def_span(id).encode(&mut self.cx);
+            }
+            if value {
+                self.cx.emit_u64(body);
+            } else {
+                self.compiled_values(id)?;
+            }
+            self.cx.drain();
+            located = short(self.cx.digest(Stream::Bodies));
         }
+        if any {
+            let item = self.items.entry(id).or_default();
+            (item.body, item.located) = (body, located);
+        }
+        Some(())
+    }
+
+    /// Only a map tells a body from its locations.
+    fn located_body(&mut self, id: LocalDefId) -> Option<()> {
+        self.cx.select(Stream::Bodies);
+        let definition = self.located(id, false);
+        if definition {
+            self.cx.tcx.def_span(id).encode(&mut self.cx);
+        }
+        let any = self.compiled_values(id)?;
+        self.cx.drain();
+        let located = short(self.cx.digest(Stream::Bodies));
+        if definition || any {
+            self.items.entry(id).or_default().located = located;
+        }
+        Some(())
+    }
+
+    fn compiled_values(&mut self, id: LocalDefId) -> Option<bool> {
+        let tcx = self.cx.tcx;
+        let did = id.to_def_id();
+        let mut any = false;
         for table in [42, 43, 44, 45, 46, 47, 48, 52, 53, 70] {
-            if self.slot(id, table).is_none() || value && matches!(table, 43 | 47) {
+            if self.slot(id, table).is_none() {
                 continue;
             }
+            any = true;
             self.cx.emit_usize(table);
             macro_rules! encode {
                 ($expr:expr) => {
@@ -462,8 +580,7 @@ impl<'a, 'tcx> Walk<'a, 'tcx> {
                 _ => {}
             }
         }
-        self.cx.emit_usize(usize::MAX);
-        Some(())
+        Some(any)
     }
 
     // rustc has evaluated this constant here, so a failure can't reach a
@@ -508,27 +625,19 @@ impl<'a, 'tcx> Walk<'a, 'tcx> {
                 || quiet(tcx.mir_for_ctfe(id)) && tcx.promoted_mir(id).iter().all(quiet))
     }
 
-    /// The MIR without its locations, and the value of a constant.
     fn constant(&mut self, id: LocalDefId) -> Option<()> {
-        let tcx = self.cx.tcx;
-        self.cx.select(Stream::BodyDefinitions);
-        self.cx.emit_usize(usize::MAX);
-        id.encode(&mut self.cx);
-        tcx.mir_for_ctfe(id).encode(&mut self.cx);
-        tcx.promoted_mir(id).encode(&mut self.cx);
-        if self.evaluated(id) {
-            // The same query as rustc's own check.
-            let instance = ty::Instance::new_raw(id.to_def_id(), ty::GenericArgs::empty());
-            let global = GlobalId {
-                instance,
-                promoted: None,
-            };
-            let env = ty::TypingEnv::fully_monomorphized();
-            let value = tcx.eval_to_const_value_raw(env.as_query_input(global));
-            value.ok()?.encode(&mut self.cx);
-        }
-        self.cx.emit_usize(usize::MAX);
-        self.cx.select(Stream::Bodies);
+        // The same query as rustc's own check.
+        let instance = ty::Instance::new_raw(id.to_def_id(), ty::GenericArgs::empty());
+        let global = GlobalId {
+            instance,
+            promoted: None,
+        };
+        let env = ty::TypingEnv::fully_monomorphized();
+        let value = self
+            .cx
+            .tcx
+            .eval_to_const_value_raw(env.as_query_input(global));
+        value.ok()?.encode(&mut self.cx);
         Some(())
     }
 

@@ -2,10 +2,11 @@
 //! the encoder filled for which definitions, and compare the values from the
 //! compiler itself. Offsets and numbers in the file depend on private items.
 
-use super::observed::Walk;
+use super::observed::{Walk, short};
 use rustc_data_structures::fx::FxHashMap;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::OutputType;
+use rustc_span::BytePos;
 
 struct Reader<'a> {
     data: &'a [u8],
@@ -145,7 +146,9 @@ fn field(h: &mut blake3::Hasher, bytes: &[u8]) {
 /// symbols, fresh dependencies. Order also identifies a miss. Then the shared
 /// generic instances. The first byte tells whether the metadata is older than
 /// the sources: such a proof can confirm a previous one, not replace it.
-pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<Vec<u8>> {
+///
+/// With stable numbers, also a map of the same by item.
+pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let options = &tcx.sess.opts.unstable_opts;
     if options.incremental_ignore_spans || options.debug_info_type_line_numbers {
         return None;
@@ -208,12 +211,25 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<Vec<u8>> {
             )
         })
         .collect();
+    let numbers = super::numbers::active();
     let mut ids = Vec::new();
     tables[4].slots(|idx, value| {
+        let hash = little(value)?;
         if idx != ids.len() {
             return None;
         }
-        ids.push(*by_hash.get(&little(value)?)?);
+        let used = match &numbers {
+            Some(numbers) => match numbers.hashes.get(idx)? {
+                Some(known) if *known != hash as u64 => return None,
+                known => known.is_some(),
+            },
+            None => true,
+        };
+        ids.push(if used {
+            Some(*by_hash.get(&hash)?)
+        } else {
+            None
+        });
         Some(())
     })?;
     if ids.len() != tables[4].len {
@@ -230,7 +246,8 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<Vec<u8>> {
     }
     last = last.checked_add(r.number()?)?; // path hash map
     let files = r.table(&mut last)?;
-    let old = !written_from_these_sources(tcx, data, &files)?;
+    let (fresh_sources, places, files) = written_from_these_sources(tcx, data, &files)?;
+    let old = !fresh_sources;
     // Command line options: the configuration of the unit covers them.
     r.array(&mut last, root)?;
     r.array(&mut last, root)?;
@@ -253,7 +270,17 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<Vec<u8>> {
         header.update(&[host.is_some().into()]);
         header.update(&host.unwrap_or_default().to_le_bytes());
     }
-    let proof = Walk::new(tcx, &tables, &ids).prove()?;
+    let proof = Walk::new(tcx, &tables, &ids, numbers.is_some().then_some(places)).prove()?;
+    let map = match &numbers {
+        Some(numbers) if !old => Some(super::map::write(
+            tcx,
+            numbers.lineage,
+            header.clone().finalize().as_bytes(),
+            &files,
+            &proof,
+        )),
+        _ => None,
+    };
     let parts = [
         *header.finalize().as_bytes(),
         proof.definitions,
@@ -261,20 +288,25 @@ pub(super) fn interface(tcx: TyCtxt<'_>) -> Option<Vec<u8>> {
         proof.symbols,
         *fresh.finalize().as_bytes(),
     ];
-    Some(
-        [
-            &[old.into()],
-            parts.as_flattened(),
-            proof.instances.as_flattened(),
-        ]
-        .concat(),
-    )
+    let proof = [
+        &[old.into()],
+        parts.as_flattened(),
+        proof.instances.as_flattened(),
+    ]
+    .concat();
+    Some((proof, map))
 }
 
 // Incremental rustc keeps the metadata file after an edit which its hash does
 // not see: a comment, or a column whose hash collides. The locations in the
-// file are then not proven to be the ones in this session.
-fn written_from_these_sources(tcx: TyCtxt<'_>, data: &[u8], files: &Table<'_>) -> Option<bool> {
+// file are then not proven to be the ones in this session. Dependents refer
+// to the files by their place in the table, so return those, and a digest of
+// each file.
+fn written_from_these_sources(
+    tcx: TyCtxt<'_>,
+    data: &[u8],
+    files: &Table<'_>,
+) -> Option<(bool, FxHashMap<BytePos, u32>, Vec<u64>)> {
     let mut sources = FxHashMap::default();
     for source in tcx.sess.source_map().files().iter() {
         if !source.is_imported()
@@ -282,13 +314,18 @@ fn written_from_these_sources(tcx: TyCtxt<'_>, data: &[u8], files: &Table<'_>) -
         {
             let path = name.path(rustc_span::RemapPathScopeComponents::DEBUGINFO);
             let key = path.as_os_str().as_encoded_bytes().to_owned();
-            if sources.insert(key, source.src_hash).is_some() {
+            if sources
+                .insert(key, (source.src_hash, source.start_pos))
+                .is_some()
+            {
                 return None;
             }
         }
     }
     let mut same = true;
-    files.slots(|_, value| {
+    let mut places = FxHashMap::default();
+    let mut digests = Vec::new();
+    files.slots(|index, value| {
         let mut file = Reader {
             data,
             pos: little(value)?,
@@ -296,15 +333,22 @@ fn written_from_these_sources(tcx: TyCtxt<'_>, data: &[u8], files: &Table<'_>) -
         if file.take(2)? != [0, 0] {
             return None;
         }
-        let expected = sources.remove(file.string()?)?;
+        let name = file.string()?;
+        let (expected, start) = sources.remove(name)?;
+        places.insert(start, index as u32);
+        let mut digest = blake3::Hasher::new();
+        field(&mut digest, name);
         file.string()?;
         file.string()?;
         file.take(1)?;
         if file.number()? != expected.kind as usize || file.number()? != 32 {
             return None;
         }
-        same &= file.take(32)?.starts_with(expected.hash_bytes());
-        Some(())
+        let hash = file.take(32)?;
+        same &= hash.starts_with(expected.hash_bytes());
+        digest.update(hash);
+        digests.push(short(*digest.finalize().as_bytes()));
+        (digests.len() == index + 1).then_some(())
     })?;
-    Some(same)
+    Some((same, places, digests))
 }

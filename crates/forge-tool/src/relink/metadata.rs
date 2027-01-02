@@ -6,10 +6,11 @@
 
 use crate::hash::Hasher;
 use object::read::archive::ArchiveFile;
+use std::ops::Range;
 
 const MAGIC: &[u8] = b"rust\0\0\0\x0c";
 const VERSION: &[u8] = b"rustc 1.102.0-nightly (8eb778d04 2026-11-12)";
-pub(super) const SVH: std::ops::Range<usize> = 24..40;
+pub(super) const SVH: Range<usize> = 24..40;
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -64,6 +65,22 @@ impl<'a> Reader<'a> {
         Some(())
     }
 
+    /// One entry of the table of dependencies: where its crate hash is.
+    fn dependency(&mut self) -> Option<Range<usize>> {
+        self.symbol()?;
+        let start = self.at;
+        self.take(16)?;
+        match self.byte()? {
+            0 => {}
+            1 => {
+                self.take(16)?;
+            }
+            _ => return None,
+        }
+        self.take(2)?; // kind, is_private
+        Some(start..start + 16)
+    }
+
     // For libraries without an interface proof. A verification compile sees
     // fresh dependency SVHs, unlike a normal one. Cover every other byte.
     // This digest is never used to permit a skip.
@@ -72,18 +89,9 @@ impl<'a> Reader<'a> {
         h.field(self.bytes.get(..SVH.start)?);
         let mut start = SVH.end;
         for _ in 0..deps {
-            self.symbol()?;
-            h.field(self.bytes.get(start..self.at)?);
-            self.take(16)?;
-            start = self.at;
-            match self.byte()? {
-                0 => {}
-                1 => {
-                    self.take(16)?;
-                }
-                _ => return None,
-            }
-            self.take(2)?; // kind, is_private
+            let svh = self.dependency()?;
+            h.field(self.bytes.get(start..svh.start)?);
+            start = svh.end;
         }
         h.field(self.bytes.get(start..)?);
         Some(h.hex())
@@ -136,6 +144,32 @@ pub(super) fn same_when_fresh(a: &Interface, b: &Interface) -> bool {
 
 /// The digest of everything but the crate hashes.
 pub(super) fn generated(bytes: &[u8]) -> Option<String> {
+    let (dependencies, count) = dependencies(bytes)?;
+    dependencies.verification(count)
+}
+
+/// Replace the hashes of crates below this one. All of them must be there.
+pub(super) fn rehash(bytes: &mut [u8], changes: &[(u128, u128)]) -> Option<()> {
+    let (mut dependencies, count) = dependencies(bytes)?;
+    let mut edits = Vec::new();
+    for _ in 0..count {
+        let at = dependencies.dependency()?;
+        let old = u128::from_le_bytes(bytes.get(at.clone())?.try_into().ok()?);
+        if let Some((_, new)) = changes.iter().find(|(known, _)| *known == old) {
+            edits.push((at, new.to_le_bytes()));
+        }
+    }
+    if edits.len() != changes.len() {
+        return None;
+    }
+    for (at, new) in edits {
+        bytes[at].copy_from_slice(&new);
+    }
+    Some(())
+}
+
+/// The table of dependencies, and its length.
+fn dependencies(bytes: &[u8]) -> Option<(Reader<'_>, usize)> {
     let root = little(bytes.get(8..16)?)?;
     let mut r = Reader { bytes, at: 40 };
     if bytes.get(..8)? != MAGIC || r.string()? != VERSION {
@@ -160,7 +194,7 @@ pub(super) fn generated(bytes: &[u8]) -> Option<String> {
     r.array(&mut last, root)?; // externally implementable items
     let count = Reader { bytes, at: r.at }.number()?;
     r.array(&mut last, root)?; // crate dependencies
-    Reader { bytes, at: last? }.verification(count)
+    Some((Reader { bytes, at: last? }, count))
 }
 
 /// The rlib's lib.rmeta is a wrapped CrateHeader, not just a filename.

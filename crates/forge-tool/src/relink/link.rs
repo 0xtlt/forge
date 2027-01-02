@@ -126,6 +126,11 @@ impl Plan {
             .all(|(path, id)| stamp(path).as_ref() == Some(id))
     }
 
+    /// The linker was told to leave out what `--strip-debug` removes.
+    pub(super) fn strips_debug(&self) -> bool {
+        self.args.iter().any(|arg| arg == "-Wl,-S")
+    }
+
     pub(super) fn run(&self, bin: &Path) -> bool {
         let mut cmd = Command::new(&self.cc);
         strip(&mut cmd);

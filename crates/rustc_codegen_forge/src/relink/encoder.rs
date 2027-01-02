@@ -7,12 +7,14 @@
 //! enters the hash.
 
 use rustc_data_structures::fx::{FxHashMap, FxIndexSet};
-use rustc_hir::def_id::{CrateNum, DefId, DefIndex, DefPathHash, LocalDefId};
+use rustc_hir::def_id::{CrateNum, DefId, DefIndex, DefPathHash, LOCAL_CRATE, LocalDefId};
 use rustc_middle::mir::interpret::{AllocId, specialized_encode_alloc_id};
 use rustc_middle::ty::codec::TyEncoder;
 use rustc_middle::ty::{PredicateKind, Ty, TyCtxt};
 use rustc_serialize::{Encodable, Encoder};
-use rustc_span::{BytePos, ByteSymbol, ExpnId, Span, SpanEncoder, Symbol, SyntaxContext};
+use rustc_span::{
+    BytePos, ByteSymbol, ExpnId, ExternalSource, Span, SpanData, SpanEncoder, Symbol, SyntaxContext,
+};
 
 /// One independent stream. Numbers and shorthands never cross streams, so
 /// each has its own meaning and its own digest.
@@ -52,6 +54,9 @@ pub(super) struct Observer<'tcx> {
     /// A downstream proc macro can inspect a transcribed token's
     /// byte_range(), source_text() and parent(), not just line/column.
     pub(super) exported_tokens: bool,
+    /// Where each source file is in the metadata, by its first position. The
+    /// metadata of a dependent can hold that and the number of an expansion.
+    pub(super) numbered: Option<FxHashMap<BytePos, u32>>,
     pub(super) valid: bool,
 }
 
@@ -64,6 +69,7 @@ impl<'tcx> Observer<'tcx> {
             observed: FxIndexSet::default(),
             hidden: false,
             exported_tokens: false,
+            numbered: None,
             valid: true,
         }
     }
@@ -118,6 +124,10 @@ impl<'tcx> Observer<'tcx> {
         if self.exported_tokens {
             self.emit_u32(file.relative_position(span.lo).0);
             file.src_hash.encode(self);
+            if let Some(files) = &self.numbered {
+                let index = files.get(&file.start_pos).copied();
+                index.encode(self);
+            }
         }
         for endpoint in [span.lo, span.hi] {
             let pos = file.relative_position(endpoint);
@@ -184,6 +194,21 @@ impl Encoder for Observer<'_> {
     }
 }
 
+impl Observer<'_> {
+    /// Metadata stores a location in another crate as a file number and an
+    /// offset there. The expansion of a macro has read that macro, tokens and
+    /// all; the bounds of a type are copied from it without a trace.
+    fn borrowed(&self, span: SpanData) {
+        let of_macro = !span.ctxt.is_root() && span.ctxt.outer_expn().krate == LOCAL_CRATE;
+        if !of_macro {
+            let file = self.tcx.sess.source_map().lookup_source_file(span.lo);
+            if let ExternalSource::Foreign { metadata_index, .. } = *file.external_src.borrow() {
+                super::reads::file(file.cnum, metadata_index);
+            }
+        }
+    }
+}
+
 impl<'tcx> SpanEncoder for Observer<'tcx> {
     fn def_path_hasher(&self) -> impl Fn(DefId) -> DefPathHash {
         self.tcx.prelocked_def_path_hasher()
@@ -191,6 +216,9 @@ impl<'tcx> SpanEncoder for Observer<'tcx> {
 
     fn encode_span(&mut self, original: Span) {
         let span = original.data_untracked();
+        if self.numbered.is_some() && !span.is_dummy() {
+            self.borrowed(span);
+        }
         let located = self.stream == Stream::Bodies;
         if located && !self.exported_tokens {
             let key = (span.lo, span.hi, span.ctxt);
@@ -224,6 +252,9 @@ impl<'tcx> SpanEncoder for Observer<'tcx> {
     fn encode_expn_id(&mut self, id: ExpnId) {
         let (index, _) = self.output().expansions.insert_full(id);
         self.emit_usize(index);
+        if self.numbered.is_some() && self.exported_tokens && id.krate == LOCAL_CRATE {
+            self.emit_u32(id.local_id.as_u32());
+        }
     }
 
     fn encode_syntax_context(&mut self, context: SyntaxContext) {

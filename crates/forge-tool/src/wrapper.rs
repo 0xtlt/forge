@@ -887,7 +887,7 @@ fn extern_crate_name(e: &Extern) -> String {
 }
 
 /// The crate name in a dylib's file name (`libname-hash.so`, `name.dll`).
-fn dylib_crate_name(path: &Path) -> String {
+pub(crate) fn dylib_crate_name(path: &Path) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let stem = stem.strip_prefix("lib").unwrap_or(stem);
     stem.rsplit_once('-').map_or(stem, |(name, _)| name).to_owned()
@@ -4890,7 +4890,7 @@ fn stamp(md: &fs::Metadata) -> String {
 
 /// Publish a small per-artifact record. Its final name can occupy the
 /// entire filesystem component, so stage it under an independent name.
-pub(crate) fn write_artifact_record(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_artifact_record(path: &Path, text: &(impl AsRef<[u8]> + ?Sized)) -> io::Result<()> {
     let (tmp, mut file) = loop {
         let tmp = store::temp_sibling(path);
         if tmp == path { continue; }
@@ -4900,7 +4900,7 @@ pub(crate) fn write_artifact_record(path: &Path, text: &str) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    let result = file.write_all(text.as_bytes());
+    let result = file.write_all(text.as_ref());
     drop(file);
     let result = result.and_then(|_| fs::rename(&tmp, path));
     if result.is_err() {
@@ -7144,6 +7144,7 @@ struct Exit {
 #[derive(Default)]
 struct Forward<'a> {
     relink_proof: Option<(&'a Path, &'a UnitReport)>,
+    relink_tracked: bool,
     /// The unit is compiled again with LLVM if the backend fails on it
     /// ([`retry_with_llvm`]): from the first line that says rustc failed
     /// ([`starts_failure`]) on, nothing goes to cargo until the wrapper
@@ -7253,6 +7254,9 @@ fn run_rustc<T>(
         cmd.env(crate::relink::PROOF, path)
             .env("__FORGE_UNIT_REPORT", &report.path)
             .env("__FORGE_UNIT_TOKEN", &report.token);
+        if forward.relink_tracked {
+            cmd.env(crate::relink::NUMBERS, path.with_extension("numbers"));
+        }
     }
     if let Some(mode) = forward.llvm_mode {
         cmd.env(LLVM_CODEGEN_ENV, mode);
@@ -9311,21 +9315,30 @@ impl UnitReport {
         }
     }
 
-    // Relinking requires a complete expansion record even if no dylib was
-    // queried. An actual manifest reader can have inputs absent from dep-info.
-    fn relink_guard(&self) -> Result<(), String> {
+    /// Relinking requires a complete expansion record even if no dylib was
+    /// queried. An actual manifest reader can have inputs absent from
+    /// dep-info, unless it is one whose inputs are known. Returns those.
+    fn relink_guard(&self) -> Result<BTreeSet<&'static str>, String> {
         let unknown = || "macro expansions unproven".to_owned();
         let text = fs::read_to_string(&self.path).map_err(|_| unknown())?;
         match parse_unit_report(&text, &self.token).guard {
-            GuardVerdict::Clean if text.lines().any(|l| l.strip_prefix("expanded ") == Some(self.token.as_str())) => Ok(()),
-            GuardVerdict::Expanded(paths) => {
+            GuardVerdict::Clean if text.lines().any(|l| l.strip_prefix("expanded ") == Some(self.token.as_str())) => Ok(BTreeSet::new()),
+            GuardVerdict::Expanded(mut paths) => {
+                let mut known = BTreeSet::new();
+                paths.retain(|path| match crate::relink::macros::known(Path::new(path)) {
+                    Some(name) => {
+                        known.insert(name);
+                        false
+                    }
+                    None => true,
+                });
                 if let Some(path) = impure_expansion(&paths) {
                     return Err(format!("impure macro expanded: {}", dylib_crate_name(Path::new(path))));
                 }
                 if let Some(path) = paths.iter().map(Path::new).find(|p| dylib_reads_manifest(p)) {
                     return Err(format!("manifest-reader macro expanded: {}", dylib_crate_name(path)));
                 }
-                Ok(())
+                Ok(known)
             }
             _ => Err(unknown()),
         }
@@ -12978,6 +12991,7 @@ fn run_unit(
         });
         let mut forward = Forward {
             relink_proof: proof.as_deref().zip(report.as_ref()),
+            relink_tracked: relink.as_ref().is_some_and(|unit| unit.tracked),
             hold_metadata: relink.as_ref().is_some_and(crate::relink::Unit::await_proof),
             hold_failure: relink.is_some() || inline_retry || linker_fallback.is_some() || dev_dylib_fallback.is_some(),
             ..Forward::default()

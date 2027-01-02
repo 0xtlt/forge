@@ -3,8 +3,11 @@
 //! against. rustc's own hash covers every private item and location.
 
 mod encoder;
+mod map;
 mod metadata;
+pub(crate) mod numbers;
 mod observed;
+pub(crate) mod reads;
 
 use rustc_middle::ty::TyCtxt;
 use std::io::Write;
@@ -21,9 +24,20 @@ pub(crate) fn record(tcx: TyCtxt<'_>, path: &Path) {
     {
         return;
     }
-    if let Some(proof) = metadata::interface(tcx)
-        && let Ok(mut file) = std::fs::File::create_new(path)
+    let Some((proof, map)) = metadata::interface(tcx) else {
+        return;
+    };
+    if create(path, &proof).is_ok()
+        && let Some(map) = map
     {
-        let _ = file.write_all(&proof);
+        let _ = create(&path.with_extension("map"), &map);
+    }
+}
+
+/// Write a new file in the place of `path`, never through a link there.
+fn create(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => std::fs::File::create_new(path)?.write_all(bytes),
     }
 }

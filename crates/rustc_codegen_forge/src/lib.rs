@@ -39,8 +39,11 @@ extern crate rustc_data_structures;
 extern crate rustc_errors;
 #[cfg(windows)]
 extern crate rustc_fs_util;
+extern crate rustc_hashes;
 extern crate rustc_hir;
 extern crate rustc_index;
+#[cfg(forge_rustc_1_102)]
+extern crate rustc_lexer;
 extern crate rustc_lint_defs;
 extern crate rustc_metadata;
 extern crate rustc_middle;
@@ -372,6 +375,11 @@ impl CodegenBackend for ForgeCodegenBackend {
         }
         let _ = DEFAULT_PARTITION.set(providers.queries.collect_and_partition_mono_items);
         providers.queries.collect_and_partition_mono_items = partition_mono_items;
+        #[cfg(forge_rustc_1_102)]
+        {
+            relink::numbers::provide(providers);
+            relink::reads::provide(providers);
+        }
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
@@ -404,6 +412,10 @@ impl CodegenBackend for ForgeCodegenBackend {
             timings::backend_started(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
         }
         unit_report::expanded(tcx);
+        #[cfg(forge_rustc_1_102)]
+        if relink::numbers::unfinished() {
+            tcx.dcx().fatal("forge: rustc did not finish numbering the items of this crate");
+        }
         if let Some(_path) = std::env::var_os("__FORGE_RELINK_PROOF") {
             #[cfg(forge_rustc_1_102)]
             relink::record(tcx, _path.as_ref());
@@ -428,7 +440,13 @@ impl CodegenBackend for ForgeCodegenBackend {
                 lto::prefetch(paths, hint.hex(), program);
             }
         driver::lower_ahead(tcx);
-        Box::new(rustc_codegen_ssa::base::codegen_crate(driver::ForgeDriver, tcx))
+        let ongoing = rustc_codegen_ssa::base::codegen_crate(driver::ForgeDriver, tcx);
+        // All this crate needed from others has been asked for by now.
+        #[cfg(forge_rustc_1_102)]
+        if let Some(path) = std::env::var_os("__FORGE_RELINK_PROOF") {
+            relink::reads::save(tcx, &std::path::Path::new(&path).with_extension("reads"));
+        }
+        Box::new(ongoing)
     }
 
     fn join_codegen(
