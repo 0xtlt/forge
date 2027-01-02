@@ -167,6 +167,13 @@ fn select_clang(
 ) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let drivers = checks::look_up(begun, dirs, |dir| clang_drivers(read_dir(dir)?));
+    // A directory still unreadable after the serial retry could win by version or PATH order.
+    if drivers
+        .iter()
+        .any(|result| result.as_ref().is_err_and(checks::resource_exhausted))
+    {
+        return None;
+    }
     let mut newest = None;
     for (major, file) in drivers.into_iter().flatten().flatten() {
         if newest.as_ref().is_some_and(|(best, _)| major <= *best) {
@@ -1599,6 +1606,14 @@ mod tests {
             });
             assert_eq!(chosen, Some(dirs[0].join("clang-23")));
             assert_eq!(attempts.load(Ordering::Relaxed), 2);
+
+            let persistent = select_clang(begun, &dirs, |dir| {
+                if dir == dirs[0] {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                fs::read_dir(dir)
+            });
+            assert_eq!(persistent, None, "persistent errno {errno}");
         }
     }
 

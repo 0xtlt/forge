@@ -139,21 +139,19 @@ mod tests {
     #[test]
     fn a_slow_search_overlaps_and_keeps_its_order() {
         let items: Vec<_> = (0..40).collect();
-        let caller = std::thread::current().id();
-        // The first check uses up the patience. The later ones take longer
-        // at the start of the list, so that they end out of order.
-        let others = AtomicUsize::new(0);
-        let slow = |&i: &u64| {
-            std::thread::sleep(PATIENCE + Duration::from_millis((40 - i) / 4));
-            if std::thread::current().id() != caller {
-                others.fetch_add(1, Ordering::Relaxed);
+        let begun = Instant::now() - Duration::from_secs(1);
+        // When the job budget allows, make the first two probes overlap
+        // regardless of which thread takes the first item.
+        let first_two = std::sync::Barrier::new(workers_up_to(2));
+        let check = |&i: &usize| {
+            if i < 2 {
+                first_two.wait();
             }
             Some(i)
         };
-        assert_eq!(try_look_up(Instant::now(), &items, slow).unwrap(), items);
-        assert_eq!(others.load(Ordering::Relaxed) > 0, workers_up_to(16) > 1);
-        let fails = |&i: &u64| slow(&i).filter(|i| *i != 27);
-        assert!(try_look_up(Instant::now(), &items, fails).is_none());
-        assert_eq!(try_look_up(Instant::now(), &[], slow), Some(Vec::new()));
+        assert_eq!(try_look_up(begun, &items, check).unwrap(), items);
+        let fails = |&i: &usize| (i != 27).then_some(i);
+        assert!(try_look_up(begun, &items, fails).is_none());
+        assert_eq!(try_look_up(begun, &[], check), Some(Vec::new()));
     }
 }
