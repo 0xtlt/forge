@@ -11,6 +11,7 @@
 # * a dependency's `#[no_mangle]` function no Rust code calls stays exported;
 # * a single-type staticlib and a single-type native cdylib (when every
 #   non-sysroot static dependency merges) are accepted under `-C lto`;
+# * a native cdylib still merges a dependency of which only the rlib was kept;
 # * multi-type lists combining staticlib or cdylib with other crate types,
 #   a native cdylib with an unmerged non-sysroot dependency, and a dylib are
 #   refused with a clear error.
@@ -199,6 +200,7 @@ done
 
 # Cargo emits metadata and dep-info alongside a suffixed rlib. Rebuild only
 # the cdylib on the second link to check that the first left its input intact.
+# Before the third, drop what a compiler cache does not know rustc wrote.
 size_rustc() {
     command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=s -Ccodegen-units=1 -Zcodegen-backend="$PLUGIN" "$@"
 }
@@ -211,8 +213,10 @@ extern uint64_t tiny_inc(uint64_t);
 int main(void) { return tiny_inc(41) != 42; }
 C
 size_rustc --crate-type rlib --emit=dep-info,metadata,link -Clinker-plugin-lto -Cextra-filename=-abc123 --out-dir deps dep.rs
-for pass in cold warm; do
-    if [ ! -s deps/libdep-abc123.forge-lto ]; then
+for pass in cold warm rlib-only; do
+    if [ $pass = rlib-only ]; then
+        rm -f deps/libdep-abc123.forge-lto
+    elif [ ! -s deps/libdep-abc123.forge-lto ]; then
         fail "-Clto -Copt-level=s cdylib ($pass): missing deps/libdep-abc123.forge-lto"
         break
     fi

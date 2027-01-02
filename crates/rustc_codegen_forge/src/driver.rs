@@ -1529,9 +1529,10 @@ pub(crate) fn module_record_object(
     sess: &Session,
     outputs: &rustc_session::config::OutputFilenames,
     symbol: &str,
+    contents: Vec<u8>,
 ) -> Result<CompiledModule, String> {
     let triple = rustc_codegen_ssa::back::versioned_llvm_target(sess);
-    let bytes = forge::lookup_isa(&triple).and_then(|isa| forge::stub_object(&*isa, symbol))
+    let bytes = forge::lookup_isa(&triple).and_then(|isa| forge::data_object(&*isa, symbol, contents))
         .map_err(|e| format!("cannot record the library's LTO modules: {e}"))?;
     let name = "forge-lto-module".to_owned();
     let object = outputs.temp_path_for_cgu(OutputType::Object, &name);

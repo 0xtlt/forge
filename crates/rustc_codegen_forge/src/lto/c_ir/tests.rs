@@ -1015,7 +1015,8 @@ fn recorded_modules_are_required_in_strict_mode_and_warn_in_auto() {
         let mut cmd = clean_rustc_cmd();
         cmd.current_dir(&dir)
             .arg(format!("-Zcodegen-backend={}", plugin.display()))
-            .args(["--edition=2024", "-O", "-Cpanic=abort", "-Lnative=."])
+            // (As cargo does outside LTO profiles: the rlibs hold no copy.)
+            .args(["--edition=2024", "-O", "-Cpanic=abort", "-Cembed-bitcode=no", "-Lnative=."])
             .env("FORGE_LTO", mode);
         cmd
     };
@@ -1115,6 +1116,135 @@ fn recorded_modules_are_required_in_strict_mode_and_warn_in_auto() {
     assert!(err.contains("warning:") && err.contains("libdep.forge-c-ir"), "{err}");
     assert!(err.contains("Skipping whole-program LTO for this link"), "{err}");
     assert!(!err.contains("whole program of") && !err.contains("whole program from the store"), "{err}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A compiler cache keeps the outputs rustc declares, and only those. The
+/// dependencies of an LTO profile must still merge from their rlibs.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn lto_dependencies_merge_from_their_rlibs_alone() {
+    use super::super::clean_rustc_cmd;
+    use std::fs;
+
+    let Some(plugin) = crate::source_tests::plugin() else { return };
+    let version = String::from_utf8(run(clean_rustc_cmd().arg("-vV"))).unwrap();
+    let host = version.lines().find_map(|s| s.strip_prefix("host: ")).unwrap();
+    let dir = std::env::temp_dir().join(format!("forge-rlib-copies-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let native = object(host, &function("native_value", 37), true);
+    fs::write(dir.join("libnative.a"), archive(Style::Gnu, &[("native.o", &native)])).unwrap();
+    for (name, source) in [
+        ("leaf", r#"#[link(name = "native", kind = "static")]
+            unsafe extern "C" { fn native_value() -> i32; }
+            #[inline(never)] pub fn value() -> i32 { unsafe { native_value() } }"#),
+        ("dep", r#"extern crate leaf;
+            #[unsafe(no_mangle)] pub extern "C" fn dep_only() -> i32 { 7 }
+            #[inline(never)] pub fn x(a: i32) -> i32 { a + leaf::value() }"#),
+        ("lib", r#"#[unsafe(no_mangle)] pub extern "C" fn tiny(a: i32) -> i32 { dep::x(a) }"#),
+        ("app", "fn main() { assert_eq!(dep::x(5), 42); }"),
+    ] {
+        fs::write(dir.join(format!("{name}.rs")), source).unwrap();
+    }
+    fs::write(dir.join("main.c"), "int tiny(int); int dep_only(void);\nint main(void) { return tiny(5) != 42 || dep_only() != 7; }\n").unwrap();
+    let rustc = || {
+        let mut cmd = clean_rustc_cmd();
+        cmd.current_dir(&dir)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=s", "-Ccodegen-units=1", "-Cpanic=abort", "-Lnative=.", "-L."])
+            .env("FORGE_TIME", "1")
+            .env_remove("FORGE_LTO");
+        cmd
+    };
+    for name in ["leaf", "dep"] {
+        run(rustc().args(["--crate-type=rlib", "-Clinker-plugin-lto", "--emit=dep-info,metadata,link"]).arg(format!("{name}.rs")));
+    }
+    let link = |kind: &str, lto: &str| {
+        let (source, output) = match kind {
+            "bin" => ("app.rs", "app".to_owned()),
+            "cdylib" => ("lib.rs", format!("libtiny.{}", if cfg!(target_os = "macos") { "dylib" } else { "so" })),
+            _ => ("lib.rs", "libtiny.a".to_owned()),
+        };
+        let out = rustc().args([source, "--crate-type", kind, lto, "--extern", "dep=libdep.rlib", "-o"]).arg(dir.join(&output)).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{kind} {lto}: {err}");
+        if kind != "bin" {
+            let mut cc = Command::new("cc");
+            cc.current_dir(&dir).args(["main.c", &output, "-o", "app"]).arg(format!("-Wl,-rpath,{}", dir.display()));
+            if cfg!(target_os = "linux") {
+                cc.args(["-lpthread", "-ldl", "-lm"]);
+            }
+            run(&mut cc);
+        }
+        run(&mut Command::new(dir.join("app")));
+        err
+    };
+    let merged = |state: &str| {
+        for (kind, lto) in [("cdylib", "-Clto=fat"), ("cdylib", "-Clto=thin"), ("staticlib", "-Clto=fat"), ("bin", "-Clto=fat")] {
+            let err = link(kind, lto);
+            assert!(err.contains("whole program of 3 crates"), "{state}, {kind} {lto}: {err}");
+            // (A staticlib keeps its C native.)
+            assert_eq!(err.contains("C: 1 fns from 1 crates"), kind != "staticlib", "{state}, {kind} {lto}: {err}");
+            assert!(!err.contains("warning:") && !err.contains("FORGE_LTO:"), "{state}, {kind} {lto}: {err}");
+        }
+    };
+    let modules = ["libleaf.forge-lto", "libleaf.forge-c-ir", "libdep.forge-lto"].map(|name| dir.join(name));
+    assert!(modules.iter().all(|path| path.is_file()));
+    merged("with the modules beside the rlibs");
+    for path in &modules {
+        fs::write(path, "of another build").unwrap();
+    }
+    merged("with stale modules beside the rlibs");
+    for path in &modules {
+        fs::remove_file(path).unwrap();
+    }
+    merged("with the rlibs alone");
+    assert!(modules.iter().all(|path| !path.exists()), "a link must not write beside its dependencies");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Restoring only the new rlib must not resurrect C code from an older build.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn recorded_absence_of_c_ir_overrides_a_stale_sidecar() {
+    use super::super::clean_rustc_cmd;
+    use std::fs;
+
+    let Some(plugin) = crate::source_tests::plugin() else { return };
+    let version = String::from_utf8(run(clean_rustc_cmd().arg("-vV"))).unwrap();
+    let host = version.lines().find_map(|s| s.strip_prefix("host: ")).unwrap();
+    let dir = std::env::temp_dir().join(format!("forge-stale-c-ir-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("new")).unwrap();
+    let rustc = || {
+        let mut cmd = clean_rustc_cmd();
+        cmd.current_dir(&dir)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-O", "-Cpanic=abort", "-Lnative=."]);
+        cmd
+    };
+    fs::write(dir.join("dep.rs"), r#"#[link(name = "native", kind = "static")]
+        unsafe extern "C" { fn native_value() -> i32; }
+        #[inline(never)] pub fn value() -> i32 { unsafe { native_value() } }"#).unwrap();
+    let build = |out: &str, native: &[u8]| {
+        fs::write(dir.join("libnative.a"), archive(Style::Gnu, &[("native.o", native)])).unwrap();
+        run(rustc().args(["--crate-type=rlib", "-Clinker-plugin-lto", "dep.rs", "--out-dir", out]));
+    };
+    build(".", &object(host, &function("native_value", 37), true));
+    fs::remove_file(dir.join("libdep.forge-lto")).unwrap();
+    fs::write(dir.join("native.c"), "int native_value(void) { return 99; }").unwrap();
+    run(Command::new("cc").current_dir(&dir).args(["-c", "native.c", "-o", "native.o"]));
+    build("new", &fs::read(dir.join("native.o")).unwrap());
+    assert!(!dir.join("new/libdep.forge-c-ir").exists());
+    fs::copy(dir.join("new/libdep.rlib"), dir.join("libdep.rlib")).unwrap();
+    fs::remove_file(dir.join("libnative.a")).unwrap();
+    assert!(dir.join("libdep.forge-c-ir").is_file());
+    assert!(!dir.join("libdep.forge-lto").exists());
+
+    fs::write(dir.join("app.rs"), "fn main() { assert_eq!(dep::value(), 99); }").unwrap();
+    run(rustc().args(["app.rs", "-Clto=fat", "--extern", "dep=libdep.rlib"]));
+    run(&mut Command::new(dir.join("app")));
     fs::remove_dir_all(dir).unwrap();
 }
 

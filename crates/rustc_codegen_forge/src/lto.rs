@@ -739,10 +739,7 @@ fn scan_opaque_rlib_refs_for(rlib: &Path, format: object::BinaryFormat, darwin: 
 /// that cannot accompany the merged Rust module.
 fn assembly_helper(rlib: &Path, ir: &Path, allow_helpers: bool) -> Result<Option<Box<[u8]>>, ()> {
     use object::read::{ReadCache, archive::ArchiveFile};
-    use std::io::{BufRead, Read};
-    let mut line = String::new();
-    let f = std::fs::File::open(ir).map_err(|_| ())?;
-    std::io::BufReader::new(f).take(1024).read_line(&mut line).map_err(|_| ())?;
+    let line = record::first_line(ir).map_err(|_| ())?;
     if parse_header(line.trim_end_matches('\n')).is_none_or(|h| h.asm > 0) {
         return Err(());
     }
@@ -1146,7 +1143,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
             (!rlib.starts_with(&sysroot_libs)).then(|| (cnum, rlib.clone(), tcx.stable_crate_id(cnum).as_u64()))
         })
         .collect();
-    let damaged = record::verify(tcx, rlibs, include_native);
+    let (damaged, mut native) = record::verify(tcx, rlibs, include_native);
     for &cnum in tcx.crates(()) {
         match list.get(cnum) {
             Some(Linkage::Static) => {}
@@ -1219,7 +1216,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     }
     // (A staticlib's archive holds every object of the libraries it bundles.)
     if include_native {
-        let c: Vec<PathBuf> = deps.iter().map(|p| c_ir::beside(p)).filter(|p| record::available(p)).collect();
+        let c: Vec<PathBuf> = deps.iter().filter_map(|p| native.remove(p)).collect();
         deps.extend(c);
         if !dylib
             && let rustc_session::config::OutFileName::Real(output) =

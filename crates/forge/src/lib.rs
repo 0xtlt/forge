@@ -808,10 +808,15 @@ pub fn deferred_symbol(rlib: &std::path::Path, crate_marker: Option<&str>) -> Op
 
 /// The object [`compile_module_deferred`] returns.
 pub fn stub_object(isa: &dyn TargetIsa, marker: &str) -> Result<Vec<u8>, Error> {
+    data_object(isa, marker, vec![0])
+}
+
+/// An object that only defines the read-only data `symbol`.
+pub fn data_object(isa: &dyn TargetIsa, symbol: &str, contents: Vec<u8>) -> Result<Vec<u8>, Error> {
     let mut stub = ir::Module::new();
     stub.decls.ptr_32 = isa.pointer_bytes() == 4;
-    let id = stub.decls.declare_data(marker, ir::Linkage::Export, ir::DataKind::ReadOnly);
-    stub.decls.define_data(id, 1, vec![0], Vec::new());
+    let id = stub.decls.declare_data(symbol, ir::Linkage::Export, ir::DataKind::ReadOnly);
+    stub.decls.define_data(id, 1, contents, Vec::new());
     let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() };
     forge_object::write_object(isa.triple(), &stub.decls, &[], &object_opts).map_err(|e| Error(e.to_string()))
 }
