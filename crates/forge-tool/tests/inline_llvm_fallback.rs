@@ -109,9 +109,11 @@ impl Sandbox {
                 cmd.env_remove(name);
             }
         }
+        let (cargo, rustc) = args.split_at(args.iter().position(|&a| a == "--").unwrap_or(args.len()));
         cmd.env_remove("CI")
-            .args(args)
+            .args(cargo)
             .arg("--offline")
+            .args(rustc)
             .current_dir(self.0.join("ws"))
             .env("FORGE_BACKEND", plugin)
             .env("FORGE_CARGO", env!("CARGO"))
