@@ -2009,7 +2009,7 @@ impl<'a> Lower<'a> {
         }
         let bits = ty.bits();
         let sz = op_sz(ty);
-        if bits >= 32 && matches!(op, BinaryOp::Imul | BinaryOp::Smulhi | BinaryOp::Umulhi) && self.mul_both_words(op, a, b, rd) {
+        if bits >= 32 && matches!(op, BinaryOp::Imul | BinaryOp::Smulhi | BinaryOp::Umulhi) && self.mul_both_words(inst, op, a, b, rd) {
             return Ok(());
         }
         if ty == Type::I32 && op == BinaryOp::Umulhi && self.umulhi32_const(a, b, rd, 0) {
@@ -2633,7 +2633,11 @@ impl<'a> Lower<'a> {
     /// i128 legalization leaves them. The one-operand form writes the low
     /// word to RAX and the high word to RDX, and the low word is the same
     /// signed or unsigned.
-    fn mul_both_words(&mut self, op: BinaryOp, a: Value, b: Value, rd: Reg) -> bool {
+    ///
+    /// With BMI2 an unsigned product is a `mulx`: it writes both words to
+    /// any registers, so they need not be copied out of the way of the next
+    /// product. It is two bytes longer, and `mul` stays for small code.
+    fn mul_both_words(&mut self, inst: Inst, op: BinaryOp, a: Value, b: Value, rd: Reg) -> bool {
         let Some((pi, pop)) = self.mul_partner(op, a, b) else { return false };
         let low = op == BinaryOp::Imul;
         let pr = self.f.first_result(pi);
@@ -2643,6 +2647,20 @@ impl<'a> Lower<'a> {
         self.consume(b);
         let high_op = if low { pop } else { op };
         let (lo, hi) = if low { (rd, prd) } else { (prd, rd) };
+        if high_op == BinaryOp::Umulhi && self.c.features.bmi2 && !self.c.opt_size {
+            let ty = self.ty(a);
+            // (The pair reads a loaded operand twice: once is left here.)
+            let (rn, src) = if let Some(mem) = self.mem_operand(b, inst, ty) {
+                (self.reg(a), PermuteSrc::Mem(mem))
+            } else if let Some(mem) = self.mem_operand(a, inst, ty) {
+                (self.reg(b), PermuteSrc::Mem(mem))
+            } else {
+                (self.reg(a), PermuteSrc::Reg(self.reg(b)))
+            };
+            self.emit(MInst::Mov { rd: rr(RDX), rm: rn });
+            self.emit(MInst::Mulx { sz: op_sz(ty), lo, hi, src });
+            return true;
+        }
         let rn = self.reg(a);
         let rm = self.reg(b);
         self.emit(MInst::Mov { rd: rr(RAX), rm: rn });
@@ -2789,42 +2807,79 @@ impl<'a> Lower<'a> {
                 }
                 _ => None,
             });
-            // Sinking the low operation past a use of its value would break
-            // SSA. Only the instructions replaced here and constants may lie
-            // between it and the new carry reader.
-            let preceding = &f.block_insts(Block(self.cur_block))[..self.cur_pos];
-            let previous = preceding.iter().rev().find(|&&i| {
-                i != ext && high.is_none_or(|(h, _)| h != i) && !matches!(f.inst(i), InstData::Iconst { .. })
-            });
-            if previous != Some(&low) { continue; }
+            if !self.sinks_to_carry(low, |i| i == inst || i == ext || high.is_some_and(|(h, _)| h == i)) { continue; }
 
             self.fuse(ext);
             self.c.fused[low.index()] = true;
             self.c.uses[flag.index()] = 0;
-            let (rn, rhs) = if let Some((i, [mut x, mut y])) = high {
+            let op = if add { AluOp::Adc } else { AluOp::Sbb };
+            let reader = if let Some((i, [mut x, mut y])) = high {
                 self.fuse(i);
                 if add && self.imm(x).is_some() { std::mem::swap(&mut x, &mut y); }
-                (self.reg(x), Some(y))
-            } else {
-                (self.reg(base), None)
-            };
-            let op = if add { AluOp::Adc } else { AluOp::Sbb };
-            let high_imm = |imm| MInst::AluImm { op, sz: Sz::Q, flags: false, rd, rn, imm };
-            let reader = if let Some(y) = rhs {
                 if let Some(imm) = self.imm(y) {
                     self.consume(y);
-                    high_imm(imm)
+                    MInst::AluImm { op, sz: Sz::Q, flags: false, rd, rn: self.reg(x), imm }
+                } else if let Some((other, mem)) = self.carry_mem_operand(inst, add, x, y) {
+                    MInst::AluMem { op, sz: Sz::Q, rd, rn: self.reg(other), mem }
                 } else {
-                    MInst::Alu { op, sz: Sz::Q, flags: false, rd, rn, rm: self.reg(y) }
+                    MInst::Alu { op, sz: Sz::Q, flags: false, rd, rn: self.reg(x), rm: self.reg(y) }
                 }
             } else {
-                high_imm(0)
+                MInst::AluImm { op, sz: Sz::Q, flags: false, rd, rn: self.reg(base), imm: 0 }
             };
-            self.emit_overflow(low, low_op, args[0], args[1]);
+            // Nothing may come between the two: both have all their operands.
+            let has_imm = self.imm(args[1]).is_some() || (add && self.imm(args[0]).is_some());
+            if !has_imm && let Some((other, mem)) = self.carry_mem_operand(inst, add, args[0], args[1]) {
+                let val = f.result(low, 0);
+                let vd = if self.c.uses[val.index()] > 0 { self.vreg(val) } else { self.new_int() };
+                let rn = self.reg(other);
+                self.emit(MInst::AluMem { op: if add { AluOp::Add } else { AluOp::Sub }, sz: Sz::Q, rd: vd, rn, mem });
+            } else {
+                self.emit_overflow(low, low_op, args[0], args[1]);
+            }
             self.emit(reader);
             return true;
         }
         false
+    }
+
+    /// Whether the low word `low` of a wide addition or subtraction can be
+    /// computed here, right before the instruction that reads its carry.
+    /// Only its value keeps it in place: nothing in between may read that,
+    /// fused instructions included, except the instructions `replaced` by
+    /// the carry reader. Those come before the reader too when that one is
+    /// sunk into a jump (`cur_pos` is the jump), as the accumulator of a loop.
+    fn sinks_to_carry(&self, low: Inst, replaced: impl Fn(Inst) -> bool) -> bool {
+        /// Other instructions that `low` may be moved past.
+        const WINDOW: usize = 8;
+        let f = self.f;
+        let val = f.result(low, 0);
+        let mut others = 0;
+        for &i in f.block_insts(Block(self.cur_block))[..self.cur_pos].iter().rev() {
+            if i == low {
+                return true;
+            }
+            if replaced(i) || matches!(f.inst(i), InstData::Iconst { .. }) {
+                continue;
+            }
+            let mut read = false;
+            f.for_each_arg(i, |v| read |= f.resolve(v) == val);
+            others += 1;
+            if read || others > WINDOW {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// One operand of `x + y` (`add`) or `y` of `x - y` as a 64-bit memory
+    /// operand of `user`, and the other operand.
+    fn carry_mem_operand(&mut self, user: Inst, add: bool, x: Value, y: Value) -> Option<(Value, AMode)> {
+        if let Some(mem) = self.mem_operand(y, user, Type::I64) {
+            return Some((x, mem));
+        }
+        let mem = if add { self.mem_operand(x, user, Type::I64)? } else { return None };
+        Some((y, mem))
     }
 
     /// Fold scalar bit-mask idioms only when their intermediate values are
