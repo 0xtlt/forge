@@ -1176,6 +1176,14 @@ impl<'a> Invocation<'a> {
         matches!(last, Some("debuginfo" | "symbols"))
     }
 
+    /// Is this a link of a dev build that `-C strip=debuginfo` takes nothing
+    /// from but the debug notes of the objects? So not with debug info: a
+    /// `.dSYM` is made from those notes, after the link.
+    fn strips_only_debug_notes(&self) -> bool {
+        let strip = codegen_options(self.hashed.iter().copied()).filter(|(key, _)| key == "strip").last();
+        !self.is_optimized() && !self.has_debuginfo() && strip.is_some_and(|(_, value)| value == Some("debuginfo"))
+    }
+
     /// Does this unit panic as the build's target code does? Any unit of an
     /// unwinding build does; in a `panic = "abort"` build, a unit with
     /// cargo's `-C panic=abort`, even when a `-C panic=unwind` from RUSTFLAGS
@@ -6897,12 +6905,14 @@ pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
 /// the answer to its own question. Same linker, same arguments: the same
 /// output. Returns the value for `SDKROOT`.
 ///
-/// The executable's `strip` stays: it also drops from the string table
-/// the names the linker removed from the symbol table. A build script or
-/// a proc-macro is not shipped: the C driver is told not to write the debug
-/// notes (`-S`), which is the part of stripping that matters there (they
-/// name object files by their path, and would keep the output out of the
-/// store).
+/// The `strip` of an optimized executable stays: it also drops from the string
+/// table the names the linker removed from the symbol table. What is not
+/// shipped (a build script, a proc-macro, and a program or test of a dev
+/// build without debug info) needs no second pass over the file: the C driver
+/// is told not to write the debug notes (`-S`), which is the part of stripping
+/// that matters there (they name object files by their path, and would keep the
+/// output out of the store). The pass reads and writes every symbol again, and
+/// a large dev program has millions of them: it can take longer than the link.
 ///
 /// On MSVC the linker always writes a PDB, which names every object and
 /// archive it read by its path in the target directory, and the PDB's
@@ -6943,7 +6953,7 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
     if !mac {
         return None;
     }
-    if host_only && strips && macos_c_driver(inv).is_some() {
+    if (host_only && strips || inv.strips_only_debug_notes()) && macos_c_driver(inv).is_some() {
         extra.push("-Cstrip=none".to_string());
         extra.push("-Clink-arg=-Wl,-S".to_string());
     }
@@ -20437,16 +20447,27 @@ mod tests {
         let bin = lib.replace("--crate-type lib", "--crate-type bin") + " -C strip=debuginfo";
         let script = bin.replace("--crate-name foo", "--crate-name build_script_build");
         let mac = lib.replace("--crate-type lib", "--crate-type proc-macro") + " -C strip=debuginfo";
+        assert!(bin.contains("opt-level=3"), "{bin}");
+        let dev = bin.replace("opt-level=3", "opt-level=0");
         // Before the front-end has its answers, only what needs none.
         assert_eq!(step(&f, &bin), (String::new(), None));
         assert_eq!(step(&f, &script), ("-Cstrip=none -Clink-arg=-Wl,-S".to_string(), None));
         fs::write(link_tools_file(&session), "/tools/cc\n/sdks/MacOSX.sdk\n").unwrap();
         let sdk = std::env::var_os("SDKROOT").is_none().then(|| "/sdks/MacOSX.sdk".to_string());
-        // A library does not link; an executable keeps its `strip`.
+        // A library does not link; an optimized executable keeps its `strip`.
         assert_eq!(step(&f, &lib), (String::new(), None));
         assert_eq!(step(&f, &bin), ("-Clinker=/tools/cc".to_string(), sdk.clone()));
         assert_eq!(step(&f, &script), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
         assert_eq!(step(&f, &mac), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
+        // A program or a test of a dev build is stripped by the linker too, if
+        // debug notes are all that `strip` removes.
+        let by_linker = ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone());
+        assert_eq!(step(&f, &dev), by_linker);
+        assert_eq!(step(&f, &(dev.clone() + " --test")), by_linker);
+        for option in [" -C strip=symbols", " -C strip=none", " -C debuginfo=1", " -g"] {
+            assert_eq!(step(&f, &(dev.clone() + option)), ("-Clinker=/tools/cc".to_string(), sdk.clone()), "{option}");
+        }
+        assert_eq!(step(&f, &(dev.clone() + " -Clinker=rust-lld")), (String::new(), sdk.clone()));
         // A direct linker rejects the driver's `-Wl,-S`. Keep Cargo's strip setting.
         assert_eq!(step(&f, &(script.clone() + " -Clinker=rust-lld")), (String::new(), sdk.clone()));
         assert_eq!(step(&f, &(mac.clone() + " -Clinker-flavor=ld64.lld")), (String::new(), sdk.clone()));

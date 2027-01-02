@@ -1662,8 +1662,13 @@ in parallel. Forge reduces the work on this path in several ways.
   while cargo starts, and the wrapper hands the answers to rustc
   (`-C linker`, `SDKROOT`); build scripts and proc-macros are linked with
   `-S` instead of being stripped.
-  The executable is linked and stripped as before, byte for byte (the
+  An optimized executable is linked and stripped as before, byte for byte (the
   strip step compacts its string table: without it, 7.7 KB more).
+  cargo also asks for that step in a dev build without debug info, where it
+  has only the debug notes of the standard library to remove, but reads and
+  writes every symbol again. Programs and tests of such a build are linked
+  with `-S` too. With 4.4 million symbols (2.2 GB) the link takes 6 s and the
+  strip step took 12 s more; the symbols are the same, the file is 0.1 % larger.
 * The CGUs of an optimized crate are lowered from MIR all at once on
   rustc's thread pool (`FORGE_NO_LOWER_AHEAD=1`: rustc's scheduler lowers
   4 at once, then the others one by one, which is right for LLVM and
