@@ -142,10 +142,21 @@ mod tests {
         let begun = Instant::now() - Duration::from_secs(1);
         // When the job budget allows, make the first two probes overlap
         // regardless of which thread takes the first item.
-        let first_two = std::sync::Barrier::new(workers_up_to(2));
+        let required = workers_up_to(2);
+        let arrived = std::sync::Mutex::new(0);
+        let ready = std::sync::Condvar::new();
         let check = |&i: &usize| {
             if i < 2 {
-                first_two.wait();
+                let mut count = arrived.lock().unwrap();
+                *count += 1;
+                ready.notify_one();
+                // A later spawn can fail, leaving the scope joining a lone worker.
+                let (count, _) = ready
+                    .wait_timeout_while(count, Duration::from_secs(5), |n| *n < required)
+                    .unwrap();
+                if *count < required {
+                    return None;
+                }
             }
             Some(i)
         };
