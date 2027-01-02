@@ -516,6 +516,10 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub bcx: FunctionBuilder<'f>,
     pub local_map: IndexVec<Local, CPlace<'tcx>>,
     pub caller_location: Option<CValue<'tcx>>,
+    /// The MIR block whose terminator is being translated.
+    pub block: BasicBlock,
+    #[cfg(forge_rustc_1_102)]
+    pub locations: crate::relink::locations::Source,
     /// Emit `nonnull` markers (only when optimizing).
     pub emit_nonnull: bool,
     /// Last explicit MIR assume in the current MIR block, normalized to
@@ -934,6 +938,10 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     pub fn get_caller_location(&mut self, source_info: mir::SourceInfo) -> CValue<'tcx> {
         let caller_location = self.caller_location;
         self.mir.caller_location_span(source_info, caller_location, self.tcx, |span| {
+            #[cfg(forge_rustc_1_102)]
+            if let Some(location) = crate::relink::locations::find(self, span) {
+                return location;
+            }
             let const_loc = self.tcx.span_as_caller_location(span);
             crate::constant::codegen_const_value(self, const_loc, self.tcx.caller_location_ty())
         })
@@ -1461,6 +1469,9 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             bcx,
             local_map: locals.places,
             caller_location: None,
+            block: START_BLOCK,
+            #[cfg(forge_rustc_1_102)]
+            locations: Default::default(),
             emit_nonnull: tcx.sess.opts.optimize != rustc_session::config::OptLevel::No,
             assumed_condition: None,
             unwind_dest: None,
@@ -2169,6 +2180,7 @@ fn codegen_terminator<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb: BasicBlock, b
     if fx.widening.is_some() && crate::simd::codegen_chain_step(fx, bb) {
         return;
     }
+    fx.block = bb;
     let source_info = bb_data.terminator().source_info;
     fx.unwind_dest = match &bb_data.terminator().kind {
         // On MSVC an exception that leaves cleanup code terminates in the

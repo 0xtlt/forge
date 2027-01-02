@@ -3,6 +3,7 @@
 //! those answers changes. `forge` compares them; both files are laid out in
 //! its `relink/items.rs`.
 
+use super::locations;
 use super::observed::{Proof, extern_symbol, short};
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
@@ -11,7 +12,7 @@ use rustc_middle::traits::specialization_graph;
 use rustc_middle::ty::fast_reject::{SimplifiedType, TreatParams, simplify_type};
 use rustc_middle::ty::{AssocContainer, TyCtxt};
 
-pub(super) const MAGIC: &[u8; 8] = b"forgemp3";
+pub(super) const MAGIC: &[u8; 8] = b"forgemp4";
 
 /// A name, in a list or in a dependent's source.
 pub(super) fn name(name: &str) -> u64 {
@@ -269,7 +270,10 @@ pub(super) fn write(
         if item.is_none() && part(kind) {
             continue;
         }
-        let item = item.copied().unwrap_or_default();
+        let mut item = item.copied().unwrap_or_default();
+        if let Some(table) = locations::table(tcx, id) {
+            item.body = name(&format!("{} {table}", item.body));
+        }
         let outline = if part(kind) { 1 } else { outline(tcx, id) };
         let hash = local_hash(tcx, id);
         out.items
@@ -283,7 +287,9 @@ pub(super) fn write(
     let symbols = tcx.exported_non_generic_symbols(LOCAL_CRATE).iter();
     for (symbol, _) in symbols.chain(tcx.exported_generic_symbols(LOCAL_CRATE)) {
         let symbol = symbol.symbol_name_for_local_instance(tcx);
-        out.exports.push([name(symbol.name)]);
+        if !locations::is_table(symbol.name) {
+            out.exports.push([name(symbol.name)]);
+        }
     }
 
     let mut bytes = Vec::new();

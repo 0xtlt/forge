@@ -278,7 +278,7 @@ A private item still counts when something public leads to it. These edits rebui
 - any item of a crate that defines a macros 2.0 `macro`, because its expansions can name private items;
 - an impl added above other impls in the same module: rustc numbers them, so the symbols of the later ones change;
 - removing the last use of a generic instance that the library shares with dependents;
-- moving the body of a generic, `#[inline]` or `async` function to another line, for dependents that compile it: panic messages hold the line.
+- moving the body of a generic, `#[inline]` or `async` function to another line, for dependents that compile it, because panic messages hold the line. Per item this rebuilds nothing if the library is at opt-level 0, has no debug info and isn't built with LLVM: then the library itself keeps the locations. `file!()`, `line!()` and `column!()` in such a function are still a change of its body.
 
 A workspace library that is built with LLVM, or optimized with Cargo incremental on (for example by `[profile.dev.package.<name>] opt-level = 3`), compiles again after an edit below it. If its metadata comes out the same, the crates above it can still be reused.
 
@@ -297,7 +297,7 @@ Forge keeps private snapshots and link inputs alongside Cargo's `out/` under `.f
 
 With Cargo incremental on, retained metadata can be stale in later diagnostics: they can show old definition locations and documentation, and leave out a new private item, for example in a hint about why a name isn't accessible. `forge check` and other commands that don't relink are unaffected.
 
-Inserting lines can still be a hit if it only moves definitions without exported code. Widening a line can also be a hit when it changes only the byte offsets of later lines. Moving a protected position to a different line or column forces a rebuild. Protected positions are those of exported functions whose code dependents compile (generic, `#[inline]`, `async` and derived ones), macros and `#[track_caller]` shims. Constants and `const fn`s can move, unless their value can depend on their location.
+With the whole interface, inserting lines can still be a hit if it only moves definitions without exported code. Widening a line can also be a hit when it changes only the byte offsets of later lines. Moving a protected position to a different line or column forces a rebuild. Protected positions are those of exported functions whose code dependents compile (generic, `#[inline]`, `async` and derived ones), macros and `#[track_caller]` shims. Constants and `const fn`s can move, unless their value can depend on their location.
 
 Edits in files that supply public macro tokens force a rebuild: downstream proc macros can observe file offsets and source text.
 

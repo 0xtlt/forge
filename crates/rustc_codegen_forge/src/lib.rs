@@ -377,6 +377,7 @@ impl CodegenBackend for ForgeCodegenBackend {
         providers.queries.collect_and_partition_mono_items = partition_mono_items;
         #[cfg(forge_rustc_1_102)]
         {
+            relink::locations::provide(providers);
             relink::numbers::provide(providers);
             relink::reads::provide(providers);
         }
@@ -1984,6 +1985,8 @@ fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItem
         || !(sess.opts.cg.linker_plugin_lto.enabled() || sess.lto() == rustc_session::config::Lto::No)
         || !matches!(driver::lto_role(tcx), lto::Role::Write(_))
     {
+        #[cfg(forge_rustc_1_102)]
+        let parts = relink::locations::add_unit(tcx, parts);
         return parts;
     }
     let mut one = CodegenUnit::new(parts.codegen_units[0].name());

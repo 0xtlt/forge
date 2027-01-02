@@ -27,7 +27,7 @@ use rustc_data_structures::sync::{FreezeLock, par_for_each_in};
 use rustc_data_structures::unhash::UnhashMap;
 use rustc_hashes::Hash64;
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{CRATE_DEF_ID, CrateNum, LOCAL_CRATE, LocalDefId};
+use rustc_hir::def_id::{CRATE_DEF_ID, CrateNum, LOCAL_CRATE, LocalDefId, LocalDefIdSet};
 use rustc_hir::definitions::{
     DefPathData, DefPathToIndexMap, Definitions, PerParentDisambiguatorState,
 };
@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// The numbers of an earlier build, if any, and where to write this one's.
-const PATH: &str = "__FORGE_RELINK_NUMBERS";
+pub(super) const PATH: &str = "__FORGE_RELINK_NUMBERS";
 const HEADER: &[u8; 8] = b"forgenm3";
 /// Above this many names to try, every definition is numbered afresh. So it
 /// is once most numbers are unused, as those take space in metadata.
@@ -297,39 +297,50 @@ fn new_lineage() -> u64 {
     u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().unwrap())
 }
 
+/// Whether the metadata has the MIR of an item to evaluate and to compile:
+/// `should_encode_mir` in `rustc_metadata`.
+pub(super) fn encoded_mir(
+    tcx: TyCtxt<'_>,
+    reachable: &LocalDefIdSet,
+    id: LocalDefId,
+) -> (bool, bool) {
+    if tcx.is_trivial_const(id) {
+        return (false, false);
+    }
+    match tcx.def_kind(id) {
+        DefKind::Ctor(..) | DefKind::AnonConst | DefKind::AssocConst | DefKind::Const => {
+            (true, false)
+        }
+        DefKind::Closure if tcx.is_coroutine(id.to_def_id()) => (false, true),
+        DefKind::SyntheticCoroutineBody => (false, true),
+        DefKind::AssocFn | DefKind::Fn | DefKind::Closure => {
+            let optimized = tcx.sess.opts.unstable_opts.always_encode_mir
+                || (reachable.contains(&id)
+                    && (tcx.generics_of(id).requires_monomorphization(tcx)
+                        || tcx.cross_crate_inlinable(id)));
+            let optimized = optimized
+                && !matches!(
+                    tcx.constness(id),
+                    rustc_hir::Constness::Const { always: true }
+                );
+            (tcx.is_const_fn(id.to_def_id()), optimized)
+        }
+        _ => (false, false),
+    }
+}
+
 /// Everything `encode_metadata` asks for before the sort, so that nothing
 /// is computed while the definition table is replaced.
 fn prefetch(tcx: TyCtxt<'_>) {
     if !tcx.sess.opts.jobs.frontend.is_parallel() {
+        // These include what `locations` adds, which needs the table.
+        let _ = tcx.exported_non_generic_symbols(LOCAL_CRATE);
         return;
     }
     if tcx.sess.opts.output_types.should_codegen() {
         let reachable = tcx.reachable_set(());
         par_for_each_in(tcx.mir_keys(()).as_slice(), |&id| {
-            if tcx.is_trivial_const(id) {
-                return;
-            }
-            // `should_encode_mir` in `rustc_metadata`.
-            let (constant, optimized) = match tcx.def_kind(id) {
-                DefKind::Ctor(..) | DefKind::AnonConst | DefKind::AssocConst | DefKind::Const => {
-                    (true, false)
-                }
-                DefKind::Closure if tcx.is_coroutine(id.to_def_id()) => (false, true),
-                DefKind::SyntheticCoroutineBody => (false, true),
-                DefKind::AssocFn | DefKind::Fn | DefKind::Closure => {
-                    let optimized = tcx.sess.opts.unstable_opts.always_encode_mir
-                        || (reachable.contains(&id)
-                            && (tcx.generics_of(id).requires_monomorphization(tcx)
-                                || tcx.cross_crate_inlinable(id)));
-                    let optimized = optimized
-                        && !matches!(
-                            tcx.constness(id),
-                            rustc_hir::Constness::Const { always: true }
-                        );
-                    (tcx.is_const_fn(id.to_def_id()), optimized)
-                }
-                _ => (false, false),
-            };
+            let (constant, optimized) = encoded_mir(tcx, reachable, id);
             if constant {
                 tcx.ensure_done().mir_for_ctfe(id);
             }

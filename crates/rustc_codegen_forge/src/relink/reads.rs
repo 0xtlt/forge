@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-pub(super) const MAGIC: &[u8; 8] = b"forgerd2";
+pub(super) const MAGIC: &[u8; 8] = b"forgerd3";
 
 // The columns of an item in a map.
 const OUTLINE: u8 = 1;
@@ -43,6 +43,11 @@ fn note(id: DefId, groups: u8) {
     let shard = (id.index.as_u32() ^ id.krate.as_u32()) as usize % READS.len();
     let mut shard = READS[shard].lock().unwrap();
     *shard.get_or_insert_default().entry(id).or_default() |= groups;
+}
+
+/// Code compiled here contains a location in this item.
+pub(super) fn located(id: DefId) {
+    note(id, LOCATED);
 }
 
 /// The metadata being written refers to a file of another crate by its index.
@@ -251,13 +256,15 @@ pub(crate) fn save(tcx: TyCtxt<'_>, path: &std::path::Path) {
     if !ENABLED.load(Ordering::Relaxed) || options.incremental.is_some() {
         return;
     }
-    // What is compiled here has its own locations in it.
+    // A shim is at the definition of the item. `locations` notes the others
+    // that have a location in them.
     for unit in tcx.collect_and_partition_mono_items(()).codegen_units {
         for item in unit.items().keys() {
             if let rustc_middle::mono::MonoItem::Fn(instance) = item
                 && !instance.def_id().is_local()
             {
-                note(instance.def_id(), BODY | LOCATED);
+                let shim = !matches!(instance.def, InstanceKind::Item(_));
+                note(instance.def_id(), if shim { BODY | LOCATED } else { BODY });
             }
         }
     }
@@ -279,8 +286,10 @@ pub(crate) fn save(tcx: TyCtxt<'_>, path: &std::path::Path) {
         }
     }
     // The body of a future also describes its layout, which debug info
-    // gives locations to. An inlined body keeps its own.
+    // gives locations to, and coverage counts lines. An inlined body keeps
+    // its own.
     let everywhere = options.debuginfo != DebugInfo::None
+        || tcx.sess.instrument_coverage()
         || tcx.sess.mir_opt_level() > 1
         || options.unstable_opts.inline_mir == Some(true);
     let mut reads: FxHashMap<CrateNum, Vec<[u64; 2]>> = FxHashMap::default();

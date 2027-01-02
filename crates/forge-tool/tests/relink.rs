@@ -1241,6 +1241,171 @@ fn shifted_generic_panics_report_the_new_line() {
     }
 }
 
+/// Code in `leaf` that panics, compiled in `middle`.
+const PANICS: &str = r#"use std::panic::Location;
+pub trait Ask { #[track_caller] fn ask(&self) -> u32 { Location::caller().line() } }
+impl Ask for u8 {}
+pub trait Plain { fn plain(&self) -> u32; }
+pub fn generic<T>(_: T) { panic!("generic") } //@generic
+#[inline] pub fn inline(n: Option<u8>) -> u8 {
+    n.unwrap() //@unwrap
+}
+#[inline] pub fn index(a: &[u8], i: usize) -> u8 { a[i] } //@index
+#[inline] pub fn add(a: u8, b: u8) -> u8 {
+    a //@add
+        + b
+}
+#[inline] pub fn twice(a: Option<u8>, b: Option<u8>) -> u8 {
+    a.unwrap() + //@first
+    b.unwrap() //@second
+}
+pub fn closure<T>(t: Option<T>) -> T { (|| t.expect("closure"))() } //@closure
+pub async fn future(n: Option<u8>) -> u8 {
+    async {}.await;
+    n.unwrap() //@future
+}
+#[derive(Clone, PartialEq)] pub struct D<T>(pub T);
+impl<T: Ask> D<T> {
+    pub fn asks(&self) { assert_eq!(self.0.ask(), 0) } //@asks
+}
+pub fn bound<T: Plain>(t: T) { if t.plain() == 0 { generic(t) } }
+macro_rules! fail { ($e:expr) => { if $e { panic!("macro") } } }
+#[inline] pub fn in_macro(b: bool) {
+    fail!(b); //@macro
+}
+#[track_caller] #[inline] pub fn tracked(n: Option<u8>) -> u8 { n.unwrap() }
+#[inline] pub fn through() -> u8 { tracked(None) } //@through
+#[inline] pub fn location() -> &'static Location<'static> { Location::caller() } //@location
+"#;
+
+#[test]
+fn moved_code_reports_its_new_line_from_a_reused_copy() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    let p = Project::new(false);
+    p.write(
+        "middle/src/lib.rs",
+        r#"use std::{future::Future, hint::black_box as b, pin::pin, task::*};
+struct Mine; impl leaf::Plain for Mine { fn plain(&self) -> u32 { 0 } }
+fn poll(f: impl Future) { let _ = pin!(f).poll(&mut Context::from_waker(Waker::noop())); }
+pub fn get() {
+    let all: [(&str, fn()); _] = [
+        ("generic", || leaf::generic(1u8)),
+        ("unwrap", || { leaf::inline(b(None)); }),
+        ("index", || { leaf::index(b(&[1]), b(1)); }),
+        ("add", || { leaf::add(b(1), b(255)); }),
+        ("first", || { leaf::twice(b(None), b(None)); }),
+        ("second", || { leaf::twice(b(Some(1)), b(None)); }),
+        ("closure", || { leaf::closure(b(None::<u8>)); }),
+        ("future", || poll(leaf::future(b(None)))),
+        ("asks", || leaf::D(1u8).asks()),
+        ("generic", || leaf::bound(Mine)),
+        ("macro", || leaf::in_macro(b(true))),
+        ("through", || { leaf::through(); }),
+    ];
+    for (name, f) in all {
+        print!("{name}:");
+        assert!(std::panic::catch_unwind(f).is_err());
+    }
+    println!("location:{}", leaf::location());
+}
+"#,
+    );
+    p.write("app/src/main.rs", "fn main() { std::panic::set_hook(Box::new(|i| println!(\"{}\", i.location().unwrap()))); middle::get() }");
+    let order = [
+        "generic", "unwrap", "index", "add", "first", "second", "closure", "future", "asks",
+        "generic", "macro", "through", "location",
+    ];
+    let source = |lines: usize| format!("{}{PANICS}", "\n".repeat(lines));
+    // Lines as the source has them, columns as a full build has them.
+    let check = |log: &str, text: &str, columns: &mut Vec<String>| {
+        let out = Command::new(p.0.join("target/debug/app")).output().unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let mut found = Vec::new();
+        for (line, name) in out.lines().zip(order) {
+            let at = text
+                .lines()
+                .position(|l| l.ends_with(&format!("//@{name}")))
+                .unwrap()
+                + 1;
+            let prefix = format!("{name}:leaf/src/lib.rs:{at}:");
+            let column = line.strip_prefix(&prefix);
+            found.push(
+                column
+                    .unwrap_or_else(|| panic!("{line}, not {prefix}\n{log}"))
+                    .to_string(),
+            );
+        }
+        assert_eq!(found.len(), order.len(), "{out}");
+        if columns.is_empty() {
+            *columns = found;
+        } else {
+            assert_eq!(*columns, found);
+        }
+    };
+    let build = |mode: &str| {
+        let out = p.command(mode).output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{log}");
+        log
+    };
+    let mut columns = Vec::new();
+    for (i, mode) in ["0", "1", "1", "1", "verify"].into_iter().enumerate() {
+        let text = source([0, 0, 3, 1, 2][i]);
+        p.write("leaf/src/lib.rs", &text);
+        let log = build(mode);
+        if i > 1 && mode == "1" {
+            assert!(log.contains("relink: reused middle"), "{log}");
+            assert!(log.contains("relink: linked app"), "{log}");
+        }
+        check(&log, &text, &mut columns);
+    }
+    // Another place that needs a location is a change of the body.
+    let text = source(2).replace(
+        "    n.unwrap() //@unwrap",
+        "    if n == Some(7) { panic!() }\n    n.unwrap() //@unwrap",
+    );
+    p.write("leaf/src/lib.rs", &text);
+    let log = build("1");
+    assert!(log.contains("interface changed: leaf: items"), "{log}");
+    check(&log, &text, &mut columns);
+}
+
+#[test]
+fn a_copy_keeps_its_location_without_a_table() {
+    if std::env::var_os("FORGE_BACKEND").is_none() {
+        return;
+    }
+    for (debug, profile) in [
+        // Debug info has lines of its own.
+        ("1", ""),
+        // Optimized code of `leaf` has no table, nor what is inlined in `middle`.
+        ("0", "[profile.dev.package.leaf]\nopt-level=1\n"),
+        ("0", "[profile.dev.package.middle]\nopt-level=2\n"),
+    ] {
+        let p = Project::new(false);
+        p.write(
+            "Cargo.toml",
+            &format!("[workspace]\nmembers=['leaf','middle','app']\nresolver='2'\n{profile}"),
+        );
+        p.write("middle/src/lib.rs", "pub fn get() { leaf::oops(1u8); }");
+        p.write("app/src/main.rs", "fn main() { std::panic::set_hook(Box::new(|i| println!(\"{}\", i.location().unwrap().line()))); let _ = std::panic::catch_unwind(middle::get); }");
+        for (pad, line) in [("", "1"), ("\n", "2"), ("\n\n", "3")] {
+            p.write(
+                "leaf/src/lib.rs",
+                &format!("{pad}pub fn oops<T>(_: T) {{ panic!(\"oops\") }}\n"),
+            );
+            let mut cmd = p.command(if line == "3" { "verify" } else { "1" });
+            let log = p.run(cmd.env("CARGO_PROFILE_DEV_DEBUG", debug), line);
+            assert!(
+                line != "2" || log.contains("interface changed: leaf: items"),
+                "debug {debug}, {profile}: {log}"
+            );
+        }
+    }
+}
+
 #[test]
 fn definition_locations_used_by_track_caller_shims_are_not_diagnostic_only() {
     if std::env::var_os("FORGE_BACKEND").is_none() {
@@ -1549,7 +1714,9 @@ fn edit_items(optimized: bool) {
             "leaf::f()",
         ),
     ] {
-        for (expression, rebuilt) in [(blind, false), (user, true)] {
+        // Without optimizations, its locations stay in `leaf`.
+        let moved = description == "line moved above an inline function";
+        for (expression, rebuilt) in [(blind, false), (user, optimized || !moved)] {
             if expression.is_empty() {
                 continue;
             }

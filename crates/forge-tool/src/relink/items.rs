@@ -16,8 +16,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const MAP: &[u8] = b"forgemp3";
-const READS: &[u8] = b"forgerd2";
+const MAP: &[u8] = b"forgemp4";
+const READS: &[u8] = b"forgerd3";
 
 // The bits of a read, as in `relink/reads.rs`. The first four are columns of
 // the map's table of items.
