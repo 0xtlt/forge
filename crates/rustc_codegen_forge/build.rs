@@ -23,6 +23,7 @@ fn rustc_minor_version() -> Option<(u32, u32)> {
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(forge_elf_std)");
     println!("cargo::rerun-if-changed=build/elf_std.rs");
+    println!("cargo::rerun-if-changed=build/elf_std_evidence.rs");
     #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
     if std::env::var("TARGET").as_deref() == Ok("x86_64-unknown-linux-gnu") && elf_std::prepare().is_some() {
         println!("cargo::rustc-cfg=forge_elf_std");
