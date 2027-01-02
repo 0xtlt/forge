@@ -317,6 +317,14 @@ impl TwoModSandbox {
     }
 
     fn build(&self, plugin: &Path, forge_opt: &str) -> Output {
+        self.command(&self.ws(), plugin)
+            .env("CARGO_INCREMENTAL", "1")
+            .env("FORGE_OPT", forge_opt)
+            .output()
+            .unwrap()
+    }
+
+    fn command(&self, ws: &Path, plugin: &Path) -> Command {
         let mut cmd = Command::new(FORGE);
         for (name, _) in std::env::vars_os() {
             let name = name.to_string_lossy().into_owned();
@@ -339,18 +347,15 @@ impl TwoModSandbox {
             cmd.env_remove(ci_var);
         }
         cmd.args(["build", "--offline"])
-            .current_dir(self.ws())
-            .env("CARGO_INCREMENTAL", "1")
+            .current_dir(ws)
             .env("FORGE_BACKEND", plugin)
             .env("FORGE_CARGO", env!("CARGO"))
             .env("FORGE_RUSTC", toolchain_rustc())
             .env("FORGE_HOME", self.root.join("home"))
             .env("FORGE_NATIVE_CACHE", "0")
             .env("FORGE_TIME", "1")
-            .env("FORGE_OPT", forge_opt)
-            .env("CARGO_NET_OFFLINE", "true")
-            .output()
-            .unwrap()
+            .env("CARGO_NET_OFFLINE", "true");
+        cmd
     }
 }
 
@@ -453,4 +458,56 @@ fn forge_opt_change_relowers_all_cgus_and_same_opt_reuses() {
         cgus1.len(),
         cgus4.len(),
     );
+}
+
+/// On macOS a small crate has at most 64 codegen units in a dev build, in the
+/// cold build and in the edits after it, and a build without an incremental
+/// session (CI) still finds the same crate in the store.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_small_dev_crate_has_few_units_from_its_cold_build_on() {
+    const MODULES: usize = 100;
+    let Some(plugin) = find_matching_backend() else {
+        return;
+    };
+    let sb = TwoModSandbox::new("small-crate-units");
+    let module = |i: usize, add: usize| {
+        format!("#[inline(never)]\npub fn compute(x: u64) -> u64 {{\n    x.wrapping_mul({}).wrapping_add({add})\n}}\n", i + 3)
+    };
+    let write = |ws: &Path, profile: &str| {
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let manifest = "[package]\nname = \"many_mods\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        fs::write(ws.join("Cargo.toml"), format!("{manifest}{profile}")).unwrap();
+        for i in 0..MODULES {
+            fs::write(ws.join(format!("src/m{i}.rs")), module(i, 1)).unwrap();
+        }
+        let root: String = (0..MODULES).map(|i| format!("pub mod m{i};\n")).collect();
+        fs::write(ws.join("src/lib.rs"), root).unwrap();
+    };
+    let build = |ws: &Path, session: &str| {
+        let out = sb.command(ws, &plugin).env("FORGE_STORE_INCREMENTAL", session).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        (lowered_cgus(&stderr).len(), stderr)
+    };
+
+    let one = sb.root.join("one");
+    write(&one, "");
+    let (cold, stderr) = build(&one, "1");
+    assert!((2..=64).contains(&cold), "{cold} units in the cold build:\n{stderr}");
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(one.join("src/m7.rs"), module(7, 2)).unwrap();
+    let (edit, stderr) = build(&one, "1");
+    assert!((1..=2).contains(&edit), "the edit compiled {edit} of {cold} units:\n{stderr}");
+
+    let ci = sb.root.join("ci");
+    write(&ci, "");
+    let (compiled, stderr) = build(&ci, "0");
+    assert_eq!(compiled, 0, "the store has this crate:\n{stderr}");
+
+    // The profile's own number stands.
+    let explicit = sb.root.join("explicit");
+    write(&explicit, "\n[profile.dev]\ncodegen-units = 256\n");
+    let (units, stderr) = build(&explicit, "1");
+    assert!(units > 64, "{units} units with codegen-units = 256:\n{stderr}");
 }
