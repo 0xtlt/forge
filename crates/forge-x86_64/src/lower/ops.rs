@@ -2788,9 +2788,9 @@ impl<'a> Lower<'a> {
     /// flags from ADD/SUB to ADC/SBB. The low result may still be live.
     fn add_with_carry(&mut self, inst: Inst, op: BinaryOp, a: Value, b: Value, rd: Reg) -> bool {
         let f = self.f;
-        let add = op == BinaryOp::Iadd;
+        let high_add = op == BinaryOp::Iadd;
         for (base, carry) in [(a, b), (b, a)] {
-            if !add && carry != b { break; }
+            if !high_add && carry != b { break; }
             let Some(ext) = self.fusable(carry, inst) else { continue };
             let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(ext) else { continue };
             let flag = f.resolve(arg);
@@ -2812,14 +2812,14 @@ impl<'a> Lower<'a> {
             self.fuse(ext);
             self.c.fused[low.index()] = true;
             self.c.uses[flag.index()] = 0;
-            let op = if add { AluOp::Adc } else { AluOp::Sbb };
+            let op = if high_add { AluOp::Adc } else { AluOp::Sbb };
             let reader = if let Some((i, [mut x, mut y])) = high {
                 self.fuse(i);
-                if add && self.imm(x).is_some() { std::mem::swap(&mut x, &mut y); }
+                if high_add && self.imm(x).is_some() { std::mem::swap(&mut x, &mut y); }
                 if let Some(imm) = self.imm(y) {
                     self.consume(y);
                     MInst::AluImm { op, sz: Sz::Q, flags: false, rd, rn: self.reg(x), imm }
-                } else if let Some((other, mem)) = self.carry_mem_operand(inst, add, x, y) {
+                } else if let Some((other, mem)) = self.carry_mem_operand(inst, high_add, x, y) {
                     MInst::AluMem { op, sz: Sz::Q, rd, rn: self.reg(other), mem }
                 } else {
                     MInst::Alu { op, sz: Sz::Q, flags: false, rd, rn: self.reg(x), rm: self.reg(y) }
@@ -2827,16 +2827,18 @@ impl<'a> Lower<'a> {
             } else {
                 MInst::AluImm { op, sz: Sz::Q, flags: false, rd, rn: self.reg(base), imm: 0 }
             };
-            // Nothing may come between the two: both have all their operands.
-            let has_imm = self.imm(args[1]).is_some() || (add && self.imm(args[0]).is_some());
-            if !has_imm && let Some((other, mem)) = self.carry_mem_operand(inst, add, args[0], args[1]) {
+            // Either reader can consume a carry or a borrow. Only Uadd can swap operands.
+            let low_add = low_op == OverflowOp::Uadd;
+            let has_imm = self.imm(args[1]).is_some() || (low_add && self.imm(args[0]).is_some());
+            if !has_imm && let Some((other, mem)) = self.carry_mem_operand(inst, low_add, args[0], args[1]) {
                 let val = f.result(low, 0);
                 let vd = if self.c.uses[val.index()] > 0 { self.vreg(val) } else { self.new_int() };
                 let rn = self.reg(other);
-                self.emit(MInst::AluMem { op: if add { AluOp::Add } else { AluOp::Sub }, sz: Sz::Q, rd: vd, rn, mem });
+                self.emit(MInst::AluMem { op: if low_add { AluOp::Add } else { AluOp::Sub }, sz: Sz::Q, rd: vd, rn, mem });
             } else {
                 self.emit_overflow(low, low_op, args[0], args[1]);
             }
+            // Nothing may come between the two: both have all their operands.
             self.emit(reader);
             return true;
         }

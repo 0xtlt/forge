@@ -117,6 +117,36 @@ fn a_loop_carried_sum_keeps_its_carry_in_the_flags() {
 }
 
 #[test]
+fn mixed_carry_operations_preserve_the_low_opcode_and_operand_order() {
+    let mut funcs = Vec::new();
+    for (args, add_borrow) in [
+        ("a, loaded", cases(|a, b| 7 + u64::from(a < b))),
+        ("loaded, a", cases(|a, b| 7 + u64::from(b < a))),
+    ] {
+        let compile_pair = |low, high| {
+            let f = compile(&format!(
+                "  ss0 = slot 8 align 8
+block0(a: i64, b: i64):
+  p = stack_addr ss0
+  store b, p
+  counter = iconst.i64 7
+  loaded = load.i64 p
+  lo, flag = {low} {args}
+  c = uext.i64 flag
+  r = {high} counter, c
+  return r"
+            ));
+            assert_eq!(setbs(&f), 0, "{low} {args}: {:02x?}", f.code);
+            f
+        };
+        let sub_carry = cases(|a, b| 7 - u64::from(a.overflowing_add(b).1));
+        funcs.push((compile_pair("usub_overflow", "iadd"), add_borrow));
+        funcs.push((compile_pair("uadd_overflow", "isub"), sub_carry));
+    }
+    run("mixed-carry", &funcs);
+}
+
+#[test]
 fn a_low_word_read_before_the_carry_stays_defined_first() {
     // Another argument of the jump, computed before the sum's high word or
     // after it, reads the low word.
