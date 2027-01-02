@@ -6943,8 +6943,17 @@ fn transform(f: &mut Function, plan: &mut Plan, allow_versioning: bool, zmm: boo
         // the skipped main loop and its exit pass the current pointer here.
         // At most one iteration runs. Unless the scalar test can move
         // to the backedge, keep the latch for vector-tail recognition.
-        plan.vec_bits = 64;
-        let tail = vector_loop(f, plan, 1, None, None, true);
+        let tail = if let Some(exit) = rotate_byte_tail(f, plan) {
+            // Only try four bytes if the eight-byte step was skipped.
+            // Its successful path still goes straight to scalar cleanup.
+            plan.vec_bits = 32;
+            let four = emit_vector_loop(f, plan, 1, None, None, true, Some(ByteStep { exit, skip: None }));
+            plan.vec_bits = 64;
+            emit_vector_loop(f, plan, 1, None, None, true, Some(ByteStep { exit, skip: Some(four) }))
+        } else {
+            plan.vec_bits = 64;
+            vector_loop(f, plan, 1, None, None, true)
+        };
         plan.vec_bits = 128;
         vector_loop(f, plan, 1, Some(tail), None, false)
     } else if plan.uf as usize >= WIDE_UF || (plan.narrowed && plan.uf > 1 && plan.vf() * plan.uf >= 32) {
@@ -6975,6 +6984,16 @@ fn transform(f: &mut Function, plan: &mut Plan, allow_versioning: bool, zmm: boo
 /// loop made before this one, which takes the header's params, or the
 /// scalar loop when `None`. Returns the guard block.
 fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, bounded: Option<BoundedReduction>, entered_twice: bool) -> Block {
+    emit_vector_loop(f, plan, uf, rest, bounded, entered_twice, None)
+}
+
+#[derive(Clone, Copy)]
+struct ByteStep {
+    exit: Block,
+    skip: Option<Block>,
+}
+
+fn emit_vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, bounded: Option<BoundedReduction>, entered_twice: bool, byte_step: Option<ByteStep>) -> Block {
     let h = plan.h;
     let hparams: Vec<Value> = f.block_params(h).to_vec();
     let ptys: Vec<Type> = hparams.iter().map(|&p| f.value_type(p)).collect();
@@ -6985,7 +7004,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
     // enter this guard and supply the current scalar induction/reduction.
     let narrow_acc = |k| bounded.is_some_and(|s| s.accumulator == k);
     let rest = rest.unwrap_or(h);
-    let byte_exit = if plan.vec_bits == 64 { rotate_byte_tail(f, plan) } else { None };
+    let byte_exit = byte_step.map(|step| step.exit);
 
     // Guard block on the entry edges. With one entry edge it uses the
     // edge's arguments directly (constant starts fold); otherwise it gets
@@ -7105,7 +7124,12 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
     };
     let lg = step.trailing_zeros() as u128;
     let far = step.unsigned_abs();
-    let trips = if far == 1 {
+    // The final four-byte guard has just one predecessor, the skipped
+    // eight-byte step. Reuse its remaining count for both tests.
+    let quarter = matches!(byte_step, Some(ByteStep { skip: None, .. }));
+    let trips = if quarter {
+        f.append_block_param(g, ivt)
+    } else if far == 1 {
         d
     } else {
         let sh = konst(f, gi, ivt, lg);
@@ -7151,9 +7175,9 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
         f.blocks[g.index()].insts = std::mem::take(gi);
         gblocks.push(next);
     }
-    // The half-vector tier sees fewer than sixteen bytes on either
-    // entry. Its rounded count is just bit 3 of the remainder.
-    let round_mask = if byte_exit.is_some() { 8 } else { mask(ivt, (vw as u128).wrapping_neg()) };
+    // A byte step sees fewer than twice its width, so its rounded
+    // count is a single bit of the remainder.
+    let round_mask = if byte_exit.is_some() { u128::from(vw) } else { mask(ivt, (vw as u128).wrapping_neg()) };
     let round_mask = konst(f, gi, ivt, round_mask);
     let kv = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [most, round_mask] }, ivt);
     // What the guard has yet to branch on: at first, that there is an
@@ -8163,8 +8187,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
     }
     let then_dest = f.block_call(vb, &loop_args);
     let else_dest = f.block_call(mid, &[]);
-    // A full vector leaves at most fifteen bytes. The rotated remainder
-    // therefore performs exactly one half-vector step if it enters at all.
+    // Each rotated byte step executes at most once.
     let term = if byte_exit.is_some() {
         InstData::Jump { dest: else_dest }
     } else {
@@ -8461,8 +8484,15 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
     let dest = f.block_call(rest, &final_args);
     let j = match (&plan.exit, byte_exit) {
         (None, Some(exit)) => {
-            // After eight bytes, only enter the rotated loop if some remain.
-            let cond = push(f, &mut mid_insts, InstData::Icmp { cc: IntCC::Ne, args: [next_iv[plan.iv], n] }, Type::I8);
+            // The quarter step runs with 4..7 bytes left. Testing the
+            // incoming count keeps the two pointer updates independent
+            // through tail merging, so both stores can use writeback.
+            let test = if quarter {
+                InstData::Icmp { cc: IntCC::Ugt, args: [trips, round_mask] }
+            } else {
+                InstData::Icmp { cc: IntCC::Ne, args: [next_iv[plan.iv], n] }
+            };
+            let cond = push(f, &mut mid_insts, test, Type::I8);
             let leave = f.block_call(exit, &[]);
             f.make_inst(InstData::Brif { cond, then_dest: dest, else_dest: leave }, &[])
         }
@@ -8488,20 +8518,27 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
     let then_dest = f.block_call(vph, &[]);
     let t = match guard {
         Some(cond) => {
-            let mut else_dest = f.block_call(rest, &em.gparams);
+            let skip = byte_step.and_then(|step| step.skip);
+            let mut else_dest = if let Some(next) = skip {
+                f.block_call(next, &[p0, trips])
+            } else {
+                f.block_call(rest, &em.gparams)
+            };
             if let Some(exit) = byte_exit {
-                // The half-vector test already excludes zero on its taken
-                // edge. On the other edge, skip the scalar body when the
-                // full vectors consumed the entire range.
-                let empty = f.create_block();
-                let cmp = f.make_inst(InstData::Icmp { cc: IntCC::Ne, args: [em.gparams[plan.iv], n] }, &[Type::I8]);
-                let leave = f.block_call(exit, &[]);
-                let branch = f.make_inst(InstData::Brif {
-                    cond: f.first_result(cmp), then_dest: else_dest, else_dest: leave,
-                }, &[]);
-                f.blocks[empty.index()].insts.extend([cmp, branch]);
-                gblocks.push(empty);
-                else_dest = f.block_call(empty, &[]);
+                if let Some(next) = skip {
+                    // Finish exact full vectors before testing for four bytes.
+                    // Only the nonempty 1..7 edge reaches that guard.
+                    f.blocks[next.index()].aside = true;
+                    let empty = f.create_block();
+                    let cmp = f.make_inst(InstData::Icmp { cc: IntCC::Ne, args: [em.gparams[plan.iv], n] }, &[Type::I8]);
+                    let leave = f.block_call(exit, &[]);
+                    let branch = f.make_inst(InstData::Brif {
+                        cond: f.first_result(cmp), then_dest: else_dest, else_dest: leave,
+                    }, &[]);
+                    f.blocks[empty.index()].insts.extend([cmp, branch]);
+                    gblocks.push(empty);
+                    else_dest = f.block_call(empty, &[]);
+                }
                 // Keep the exact full-vector finish on the fallthrough path.
                 for b in [vph, vb, mid] {
                     f.blocks[b.index()].aside = true;
@@ -13899,7 +13936,7 @@ block0(skip: i64, n: i64):
                 .into_iter().map(move |n| (vec![Val::i64(skip), Val::i64(n)], true))
         }).collect();
         // End exactly at the allocation boundary, including the half-vector tail.
-        for n in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33] {
+        for n in 0..=33 {
             cases.push((vec![Val::i64(272 - n), Val::i64(n)], true));
         }
         let varying = src.replace("sum, carry = uadd_overflow x, k", "y = isub x, k\n  sum, carry = uadd_overflow x, y");
@@ -13923,12 +13960,18 @@ block0(skip: i64, n: i64):
                     ))
                 }).count();
                 let tail = simple && level == crate::OptLevel::O3;
-                assert_eq!(clamped_adds, 1 + usize::from(tail));
+                assert_eq!(clamped_adds, 1 + 2 * usize::from(tail));
                 let has_load = |ty| f.layout_insts().any(|(_, i)| matches!(
                     *f.inst(i), InstData::Load { ty: t, .. } if t == ty
                 ));
                 assert!(has_load(Type::V128));
                 assert_eq!(has_load(Type::I64), tail);
+                assert_eq!(has_load(Type::I32), tail);
+                let four = f.layout_insts().find_map(|(block, i)| match *f.inst(i) {
+                    InstData::Store { value, .. } if f.value_type(value) == Type::I32 => Some(block),
+                    _ => None,
+                });
+                assert_eq!(four.is_some(), tail);
                 let partial = f.layout_insts().find_map(|(block, i)| match *f.inst(i) {
                     InstData::Store { value, .. } if f.value_type(value) == Type::I64 => Some(block),
                     _ => None,
@@ -13941,7 +13984,14 @@ block0(skip: i64, n: i64):
                         _ => None,
                     }).unwrap();
                     let &[header] = cfg.preds(scalar_body) else { panic!("expected scalar body") };
-                    assert!(f.blocks[partial.unwrap().index()].aside);
+                    for step in [partial.unwrap(), four.unwrap()] {
+                        assert!(f.blocks[step.index()].aside);
+                        let &[mid] = cfg.succs(step) else { panic!("expected one partial step") };
+                        // Both successful steps go directly to scalar cleanup
+                        // or exit. In particular 12..15 must not chain 8 and 4.
+                        assert_eq!(cfg.succs(mid), cfg.succs(scalar_body));
+                        assert!(cfg.succs(mid).contains(&header));
+                    }
                     assert!(matches!(f.inst(f.terminator(header).unwrap()), InstData::Jump { .. }));
                     assert!(matches!(f.inst(f.terminator(scalar_body).unwrap()), InstData::Brif { .. }));
                     let k = optimized.decls.func_by_name("kernel").unwrap();
@@ -13973,6 +14023,7 @@ block0(skip: i64, n: i64):
             assert!(changed);
             let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
             assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I64, .. })));
+            assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I32, .. })));
             let scalar = f.layout_insts().find_map(|(b, i)| match *f.inst(i) {
                 InstData::Store { value, .. } if f.value_type(value) == Type::I8 => Some(b),
                 _ => None,
