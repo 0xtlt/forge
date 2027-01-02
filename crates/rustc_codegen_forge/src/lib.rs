@@ -104,6 +104,9 @@ pub(crate) type InitSession = Session;
 
 #[cfg(forge_elf_std)]
 mod elf_std;
+#[cfg(forge_elf_std)]
+#[path = "../build/elf_std_evidence.rs"]
+mod elf_std_evidence;
 
 #[cfg(all(test, forge_elf_std))]
 #[path = "../build/elf_std.rs"]

@@ -6,9 +6,7 @@ use crate::{CrateInfo, CrateType, Session};
 use rustc_middle::middle::dependency_format::Linkage;
 use rustc_session::config::OptLevel;
 
-#[path = "../build/elf_std_evidence.rs"]
-mod evidence;
-use evidence::Edit;
+use crate::elf_std_evidence::{self as evidence, Edit};
 
 /// The file name, [`evidence::digest`], its members and the edits.
 type Archive = (&'static str, [u8; 32], &'static [u32], &'static [Edit]);

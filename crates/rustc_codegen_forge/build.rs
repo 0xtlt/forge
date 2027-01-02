@@ -1,4 +1,7 @@
 #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+#[path = "build/elf_std_evidence.rs"]
+mod elf_std_evidence;
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
 #[path = "build/elf_std.rs"]
 mod elf_std;
 

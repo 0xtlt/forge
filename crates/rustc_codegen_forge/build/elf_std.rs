@@ -7,9 +7,7 @@ use object::{LittleEndian as Le, Object, ObjectSymbol, SymbolIndex, SymbolKind, 
 use std::collections::BTreeMap;
 use std::mem::{offset_of, size_of};
 
-#[path = "elf_std_evidence.rs"]
-mod evidence;
-use evidence::Edit;
+use crate::elf_std_evidence::{self as evidence, Edit};
 
 /// Wave27.Object.promote_refines. Accept only complete, unprefixed FF /2
 /// and FF /4 or REX.W MOV instructions with a RIP-relative zero disp32.
