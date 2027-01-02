@@ -1123,6 +1123,16 @@ impl CodegenBackend for GuardedLlvm {
 /// Entry point for a hot-plugged codegen backend (`-Zcodegen-backend=...`).
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
+    // The wrapper's settings for rustc's allocator, which has read them by
+    // now. The crate (`option_env!`), its macros and the linker must not.
+    if std::env::var_os("__FORGE_MALLOC_CONF").is_some() {
+        // SAFETY: rustc loads its backend before it starts threads of its
+        // own that read the environment.
+        unsafe {
+            std::env::remove_var("MALLOC_CONF");
+            std::env::remove_var("__FORGE_MALLOC_CONF");
+        }
+    }
     let mode = std::env::var_os("__FORGE_LLVM_CODEGEN");
     if mode.as_deref().is_some_and(|v| v == "guard") {
         return Box::new(GuardedLlvm(rustc_codegen_llvm::LlvmCodegenBackend::new()));

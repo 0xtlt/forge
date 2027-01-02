@@ -1,5 +1,6 @@
 //! The same program with other symbol IDs and other numbers in the names
-//! the compiler makes, as an edit elsewhere leaves it.
+//! the compiler makes, as an edit elsewhere leaves it, and with its source
+//! files numbered anew and its lines moved.
 
 use forge_ir::body_cache::SymbolRefs;
 use forge_ir::*;
@@ -33,7 +34,9 @@ fn permuted<T>(items: Vec<T>, new: &[usize]) -> Vec<T> {
 }
 
 /// `m` with its functions and its data in a random order, and other numbers
-/// in the numbered names of its local symbols. Debug information is dropped.
+/// in the numbered names of its local symbols. With debug information, the
+/// files are in another order as well, and in each file the lines are moved
+/// down or in the opposite order.
 pub fn shuffled(m: &Module, seed: u64) -> Module {
     let mut state = seed | 1;
     let mut m = m.clone();
@@ -57,8 +60,32 @@ pub fn shuffled(m: &Module, seed: u64) -> Module {
             Some(if declared { symbol(s) } else { s })
         });
     }
+    if let Some(dbg) = m.decls.debug.as_deref_mut() {
+        let files = permutation(dbg.files.len(), &mut state);
+        let moves: Vec<(u32, bool)> = files.iter().map(|_| (1 + (next(&mut state) % 900) as u32, next(&mut state) & 1 == 0)).collect();
+        let place = |file: u32, line: u32| {
+            let (by, reverse) = moves[file as usize];
+            (files[file as usize] as u32, if reverse { 100_000 + by - line } else { line + by })
+        };
+        for l in m.bodies.iter_mut().flatten().flat_map(|f| &mut f.locs).filter(|l| **l != 0) {
+            let (file, line, col) = unpack_loc(*l);
+            let (file, line) = place(file, line);
+            *l = pack_loc(file, line, col);
+        }
+        for f in &mut dbg.funcs {
+            (f.file, f.line) = place(f.file, f.line);
+            f.func = func(f.func);
+        }
+        for v in &mut dbg.vars {
+            (v.file, v.line) = place(v.file, v.line);
+            v.func = func(v.func);
+            v.name.push_str("_renamed");
+        }
+        dbg.files = permuted(std::mem::take(&mut dbg.files), &files);
+        dbg.funcs.sort_by_key(|f| f.func);
+        dbg.vars.sort_by_key(|v| v.func);
+    }
     let d = &mut m.decls;
-    d.debug = None;
     d.funcs = permuted(std::mem::take(&mut d.funcs), &funcs);
     d.datas = permuted(std::mem::take(&mut d.datas), &datas);
     if !d.home.is_empty() {
