@@ -231,27 +231,40 @@ fn pointer(target: Symbol) -> DataReloc {
     }
 }
 
+fn pointer_pair(first: DataId, second: DataId) -> Vec<DataReloc> {
+    vec![
+        pointer(Symbol::Data(first)),
+        DataReloc { offset: 8, ..pointer(Symbol::Data(second)) },
+    ]
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn weak_reference_does_not_extract_the_defining_archive_member() {
+fn weak_pointers_do_not_extract_the_defining_archive_member() {
     use object::{Object, ObjectSymbol};
 
     let mut a = Module::new();
-    let flag = a.declare_data("flag", Linkage::WeakImport, DataKind::ReadOnly);
+    let helper = a.declare_data("helper", Linkage::WeakImport, DataKind::ReadOnly);
+    let hook = a.declare_data("hook", Linkage::WeakImport, DataKind::ReadOnly);
     let probe = a.declare_data("probe", Linkage::Export, DataKind::Writable);
-    a.decls.define_data(probe, 8, vec![0; 8], vec![pointer(Symbol::Data(flag))]);
+    a.decls.define_data(probe, 8, vec![0; 16], pointer_pair(helper, hook));
+
     let mut b = Module::new();
-    let flag = b.declare_data("flag", Linkage::Export, DataKind::ReadOnly);
-    b.decls.define_data(flag, 1, vec![1], vec![]);
+    let helper = b.declare_data("helper", Linkage::Export, DataKind::ReadOnly);
+    let hook = b.declare_data("hook", Linkage::Export, DataKind::ReadOnly);
+    b.decls.define_data(helper, 8, vec![0; 8], vec![pointer(Symbol::Data(hook))]);
+    b.decls.define_data(hook, 1, vec![1], vec![]);
     let (d, units) = merge(vec![a, b]);
     let objects = split_units(d, vec![], &units, |o| {
         crate::write_object(&Triple::host(), &o.decls, &o.funcs, &Default::default()).unwrap()
     });
     let check = |bytes: &[u8], defined| {
         let file = object::File::parse(bytes).unwrap();
-        let flag = file.symbol_by_name("flag").unwrap();
-        assert_eq!(flag.is_definition(), defined);
-        assert_eq!(flag.is_undefined() && flag.is_weak(), !defined);
+        for name in ["helper", "hook"] {
+            let symbol = file.symbol_by_name(name).unwrap();
+            assert_eq!(symbol.is_definition(), defined, "{name}");
+            assert_eq!(symbol.is_undefined() && symbol.is_weak(), !defined, "{name}");
+        }
     };
     assert_eq!(objects.len(), 2);
     check(&objects[0], false);
@@ -268,12 +281,39 @@ fn weak_reference_does_not_extract_the_defining_archive_member() {
     std::fs::write(dir.join("b.o"), &objects[1]).unwrap();
     run("ar", &["rcs", "lib.a", "a.o", "b.o"]);
     run("ld", &["-r", "-u", "probe", "lib.a", "-o", "probe.o"]);
-    run("ld", &["-r", "-u", "probe", "-u", "flag", "lib.a", "-o", "both.o"]);
+    run("ld", &["-r", "-u", "probe", "-u", "helper", "lib.a", "-o", "both.o"]);
     let probe = std::fs::read(dir.join("probe.o")).unwrap();
     let both = std::fs::read(dir.join("both.o")).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
     check(&probe, false);
     check(&both, true);
+}
+
+#[test]
+fn a_weak_pointer_does_not_make_its_unit_own_a_shared_definition() {
+    let mut a = Module::new();
+    a.declare_data("hook", Linkage::Import, DataKind::ReadOnly);
+    let helper = a.declare_data("helper", Linkage::WeakImport, DataKind::ReadOnly);
+    let cell = a.decls.anon_const(8, vec![0; 8], vec![pointer(Symbol::Data(helper))]);
+    let probe = a.declare_data("probe", Linkage::Export, DataKind::Writable);
+    a.decls.define_data(probe, 8, vec![0; 8], vec![pointer(Symbol::Data(cell))]);
+
+    // Two copies of helper leave it without a unique home. Only a
+    // strong reference should bring the surviving copy into a unit.
+    let mut b = Module::new();
+    let helper = b.declare_data("helper", Linkage::WeakOdr, DataKind::ReadOnly);
+    let probe = b.declare_data("probe", Linkage::Import, DataKind::Writable);
+    let hook = b.declare_data("hook", Linkage::WeakImport, DataKind::ReadOnly);
+    b.decls.define_data(helper, 8, vec![0; 16], pointer_pair(probe, hook));
+    let (d, units) = merge(vec![a, b.clone(), b]);
+    let objects = split_units(d, vec![], &units, |o| o.decls);
+    let helper = |d: &ModuleDecls| d.data(d.data_by_name("helper").unwrap()).linkage;
+    assert_eq!(helper(&objects[0]), Linkage::WeakImport);
+    assert_eq!(objects.len(), 2);
+    assert_eq!(helper(&objects[1]), Linkage::WeakOdr);
+    // The optional user in A cannot strengthen helper's own imports.
+    let d = &objects[1];
+    assert_eq!(d.data(d.data_by_name("hook").unwrap()).linkage, Linkage::WeakImport);
 }
 
 #[test]
@@ -331,24 +371,26 @@ fn inlined_imports_keep_the_binding_of_the_original_call_path() {
         ))
         .unwrap()
     };
-    let caller = |name, callee| {
+    let caller = |name, callee, linkage| {
         forge_ir::parse::parse_module(&format!(
-            "decl @{callee}() -> i64 import\nfunc @{name}() -> i64 export {{\nblock0:\n  p = call @{callee}()\n  return p\n}}\n"
+            "decl @{callee}() -> i64 {linkage}\nfunc @{name}() -> i64 export {{\nblock0:\n  p = call @{callee}()\n  return p\n}}\n"
         ))
         .unwrap()
     };
     let parts = vec![
         source("optional", "weak_import"),
         source("required", "import"),
-        caller("a", "optional"),
-        caller("b", "required"),
+        caller("a", "optional", "import"),
+        caller("b", "required", "import"),
+        caller("c", "required", "weak_import"),
     ];
     let (d, units) = merge(parts);
     let hook = d.func_by_name("hook").unwrap();
-    // Both helpers have been inlined. Neither caller declared hook.
-    let code = ["a", "b"].map(|name| (d.func_by_name(name).unwrap(), body(&[RelocTarget::Func(hook)])));
+    // Both helpers have been inlined. No caller declared hook, and
+    // only b had a strong path all the way to it.
+    let code = ["a", "b", "c"].map(|name| (d.func_by_name(name).unwrap(), body(&[RelocTarget::Func(hook)])));
     let objects = split_units(d, code.into(), &units, |o| (o.index, o.decls));
-    for (unit, linkage) in [(2, Linkage::WeakImport), (3, Linkage::Import)] {
+    for (unit, linkage) in [(2, Linkage::WeakImport), (3, Linkage::Import), (4, Linkage::WeakImport)] {
         let (_, d) = objects.iter().find(|(i, _)| *i == unit).unwrap();
         assert_eq!(d.func(d.func_by_name("hook").unwrap()).linkage, linkage);
     }

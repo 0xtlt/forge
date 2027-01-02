@@ -336,14 +336,42 @@ fn hidden(decls: &ModuleDecls, graph: &Graph, n: usize) -> bool {
     matches!(linkage, Linkage::Local | Linkage::Hidden)
 }
 
+/// The units that can load each free or copied definition, in order.
+fn collect_users(
+    graph: &Graph,
+    place: &[Place],
+    members: &[Vec<u32>],
+    weak: impl Fn(usize, u32, u32) -> bool,
+) -> Vec<Vec<u32>> {
+    let mut users: Vec<Vec<u32>> = vec![Vec::new(); place.len()];
+    let mut stack: Vec<u32> = Vec::new();
+    for (u, own) in members.iter().enumerate() {
+        let u = u as u32;
+        stack.extend(own);
+        while let Some(n) = stack.pop() {
+            for &t in graph.refs(n as usize) {
+                let of = &mut users[t as usize];
+                if matches!(place[t as usize], Place::Free | Place::Copied)
+                    && of.last() != Some(&u)
+                    && !weak(n as usize, t, u)
+                {
+                    of.push(u);
+                    stack.push(t);
+                }
+            }
+        }
+    }
+    users
+}
+
 /// Give weak references a separate external node so grouping cannot turn
 /// them into strong requirements. Return the original node of each one.
 fn weak_targets(
     decls: &ModuleDecls,
     graph: &mut Graph,
     units: &Units,
-    place: &[Place],
-    users: &[Vec<u32>],
+    place: &mut [Place],
+    members: &mut Vec<Vec<u32>>,
 ) -> FxHashMap<u32, u32> {
     let mut targets = FxHashMap::default();
     let mut original = FxHashMap::default();
@@ -353,9 +381,19 @@ fn weak_targets(
         let node = graph.node(symbol);
         let weak = graph.external();
         targets.insert(node as u32, (weak, uses));
-        original.insert(weak, node as u32);
     }
     if !targets.is_empty() {
+        let funcs = graph.funcs;
+        let source = |n: usize| match n.checked_sub(funcs) {
+            None => &decls.funcs[n].name,
+            Some(d) => &decls.datas[d].name,
+        };
+        // Identify consumers before combining their bindings. Following
+        // a weak edge here would let an optional user influence the
+        // imports of the definition it points to.
+        let users = collect_users(graph, place, members, |n, t, u| {
+            targets.get(&t).is_some_and(|(_, uses)| uses.is_weak(source(n), &[u]))
+        });
         for (n, &p) in place.iter().enumerate() {
             let consumers = match &p {
                 Place::Unit(unit) => std::slice::from_ref(unit),
@@ -363,52 +401,45 @@ fn weak_targets(
             };
             let (start, end) = graph.ranges[n];
             for t in &mut graph.targets[start as usize..end as usize] {
-                if let Some(&(weak, uses)) = targets.get(t) {
-                    let source = match n.checked_sub(graph.funcs) {
-                        None => &decls.funcs[n].name,
-                        Some(d) => &decls.datas[d].name,
-                    };
-                    if uses.is_weak(source, consumers) {
-                        *t = weak;
-                    }
+                if let Some(&(weak, uses)) = targets.get(t)
+                    && uses.is_weak(source(n), consumers)
+                {
+                    original.insert(weak, *t);
+                    *t = weak;
                 }
             }
+        }
+        // A definition reached only weakly needs its own archive member.
+        // Make it a root so its dependencies follow it, even when one
+        // of them points back to the importing unit.
+        let mut roots: Vec<_> = original
+            .values()
+            .copied()
+            .filter(|&t| place[t as usize] == Place::Free && users[t as usize].is_empty())
+            .collect();
+        roots.sort_unstable();
+        for t in roots {
+            place[t as usize] = Place::Unit(members.len() as u32);
+            members.push(vec![t]);
         }
     }
     original
 }
 
 fn plan(decls: &ModuleDecls, graph: &mut Graph, mut place: Vec<Place>, units: &Units) -> Plan {
-    let count = units.names.len();
     place.resize(graph.ranges.len(), Place::Absent);
-    let nodes = place.len();
-    // The units that use each free or copied definition, in order.
-    let mut users: Vec<Vec<u32>> = vec![Vec::new(); nodes];
-    let mut members: Vec<Vec<u32>> = vec![Vec::new(); count];
+    let mut members: Vec<Vec<u32>> = vec![Vec::new(); units.names.len()];
     for (n, p) in place.iter().enumerate() {
         if let Place::Unit(u) = p {
             members[*u as usize].push(n as u32);
         }
     }
-    let mut stack: Vec<u32> = Vec::new();
-    for (u, own) in members.iter().enumerate() {
-        let u = u as u32;
-        stack.extend(own);
-        while let Some(n) = stack.pop() {
-            for &t in graph.refs(n as usize) {
-                let of = &mut users[t as usize];
-                if matches!(place[t as usize], Place::Free | Place::Copied) && of.last() != Some(&u) {
-                    of.push(u);
-                    stack.push(t);
-                }
-            }
-        }
-    }
-
-    let original = weak_targets(decls, graph, units, &place, &users);
+    let original = weak_targets(decls, graph, units, &mut place, &mut members);
+    let count = members.len();
     let nodes = graph.ranges.len();
     place.resize(nodes, Place::Absent);
-    users.resize_with(nodes, Vec::new);
+    // Shared references now have their final binding for all consumers.
+    let users = collect_users(graph, &place, &members, |_, _, _| false);
     let (shared_object, objects) = share(decls, graph, &place, &users, &members);
     let mut objects = count + objects;
     let mut owner = vec![NONE; nodes];
@@ -427,6 +458,7 @@ fn plan(decls: &ModuleDecls, graph: &mut Graph, mut place: Vec<Place>, units: &U
     }
     // What nothing uses, such as the initializer of the profile counters,
     // stays with what it uses.
+    let mut stack: Vec<u32> = Vec::new();
     loop {
         let before = left.len();
         left.retain(|&n| {

@@ -127,7 +127,9 @@ impl Units {
                 if source != target && seen.insert((source, weak))
                     && let Some(by) = users.by_target.get(&source)
                 {
-                    stack.extend(by.iter().map(|&(caller, _)| (caller, weak)));
+                    // A path is strong only if every edge is strong. Keep
+                    // visiting weak paths for callers with no declaration.
+                    stack.extend(by.iter().map(|&(caller, edge_weak)| (caller, weak || edge_weak)));
                 }
             }
             for &(source, weak) in &seen {
